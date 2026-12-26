@@ -16,8 +16,11 @@ Unified web framework for Blood (`pkg/web` + `pkg/web_build`): SSG, SSR, streami
 ```sh
 blood test pkg/web/web_tests.blood pkg/web_build/build_tests.blood examples/todo/todo_tests.blood
 blood check pkg/web/ pkg/web_build/ examples/counter/ examples/todo/ examples/landing/
-blood build counter.root -o target/counter.wasm --cdylib --target wasm32-unknown-unknown --opt z
-blood build todo.root -o target/todo.wasm --cdylib --target wasm32-unknown-unknown --opt z
+blood lint
+blood build counter.root -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
+blood build todo.root -o target/todo.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
 blood build landing.main -o target/landing-build && ./target/landing-build
 bun js/test.mjs
+# Windows x64 (PowerShell 5.1 or 7; downloads and SHA-256-verifies Blood 0.0.23):
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```

@@ -7,14 +7,14 @@ Unified web framework for [Blood](https://github.com/anomalyco/blood) — one sm
 
 ## Measured sizes (Dec 26, 2026)
 
-Built with `blood 0.0.18` (`--cdylib --target wasm32-unknown-unknown --opt z`), **zero host imports**, **zero `unsafe`**, and **no `wasm-opt`**:
+Built with `blood 0.0.23` (`--emit cdylib --target wasm32-unknown-unknown --opt z`), **zero host imports**, **zero `unsafe`**, and **no `wasm-opt`**:
 
 | Artifact | Raw | Gzip (-9) | Brotli (-11) |
 | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` (full Tier 1 + Tier 2 + SSE runtime) | 9,742 B | 3,713 B (3.6 KiB) | **3,307 B (3.2 KiB)** |
-| `counter.wasm` (full keyed `Reconciler` + `IslandHost` + `std.hot`) | 61,699 B | 25,385 B (24.8 KiB) | **21,573 B (21.1 KiB)** |
+| `blood-dom.min.js` (full Tier 1 + Tier 2 + SSE runtime) | 9,742 B | 3,694 B (3.6 KiB) | **3,328 B (3.3 KiB)** |
+| `counter.wasm` (full keyed `Reconciler` + `IslandHost` + `std.hot`) | 57,259 B | 23,883 B (23.3 KiB) | **20,850 B (20.4 KiB)** |
 | `counter.wasm` (initial flat-diff Spike #1, `3ddf5a7`) | 38,593 B | 16,267 B (15.9 KiB) | **13,843 B (13.5 KiB)** |
-| `todo.wasm` (keyed list, `View.scope`, `form_parse`, events) | 85,804 B | 33,544 B (32.8 KiB) | **28,052 B (27.4 KiB)** |
+| `todo.wasm` (keyed list, `View.scope`, `form_parse`, events) | 74,540 B | 30,433 B (29.7 KiB) | **26,499 B (25.9 KiB)** |
 
 Example multi-page build (`examples/landing` → `target/landing-dist`):
 
@@ -44,19 +44,31 @@ Example multi-page build (`examples/landing` → `target/landing-dist`):
 ## Build & test
 
 ```sh
-# Blood unit & integration tests (12 tests)
-blood test pkg/web/web_tests.blood pkg/web_build/build_tests.blood examples/todo/todo_tests.blood
+# Check, lint, and run Blood unit & integration tests (17 tests)
+blood check --all-errors
+blood lint
+blood test --engine native
 
 # Build zero-import WASM islands
 mkdir -p target
-blood build counter.root -o target/counter.wasm --cdylib --target wasm32-unknown-unknown --opt z
-blood build todo.root -o target/todo.wasm --cdylib --target wasm32-unknown-unknown --opt z
+blood build counter.root -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
+blood build todo.root -o target/todo.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
 
 # Build example landing site -> target/landing-dist/
 blood build landing.main -o target/landing-build
 ./target/landing-build
 
-# Run JS/WASM E2E checks + size report (and optionally preview)
+# Run JS/WASM E2E checks + size report (and optionally preview on 127.0.0.1)
 bun js/test.mjs
 bun js/serve.mjs target/landing-dist 4173
 ```
+
+### Windows x64
+
+Requires LLVM 16+ (`clang.exe`, `lld-link.exe`, and `wasm-ld.exe`), MSVC C++ Build Tools with the Windows SDK, and [Bun](https://bun.sh) for `js/test.mjs` and `js/serve.mjs` (pass `-SkipJs` to skip the JS step). `scripts/build-windows.ps1` works in Windows PowerShell 5.1 and PowerShell 7, downloads and SHA-256-verifies the official Blood `0.0.23` Windows x64 archive (unless `-BloodBin` or `BLOOD_BIN` is set), and keeps `BLOOD_CACHE_DIR` and `--db` outside the checkout:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1
+```
+
+Pass `-LlvmBin <dir>` if LLVM is not in `C:\Program Files\LLVM\bin` or on `PATH`, or `-BloodZip <path>` to reuse a pre-downloaded `blood-0.0.23-windows-x86_64.zip` (still SHA-256-verified).

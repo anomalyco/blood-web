@@ -5,9 +5,11 @@
 // 4. Tier 1 ClientOps: tabs, platform detection, copy, theme toggle, toggle-hidden
 // 5. Built landing site (target/landing-dist): Tier 0/1/2 script invariants, hashed asset links, sitemap/robots/manifest
 import { readFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { createConnection } from "node:net";
+import { join, resolve } from "node:path";
 import { gzipSync, brotliCompressSync, constants } from "node:zlib";
 import { mountWasm, createHost, decodeBase64, selectTab, guessPlatform } from "./blood-dom.js";
+import { resolveSafePath, startServer } from "./serve.mjs";
 
 function assert(cond, msg) {
   if (!cond) throw new Error(`FAIL: ${msg}`);
@@ -228,4 +230,133 @@ if (existsSync(dist)) {
     assert(existsSync(join(dist, rel)), `missing asset ${k} -> ${rel}`);
   }
   console.log("PASS landing-dist invariants (Tier 0/1/2, hashed assets, sitemap, headers)");
+}
+
+// 6. Static preview server path-safety + 127.0.0.1 HTTP smoke test
+{
+  const fakeRoot = resolve("target", "landing-dist");
+  const okTargets = ["/", "/index.html", "/demo/", "/demo/index.html", "/favicon.svg?v=1", "/.well-known/info.txt", "/console.html", "/com10.txt"];
+  for (const t of okTargets) {
+    const r = resolveSafePath(fakeRoot, t);
+    assert(r.status === 200 && r.path, `expected 200 for ${t}, got ${r.status}`);
+  }
+  const badTargets = [
+    "",
+    "index.html",
+    "/..",
+    "/../landing-dist-secret/x",
+    "/a/../../landing-dist-secret/x",
+    "/%2e%2e/landing-dist-secret/x",
+    "/a/./b",
+    "/%2e/index.html",
+    "/a\\b",
+    "/..%5csecret",
+    "/..%5Csecret",
+    "/%5c%5cevil%5cshare",
+    "/a%2fb",
+    "/index.html%00.png",
+    "//evil/share",
+    "\\\\evil\\share",
+    "/\\evil/share",
+    "\\/evil/share",
+    "\\??\\UNC\\evil\\share",
+    "/??/UNC/evil/share",
+    "/??\\UNC\\evil\\share",
+    "/%3f%3f/UNC/evil/share",
+    "/%5c%3f%3f%5cC:%5cWindows",
+    "/a//b",
+    "/demo//",
+    "/index.html::$DATA",
+    "/index.html:stream",
+    "/C:foo",
+    "/index.html.",
+    "/index.html ",
+    "/index.html%20",
+    "/demo./index.html",
+    "/demo%20/index.html",
+    "/CON",
+    "/con.txt",
+    "/CON .txt",
+    "/CON%20.txt",
+    "/CON%20%20.tar.gz",
+    "/PRN",
+    "/AUX.html",
+    "/NUL",
+    "/COM1",
+    "/com9.js",
+    "/LPT1",
+    "/lpt9%20.css",
+    "/COM%C2%B9.txt",
+    "/LPT%C2%B2",
+    "/COM%C2%B3",
+    "http://127.0.0.1:4173//evil/share",
+    "http://127.0.0.1:4173/../landing-dist-secret/x",
+    "http://127.0.0.1:4173/..%5csecret",
+    "http://127.0.0.1:4173/??/UNC/evil/share",
+  ];
+  for (const t of badTargets) {
+    const r = resolveSafePath(fakeRoot, t);
+    assert(r.status === 403, `expected 403 for ${JSON.stringify(t)}, got ${r.status}`);
+  }
+  assert(resolveSafePath(fakeRoot, "/%E0%A4%A").status === 400, "malformed UTF-8 percent escape must return 400");
+  assert(resolveSafePath(fakeRoot, "/%ZZ").status === 400, "invalid percent escape must return 400");
+
+  if (existsSync(dist)) {
+    const rawHttpStatus = (port, target) => new Promise((res, rej) => {
+      const sock = createConnection({ host: "127.0.0.1", port }, () => {
+        sock.write(`GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+      });
+      let buf = "";
+      sock.setTimeout(5000, () => { sock.destroy(); rej(new Error(`timeout for ${target}`)); });
+      sock.on("data", (d) => { buf += d.toString("latin1"); });
+      sock.on("end", () => {
+        const m = buf.match(/^HTTP\/1\.[01] (\d{3})/);
+        res(m ? Number(m[1]) : 0);
+      });
+      sock.on("error", rej);
+    });
+
+    const manifest = JSON.parse(readFileSync(join(dist, "build-manifest.json"), "utf8"));
+    const server = startServer(dist, 0);
+    try {
+      const base = `http://127.0.0.1:${server.port}`;
+      const rHome = await fetch(`${base}/`);
+      assert(rHome.status === 200 && (await rHome.text()).includes("blood-web"), "GET / failed");
+      const rDemo = await fetch(`${base}/demo/`);
+      assert(rDemo.status === 200, "GET /demo/ failed");
+      const rPriv = await fetch(`${base}/privacy/`);
+      assert(rPriv.status === 200 && !(await rPriv.text()).includes("<script"), "GET /privacy/ failed");
+      const rWasm = await fetch(`${base}${manifest.assets["counter.wasm"]}`);
+      assert(rWasm.status === 200 && rWasm.headers.get("content-type") === "application/wasm", "GET counter.wasm MIME failed");
+      const rNf = await fetch(`${base}/does-not-exist`);
+      assert(rNf.status === 404 && (await rNf.text()).includes("404"), "GET /does-not-exist should serve 404.html");
+
+      for (const target of [
+        "/..%5c..%5csecret",
+        "/%2e%2e/landing-dist-secret/x",
+        "/index.html::$DATA",
+        "/index.html.",
+        "/index.html%20",
+        "/CON%20.txt",
+        "/NUL",
+        "/%3f%3f/UNC/evil/share",
+        "/%5c%5cevil%5cshare",
+        "//evil/share",
+        "/a%2fb",
+      ]) {
+        const code = await rawHttpStatus(server.port, target);
+        assert(code === 400 || code === 403 || code === 404, `expected rejection for ${target}, got ${code}`);
+        assert(code !== 200, `must never return 200 for ${target}`);
+      }
+      for (const target of ["/index.html::$DATA", "/index.html.", "/index.html%20", "/CON%20.txt", "/..%5csecret", "/%3f%3f/UNC/evil/share"]) {
+        const code = await rawHttpStatus(server.port, target);
+        assert(code === 403 || code === 400, `expected 400/403 for ${target}, got ${code}`);
+      }
+      const badPct = await rawHttpStatus(server.port, "/%E0%A4%A");
+      assert(badPct === 400, `expected 400 for malformed percent encoding, got ${badPct}`);
+    } finally {
+      server.stop(true);
+    }
+  }
+  console.log("PASS serve.mjs path safety + 127.0.0.1 HTTP smoke");
 }

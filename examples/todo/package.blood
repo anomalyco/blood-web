@@ -3,7 +3,6 @@
 Package {
     name: "todo"
     src: "."
-    entry: "todo.root"
     deps: [Dep { name: "web", caps: [] }]
     caps: []
     test_caps: []
