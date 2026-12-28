@@ -135,6 +135,19 @@ const routes = {
       [`</body></html>`, 0],
     ], { "content-security-policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'" });
   },
+  "/hook-async.js": () => new Response(
+    `export default {
+      mounted(el, ctx) {
+        const log = (window.__bwAsyncLog ||= []);
+        el.addEventListener("bw-port", (e) => log.push("ev:" + e.detail));
+        log.push("mount:" + el.dataset.v);
+        ctx.push("ready", el.dataset.v || "");
+      },
+      onPort(_el, data) { (window.__bwAsyncLog ||= []).push("port:" + data); },
+      destroyed() { (window.__bwAsyncLog ||= []).push("destroy"); },
+    };`,
+    { headers: { "content-type": "text/javascript" } },
+  ),
   // Drops the connection after id 3; on reconnect replays id 3 (inclusive resume) before sending id 4.
   "/live": (_url, req) => {
     const last = req.headers.get("last-event-id");
@@ -627,6 +640,57 @@ const tests = [
       log: ["mount:1", "port:hello", "ev:hello", "notify:20:w1|hi|42", "update:2", "destroy"],
       errors: [],
     }, "hook + port");
+  }],
+
+  ["data-bw-hook-src queues CMD_PORT until async module mounts (including cached remount and unmount-before-load)", "/blank", async (p) => {
+    const r = await p.run(async ({ h, dom }) => {
+      const { EL, ATTR, APPEND, REMOVE, cmd } = h;
+      window.__bwAsyncLog = [];
+      const log = window.__bwAsyncLog;
+      h.islands.x = {
+        mount: () => [
+          [EL, 1, "div"], [ATTR, 1, "id", "a1"], [ATTR, 1, "data-v", "1"],
+          [ATTR, 1, "data-bw-hook", "asyncw"], [ATTR, 1, "data-bw-hook-src", "/hook-async.js?delay=40"],
+          [APPEND, 0, 1],
+          cmd(30, 0, "a1\nfirst"),
+          // Second hook removed before its delayed module resolves; its port must be dropped.
+          [EL, 2, "div"], [ATTR, 2, "id", "a2"], [ATTR, 2, "data-v", "2"],
+          [ATTR, 2, "data-bw-hook", "asyncw"], [ATTR, 2, "data-bw-hook-src", "/hook-async.js?delay=40&dead=1"],
+          [APPEND, 0, 2],
+          cmd(30, 0, "a2\ndropped"),
+        ],
+        notify: (kind, payload) => {
+          log.push(`notify:${kind}:${payload.replace(/\n/g, "|")}`);
+          return payload.startsWith("a1\n") ? [cmd(30, 0, "a1\nthird")] : [];
+        },
+      };
+      const root = document.body.appendChild(h.div());
+      const app = await dom.mountWasm(h.mod, root, { entry: "x" });
+      // Send a second CMD_PORT while /hook-async.js?delay=40 is still in flight, and remove #a2 before load.
+      app.host.apply(h.frame([cmd(30, 0, "a1\nsecond"), [REMOVE, 2]]));
+      for (let i = 0; i < 60 && !log.includes("ev:third"); i++) await new Promise((res) => setTimeout(res, 15));
+      // Remount using the now-cached module URL: microtask import must still queue mount-batch CMD_PORT.
+      app.host.apply(h.frame([
+        [REMOVE, 1],
+        [EL, 3, "div"], [ATTR, 3, "id", "a3"], [ATTR, 3, "data-v", "3"],
+        [ATTR, 3, "data-bw-hook", "asyncw"], [ATTR, 3, "data-bw-hook-src", "/hook-async.js?delay=40"],
+        [APPEND, 0, 3],
+        cmd(30, 0, "a3\ncached"),
+      ]));
+      for (let i = 0; i < 60 && !log.includes("ev:cached"); i++) await new Promise((res) => setTimeout(res, 15));
+      app.close();
+      return { log, errors: h.errors };
+    });
+    eq(r, {
+      log: [
+        "mount:1", "notify:20:a1|ready|1",
+        "port:first", "ev:first", "port:second", "ev:second", "port:third", "ev:third",
+        "destroy",
+        "mount:3", "notify:20:a3|ready|3", "port:cached", "ev:cached",
+        "destroy",
+      ],
+      errors: [],
+    }, "async hook + port queue");
   }],
 
   ["OP_CLONE_SEQ assigns pre-order dids, updates text, fires click, and OP_CLEAR_CHILDREN clears rows", "/blank", async (p) => {

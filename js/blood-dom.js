@@ -141,14 +141,32 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
   const nodes = new Map([[0, root]]);
   const attached = new Map(); // kind -> root listener
   const templates = new Map(); // tplId -> { proto, hasHook, hasIsland }
-  const activeHooks = new Map(); // el -> { name, hook, ctx, mounted, dead }
+  const activeHooks = new Map(); // el -> { name, hook, ctx, mounted, dead, pendingPorts }
   let adoptMap = null;
   let adoptFallback = false;
+
+  function deliverPort(el, rec, data) {
+    if (rec?.mounted && !rec.dead) rec.hook?.onPort?.(el, data, rec.ctx);
+    if (typeof CustomEvent === "function") {
+      el.dispatchEvent?.(new CustomEvent("bw-port", { detail: data }));
+    }
+  }
+
+  function sendPort(el, data) {
+    const rec = activeHooks.get(el);
+    if (rec && (!rec.mounted || rec.pendingPorts) && !rec.dead) {
+      if (!rec.pendingPorts) rec.pendingPorts = [];
+      rec.pendingPorts.push(data);
+      return;
+    }
+    deliverPort(el, rec, data);
+  }
 
   function destroyHook(el) {
     const rec = activeHooks.get(el);
     if (!rec) return;
     rec.dead = true;
+    rec.pendingPorts = null;
     activeHooks.delete(el);
     if (rec.mounted) rec.hook?.destroyed?.(el, rec.ctx);
   }
@@ -169,7 +187,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
         onNotify?.(HOST_PORT, 0, `${el.id || ""}\n${event}\n${data}`);
       },
     };
-    const rec = { name, hook: null, ctx, mounted: false, dead: false };
+    const rec = { name, hook: null, ctx, mounted: false, dead: false, pendingPorts: null };
     activeHooks.set(el, rec);
     const win = doc?.defaultView || (typeof window !== "undefined" ? window : undefined);
     const sync = win?.__bw_hooks?.[name];
@@ -190,11 +208,23 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
     p.then((mod) => {
       if (rec.dead || activeHooks.get(el) !== rec) return;
       const h = mod?.default || mod?.[name] || mod;
-      if (!h) { activeHooks.delete(el); return; }
+      if (!h) { rec.pendingPorts = null; activeHooks.delete(el); return; }
       rec.hook = h;
       rec.mounted = true;
       h.mounted?.(el, ctx);
+      const pending = rec.pendingPorts;
+      if (pending) {
+        try {
+          for (let i = 0; i < pending.length; i++) {
+            if (rec.dead || activeHooks.get(el) !== rec) break;
+            deliverPort(el, rec, pending[i]);
+          }
+        } finally {
+          rec.pendingPorts = null;
+        }
+      }
     }).catch((err) => {
+      rec.pendingPorts = null;
       if (activeHooks.get(el) === rec) activeHooks.delete(el);
       console.error(`blood-dom: failed to load hook "${name}" from ${src}`, err);
     });
@@ -644,7 +674,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
     return count;
   }
 
-  return { apply, nodes, slotOf, detach, activeHooks };
+  return { apply, nodes, slotOf, detach, activeHooks, sendPort };
 }
 
 // Runs one WASM call plus its patch at a time per instance. A patch reads its frame straight from WASM memory,
@@ -1293,13 +1323,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         const targetId = i < 0 ? s : s.slice(0, i);
         const data = i < 0 ? "" : s.slice(i + 1);
         const el = d?.getElementById?.(targetId) || resolveEl(targetId);
-        if (el) {
-          const rec = host.activeHooks.get(el);
-          if (rec?.mounted && !rec.dead) rec.hook?.onPort?.(el, data, rec.ctx);
-          if (typeof CustomEvent === "function") {
-            el.dispatchEvent?.(new CustomEvent("bw-port", { detail: data }));
-          }
-        }
+        if (el) host.sendPort(el, data);
         return;
       }
       default:

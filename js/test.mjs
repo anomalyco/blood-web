@@ -668,6 +668,62 @@ function makeFrame(ops, flags = 0) {
   console.log("PASS data-bw-hook lifecycle (mounted/updated/destroyed/push)");
 }
 
+// 2g2. Async data-bw-hook-src queues CMD_PORT until mounted, preserves FIFO, and drops on destroy
+{
+  const log = [];
+  globalThis.__bwAsyncTestLog = log;
+  const makeModSrc = (tag) => `data:text/javascript;base64,${Buffer.from(`// ${tag}\nexport default {
+    mounted(el, ctx) {
+      globalThis.__bwAsyncTestLog.push("mount:" + el.getAttribute("data-v"));
+      ctx.push("ready", "1");
+    },
+    onPort(_el, data) { globalThis.__bwAsyncTestLog.push("port:" + data); },
+    destroyed() { globalThis.__bwAsyncTestLog.push("destroy"); },
+  };`).toString("base64")}`;
+  const modSrc = makeModSrc("live");
+  const doc = makeDoc();
+  const root = new FakeNode("div");
+  let host;
+  host = createHost(root, () => {}, doc, null, (_k, _r, p) => {
+    log.push(`notify:${p.replace(/\n/g, "|")}`);
+    // Re-entrant port sent synchronously from mounted()'s ctx.push must stay after earlier queued ports.
+    const el = host.nodes.get(1);
+    if (el) host.sendPort(el, "third");
+  });
+  host.apply(makeFrame([
+    [1, 1, "div"],
+    [4, 1, "id", "a1"],
+    [4, 1, "data-v", "1"],
+    [4, 1, "data-bw-hook", "asyncw"],
+    [4, 1, "data-bw-hook-src", modSrc],
+    [6, 0, 1],
+  ]));
+  const el1 = host.nodes.get(1);
+  host.sendPort(el1, "first");
+  host.sendPort(el1, "second");
+  // Second element destroyed before import resolves -> queued port must never fire.
+  const modSrc2 = makeModSrc("dead");
+  host.apply(makeFrame([
+    [1, 2, "div"],
+    [4, 2, "id", "a2"],
+    [4, 2, "data-v", "2"],
+    [4, 2, "data-bw-hook", "asyncw"],
+    [4, 2, "data-bw-hook-src", modSrc2],
+    [6, 0, 2],
+  ]));
+  const el2 = host.nodes.get(2);
+  host.sendPort(el2, "dropped");
+  host.apply(makeFrame([[8, 2]]));
+  await new Promise((r) => setTimeout(r, 20));
+  host.detach();
+  delete globalThis.__bwAsyncTestLog;
+  assert(
+    JSON.stringify(log) === '["mount:1","notify:|ready|1","port:first","port:second","port:third","destroy"]',
+    `async hook port queue got ${JSON.stringify(log)}`,
+  );
+  console.log("PASS data-bw-hook-src CMD_PORT queue (FIFO, re-entrant, destroy-before-load)");
+}
+
 // 2h. on_scroll target-only + KeyEvent isComposing (element + CMD_SUBSCRIBE)
 {
   const doc = makeDoc();
