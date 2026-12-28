@@ -174,6 +174,15 @@ test "HostEvent.decode covers every HOST_* kind" {
     assert web.HostEvent.decode(web.HOST_AUDIO_MSG.to_u32(), 1u32, "ended") == web.HostEvent.Audio(1u32, "ended")
     let port = web.HostEvent.decode(web.HOST_PORT.to_u32(), 0u32, "ed\nchange\na\nb")
     assert port == web.HostEvent.Port(web.PortEvent { id: "ed", event: "change", data: "a\nb" })
+    let clk = web.HostEvent.decode(web.HOST_CLOCK.to_u32(), 11u32, "1700000000000,-480,14,30,5,123")
+    assert clk == web.HostEvent.Clock(11u32, web.ClockEvent {
+        epoch_ms: 1700000000000.0, tz_offset_min: -480i32, hour: 14u32, minute: 30u32, second: 5u32, ms: 123u32,
+    })
+    let ma = web.HostEvent.decode(web.HOST_MEASURE_ALL.to_u32(), 12u32, "0,10,100,50,s1\n0,60,100,50,s2")
+    assert ma == web.HostEvent.MeasureAll(12u32, "0,10,100,50,s1\n0,60,100,50,s2")
+    assert web.HostEvent.decode(web.HOST_WINDOW_INTERACT.to_u32(), 13u32, "wheel") == web.HostEvent.WindowInteract(13u32, "wheel")
+    let tw = web.HostEvent.decode(web.HOST_TEXT_WORDS.to_u32(), 14u32, "0\t1\t2\t30\t16\thi")
+    assert tw == web.HostEvent.TextWords(14u32, "0\t1\t2\t30\t16\thi")
     assert web.HostEvent.decode(0u32, 1u32, "x") == web.HostEvent.Unknown(0u32, 1u32, "x")
     // 257 must not wrap around to HOST_RAF.
     assert web.HostEvent.decode(257u32, 1u32, "x") == web.HostEvent.Unknown(257u32, 1u32, "x")
@@ -309,7 +318,11 @@ test "KeyEvent.parse reads optional composing field" {
     let comp = web.KeyEvent.parse("Enter\tEnter\t0\t0\t1")
     assert !comp.repeat && comp.composing
     let plain = web.KeyEvent.parse("Enter\tEnter\t0\t0\t0")
-    assert !plain.composing
+    assert !plain.composing && !plain.in_editable && !plain.in_control
+    let full = web.KeyEvent.parse("k\tKeyK\t0\t0\t0\t1\t1\tinput")
+    assert full.in_editable && full.in_control
+    let btn = web.KeyEvent.parse("Enter\tEnter\t0\t0\t0\t0\t1\tbutton")
+    assert !btn.in_editable && btn.in_control
 }
 
 test "PortEvent.parse, Cmds.port, and Cmds.navigate" {
@@ -379,4 +392,20 @@ test "IslandHost.mount_with clears stale cmds, runs init, and mounts drawn view"
     assert host.ops.count_opcode(web.OP_CREATE_EL) == 1u32
     assert host.ops.count_opcode(web.OP_CMD) == 1u32
     assert host.cmds.host.is_empty()
+}
+
+test "Cmds.set_attr_sel refuses unsafe attributes and URLs" {
+    let cmds = web.Cmds.new<M>()
+    cmds.set_attr_sel("#a", "href", "javascript:alert(1)")
+    cmds.set_attr_sel("#a", "onclick", "alert(1)")
+    cmds.set_attr_sel("#a", "srcdoc", "<p>x</p>")
+    cmds.set_attr_sel("#a", "innerHTML", "<b>x</b>")
+    assert cmds.host.is_empty()
+
+    cmds.set_attr_sel("#a", "href", "https://example.com/docs")
+    cmds.set_attr_sel("#a", "data-state", "open")
+    assert cmds.host.len() == 2u64
+    assert cmds.host[0].kind == web.CMD_SET_ATTR_SEL
+    assert std.text.from_utf8_lossy(cmds.host[0].payload) == "#a\nhref\nhttps://example.com/docs"
+    assert std.text.from_utf8_lossy(cmds.host[1].payload) == "#a\ndata-state\nopen"
 }

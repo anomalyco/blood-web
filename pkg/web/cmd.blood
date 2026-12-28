@@ -185,9 +185,22 @@ pub fn Cmds.focus_sel<Msg>(mut c: Cmds<Msg>, selector: str) {
     c.push_host_str(CMD_FOCUS_SEL, 0u32, selector)
 }
 
+pub fn Cmds.focus_sel_no_scroll<Msg>(mut c: Cmds<Msg>, selector: str) { c.push_host_str(CMD_FOCUS_SEL, 0u32, "$selector\n1") }
+
+pub fn Cmds.focus_sel_section<Msg>(mut c: Cmds<Msg>, selector: str) { c.push_host_str(CMD_FOCUS_SEL, 0u32, "$selector\n2") }
+
 pub fn Cmds.set_style_sel<Msg>(mut c: Cmds<Msg>, selector: str, prop: str, val: str) {
     let payload = "$selector\n$prop\n$val"
     c.push_host_str(CMD_SET_STYLE_SEL, 0u32, payload)
+}
+
+pub fn Cmds.set_attr_sel<Msg>(mut c: Cmds<Msg>, selector: str, name: str, value: str) {
+    if !view_is_safe_field(name, value) { return }
+    c.push_host_str(CMD_SET_ATTR_SEL, 0u32, "$selector\n$name\n$value")
+}
+
+pub fn Cmds.remove_attr_sel<Msg>(mut c: Cmds<Msg>, selector: str, name: str) {
+    c.push_host_str(CMD_SET_ATTR_SEL, 0u32, "$selector\n$name")
 }
 
 pub fn Cmds.subscribe<Msg>(mut c: Cmds<Msg>, req_id: u32, channel: str) {
@@ -228,6 +241,14 @@ pub fn Cmds.port<Msg>(mut c: Cmds<Msg>, target_id: str, data: str) {
     let payload = "$target_id\n$data"
     c.push_host_str(CMD_PORT, 0u32, payload)
 }
+
+pub fn Cmds.clock<Msg>(mut c: Cmds<Msg>, req_id: u32) { c.push_host_str(CMD_CLOCK, req_id, "") }
+
+pub fn Cmds.location<Msg>(mut c: Cmds<Msg>, req_id: u32) { c.push_host_str(CMD_LOCATION, req_id, "") }
+
+pub fn Cmds.measure_all<Msg>(mut c: Cmds<Msg>, req_id: u32, selector: str) { c.push_host_str(CMD_MEASURE_ALL, req_id, selector) }
+
+pub fn Cmds.text_words<Msg>(mut c: Cmds<Msg>, req_id: u32, payload: str) { c.push_host_str(CMD_TEXT_WORDS, req_id, payload) }
 
 priv fn cmd_sel_prefix(selector: str, spare: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(2u64 + selector.len() + spare)
@@ -341,7 +362,7 @@ pub fn PointerEvent.parse(s: str) -> PointerEvent {
     }
 }
 
-/// Key payload: `key\tcode\tmods\trepeat\tcomposing`
+/// Key payload: `key\tcode\tmods\trepeat\tcomposing[\tinEditable\tinControl\ttag]`
 @derive(Eq, Show)
 pub struct KeyEvent {
     pub key: str
@@ -349,6 +370,8 @@ pub struct KeyEvent {
     pub mods: u32
     pub repeat: bool
     pub composing: bool
+    pub in_editable: bool
+    pub in_control: bool
 }
 
 pub fn KeyEvent.parse(s: str) -> KeyEvent {
@@ -360,6 +383,8 @@ pub fn KeyEvent.parse(s: str) -> KeyEvent {
         mods: if n > 2u64 { cmd_u32(p[2]) } else { 0u32 },
         repeat: if n > 3u64 { p[3] == "1" } else { false },
         composing: if n > 4u64 { p[4] == "1" } else { false },
+        in_editable: if n > 5u64 { p[5] == "1" } else { false },
+        in_control: if n > 6u64 { p[6] == "1" } else { false },
     }
 }
 
@@ -445,6 +470,30 @@ pub fn FrameEvent.parse(s: str) -> FrameEvent {
         vw: if n > 3u64 { cmd_f64(p[3]) } else { 0.0 },
         vh: if n > 4u64 { cmd_f64(p[4]) } else { 0.0 },
         scroll_y: if n > 5u64 { cmd_f64(p[5]) } else { 0.0 },
+    }
+}
+
+/// Clock payload: `epoch_ms,tz_offset_min,hour,minute,second,ms`
+@derive(Copy, Eq, Show)
+pub struct ClockEvent {
+    pub epoch_ms: f64
+    pub tz_offset_min: i32
+    pub hour: u32
+    pub minute: u32
+    pub second: u32
+    pub ms: u32
+}
+
+pub fn ClockEvent.parse(s: str) -> ClockEvent {
+    let p = s.split(",")
+    let n = p.len()
+    ClockEvent {
+        epoch_ms: if n > 0u64 { cmd_f64(p[0]) } else { 0.0 },
+        tz_offset_min: if n > 1u64 { std.num.parse_i32(p[1]) ?? 0i32 } else { 0i32 },
+        hour: if n > 2u64 { cmd_u32(p[2]) } else { 0u32 },
+        minute: if n > 3u64 { cmd_u32(p[3]) } else { 0u32 },
+        second: if n > 4u64 { cmd_u32(p[4]) } else { 0u32 },
+        ms: if n > 5u64 { cmd_u32(p[5]) } else { 0u32 },
     }
 }
 
@@ -573,6 +622,10 @@ pub enum HostEvent {
     GpuContextLost(u32, bool)
     Audio(u32, str)
     Port(PortEvent)
+    Clock(u32, ClockEvent)
+    MeasureAll(u32, str)
+    WindowInteract(u32, str)
+    TextWords(u32, str)
     /// `kind`, `req_id`, and raw payload of a notification this build does not know.
     Unknown(u32, u32, str)
 }
@@ -600,6 +653,10 @@ pub fn HostEvent.decode(kind: u32, req_id: u32, payload: str) -> HostEvent {
         HOST_WINDOW_BLUR => HostEvent.WindowBlur,
         HOST_AUDIO_MSG => HostEvent.Audio(req_id, payload.clone()),
         HOST_PORT => HostEvent.Port(PortEvent.parse(payload)),
+        HOST_CLOCK => HostEvent.Clock(req_id, ClockEvent.parse(payload)),
+        HOST_MEASURE_ALL => HostEvent.MeasureAll(req_id, payload.clone()),
+        HOST_WINDOW_INTERACT => HostEvent.WindowInteract(req_id, payload.clone()),
+        HOST_TEXT_WORDS => HostEvent.TextWords(req_id, payload.clone()),
         _ => HostEvent.Unknown(kind, req_id, payload.clone()),
     }
 }

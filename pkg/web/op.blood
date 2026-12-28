@@ -101,6 +101,11 @@ pub const CMD_BROADCAST_STICKY: u8 = 27u8
 pub const CMD_FETCH_EX: u8 = 28u8
 pub const CMD_FETCH_ABORT: u8 = 29u8
 pub const CMD_PORT: u8 = 30u8
+pub const CMD_CLOCK: u8 = 31u8
+pub const CMD_LOCATION: u8 = 32u8
+pub const CMD_MEASURE_ALL: u8 = 33u8
+pub const CMD_SET_ATTR_SEL: u8 = 34u8
+pub const CMD_TEXT_WORDS: u8 = 35u8
 
 /// Encoder-only `HostCmd` kind (see `OpBuf.cmd_bytes`); it never reaches the wire.
 pub const CMD_BIN_PREFIX: u8 = 0u8
@@ -125,6 +130,10 @@ pub const HOST_WINDOW_SCROLL: u8 = 17u8
 pub const HOST_WINDOW_BLUR: u8 = 18u8
 pub const HOST_AUDIO_MSG: u8 = 19u8
 pub const HOST_PORT: u8 = 20u8
+pub const HOST_CLOCK: u8 = 21u8
+pub const HOST_MEASURE_ALL: u8 = 22u8
+pub const HOST_WINDOW_INTERACT: u8 = 23u8
+pub const HOST_TEXT_WORDS: u8 = 24u8
 
 /// Reusable batch encoder for `BWOP` v1 frames.
 pub struct OpBuf {

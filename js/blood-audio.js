@@ -21,7 +21,7 @@ let workletGain = null;
 let workletToken = 0;
 let workletReleasePending = false;
 const workletModules = new WeakMap(); // AudioContext -> Map<url, Promise>
-const workletWasm = new Map(); // wasm url -> Promise<WebAssembly.Module>
+const workletWasm = new Map(); // wasm url -> Promise<{ bytes: ArrayBuffer, mod: WebAssembly.Module }>
 
 function audioCtor() {
   if (typeof window !== "undefined") {
@@ -292,7 +292,8 @@ function loadUrl(id, url) {
 function cleanupWorkletNode(node) {
   if (workletNode === node) workletNode = null;
   if (node) {
-    try { node.port.onmessage = null; } catch {}
+    try { if (node.port) node.port.onmessage = null; } catch {}
+    try { if ("onaudioprocess" in node) node.onaudioprocess = null; } catch {}
     try { node.disconnect(); } catch {}
   }
   if (workletGain) {
@@ -332,13 +333,137 @@ function loadWorkletWasm(url) {
       if (!res || res.ok === false) throw new Error("wasm fetch failed: " + url);
       return res.arrayBuffer();
     })
-    .then((ab) => WebAssembly.compile(ab))
+    .then((bytes) => WebAssembly.compile(bytes).then((mod) => ({ bytes, mod })))
     .catch((err) => {
       if (workletWasm.get(url) === p) workletWasm.delete(url);
       throw err;
     });
   workletWasm.set(url, p);
   return p;
+}
+
+async function createScriptSeqNode(c, mod, opts) {
+  const MAX_CHUNK = 256, EV_STRIDE = 16, PACKED_BYTES = 2688;
+  const inst = await WebAssembly.instantiate(mod, {});
+  const W = inst.exports;
+  if (typeof W.__wasm_call_ctors === "function") W.__wasm_call_ctors();
+  const sr = opts.sampleRate || 48000;
+  const packed = typeof W.blood_seq_open === "function";
+  let handle = 0, bufPtr = 0, outLPtr = 0, outRPtr = 0, metersPtr = 0, eventsPtr = 0, statePtr = 0;
+  let memBuf = null, outL, outR, meters, events, state;
+  let stopped = false, releasing = false, closed = false;
+  const bindViews = () => {
+    memBuf = W.memory.buffer;
+    if (packed) {
+      outL = new Float32Array(memBuf, bufPtr, MAX_CHUNK);
+      outR = new Float32Array(memBuf, bufPtr + 1024, MAX_CHUNK);
+      meters = new Float32Array(memBuf, bufPtr + 2048, 16);
+      events = new Float32Array(memBuf, bufPtr + 2112, EV_STRIDE * 8);
+      state = new Int32Array(memBuf, bufPtr + 2624, 16);
+    } else {
+      outL = new Float32Array(memBuf, outLPtr, MAX_CHUNK);
+      outR = new Float32Array(memBuf, outRPtr, MAX_CHUNK);
+      meters = new Float32Array(memBuf, metersPtr, 16);
+      events = new Float32Array(memBuf, eventsPtr, EV_STRIDE * 8);
+      state = new Int32Array(memBuf, statePtr, 16);
+    }
+  };
+  const closeWasm = () => {
+    if (!packed || closed) return;
+    closed = true;
+    try { if (typeof W.blood_seq_close === "function") W.blood_seq_close(handle); } catch {}
+  };
+  if (packed) {
+    handle = W.blood_seq_open(sr);
+    bufPtr = W.blood_alloc(PACKED_BYTES, 16) >>> 0;
+    bindViews();
+    if (typeof W.blood_seq_cmd === "function") {
+      W.blood_seq_cmd(handle, 4, opts.variantId | 0, 0);
+      if (opts.autoStart) W.blood_seq_cmd(handle, 3, opts.trackId | 0, opts.phaseId | 0);
+    }
+  } else {
+    W.blood_seq_init(sr);
+    if (typeof W.blood_alloc === "function" && typeof W.blood_free === "function") {
+      const reserve = W.blood_alloc(1 << 19, 16);
+      if (reserve) W.blood_free(reserve, 1 << 19);
+    }
+    outLPtr = W.blood_seq_out_l_ptr() >>> 0;
+    outRPtr = W.blood_seq_out_r_ptr() >>> 0;
+    metersPtr = W.blood_seq_meters_ptr() >>> 0;
+    eventsPtr = W.blood_seq_events_ptr() >>> 0;
+    statePtr = W.blood_seq_state_ptr() >>> 0;
+    bindViews();
+    if (typeof W.blood_seq_set_variant === "function") W.blood_seq_set_variant(opts.variantId | 0);
+    if (opts.autoStart) W.blood_seq_start(opts.trackId | 0, opts.phaseId | 0);
+  }
+  const node = c.createScriptProcessor(2048, 0, 2);
+  const port = {
+    onmessage: null,
+    postMessage(msg) {
+      if (!msg || stopped) return;
+      if (packed) {
+        switch (msg.type) {
+          case "setVariant": W.blood_seq_cmd(handle, 4, msg.variantId | 0, 0); break;
+          case "start":
+            releasing = false;
+            if (msg.variantId !== undefined) W.blood_seq_cmd(handle, 4, msg.variantId | 0, 0);
+            W.blood_seq_cmd(handle, 3, msg.trackId | 0, msg.phaseId | 0);
+            break;
+          case "jump": releasing = false; W.blood_seq_cmd(handle, 2, msg.phaseId | 0, 0); break;
+          case "stepLead": W.blood_seq_cmd(handle, 5, 0, 0); break;
+          case "release": releasing = true; W.blood_seq_cmd(handle, 1, 0, 0); break;
+          case "stop": W.blood_seq_cmd(handle, 0, 0, 0); closeWasm(); stopped = true; break;
+        }
+        return;
+      }
+      switch (msg.type) {
+        case "setVariant": if (typeof W.blood_seq_set_variant === "function") W.blood_seq_set_variant(msg.variantId | 0); break;
+        case "start":
+          releasing = false;
+          if (typeof W.blood_seq_set_variant === "function" && msg.variantId !== undefined) W.blood_seq_set_variant(msg.variantId | 0);
+          W.blood_seq_start(msg.trackId | 0, msg.phaseId | 0);
+          break;
+        case "jump": releasing = false; W.blood_seq_jump(msg.phaseId | 0); break;
+        case "stepLead": W.blood_seq_step_lead(); break;
+        case "release": releasing = true; W.blood_seq_release(); break;
+        case "stop": W.blood_seq_stop(); stopped = true; break;
+      }
+    },
+  };
+  const snapMeters = () => Array.from(meters.subarray(0, 13));
+  node.port = port;
+  node.onaudioprocess = (e) => {
+    const ob = e.outputBuffer;
+    const chL = ob.getChannelData(0);
+    const chR = ob.numberOfChannels > 1 ? ob.getChannelData(1) : null;
+    if (stopped) { chL.fill(0); if (chR) chR.fill(0); return; }
+    let off = 0, batched = null;
+    while (off < chL.length) {
+      const chunk = Math.min(MAX_CHUNK, chL.length - off);
+      const evCount = (packed ? W.blood_seq_render_into(handle, chunk, bufPtr, PACKED_BYTES) : W.blood_seq_render(chunk)) | 0;
+      if (memBuf !== W.memory.buffer) bindViews();
+      chL.set(outL.subarray(0, chunk), off);
+      if (chR) chR.set(outR.subarray(0, chunk), off);
+      if (evCount > 0) {
+        if (!batched) batched = [];
+        const n = Math.min(evCount, 8);
+        for (let k = 0; k < n; k++) {
+          const b = k * EV_STRIDE;
+          for (let j = 0; j < 12; j++) batched.push(events[b + j]);
+        }
+      }
+      off += chunk;
+    }
+    if (batched) port.onmessage?.({ data: { type: "events", ev: batched, m: snapMeters() } });
+    else port.onmessage?.({ data: { type: "meters", m: snapMeters() } });
+    if (releasing && state[1] === 0 && state[0] === 0) {
+      releasing = false;
+      stopped = true;
+      closeWasm();
+      port.onmessage?.({ data: { type: "released" } });
+    }
+  };
+  return node;
 }
 
 function startWorklet(workletUrl, wasmUrl, trackId, variantId, phaseId, gain, onMsg) {
@@ -349,15 +474,38 @@ function startWorklet(workletUrl, wasmUrl, trackId, variantId, phaseId, gain, on
   unlockAudio();
   (async () => {
     try {
-      if (typeof c.audioWorklet?.addModule !== "function") throw new Error("AudioWorklet unavailable");
-      const [, wasmModule] = await Promise.all([addWorkletModule(c, workletUrl), loadWorkletWasm(wasmUrl)]);
+      const canWorklet = typeof c.audioWorklet?.addModule === "function" && typeof AudioWorkletNode === "function";
+      const addP = canWorklet ? addWorkletModule(c, workletUrl).then(() => null, (e) => e) : Promise.resolve(new Error("AudioWorklet unavailable"));
+      const [addErr, wasm] = await Promise.all([addP, loadWorkletWasm(wasmUrl)]);
       if (token !== workletToken) return;
-      const node = new AudioWorkletNode(c, "blood-wasm-seq", {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-        processorOptions: { wasmModule, sampleRate: c.sampleRate, trackId, variantId, phaseId, autoStart: true },
-      });
+      const baseOpts = { sampleRate: c.sampleRate, trackId, variantId, phaseId, autoStart: true };
+      let node = null;
+      let workletErr = addErr;
+      if (!addErr) {
+        const nodeOpts = (extra) => ({
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          processorOptions: { ...baseOpts, ...extra },
+        });
+        try {
+          node = new AudioWorkletNode(c, "blood-wasm-seq", nodeOpts({ wasmModule: wasm.mod }));
+        } catch {
+          try {
+            node = new AudioWorkletNode(c, "blood-wasm-seq", nodeOpts({ wasmBytes: wasm.bytes.slice(0) }));
+          } catch (err2) {
+            workletErr = err2;
+          }
+        }
+      }
+      if (!node) {
+        if (typeof c.createScriptProcessor !== "function") throw workletErr || new Error("AudioWorklet unavailable");
+        node = await createScriptSeqNode(c, wasm.mod, baseOpts);
+        if (token !== workletToken) {
+          try { node.port.postMessage({ type: "stop" }); } catch {}
+          return;
+        }
+      }
       const g = c.createGain();
       g.gain.value = Number.isFinite(gain) ? gain : 1;
       node.connect(g);
@@ -388,11 +536,13 @@ function startWorklet(workletUrl, wasmUrl, trackId, variantId, phaseId, gain, on
             break;
         }
       };
-      node.onprocessorerror = () => {
-        if (token !== workletToken) return;
-        onMsg?.("x:worklet processor error");
-        cleanupWorkletNode(node);
-      };
+      if ("onprocessorerror" in node) {
+        node.onprocessorerror = () => {
+          if (token !== workletToken) return;
+          onMsg?.("x:worklet processor error");
+          cleanupWorkletNode(node);
+        };
+      }
     } catch (err) {
       if (token === workletToken) onMsg?.("x:" + String(err?.message || err));
     }

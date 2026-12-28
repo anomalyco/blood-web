@@ -9,6 +9,8 @@ import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
 import { gzipSync, brotliCompressSync, constants } from "node:zlib";
 import { mountWasm, createHost, decodeBase64, selectTab, guessPlatform } from "./blood-dom.js";
+import { createWorker } from "./blood-worker.js";
+import { applyCanvas2d } from "./blood-canvas2d.js";
 import { resolveSafePath, startServer } from "./serve.mjs";
 
 function assert(cond, msg) {
@@ -704,7 +706,7 @@ function makeFrame(ops, flags = 0) {
   const app = await mountWasm(await WebAssembly.compile(stickyWasm()), root2, { doc: doc2 });
   app.host.apply(makeFrame([[27, { u8: 22 }, 0, "keydown"]]));
   winHandlers.get("keydown")({ key: "Process", code: "KeyK", isComposing: true });
-  assert(root2.textContent === "Process\tKeyK\t0\t0\t1", `window key got ${JSON.stringify(root2.textContent)}`);
+  assert(root2.textContent === "Process\tKeyK\t0\t0\t1\t0\t0\t", `window key got ${JSON.stringify(root2.textContent)}`);
   app.close();
   console.log("PASS on_scroll target-only + KeyEvent isComposing");
 }
@@ -1030,4 +1032,603 @@ if (existsSync(dist)) {
     }
   }
   console.log("PASS serve.mjs path safety + 127.0.0.1 HTTP smoke");
+}
+
+// 7. blood-dom.js new host commands + keydown preventDefault/stopPropagation
+{
+  const emptyMod = await WebAssembly.compile(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
+  const origInst = WebAssembly.instantiate;
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const notifications = [];
+  let nextReplyFrame = null;
+  const mem = new WebAssembly.Memory({ initial: 2 });
+  let bump = 1024;
+  const fakeExports = {
+    memory: mem,
+    blood_alloc(cap) { const p = bump; bump += (cap + 15) & ~15; return p; },
+    blood_free() {},
+    bw_open() { return 1; },
+    bw_mount() { return 0; },
+    bw_resume() { return 0; },
+    bw_close() { return 1; },
+    bw_notify(_h, kind, reqId, inPtr, inLen, outPtr, outCap) {
+      notifications.push([kind, reqId, td.decode(new Uint8Array(mem.buffer, inPtr, inLen))]);
+      if (nextReplyFrame) {
+        const f = nextReplyFrame;
+        nextReplyFrame = null;
+        if (f.byteLength <= outCap) new Uint8Array(mem.buffer, outPtr, f.byteLength).set(f);
+        return f.byteLength;
+      }
+      return 0;
+    },
+  };
+  const winListeners = [];
+  const doc = makeDoc();
+  doc.documentElement = { scrollHeight: 2400 };
+  const docItems = [];
+  doc.querySelectorAll = (sel) => {
+    if (sel === ".sec") return docItems;
+    if (sel === ".tag") return docItems;
+    return [];
+  };
+  doc.defaultView = {
+    scrollX: 12,
+    scrollY: 340,
+    innerWidth: 1280,
+    innerHeight: 720,
+    location: { pathname: "/docs", search: "?v=2", hash: "#top" },
+    addEventListener(name, fn, opts) { winListeners.push({ name, fn, opts }); },
+    removeEventListener(name, fn) {
+      const i = winListeners.findIndex((x) => x.name === name && x.fn === fn);
+      if (i >= 0) winListeners.splice(i, 1);
+    },
+  };
+  const root = new FakeNode("div");
+  const s1 = new FakeNode("section");
+  s1.id = "one";
+  s1.setAttribute("data-sec", "1");
+  s1.getBoundingClientRect = () => ({ left: 0, top: 10, width: 100, height: 50 });
+  const styles1 = new Map();
+  s1.style = { setProperty: (k, v) => styles1.set(k, v), removeProperty: (k) => styles1.delete(k) };
+  const focuses = [];
+  s1.focus = (opts) => focuses.push(opts);
+  const s2 = new FakeNode("section");
+  s2.id = "two";
+  s2.getBoundingClientRect = () => ({ left: 5, top: 60, width: 200, height: 80 });
+  const styles2 = new Map();
+  s2.style = { setProperty: (k, v) => styles2.set(k, v), removeProperty: (k) => styles2.delete(k) };
+  root.appendChild(s1);
+  docItems.push(s1, s2);
+
+  WebAssembly.instantiate = async () => ({ exports: fakeExports });
+  let app;
+  try {
+    app = await mountWasm(emptyMod, root, { doc });
+  } finally {
+    WebAssembly.instantiate = origInst;
+  }
+
+  // CMD_CLOCK (31)
+  app.host.apply(makeFrame([[27, { u8: 31 }, 1, ""]]));
+  const clk = notifications.pop();
+  assert(clk[0] === 21 && clk[1] === 1 && clk[2].split(",").length === 6, `CMD_CLOCK got ${JSON.stringify(clk)}`);
+
+  // CMD_LOCATION (32)
+  app.host.apply(makeFrame([[27, { u8: 32 }, 2, ""]]));
+  assert(JSON.stringify(notifications.pop()) === '[9,2,"/docs?v=2#top"]', "CMD_LOCATION mismatch");
+
+  // CMD_MEASURE "window" (8)
+  app.host.apply(makeFrame([[27, { u8: 8 }, 3, "window"]]));
+  assert(JSON.stringify(notifications.pop()) === '[11,3,"12,340,1280,720,2400"]', "CMD_MEASURE window mismatch");
+
+  // CMD_MEASURE_ALL (33): root, doc:, and empty
+  app.host.apply(makeFrame([[27, { u8: 33 }, 4, "[data-sec]"]]));
+  assert(JSON.stringify(notifications.pop()) === '[22,4,"0,10,100,50,one"]', "CMD_MEASURE_ALL root mismatch");
+  app.host.apply(makeFrame([[27, { u8: 33 }, 5, "doc:.sec"]]));
+  assert(JSON.stringify(notifications.pop()) === '[22,5,"0,10,100,50,one\\n5,60,200,80,two"]', "CMD_MEASURE_ALL doc mismatch");
+  app.host.apply(makeFrame([[27, { u8: 33 }, 6, "doc:.none"]]));
+  assert(JSON.stringify(notifications.pop()) === '[22,6,""]', "CMD_MEASURE_ALL empty mismatch");
+
+  // CMD_SET_ATTR_SEL (34) + CMD_SET_STYLE_SEL (21) with all:
+  app.host.apply(makeFrame([[27, { u8: 34 }, 0, "all:.tag\ndata-on\nyes"]]));
+  assert(s1.getAttribute("data-on") === "yes" && s2.getAttribute("data-on") === "yes", "CMD_SET_ATTR_SEL all: set");
+  app.host.apply(makeFrame([[27, { u8: 34 }, 0, "[data-sec]\ndata-on"]]));
+  assert(!s1.hasAttribute("data-on") && s2.getAttribute("data-on") === "yes", "CMD_SET_ATTR_SEL remove");
+  app.host.apply(makeFrame([[27, { u8: 21 }, 0, "all:.tag\n--x\n1"]]));
+  assert(styles1.get("--x") === "1" && styles2.get("--x") === "1", "CMD_SET_STYLE_SEL all:");
+
+  // CMD_FOCUS_SEL (20) modes 1 and 2
+  app.host.apply(makeFrame([[27, { u8: 20 }, 0, "[data-sec]\n1"]]));
+  assert(focuses.length === 1 && focuses[0]?.preventScroll === true && s1.tabIndex === undefined, "focus mode 1");
+  app.host.apply(makeFrame([[27, { u8: 20 }, 0, "[data-sec]\n2"]]));
+  assert(focuses.length === 2 && focuses[1]?.preventScroll === true && s1.tabIndex === -1, "focus mode 2");
+
+  // CMD_SUBSCRIBE keydown-capture + synchronous preventDefault/stopPropagation + interact channels
+  app.host.apply(makeFrame([
+    [27, { u8: 22 }, 10, "keydown-capture"],
+    [27, { u8: 22 }, 11, "wheel"],
+    [27, { u8: 22 }, 12, "pointerdown"],
+    [27, { u8: 22 }, 13, "touchstart"],
+  ]));
+  const kd = winListeners.find((x) => x.name === "keydown");
+  assert(kd && kd.opts?.capture === true, "keydown-capture must use capture: true");
+  let prevented = false, stopped = false;
+  nextReplyFrame = makeFrame([[25], [26]]); // OP_PREVENT_DEFAULT, OP_STOP_PROPAGATION
+  kd.fn({
+    key: "ArrowDown",
+    code: "ArrowDown",
+    target: { tagName: "BUTTON" },
+    preventDefault() { prevented = true; },
+    stopPropagation() { stopped = true; },
+  });
+  assert(prevented && stopped, "keydown-capture must forward ev for preventDefault/stopPropagation");
+  assert(JSON.stringify(notifications.pop()) === '[14,10,"ArrowDown\\tArrowDown\\t0\\t0\\t0\\t0\\t0\\tbutton"]', "HOST_WINDOW_KEY extra fields (plain button)");
+  kd.fn({
+    key: "ArrowRight",
+    code: "ArrowRight",
+    target: { tagName: "DIV", closest: (s) => (s.includes("[role=slider]") ? {} : null) },
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert(JSON.stringify(notifications.pop()) === '[14,10,"ArrowRight\\tArrowRight\\t0\\t0\\t0\\t0\\t1\\tdiv"]', "HOST_WINDOW_KEY extra fields (slider)");
+
+  const pd = winListeners.find((x) => x.name === "pointerdown");
+  assert(pd && pd.opts?.capture === true && pd.opts?.passive === true, "pointerdown opts");
+  pd.fn();
+  assert(JSON.stringify(notifications.pop()) === '[23,12,"pointerdown"]', "HOST_WINDOW_INTERACT pointerdown");
+  winListeners.find((x) => x.name === "wheel").fn();
+  assert(JSON.stringify(notifications.pop()) === '[23,11,"wheel"]', "HOST_WINDOW_INTERACT wheel");
+  winListeners.find((x) => x.name === "touchstart").fn();
+  assert(JSON.stringify(notifications.pop()) === '[23,13,"touchstart"]', "HOST_WINDOW_INTERACT touchstart");
+
+  app.close();
+  assert(winListeners.length === 0, "close removes window listeners");
+  console.log("PASS blood-dom.js new commands + keydown preventDefault");
+}
+
+// 8. blood-canvas2d.js ops 51-54
+{
+  const te = new TextEncoder();
+  const ops = [];
+  const data = [];
+  const pushF = (v) => { const b = new ArrayBuffer(4); new DataView(b).setFloat32(0, v, true); ops.push(...new Uint8Array(b)); };
+  const pushS = (s) => { const r = te.encode(s); ops.push(...encodeVarint(data.length), ...encodeVarint(r.length)); data.push(...r); };
+  ops.push(51, 0); // smoothing(false)
+  ops.push(52); pushS("blur(2px)"); // filter
+  ops.push(44, 1, 8, 8); // offscreen_begin(1, 8, 8)
+  ops.push(45); // offscreen_end
+  ops.push(53, 1); for (const v of [1, 2, 3, 4, 10, 20, 30, 40]) pushF(v); // draw_offscreen_sub
+  ops.push(54); for (const v of [0, 0, 10, 0]) pushF(v); ops.push(2);
+  for (const v of [0, 255, 0, 0, 1, 1, 0, 0, 255, 0.5]) pushF(v); // linear_grad_stroke
+  const buf = new Uint8Array(16 + ops.length + data.length);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, 0x32435742, true);
+  dv.setUint16(4, 1, true);
+  dv.setUint32(8, ops.length, true);
+  dv.setUint32(12, data.length, true);
+  buf.set(ops, 16);
+  buf.set(data, 16 + ops.length);
+
+  const draws = [];
+  const stops = [];
+  const offCtx = {};
+  const ctx = {
+    imageSmoothingEnabled: true,
+    filter: "none",
+    fillStyle: null,
+    strokeStyle: null,
+    drawImage(...args) { draws.push(args); },
+    createLinearGradient(x0, y0, x1, y1) {
+      return { coords: [x0, y0, x1, y1], addColorStop(t, c) { stops.push([t, c]); } };
+    },
+  };
+  const canvas = {
+    getContext: () => ctx,
+    ownerDocument: { createElement: () => ({ width: 0, height: 0, getContext: () => offCtx }) },
+  };
+  assert(applyCanvas2d(canvas, buf) === 6, "canvas2d op count");
+  assert(ctx.imageSmoothingEnabled === false && ctx.filter === "blur(2px)", "canvas2d smoothing/filter");
+  assert(draws.length === 1 && draws[0].slice(1).join(",") === "1,2,3,4,10,20,30,40", "canvas2d draw_offscreen_sub");
+  assert(ctx.strokeStyle && ctx.fillStyle === null && stops.length === 2, "canvas2d linear_grad_stroke");
+  console.log("PASS blood-canvas2d.js ops 51-54");
+}
+
+// 9. blood-worker.js bounded bodies (413), alloc failure (503), and cached FETCH
+{
+  const emptyMod = await WebAssembly.compile(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
+  const origInst = WebAssembly.instantiate;
+  const origFetch = globalThis.fetch;
+  const origCaches = globalThis.caches;
+  const origNow = Date.now;
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+
+  const makeMockWorker = (makeExports, options = {}) => {
+    const state = {
+      mem: new WebAssembly.Memory({ initial: 4 }),
+      bump: 64,
+      live: new Map(),
+      doubleFrees: 0,
+      zeroFrees: 0,
+      allocCount: 0,
+      failAt: 0,
+      inBufFreedBeforeResume: false,
+      firstPtr: 0,
+    };
+    new Uint8Array(state.mem.buffer)[0] = 0xA5;
+    const baseEx = {
+      memory: state.mem,
+      blood_alloc(cap) {
+        state.allocCount++;
+        if (state.failAt === state.allocCount) return 0;
+        const p = state.bump;
+        state.bump += (cap + 15) & ~15;
+        state.live.set(p, cap);
+        if (!state.firstPtr) state.firstPtr = p;
+        return p;
+      },
+      blood_free(ptr, cap) {
+        if (ptr === 0) { state.zeroFrees++; return; }
+        if (!state.live.has(ptr) || state.live.get(ptr) !== cap) { state.doubleFrees++; return; }
+        state.live.delete(ptr);
+        if (state.live.size === 0 && state.bump > 131072) state.bump = 64;
+      },
+    };
+    const exports = { ...baseEx, ...makeExports(state) };
+    const worker = createWorker(emptyMod, options);
+    const run = async (req, env, ctx) => {
+      WebAssembly.instantiate = async () => ({ exports });
+      try { return await worker.fetch(req, env, ctx); }
+      finally { WebAssembly.instantiate = origInst; }
+    };
+    return { state, run };
+  };
+
+  const writeStr = (mem, ptr, cap, s) => {
+    const b = te.encode(s);
+    if (b.byteLength <= cap) new Uint8Array(mem.buffer, ptr, b.byteLength).set(b);
+    return b.byteLength;
+  };
+
+  // 9a. 413 with Content-Length and without Content-Length (stream)
+  {
+    const { run } = makeMockWorker((st) => ({
+      bw_http_handle: (_ip, _il, op, oc) => writeStr(st.mem, op, oc, "REPLY 200\n\nok"),
+    }), { maxRequestBytes: 16 });
+    const r1 = await run(new Request("https://example.test/p", {
+      method: "POST",
+      headers: { "content-length": "100" },
+      body: "small",
+    }));
+    assert(r1.status === 413, `expected 413 with content-length, got ${r1.status}`);
+
+    const stream = new ReadableStream({
+      start(ctl) {
+        ctl.enqueue(te.encode("0123456789"));
+        ctl.enqueue(te.encode("abcdefghij"));
+        ctl.close();
+      },
+    });
+    const r2 = await run({ method: "POST", url: "https://example.test/p", headers: new Headers(), body: stream });
+    assert(r2.status === 413, `expected 413 without content-length, got ${r2.status}`);
+
+    let cancelCalled = false;
+    const realStreamReq = new Request("https://example.test/p", {
+      method: "POST",
+      body: new ReadableStream({
+        start(ctl) {
+          ctl.enqueue(te.encode("0123456789"));
+          ctl.enqueue(te.encode("abcdefghij"));
+        },
+        cancel() {
+          cancelCalled = true;
+          return new Promise(() => {});
+        },
+      }),
+      duplex: "half",
+    });
+    assert(realStreamReq.headers.get("content-length") === null, "stream Request should omit content-length");
+    const r2b = await run(realStreamReq);
+    assert(r2b.status === 413, `expected 413 for streaming Request without content-length, got ${r2b.status}`);
+    assert(cancelCalled || r2b.status === 413, "streaming Request should return 413 without hanging");
+
+    const r3 = await run(new Request("https://example.test/p", { method: "POST", body: "hello" }));
+    assert(r3.status === 200 && (await r3.text()) === "ok", "small POST should pass");
+
+    // ASSET forwards POST bodyText without cloning and passes GET request directly
+    const { run: runAsset } = makeMockWorker((st) => ({
+      bw_http_handle: (_ip, _il, op, oc) => writeStr(st.mem, op, oc, "ASSET 0 0\n\n"),
+    }));
+    let seenAssetReq = null;
+    let seenAssetBody = null;
+    const assets = {
+      async fetch(req) {
+        seenAssetReq = req;
+        seenAssetBody = req.method === "GET" ? "" : await req.text();
+        return new Response("asset-ok", { status: 200, headers: { "content-type": "text/plain" } });
+      },
+    };
+    const getReq = new Request("https://example.test/a.txt");
+    const ra1 = await runAsset(getReq, { ASSETS: assets });
+    assert(ra1.status === 200 && seenAssetReq === getReq, "ASSET GET should pass original request");
+    const ra2 = await runAsset(new Request("https://example.test/a.txt", { method: "POST", body: "payload" }), { ASSETS: assets });
+    assert(ra2.status === 200 && seenAssetBody === "payload", `ASSET POST body mismatch: ${seenAssetBody}`);
+  }
+
+  // 9b. blood_alloc returning 0: initial inBuf (1), callOut initial (2), callOut resize (3)
+  for (const failAt of [1, 2, 3]) {
+    const { state, run } = makeMockWorker((st) => ({
+      bw_http_handle: (_ip, _il, op, oc) => (oc < 16384 ? 16384 : writeStr(st.mem, op, oc, "REPLY 200\n\nok")),
+    }));
+    state.failAt = failAt;
+    const r = await run(new Request("https://example.test/"));
+    assert(r.status === 503, `callOut failAt=${failAt} expected 503, got ${r.status}`);
+    assert(new Uint8Array(state.mem.buffer)[0] === 0xA5, `callOut failAt=${failAt} byte 0 touched`);
+    assert(state.doubleFrees === 0 && state.zeroFrees === 0, `callOut failAt=${failAt} bad free`);
+    assert(state.live.size === 0, `callOut failAt=${failAt} leaked ${state.live.size} allocs`);
+  }
+
+  // 9c. blood_alloc returning 0 in callResume: body (2), out ptr (3), out resize (4)
+  for (const failAt of [2, 3, 4]) {
+    let closed = 0;
+    const { state, run } = makeMockWorker((st) => ({
+      bw_http_start: () => 7,
+      bw_http_resume: (_h, _rid, _status, _bp, _bl, op, oc) => {
+        st.inBufFreedBeforeResume = !st.live.has(st.firstPtr);
+        return oc < 16384 ? 16384 : writeStr(st.mem, op, oc, "REPLY 200\n\nok");
+      },
+      bw_http_close: () => { closed++; },
+    }));
+    state.failAt = failAt;
+    const r = await run(new Request("https://example.test/"));
+    assert(r.status === 503, `callResume failAt=${failAt} expected 503, got ${r.status}`);
+    assert(new Uint8Array(state.mem.buffer)[0] === 0xA5, `callResume failAt=${failAt} byte 0 touched`);
+    assert(state.doubleFrees === 0 && state.zeroFrees === 0, `callResume failAt=${failAt} bad free`);
+    assert(state.live.size === 0, `callResume failAt=${failAt} leaked ${state.live.size} allocs`);
+    assert(closed === 1, `callResume failAt=${failAt} handle not closed`);
+    if (failAt === 4) assert(state.inBufFreedBeforeResume, "inBuf must be freed before settle/resume");
+  }
+
+  // 9d. Cached FETCH: 200 fresh, bearer, include-meta, inflight dedup, 304 ETag, 203 stale-on-error + backoff, SWR, 502 too large
+  try {
+    let now = 1700000000000;
+    Date.now = () => now;
+    const cacheMap = new Map();
+    globalThis.caches = {
+      default: {
+        async match(req) { const r = cacheMap.get(req.url); return r ? r.clone() : undefined; },
+        async put(req, res) { cacheMap.set(req.url, res.clone()); },
+      },
+    };
+    let fetchCalls = 0;
+    let mode = "ok1";
+    const seenHeaders = [];
+    let releaseSlow = null;
+    globalThis.fetch = async (url, init = {}) => {
+      fetchCalls++;
+      const h = new Headers(init.headers);
+      seenHeaders.push({
+        url,
+        method: init.method,
+        auth: h.get("authorization"),
+        accept: h.get("accept"),
+        bearerEnv: h.get("x-bw-bearer-env"),
+        swr: h.get("x-bw-swr"),
+        cachePublic: h.get("x-bw-cache-public"),
+        inm: h.get("if-none-match"),
+        redirect: init.redirect,
+      });
+      if (mode === "slow") {
+        await new Promise((res) => { releaseSlow = res; });
+        return new Response('{"stars":42}', { status: 200, headers: { etag: '"v1"', "content-type": "application/json" } });
+      }
+      if (mode === "304") return new Response(null, { status: 304, headers: { etag: '"v1"', "content-length": "999999" } });
+      if (mode === "204") return new Response(null, { status: 204, headers: { "content-length": "999999" } });
+      if (mode === "201") return new Response("created", { status: 201 });
+      if (mode === "206") return new Response("part", { status: 206 });
+      if (mode === "head") return new Response(null, { status: 200, headers: { "content-length": "999999" } });
+      if (mode === "echo") return new Response(`${h.get("authorization") || "anon"}|${h.get("accept") || "*"}|${fetchCalls}`, { status: 200 });
+      if (mode === "err") return new Response("boom", { status: 500 });
+      if (mode === "big") return new Response("x".repeat(200), { status: 200 });
+      return new Response('{"stars":99}', { status: 200, headers: { etag: '"v2"' } });
+    };
+
+    const { run } = makeMockWorker((st) => ({
+      bw_http_start: () => 1,
+      bw_http_resume: (_h, reqId, status, bp, bl, op, oc) => {
+        if (reqId === 0) {
+          return writeStr(st.mem, op, oc, [
+            "FETCH 1 10 GET https://api.example.test/repo",
+            "H:x-bw-bearer-env:GH_TOKEN",
+            "H:x-bw-auth-ttl:30",
+            "H:x-bw-timeout-ms:2000",
+            "H:x-bw-include-meta:1",
+            "H:x-bw-swr:1",
+            "H:x-bw-cache-public:1",
+            "",
+            "",
+          ].join("\n"));
+        }
+        const body = td.decode(new Uint8Array(st.mem.buffer, bp, bl));
+        return writeStr(st.mem, op, oc, `REPLY 200\n\n${status}|${body}`);
+      },
+      bw_http_close: () => {},
+    }), { maxFetchBytes: 64 });
+
+    // In-flight dedup on cold miss + bearer header + include-meta + public opt-in
+    mode = "slow";
+    const p1 = run(new Request("https://example.test/"), { GH_TOKEN: "tok123" });
+    const p2 = run(new Request("https://example.test/"), { GH_TOKEN: "tok123" });
+    for (let i = 0; i < 20 && !releaseSlow; i++) await Promise.resolve();
+    assert(releaseSlow, "slow fetch should have started");
+    releaseSlow();
+    const [t1, t2] = await Promise.all([p1.then((r) => r.text()), p2.then((r) => r.text())]);
+    assert(fetchCalls === 1, `expected 1 deduped fetch, got ${fetchCalls}`);
+    assert(
+      seenHeaders[0].auth === "Bearer tok123"
+        && seenHeaders[0].bearerEnv === null
+        && seenHeaders[0].swr === null
+        && seenHeaders[0].cachePublic === null
+        && seenHeaders[0].redirect === "manual",
+      "bearer/strip/redirect",
+    );
+    const iso0 = new Date(now).toISOString();
+    assert(t1 === `200|${iso0}\n{"stars":42}` && t2 === t1, `unexpected fresh reply: ${t1}`);
+    const cacheKeys = [...cacheMap.keys()];
+    assert(cacheKeys.length === 1 && !cacheKeys[0].includes("tok123") && cacheKeys[0].includes("__bw_h="), `unexpected cache key: ${cacheKeys}`);
+    const cached = cacheMap.get(cacheKeys[0]);
+    assert(cached && cached.headers.get("cache-control") === "public, max-age=86400" && cached.headers.get("x-bw-etag") === '"v1"', "caches.default headers");
+
+    // Still fresh at +20s because x-bw-auth-ttl=30 (overriding cacheTtl=10)
+    now += 20000;
+    const tFresh = await (await run(new Request("https://example.test/"), { GH_TOKEN: "tok123" })).text();
+    assert(fetchCalls === 1 && tFresh.startsWith("200|"), "should stay fresh under auth TTL");
+
+    // Expire at +31s -> 304 ETag refreshes savedAt
+    now += 11000;
+    mode = "304";
+    const t304 = await (await run(new Request("https://example.test/"), { GH_TOKEN: "tok123" })).text();
+    assert(fetchCalls === 2 && seenHeaders[1].inm === '"v1"' && t304 === `200|${new Date(now).toISOString()}\n{"stars":42}`, `304 mismatch: ${t304}`);
+
+    // Expire again -> upstream 500 -> 203 stale + 60s retryAt backoff
+    const savedBeforeErr = new Date(now).toISOString();
+    now += 31000;
+    mode = "err";
+    const tErr = await (await run(new Request("https://example.test/"), { GH_TOKEN: "tok123" })).text();
+    assert(fetchCalls === 3 && tErr === `203|${savedBeforeErr}\n{"stars":42}`, `stale-on-error mismatch: ${tErr}`);
+    now += 10000;
+    const tBackoff = await (await run(new Request("https://example.test/"), { GH_TOKEN: "tok123" })).text();
+    assert(fetchCalls === 3 && tBackoff.startsWith("203|"), "retryAt backoff should skip fetch");
+
+    // After 60s backoff, SWR with ctx.waitUntil returns 203 immediately and refreshes in background
+    now += 55000;
+    mode = "ok2";
+    const waited = [];
+    const tSwr = await (await run(new Request("https://example.test/"), { GH_TOKEN: "tok123" }, { waitUntil: (p) => waited.push(p) })).text();
+    assert(tSwr.startsWith("203|") && waited.length >= 1, `SWR mismatch: ${tSwr}`);
+    await Promise.all(waited);
+    const tAfter = await (await run(new Request("https://example.test/"), { GH_TOKEN: "tok123" })).text();
+    assert(tAfter === `200|${new Date(now).toISOString()}\n{"stars":99}`, `post-SWR mismatch: ${tAfter}`);
+
+    // Oversized upstream on uncached FETCH -> 502
+    const { run: runBig } = makeMockWorker((st) => ({
+      bw_http_start: () => 1,
+      bw_http_resume: (_h, reqId, status, bp, bl, op, oc) => {
+        if (reqId === 0) return writeStr(st.mem, op, oc, "FETCH 1 0 GET http://api.example.test/big\nH:x-bw-bearer-env:GH_TOKEN\n\n");
+        return writeStr(st.mem, op, oc, `REPLY 200\n\n${status}|${td.decode(new Uint8Array(st.mem.buffer, bp, bl))}`);
+      },
+      bw_http_close: () => {},
+    }), { maxFetchBytes: 64 });
+    mode = "big";
+    const tBig = await (await runBig(new Request("https://example.test/"), { GH_TOKEN: "tok123" })).text();
+    assert(tBig === "502|upstream response too large", `big upstream mismatch: ${tBig}`);
+    assert(seenHeaders[seenHeaders.length - 1].auth === null, "bearer must not be sent over http://");
+
+    // Dynamic FETCH helper for partitioning, default (non-SWR), non-200 2xx, eviction, and HEAD/204/304
+    let nextAction = "";
+    const { run: runDyn } = makeMockWorker((st) => ({
+      bw_http_start: () => 1,
+      bw_http_resume: (_h, reqId, status, bp, bl, op, oc) => {
+        if (reqId === 0) return writeStr(st.mem, op, oc, nextAction);
+        return writeStr(st.mem, op, oc, `REPLY 200\n\n${status}|${td.decode(new Uint8Array(st.mem.buffer, bp, bl))}`);
+      },
+      bw_http_close: () => {},
+    }), { maxFetchBytes: 64 });
+    const callDyn = async (lines, env = {}, ctx) => {
+      nextAction = `${lines.join("\n")}\n\n`;
+      return (await runDyn(new Request("https://example.test/"), env, ctx)).text();
+    };
+
+    // Credentialed without x-bw-cache-public stays out of caches.default, partitioned by auth and headers
+    cacheMap.clear();
+    mode = "echo";
+    const beforePart = fetchCalls;
+    const pa1 = await callDyn(["FETCH 1 60 GET https://api.example.test/me", "H:x-bw-bearer-env:T", "H:Accept:application/json"], { T: "alpha" });
+    const pa2 = await callDyn(["FETCH 1 60 GET https://api.example.test/me", "H:x-bw-bearer-env:T", "H:Accept:application/json"], { T: "alpha" });
+    const pb1 = await callDyn(["FETCH 1 60 GET https://api.example.test/me", "H:x-bw-bearer-env:T", "H:Accept:application/json"], { T: "beta" });
+    const pc1 = await callDyn(["FETCH 1 60 GET https://api.example.test/me", "H:x-bw-bearer-env:T", "H:Accept:text/plain"], { T: "alpha" });
+    assert(cacheMap.size === 0, `credentialed response without x-bw-cache-public must skip caches.default (got ${cacheMap.size})`);
+    assert(fetchCalls === beforePart + 3, `expected 3 partitioned fetches, got ${fetchCalls - beforePart}`);
+    assert(pa1 === pa2 && pa1.startsWith("200|Bearer alpha|application/json|"), `pa mismatch: ${pa1}`);
+    assert(pb1.startsWith("200|Bearer beta|application/json|"), `pb mismatch: ${pb1}`);
+    assert(pc1.startsWith("200|Bearer alpha|text/plain|"), `pc mismatch: ${pc1}`);
+
+    // Default (no x-bw-swr): expiry awaits fresh refetch and returns upstream status, never 203
+    mode = "ok2";
+    const d1 = await callDyn(["FETCH 1 10 GET https://api.example.test/def"]);
+    assert(d1 === '200|{"stars":99}', `default fresh mismatch: ${d1}`);
+    now += 11000;
+    mode = "err";
+    const dWaited = [];
+    const d2 = await callDyn(["FETCH 1 10 GET https://api.example.test/def"], {}, { waitUntil: (p) => dWaited.push(p) });
+    assert(d2 === "500|boom", `default expired error should return 500, got ${d2}`);
+    await Promise.all(dWaited);
+
+    // Only status 200 is cached; 201/204/206 preserve their real status
+    for (const [m, want] of [["201", "201|created"], ["204", "204|"], ["206", "206|part"]]) {
+      mode = m;
+      const c0 = fetchCalls;
+      const rA = await callDyn([`FETCH 1 60 GET https://api.example.test/s${m}`, "H:x-bw-swr:1"]);
+      const rB = await callDyn([`FETCH 1 60 GET https://api.example.test/s${m}`, "H:x-bw-swr:1"]);
+      assert(rA === want && rB === want && fetchCalls === c0 + 2, `status ${m} mismatch: ${rA}, ${rB}, calls=${fetchCalls - c0}`);
+    }
+
+    // SWR cold miss respects retryAt backoff with 503
+    mode = "err";
+    const cMiss = fetchCalls;
+    const m1 = await callDyn(["FETCH 1 60 GET https://api.example.test/cold-err", "H:x-bw-swr:1"]);
+    const m2 = await callDyn(["FETCH 1 60 GET https://api.example.test/cold-err", "H:x-bw-swr:1"]);
+    assert(m1 === "500|boom" && m2 === "503|retry backoff" && fetchCalls === cMiss + 1, `cold SWR backoff mismatch: ${m1}, ${m2}`);
+    now += 61000;
+    mode = "ok2";
+    const m3 = await callDyn(["FETCH 1 60 GET https://api.example.test/cold-err", "H:x-bw-swr:1"]);
+    assert(m3 === '200|{"stars":99}', `cold SWR post-backoff mismatch: ${m3}`);
+
+    // HEAD, 204, 304 skip body read and Content-Length check
+    mode = "head";
+    const hRes = await callDyn(["FETCH 1 0 HEAD https://api.example.test/huge"]);
+    assert(hRes === "200|", `HEAD should skip Content-Length check, got ${hRes}`);
+    mode = "204";
+    const r204 = await callDyn(["FETCH 1 0 GET https://api.example.test/empty"]);
+    assert(r204 === "204|", `204 should skip Content-Length check, got ${r204}`);
+    mode = "304";
+    const r304 = await callDyn(["FETCH 1 0 GET https://api.example.test/notmod"]);
+    assert(r304 === "304|", `304 should skip Content-Length check, got ${r304}`);
+
+    // lastGood eviction (MAX_CACHE_ENTRIES = 32, oldest-first) and MAX_STALE_MS (24h)
+    delete globalThis.caches;
+    mode = "echo";
+    for (let i = 0; i < 33; i++) {
+      await callDyn([`FETCH 1 600 GET https://api.example.test/ev/${i}`, "H:x-bw-swr:1"]);
+    }
+    const cEv = fetchCalls;
+    await callDyn(["FETCH 1 600 GET https://api.example.test/ev/32", "H:x-bw-swr:1"]);
+    assert(fetchCalls === cEv, "newest entry should remain cached");
+    await callDyn(["FETCH 1 600 GET https://api.example.test/ev/0", "H:x-bw-swr:1"]);
+    assert(fetchCalls === cEv + 1, "oldest entry should be evicted past 32 entries");
+
+    // Stale entry older than 24h is ignored even with x-bw-swr: 1
+    now += 86_400_000 + 1000;
+    mode = "err";
+    const expired = await callDyn(["FETCH 1 600 GET https://api.example.test/ev/32", "H:x-bw-swr:1"]);
+    assert(expired === "500|boom", `entry older than 24h should not serve stale 203, got ${expired}`);
+
+    // retryAt cap (128 entries, oldest-first)
+    mode = "err";
+    for (let i = 0; i < 129; i++) {
+      await callDyn([`FETCH 1 60 GET https://api.example.test/rt/${i}`, "H:x-bw-swr:1"]);
+    }
+    const cRt = fetchCalls;
+    const rtNew = await callDyn(["FETCH 1 60 GET https://api.example.test/rt/128", "H:x-bw-swr:1"]);
+    assert(rtNew === "503|retry backoff" && fetchCalls === cRt, "newest retryAt should remain active");
+    const rtOld = await callDyn(["FETCH 1 60 GET https://api.example.test/rt/0", "H:x-bw-swr:1"]);
+    assert(rtOld === "500|boom" && fetchCalls === cRt + 1, "oldest retryAt should be evicted past 128 entries");
+  } finally {
+    Date.now = origNow;
+    globalThis.fetch = origFetch;
+    if (origCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = origCaches;
+  }
+  console.log("PASS blood-worker.js 413, 503 alloc checks, and cached FETCH");
 }

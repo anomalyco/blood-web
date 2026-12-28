@@ -34,6 +34,10 @@ const HOST_WINDOW_SCROLL = 17;
 const HOST_WINDOW_BLUR = 18;
 const HOST_AUDIO_MSG = 19;
 const HOST_PORT = 20;
+const HOST_CLOCK = 21;
+const HOST_MEASURE_ALL = 22;
+const HOST_WINDOW_INTERACT = 23;
+const HOST_TEXT_WORDS = 24;
 
 const TRAP_NAMES = [
   "", "integer_overflow", "division_by_zero", "shift_out_of_bounds", "bounds_check",
@@ -833,6 +837,153 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
     return null;
   }
 
+  function resolveTargets(sel) {
+    if (sel.startsWith("all:")) {
+      try { return d?.querySelectorAll ? [...d.querySelectorAll(sel.slice(4))] : []; } catch { return []; }
+    }
+    const el = resolveEl(sel);
+    return el ? [el] : [];
+  }
+
+  let wordState = null;
+  function undoWordCut(c) {
+    const first = c.parts[0];
+    if (first && first.parentNode === c.parent && !c.orig.isConnected) c.parent.insertBefore(c.orig, first);
+    for (const part of c.parts) part.remove?.();
+  }
+  function restoreWords() {
+    if (!wordState) return;
+    for (let i = wordState.cuts.length - 1; i >= 0; i--) undoWordCut(wordState.cuts[i]);
+    wordState = null;
+  }
+  function runTextWords(reqId, s) {
+    if (s === "restore") { restoreWords(); return; }
+    const nl = s.indexOf("\n");
+    const op = nl < 0 ? s : s.slice(0, nl);
+    const rest = nl < 0 ? "" : s.slice(nl + 1);
+    if (op === "split") {
+      restoreWords();
+      const [rootSel = "", excludeSel = "", maxRaw = "0", baseCls = ""] = rest.split("\n");
+      const maxWords = Math.max(0, Number(maxRaw) || 0);
+      const hostEl = resolveEl(rootSel);
+      if (!hostEl || !d?.createTreeWalker || !d?.createRange || maxWords <= 0) {
+        notify(HOST_TEXT_WORDS, reqId, "");
+        return;
+      }
+      const vh = num(win?.innerHeight) || 800;
+      const gcs = win?.getComputedStyle || (typeof getComputedStyle === "function" ? getComputedStyle : null);
+      const tall = hostEl.getBoundingClientRect().height;
+      const range = d.createRange();
+      const plans = [];
+      let total = 0;
+      const walker = d.createTreeWalker(hostEl, 4);
+      for (let node = walker.nextNode(); node && total < maxWords; node = walker.nextNode()) {
+        const parent = node.parentElement;
+        if (!parent || !/\S/.test(node.data)) continue;
+        if (parent.closest("script,style,svg,canvas,textarea,input") || (excludeSel && parent.closest(excludeSel))) continue;
+        range.selectNodeContents(node);
+        const box = range.getBoundingClientRect();
+        if (box.width < 2 || box.height < 4 || box.bottom < -vh * 0.3 || box.top > vh * 1.5) continue;
+        const cs = gcs ? gcs(parent) : null;
+        if (cs && (cs.visibility === "hidden" || cs.whiteSpace?.startsWith("pre"))) continue;
+        const tokens = node.data.split(/(\s+)/);
+        const was = [];
+        let at = 0;
+        for (const tok of tokens) {
+          if (tok !== "" && !/^\s/.test(tok)) {
+            if (total + was.length >= maxWords) break;
+            range.setStart(node, at);
+            range.setEnd(node, at + tok.length);
+            const rects = range.getClientRects();
+            if (rects.length !== 1) { was.length = 0; break; }
+            was.push(rects[0]);
+          }
+          at += tok.length;
+        }
+        if (was.length === 0) continue;
+        plans.push({ node, tokens, was });
+        total += was.length;
+      }
+      const cuts = [];
+      for (const { node, tokens, was } of plans) {
+        const parent = node.parentNode;
+        if (!parent) continue;
+        const frag = d.createDocumentFragment();
+        const parts = [], els = [], words = [];
+        for (let ti = 0; ti < tokens.length; ti++) {
+          const tok = tokens[ti];
+          if (tok === "") continue;
+          if (/^\s/.test(tok)) { parts.push(frag.appendChild(d.createTextNode(tok))); continue; }
+          if (els.length >= was.length) {
+            parts.push(frag.appendChild(d.createTextNode(tokens.slice(ti).join(""))));
+            break;
+          }
+          const el = d.createElement("span");
+          if (baseCls) el.className = baseCls;
+          el.style.display = "inline-block";
+          el.style.textIndent = "0";
+          el.textContent = tok;
+          els.push(el);
+          words.push(tok);
+          parts.push(frag.appendChild(el));
+        }
+        parent.replaceChild(frag, node);
+        cuts.push({ orig: node, parent, parts, els, was, words });
+      }
+      for (let i = cuts.length - 1; i >= 0; i--) {
+        const c = cuts[i];
+        let same = true;
+        for (let k = 0; k < c.els.length && same; k++) {
+          const a = c.was[k], b = c.els[k].getBoundingClientRect();
+          same = Math.abs(a.left - b.left) < 0.5 && Math.abs(a.width - b.width) < 0.5 && Math.abs(a.top + a.bottom - b.top - b.bottom) < 2;
+        }
+        if (!same) { undoWordCut(c); cuts.splice(i, 1); }
+      }
+      if (cuts.length === 0 || Math.abs(hostEl.getBoundingClientRect().height - tall) > 0.01) {
+        for (let i = cuts.length - 1; i >= 0; i--) undoWordCut(cuts[i]);
+        notify(HOST_TEXT_WORDS, reqId, "");
+        return;
+      }
+      const spans = [], origText = [], lines = [];
+      for (const c of cuts) {
+        for (let k = 0; k < c.els.length; k++) {
+          const idx = spans.length, el = c.els[k], q = c.was[k], w = c.words[k];
+          el.setAttribute("data-bw-w", String(idx));
+          spans.push(el);
+          origText.push(w);
+          lines.push(`${idx}\t${num(q.left)}\t${num(q.top)}\t${num(q.width)}\t${num(q.height)}\t${w}`);
+        }
+      }
+      wordState = { cuts, spans, origText, baseCls };
+      notify(HOST_TEXT_WORDS, reqId, lines.join("\n"));
+    } else if (op === "pose" && wordState) {
+      for (const line of rest.split("\n")) {
+        if (!line) continue;
+        const p = line.split(",");
+        const el = wordState.spans[Number(p[0])];
+        if (!el) continue;
+        if (p.length < 2 || p[1] === "") { el.style.transform = ""; el.style.opacity = ""; continue; }
+        const x = p[1], y = p[2] || "0", rot = p[3] || "0", sx = p[4] || "1", sy = p[5] || "1";
+        const alpha = p[6] !== undefined && p[6] !== "" ? p[6] : "1";
+        el.style.transform = `translate3d(${x}px,${y}px,0) rotate(${rot}deg) scale(${sx},${sy})`;
+        el.style.opacity = alpha;
+      }
+    } else if (op === "text" && wordState) {
+      for (const line of rest.split("\n")) {
+        if (!line) continue;
+        const p = line.split("\t");
+        const idx = Number(p[0]);
+        const el = wordState.spans[idx];
+        if (!el) continue;
+        el.textContent = p[1] ? p[1] : wordState.origText[idx];
+        if (p.length >= 3) {
+          const extra = p[2];
+          el.className = wordState.baseCls ? (extra ? `${wordState.baseCls} ${extra}` : wordState.baseCls) : extra;
+        }
+      }
+    }
+  }
+
   function getCaps() {
     return (win || (typeof globalThis !== "undefined" ? globalThis : undefined))?.__bw_caps;
   }
@@ -875,11 +1026,11 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
     if (!queued && frame.byteLength > 0) lastOps = ops;
   }
 
-  function notify(kind, reqId, payload) {
+  function notify(kind, reqId, payload, ev) {
     if (closed || typeof ex.bw_notify !== "function") return;
     run((queued) => {
       if (closed) return;
-      exchange(queued, payload ?? "", (pLen, p, c) => ex.bw_notify(handle, kind >>> 0, reqId >>> 0, inPtr, pLen, p, c), undefined, "bw_notify");
+      exchange(queued, payload ?? "", (pLen, p, c) => ex.bw_notify(handle, kind >>> 0, reqId >>> 0, inPtr, pLen, p, c), ev, "bw_notify");
     });
   }
 
@@ -951,7 +1102,13 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         return;
       }
       case 8: { // CMD_MEASURE
-        const el = resolveEl(td.decode(payload));
+        const sel = td.decode(payload);
+        if (sel === "window") {
+          const de = d?.documentElement || d?.body;
+          notify(HOST_MEASURE, reqId, `${num(win?.scrollX)},${num(win?.scrollY)},${num(win?.innerWidth)},${num(win?.innerHeight)},${num(de?.scrollHeight)}`);
+          return;
+        }
+        const el = resolveEl(sel);
         const r = el && typeof el.getBoundingClientRect === "function"
           ? el.getBoundingClientRect()
           : { left: 0, top: 0, width: 0, height: 0 };
@@ -1040,7 +1197,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
           const y = num(Number(s.slice(2)));
           try {
             if (win?.scrollTo) {
-              try { win.scrollTo({ top: y, behavior: "auto" }); }
+              try { win.scrollTo({ top: y, behavior: "instant" }); }
               catch { win.scrollTo(0, y); }
             }
           } catch {}
@@ -1111,8 +1268,21 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         return;
       }
       case 20: { // CMD_FOCUS_SEL
-        const el = resolveEl(td.decode(payload));
-        if (typeof el?.focus === "function") el.focus();
+        const s = td.decode(payload);
+        const i = s.indexOf("\n");
+        const sel = i < 0 ? s : s.slice(0, i);
+        const mode = i < 0 ? "" : s.slice(i + 1);
+        const el = resolveEl(sel);
+        if (el && typeof el.focus === "function") {
+          if (mode === "2") {
+            if (!el.hasAttribute?.("tabindex")) el.tabIndex = -1;
+            el.focus({ preventScroll: true });
+          } else if (mode === "1") {
+            el.focus({ preventScroll: true });
+          } else {
+            el.focus();
+          }
+        }
         return;
       }
       case 21: { // CMD_SET_STYLE_SEL
@@ -1120,13 +1290,14 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         const i1 = s.indexOf("\n");
         const i2 = i1 < 0 ? -1 : s.indexOf("\n", i1 + 1);
         if (i1 < 0 || i2 < 0) return;
-        const el = resolveEl(s.slice(0, i1));
         const prop = s.slice(i1 + 1, i2);
         const val = s.slice(i2 + 1);
-        if (val === "") {
-          if (el?.style?.removeProperty) el.style.removeProperty(prop);
-        } else if (el?.style?.setProperty) {
-          el.style.setProperty(prop, val);
+        for (const el of resolveTargets(s.slice(0, i1))) {
+          if (val === "") {
+            if (el?.style?.removeProperty) el.style.removeProperty(prop);
+          } else if (el?.style?.setProperty) {
+            el.style.setProperty(prop, val);
+          }
         }
         return;
       }
@@ -1149,11 +1320,22 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
             if (closed) return;
             notify(HOST_WINDOW_RESIZE, reqId, `${num(win?.innerWidth)},${num(win?.innerHeight)},${num(win?.devicePixelRatio || 1)}`);
           });
-        } else if (type === "keydown" || type === "keyup") {
-          addWinListener(type, (ev) => {
+        } else if (type === "keydown" || type === "keyup" || type === "keydown-capture") {
+          const evName = type === "keydown-capture" ? "keydown" : type;
+          const capture = type === "keyup" || type === "keydown-capture";
+          addWinListener(evName, (ev) => {
             if (closed) return;
-            notify(HOST_WINDOW_KEY, reqId, `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}\t${ev?.isComposing ? 1 : 0}`);
-          }, type === "keyup" ? { capture: true } : undefined);
+            const t = ev?.target;
+            const tag = typeof t?.tagName === "string" ? t.tagName.toLowerCase() : "";
+            const inEd = t && (tag === "input" || tag === "textarea" || tag === "select" || t.isContentEditable || t.closest?.('[contenteditable=""],[contenteditable="true"]')) ? 1 : 0;
+            const inCtl = inEd || (t && typeof t.closest === "function" && t.closest("[role=slider],[role=radio],[role=img],[role=listbox],[role=spinbutton],svg [role=button],canvas[role=button],.draggable-star")) ? 1 : 0;
+            notify(HOST_WINDOW_KEY, reqId, `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}\t${ev?.isComposing ? 1 : 0}\t${inEd}\t${inCtl}\t${tag}`, ev);
+          }, capture ? { capture: true } : undefined);
+        } else if (type === "wheel" || type === "pointerdown" || type === "touchstart") {
+          const opts = type === "pointerdown" ? { capture: true, passive: true } : { passive: true };
+          addWinListener(type, () => {
+            if (!closed) notify(HOST_WINDOW_INTERACT, reqId, type);
+          }, opts);
         } else if (type === "blur") {
           addWinListener("blur", () => {
             if (!closed) notify(HOST_WINDOW_BLUR, reqId, "");
@@ -1302,6 +1484,52 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         }
         return;
       }
+      case 31: { // CMD_CLOCK
+        const dt = new Date();
+        notify(HOST_CLOCK, reqId, `${dt.getTime()},${dt.getTimezoneOffset()},${dt.getHours()},${dt.getMinutes()},${dt.getSeconds()},${dt.getMilliseconds()}`);
+        return;
+      }
+      case 32: { // CMD_LOCATION
+        const l = win?.location;
+        notify(HOST_POPSTATE, reqId, `${l?.pathname || ""}${l?.search || ""}${l?.hash || ""}`);
+        return;
+      }
+      case 33: { // CMD_MEASURE_ALL
+        const sel = td.decode(payload);
+        let list = [];
+        try {
+          list = sel.startsWith("doc:")
+            ? (d?.querySelectorAll?.(sel.slice(4)) || [])
+            : (root.querySelectorAll?.(sel) || []);
+        } catch {}
+        const lines = [];
+        for (const el of list) {
+          const r = typeof el?.getBoundingClientRect === "function"
+            ? el.getBoundingClientRect()
+            : { left: 0, top: 0, width: 0, height: 0 };
+          lines.push(`${num(r.left)},${num(r.top)},${num(r.width)},${num(r.height)},${el?.id || ""}`);
+        }
+        notify(HOST_MEASURE_ALL, reqId, lines.join("\n"));
+        return;
+      }
+      case 34: { // CMD_SET_ATTR_SEL
+        const s = td.decode(payload);
+        const i1 = s.indexOf("\n");
+        if (i1 < 0) return;
+        const i2 = s.indexOf("\n", i1 + 1);
+        const name = i2 < 0 ? s.slice(i1 + 1) : s.slice(i1 + 1, i2);
+        if (!name) return;
+        const val = i2 < 0 ? null : s.slice(i2 + 1);
+        for (const el of resolveTargets(s.slice(0, i1))) {
+          if (val === null) el.removeAttribute?.(name);
+          else el.setAttribute?.(name, val);
+        }
+        return;
+      }
+      case 35: { // CMD_TEXT_WORDS
+        runTextWords(reqId, td.decode(payload));
+        return;
+      }
       default:
         return;
     }
@@ -1351,6 +1579,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       try { fn(); } catch {}
     }
     cleanups.length = 0;
+    try { restoreWords(); } catch {}
     host.detach();
     run(() => {
       try { if (typeof ex.bw_close === "function") ex.bw_close(handle); } catch {}
