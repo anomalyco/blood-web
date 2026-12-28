@@ -10,7 +10,7 @@ This guide covers moving an existing Anomaly static site (`hex/site`, `darkline/
 | --- | --- | --- | --- |
 | **0 (static)** | Plain HTML/SVG, `<details>`, `<dialog>`, `popover`, `command`/`commandfor`, View Transitions | **0 B JS, 0 B WASM** (no `<script>` tag) | `/privacy`, `/404.html`, docs, changelogs |
 | **1 (ops)** | `client_tab`, `client_platform_tabs`, `client_copy`, `client_theme_toggle`, `client_toggle_class`, `client_toggle_hidden`, `client_dialog_open`/`close`, `client_share`, `client_scroll_to` | `blood-dom.<hash>.js` (**10.3 KiB brotli**), **0 B WASM** | Product landing pages with OS download tabs, copy buttons, theme toggle |
-| **2 (wasm)** | `v.island(IslandSpec { ... })` | `blood-dom.<hash>.js` + lazy `.wasm` (`load`, `idle`, `visible`, or `interact`) | Interactive demos, calculators, playgrounds, full SPAs |
+| **2 (wasm)** | `v.island(IslandSpec { ... })` | `blood-dom.<hash>.js` + lazy `.wasm` (`load`, `idle`, `visible`, `interact`, `media`, or `manual`) | Interactive demos, calculators, playgrounds, full SPAs |
 
 If every page in a `Site` is Tier 0, `web_build` does not even copy `blood-dom.js` into `dist/`.
 

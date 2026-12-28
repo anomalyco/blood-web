@@ -714,3 +714,45 @@ test "cell_inline renders all states without setting has_holes or emitting data-
     assert !vf.has_holes
     assert vf.render_html(.Static) == "boom"
 }
+
+test "IslandSpec emits Media trigger and optional visible/idle tuning attributes" {
+    assert web.IslandTrigger.Media.as_str() == "media"
+
+    let vm = web.View.new<web.NoMsg>()
+    vm.island_client_only<web.NoMsg>(
+        web.IslandSpec { name: "nav", src: "/nav.wasm", trigger: .Media, media: "(min-width: 48rem)", root_margin: "99px", idle_timeout_ms: 500u32 },
+        { _iv => () },
+    )
+    let hm = vm.render_html(.Static)
+    assert hm.contains("data-bw-on=\"media\"")
+    assert hm.contains("data-bw-media=\"(min-width: 48rem)\"")
+    assert !hm.contains("data-bw-margin")
+    assert !hm.contains("data-bw-timeout")
+
+    let vv = web.View.new<web.NoMsg>()
+    vv.island_client_only<web.NoMsg>(
+        web.IslandSpec { name: "card", src: "/card.wasm", trigger: .Visible, root_margin: "400px", media: "(min-width: 48rem)" },
+        { _iv => () },
+    )
+    let hv = vv.render_html(.Static)
+    assert hv.contains("data-bw-on=\"visible\"")
+    assert hv.contains("data-bw-margin=\"400px\"")
+    assert !hv.contains("data-bw-media")
+
+    let vi = web.View.new<web.NoMsg>()
+    vi.island_client_only<web.NoMsg>(
+        web.IslandSpec { name: "hint", src: "/hint.wasm", trigger: .Idle, idle_timeout_ms: 500u32 },
+        { _iv => () },
+    )
+    let hi = vi.render_html(.Static)
+    assert hi.contains("data-bw-on=\"idle\"")
+    assert hi.contains("data-bw-timeout=\"500\"")
+
+    let vd = web.View.new<web.NoMsg>()
+    vd.island_client_only<web.NoMsg>(web.IslandSpec { name: "def", src: "/def.wasm" }, { _iv => () })
+    let hd = vd.render_html(.Static)
+    assert hd.contains("data-bw-on=\"visible\"")
+    assert !hd.contains("data-bw-media")
+    assert !hd.contains("data-bw-margin")
+    assert !hd.contains("data-bw-timeout")
+}

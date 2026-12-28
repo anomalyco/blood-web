@@ -1581,21 +1581,54 @@ export function initIslands(doc = document, win = window) {
       // Deferred until the host requests boot via CMD_BOOT_ISLAND.
       return;
     }
+    const start = () => {
+      if (!el.hasAttribute("data-bw-hydrated")) holdClicks(el);
+      boot(el);
+    };
+    if (on === "media") {
+      const q = el.getAttribute("data-bw-media");
+      if (!q || typeof win.matchMedia !== "function") { start(); return; }
+      const mql = win.matchMedia.call(win, q);
+      if (mql.matches) { start(); return; }
+      const onChange = (e) => {
+        if (!signal.aborted && (e?.matches ?? mql.matches)) { off(); start(); }
+      };
+      const off = () => {
+        if (mql.removeEventListener) mql.removeEventListener("change", onChange);
+        else if (mql.removeListener) mql.removeListener(onChange);
+      };
+      if (mql.addEventListener) mql.addEventListener("change", onChange);
+      else if (mql.addListener) mql.addListener(onChange);
+      signal.addEventListener("abort", off, { once: true });
+      return;
+    }
     if (!el.hasAttribute("data-bw-hydrated")) holdClicks(el);
     if (on === "load") {
       boot(el);
     } else if (on === "idle") {
+      const raw = Number(el.getAttribute("data-bw-timeout"));
+      const timeout = Number.isFinite(raw) && raw > 0 ? raw : 1500;
       if (win.requestIdleCallback) {
-        const id = win.requestIdleCallback(() => boot(el), { timeout: 1500 });
+        const id = win.requestIdleCallback(() => boot(el), { timeout });
         signal.addEventListener("abort", () => win.cancelIdleCallback(id));
       } else {
-        const id = setTimeout(() => boot(el), 200);
-        signal.addEventListener("abort", () => clearTimeout(id));
+        const setT = win.setTimeout || setTimeout;
+        const clrT = win.clearTimeout || clearTimeout;
+        const id = setT(() => boot(el), Math.min(timeout, 200));
+        signal.addEventListener("abort", () => clrT(id));
       }
     } else if (on === "visible" && typeof win.IntersectionObserver !== "undefined") {
-      const io = new win.IntersectionObserver((entries) => {
+      const rootMargin = el.getAttribute("data-bw-margin") || "200px";
+      const onHit = (entries) => {
         if (entries.some((e) => e.isIntersecting)) { io.disconnect(); boot(el); }
-      }, { rootMargin: "200px" });
+      };
+      let io;
+      try {
+        io = new win.IntersectionObserver(onHit, { rootMargin });
+      } catch (err) {
+        if (err?.name !== "SyntaxError") throw err;
+        io = new win.IntersectionObserver(onHit, { rootMargin: "200px" });
+      }
       io.observe(el);
       signal.addEventListener("abort", () => io.disconnect());
     } else if (on === "interact") {
@@ -1651,6 +1684,10 @@ export function initIslands(doc = document, win = window) {
   win.__bw_q = [];
   for (const [el, target] of q) {
     if (!islands.has(el)) continue;
+    if (el.getAttribute("data-bw-on") === "media") {
+      const mq = el.getAttribute("data-bw-media");
+      if (mq && typeof win.matchMedia === "function" && !win.matchMedia.call(win, mq).matches) continue;
+    }
     holdClicks(el);
     islands.get(el).clicks.push([target]);
     boot(el);
@@ -1705,7 +1742,7 @@ if (typeof document !== "undefined" && typeof window !== "undefined") {
     window.__bw_q = [];
     const onEarly = (ev) => {
       if (window.__bw_ready) return;
-      const el = ev.target?.closest?.('[data-bw-island]:not([data-bw-on="manual"]):not([data-bw-hydrated])');
+      const el = ev.target?.closest?.('[data-bw-island]:not([data-bw-on="manual"]):not([data-bw-on="media"]):not([data-bw-hydrated])');
       if (!el || isPlainLink(el, ev.target)) return;
       ev.preventDefault();
       ev.stopPropagation();

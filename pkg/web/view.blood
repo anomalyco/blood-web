@@ -131,6 +131,7 @@ pub enum IslandTrigger {
     Idle
     Visible
     Interact
+    Media
     Manual
 }
 
@@ -140,6 +141,7 @@ pub fn IslandTrigger.as_str(tr: IslandTrigger) -> str {
         .Idle => "idle",
         .Visible => "visible",
         .Interact => "interact",
+        .Media => "media",
         .Manual => "manual",
     }
 }
@@ -157,6 +159,12 @@ pub struct IslandSpec {
     pub resume: bool = true
     /// Optional entry symbol passed to `bw_open_entry(entry, state)`.
     pub entry: str = ""
+    /// CSS media query for `trigger: .Media` (e.g. `"(min-width: 48rem)"`).
+    pub media: str = ""
+    /// Optional `IntersectionObserver` `rootMargin` for `trigger: .Visible` (default `"200px"`).
+    pub root_margin: str = ""
+    /// Optional `requestIdleCallback` timeout in ms for `trigger: .Idle` (0 uses default `1500`).
+    pub idle_timeout_ms: u32 = 0u32
 }
 
 /// Sentinel in `Node.memo_sub` marking a `.Memo` node whose previous subtree was retained (cache hit).
@@ -615,6 +623,12 @@ priv fn view_emit_island<Msg>(
     v.attr("data-bw-island", spec.name)
     v.attr("data-bw-src", spec.src)
     v.attr("data-bw-on", spec.trigger.as_str())
+    if spec.trigger is .Media && !spec.media.is_empty() { v.attr("data-bw-media", spec.media) }
+    if spec.trigger is .Visible && !spec.root_margin.is_empty() { v.attr("data-bw-margin", spec.root_margin) }
+    if spec.trigger is .Idle && spec.idle_timeout_ms > 0u32 {
+        let ms = spec.idle_timeout_ms
+        v.attr("data-bw-timeout", "$ms")
+    }
     if !spec.state.is_empty() { v.attr("data-bw-state", spec.state) }
     if !spec.entry.is_empty() { v.attr("data-bw-entry", spec.entry) }
     if !resume { v.attr("data-bw-mode", "mount") }

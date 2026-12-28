@@ -19,7 +19,7 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 | Build-time SSR + in-place hydration | `View.island_of` renders an island with its own `draw`; the client adopts nodes by `data-b` and `<!--b:N-->` markers |
 | Automatic tiers | Tier 0: **0 B JS, 0 B WASM**. Tier 1 (copy, tabs, theme): `blood-dom.js`, **0 B WASM**. Tier 2: adds islands |
 | Many islands, one module | `bw_open_entry` picks the island; instances share the WASM |
-| Lazy loading | `.Load`, `.Idle`, `.Visible`, `.Interact`, and `.Manual` (booted by another island) |
+| Lazy loading | `.Load`, `.Idle` (`idle_timeout_ms`), `.Visible` (`root_margin`), `.Interact`, `.Media` (`media`), and `.Manual` (booted by another island) |
 | Messages between islands | `broadcast`, and `broadcast_sticky` for islands that load later |
 | Browser graphics and audio | Canvas 2D, WebGL2, Web Audio, and `AudioWorklet` command buffers |
 | Edge handler | Cloudflare Worker adapter (`web.WorkerReq` / `WorkerAction`) |
@@ -35,11 +35,11 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 
 ## Measured sizes
 
-JS measured Dec 27, 2026:
+JS measured Dec 28, 2026:
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` | Tier 1 and up | 33,681 B | 11,720 B | **10,527 B** |
+| `blood-dom.min.js` | Tier 1 and up | 34,694 B | 11,996 B | **10,781 B** |
 | `blood-canvas2d.min.js` | Canvas 2D | 5,308 B | 1,913 B | **1,711 B** |
 | `blood-gpu.min.js` | WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
 | `blood-audio.min.js` | Web Audio | 8,306 B | 3,210 B | **2,936 B** |

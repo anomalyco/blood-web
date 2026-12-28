@@ -751,6 +751,46 @@ const tests = [
     });
     eq(r, { afterInner: [], afterOuter: [[0, 17]], errors: [] }, "scroll target-only");
   }],
+
+  ["media trigger, visible rootMargin, and idle timeout hydrate as configured", "/blank", async (p) => {
+    const r = await p.run(async ({ h, dom }) => {
+      const { EL, TEXT, APPEND } = h;
+      for (const n of ["m-yes", "m-no", "vis-far", "vis-near", "idle-fast"]) {
+        h.islands[n] = { mount: () => [[EL, 1, "span"], [TEXT, 2, n], [APPEND, 1, 2], [APPEND, 0, 1]] };
+      }
+      const wrap = document.body.appendChild(h.div());
+      const mk = (name, attrs = {}, style = "") => {
+        const el = h.div("", { "data-bw-island": name, "data-bw-src": "/fake.wasm", "data-bw-mode": "mount", ...attrs });
+        if (style) el.style.cssText = style;
+        wrap.appendChild(el);
+        return el;
+      };
+      const mYes = mk("m-yes", { "data-bw-on": "media", "data-bw-media": "(min-width: 1px)" });
+      const mNo = mk("m-no", { "data-bw-on": "media", "data-bw-media": "(min-width: 99999px)" });
+      const btn = mNo.appendChild(document.createElement("button"));
+      let mNoClicks = 0;
+      btn.addEventListener("click", () => { mNoClicks++; });
+      const y = `${window.innerHeight + 300}px`;
+      const visFar = mk("vis-far", { "data-bw-on": "visible" }, `position:absolute;top:${y};left:0`);
+      const visNear = mk("vis-near", { "data-bw-on": "visible", "data-bw-margin": "400px" }, `position:absolute;top:${y};left:10px`);
+      const idleFast = mk("idle-fast", { "data-bw-on": "idle", "data-bw-timeout": "50" });
+      const dispose = dom.initIslands(document, window);
+      btn.click();
+      await h.sleep(250);
+      const out = {
+        mYes: mYes.hasAttribute("data-bw-hydrated"),
+        mNo: mNo.hasAttribute("data-bw-hydrated"),
+        mNoClicks,
+        visFar: visFar.hasAttribute("data-bw-hydrated"),
+        visNear: visNear.hasAttribute("data-bw-hydrated"),
+        idleFast: idleFast.hasAttribute("data-bw-hydrated"),
+        errors: h.errors,
+      };
+      dispose();
+      return out;
+    });
+    eq(r, { mYes: true, mNo: false, mNoClicks: 1, visFar: false, visNear: true, idleFast: true, errors: [] }, "hydration controls");
+  }],
 ];
 
 let failed = 0;

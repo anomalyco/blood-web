@@ -8,7 +8,7 @@ import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
 import { gzipSync, brotliCompressSync, constants } from "node:zlib";
-import { mountWasm, createHost, decodeBase64, selectTab, guessPlatform } from "./blood-dom.js";
+import { mountWasm, createHost, decodeBase64, initIslands, selectTab, guessPlatform } from "./blood-dom.js";
 import { resolveSafePath, startServer } from "./serve.mjs";
 
 function assert(cond, msg) {
@@ -846,6 +846,123 @@ function makeFrame(ops, flags = 0) {
   const raw = decodeBase64("QldPUA==");
   assert(String.fromCharCode(...raw) === "BWOP", "decodeBase64");
   console.log("PASS Tier 1 helpers + base64 BWOP");
+}
+
+// 4b. Island hydration controls: Media trigger, visible rootMargin, and idle timeout
+{
+  const origFetch = globalThis.fetch;
+  const wasmBytes = stickyWasm();
+  const fetches = [];
+  globalThis.fetch = async (u, ...rest) => {
+    if (String(u).startsWith("https://blood-web.invalid/hc-")) {
+      fetches.push(String(u));
+      return new Response(wasmBytes, { headers: { "content-type": "application/wasm" } });
+    }
+    return origFetch(u, ...rest);
+  };
+  const mkEl = (attrs) => {
+    const el = new FakeNode("div");
+    el.isConnected = true;
+    el.removeEventListener = (name) => el.handlers.delete(name);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+  };
+  const mkWin = (extra = {}) => ({
+    MouseEvent: class MouseEvent { constructor(t) { this.type = t; } },
+    ...extra,
+  });
+  const mkDocFor = (els, win) => ({ ...makeDoc(), defaultView: win, querySelectorAll: (s) => (s === "[data-bw-island]" ? els : []) });
+  try {
+    // visible: custom rootMargin, default "200px", and SyntaxError fallback to "200px"
+    const margins = [];
+    const visEls = [
+      mkEl({ "data-bw-island": "v1", "data-bw-src": "https://blood-web.invalid/hc-v1.wasm", "data-bw-on": "visible", "data-bw-margin": "400px" }),
+      mkEl({ "data-bw-island": "v2", "data-bw-src": "https://blood-web.invalid/hc-v2.wasm", "data-bw-on": "visible" }),
+      mkEl({ "data-bw-island": "v3", "data-bw-src": "https://blood-web.invalid/hc-v3.wasm", "data-bw-on": "visible", "data-bw-margin": "bad" }),
+    ];
+    const visWin = mkWin({
+      IntersectionObserver: class {
+        constructor(_cb, opts) {
+          if (opts.rootMargin === "bad") throw new SyntaxError("invalid rootMargin");
+          margins.push(opts.rootMargin);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    });
+    const dVis = initIslands(mkDocFor(visEls, visWin), visWin);
+    assert(JSON.stringify(margins) === JSON.stringify(["400px", "200px", "200px"]), `visible margins got ${JSON.stringify(margins)}`);
+    dVis();
+
+    // idle: custom timeout, default 1500, and setTimeout fallback capped at 200ms
+    const ricTimeouts = [];
+    const idleEls = [
+      mkEl({ "data-bw-island": "i1", "data-bw-src": "https://blood-web.invalid/hc-i1.wasm", "data-bw-on": "idle", "data-bw-timeout": "500" }),
+      mkEl({ "data-bw-island": "i2", "data-bw-src": "https://blood-web.invalid/hc-i2.wasm", "data-bw-on": "idle" }),
+    ];
+    const ricWin = mkWin({ requestIdleCallback: (_fn, opts) => { ricTimeouts.push(opts.timeout); return ricTimeouts.length; }, cancelIdleCallback() {} });
+    const dRic = initIslands(mkDocFor(idleEls, ricWin), ricWin);
+    assert(JSON.stringify(ricTimeouts) === JSON.stringify([500, 1500]), `idle timeouts got ${JSON.stringify(ricTimeouts)}`);
+    dRic();
+
+    const delays = [];
+    const fbEls = [
+      mkEl({ "data-bw-island": "f1", "data-bw-src": "https://blood-web.invalid/hc-f1.wasm", "data-bw-on": "idle", "data-bw-timeout": "50" }),
+      mkEl({ "data-bw-island": "f2", "data-bw-src": "https://blood-web.invalid/hc-f2.wasm", "data-bw-on": "idle", "data-bw-timeout": "500" }),
+      mkEl({ "data-bw-island": "f3", "data-bw-src": "https://blood-web.invalid/hc-f3.wasm", "data-bw-on": "idle" }),
+    ];
+    const fbWin = mkWin({ setTimeout: (_fn, ms) => { delays.push(ms); return delays.length; }, clearTimeout() {} });
+    const dFb = initIslands(mkDocFor(fbEls, fbWin), fbWin);
+    assert(JSON.stringify(delays) === JSON.stringify([50, 200, 200]), `idle fallback delays got ${JSON.stringify(delays)}`);
+    dFb();
+
+    // media: non-matching defers without click interceptor, change boots once and removes listener, dispose cleans up
+    const mqls = new Map();
+    const matchMedia = (q) => {
+      if (!mqls.has(q)) {
+        const ls = new Set();
+        mqls.set(q, {
+          matches: q === "(min-width: 1px)",
+          ls,
+          addEventListener(_t, fn) { ls.add(fn); },
+          removeEventListener(_t, fn) { ls.delete(fn); },
+        });
+      }
+      return mqls.get(q);
+    };
+    const mWait = mkEl({ "data-bw-island": "mw", "data-bw-src": "https://blood-web.invalid/hc-mw.wasm", "data-bw-on": "media", "data-bw-media": "(min-width: 60rem)" });
+    const mDrop = mkEl({ "data-bw-island": "md", "data-bw-src": "https://blood-web.invalid/hc-md.wasm", "data-bw-on": "media", "data-bw-media": "(min-width: 90rem)" });
+    const mNow = mkEl({ "data-bw-island": "mn", "data-bw-src": "https://blood-web.invalid/hc-mn.wasm", "data-bw-on": "media", "data-bw-media": "(min-width: 1px)" });
+    const mEmpty = mkEl({ "data-bw-island": "me", "data-bw-src": "https://blood-web.invalid/hc-me.wasm", "data-bw-on": "media" });
+    const mWin = mkWin({ matchMedia, __bw_q: [[mWait, mWait]] });
+    const dMed = initIslands(mkDocFor([mWait, mDrop, mNow, mEmpty], mWin), mWin);
+    assert(!mWait.handlers.has("click"), "non-matching media island must not intercept clicks");
+    assert(mqls.get("(min-width: 60rem)").ls.size === 1, "expected change listener for waiting media query");
+    await new Promise((r) => setTimeout(r, 20));
+    assert(fetches.includes("https://blood-web.invalid/hc-mn.wasm"), "matching media island should boot");
+    assert(fetches.includes("https://blood-web.invalid/hc-me.wasm"), "empty data-bw-media should fall back to boot");
+    assert(!fetches.includes("https://blood-web.invalid/hc-mw.wasm"), "non-matching media island (even queued) must not boot");
+    const waitMql = mqls.get("(min-width: 60rem)");
+    waitMql.matches = true;
+    for (const fn of [...waitMql.ls]) fn({ matches: true });
+    assert(waitMql.ls.size === 0, "media change listener should detach after matching");
+    await new Promise((r) => setTimeout(r, 20));
+    assert(fetches.includes("https://blood-web.invalid/hc-mw.wasm"), "media island should boot after match");
+    dMed();
+    assert(mqls.get("(min-width: 90rem)").ls.size === 0, "dispose should detach waiting media listener");
+    assert(!fetches.includes("https://blood-web.invalid/hc-md.wasm"), "disposed media island must not boot");
+
+    // media fallback without matchMedia
+    const mNoApi = mkEl({ "data-bw-island": "ma", "data-bw-src": "https://blood-web.invalid/hc-ma.wasm", "data-bw-on": "media", "data-bw-media": "(min-width: 99rem)" });
+    const noApiWin = mkWin();
+    const dNoApi = initIslands(mkDocFor([mNoApi], noApiWin), noApiWin);
+    await new Promise((r) => setTimeout(r, 20));
+    assert(fetches.includes("https://blood-web.invalid/hc-ma.wasm"), "missing matchMedia should fall back to boot");
+    dNoApi();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  console.log("PASS island hydration controls (media, visible rootMargin, idle timeout)");
 }
 
 // 5. Built landing site invariants
