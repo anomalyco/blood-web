@@ -111,7 +111,7 @@ pub fn View.code<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> 
 pub fn View.label<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("label", a, body) }
 
 pub fn View.text<M>(mut v: View<M>, s: str) { v.core.push_text(s) }
-pub fn View.html<M>(mut v: View<M>, h: Html) { v.core.push_raw_html(own_str(h.as_str())) }
+pub fn View.html<M>(mut v: View<M>, h: Html) { v.core.push_raw_html(h.as_str().to_owned()) }
 pub fn View.class<M>(mut v: View<M>, name: str) { v.core.add_class(name) }
 pub fn View.attr<M>(mut v: View<M>, name: str, value: str) { v.core.set_attr(name, value) }
 pub fn View.value<M>(mut v: View<M>, val: str) { v.core.set_str_prop("value", val) }
@@ -165,7 +165,7 @@ pub fn View.field<M>(
     o: FieldOpts = FieldOpts {},
     send: (move str) -> M,
 ) {
-    let name = if o.name.is_empty() { key.clone() } else { own_str(o.name) }
+    let name = if o.name.is_empty() { key.clone() } else { o.name.to_owned() }
     let had_key = v.core.open_el("input", Attrs {
         key,
         class: o.class,
@@ -184,8 +184,8 @@ pub fn View.field<M>(
     }
     v.core.set_attr("type", ty)
     v.core.set_attr("name", name)
-    if !o.placeholder.is_empty() { v.core.set_attr("placeholder", own_str(o.placeholder)) }
-    if !o.autocomplete.is_empty() { v.core.set_attr("autocomplete", own_str(o.autocomplete)) }
+    if !o.placeholder.is_empty() { v.core.set_attr("placeholder", o.placeholder.to_owned()) }
+    if !o.autocomplete.is_empty() { v.core.set_attr("autocomplete", o.autocomplete.to_owned()) }
     if o.required { v.core.set_attr("required", "") }
     if o.readonly { v.core.set_attr("readonly", "") }
     if !o.error.is_empty() { v.core.set_attr("aria-invalid", "true") }
@@ -423,7 +423,9 @@ pub fn View.load<T: std.Json + Wire, M>(
 pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOpts = MoveOpts {}) -> Num {
     let id = v.core.scope_id().child("spring:${key}").raw()
     if !v.core.is_route() {
-        v.core.store.touch_spring(id, to, o.token.enter, o.lane, o.from, false)
+        let delay_s: f32 = if o.delay.ns <= 0i64 { 0.0 } else { (o.delay.ns.to_f64() / 1_000_000_000.0).to_f32() }
+        let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
+        v.core.store.touch_spring(id, to, sp, o.lane, o.from, false, delay_s, false)
     }
     Num.spring(id)
 }
@@ -432,6 +434,7 @@ pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOpts = MoveOpts
     let id = v.core.scope_id().child("follow:${key}").raw()
     if !v.core.is_route() {
         v.core.store.touch_spring(id, 0.0, o.token.enter, o.lane, o.from, true)
+        v.core.store.set_follow_token(id, o.token)
         if !v.core.is_ssr() {
             v.core.aims.push(AimReq {
                 spring_id: id,
@@ -454,6 +457,8 @@ pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOpts 
     v.bind(move prop, n)
 }
 
+/// Mounts `body` inside a keyed wrapper while `on` is true or its exit spring is still settling.
+/// Starts settled on SSR and initial hydration unless `appear: true`.
 pub fn View.show<M>(
     mut v: View<M>,
     key: str,
@@ -462,11 +467,189 @@ pub fn View.show<M>(
     body: (move Presence, mut View<M>) -> (),
 ) {
     let target: f32 = if on { 1.0 } else { 0.0 }
-    let p = v.spring("show:${key}", target, MoveOpts { token: o.token, lane: .Fade, from: .Some(target) })
+    let sid = v.core.scope_id().child("show:${key}").raw()
+    let animate_in = v.core.store.hydrated || o.appear
+    if !v.core.is_route() {
+        let start: f32 = if on && animate_in && !v.core.is_ssr() { 0.0 } else { target }
+        let sp = if on { o.token.enter } else { o.token.exit }
+        v.core.store.touch_spring(sid, target, sp, .Fade, .Some(start), false, 0.0, true)
+    }
+    let p = Num.spring(sid)
     let cur = v.core.store.spring_value(p) ?? target
-    if on || cur > 0.01 {
-        let pres = Presence { progress: p, signed: p.lerp(1.0, 0.0) }
-        body(move pres, mut v)
+    if v.core.is_ssr() && !on { return }
+    if !on && cur <= 0.002 { return }
+    let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
+    let had_key = v.core.open_el(tag, Attrs { key, class: o.class, inert: !on })
+    if o.fit_height { v.core.add_binding(.Collapse, p) }
+    let signed = if on { p.lerp(1.0, 0.0) } else { p.lerp(-1.0, 0.0) }
+    let pres = Presence { progress: p, signed, leaving: !on }
+    body(move pres, mut v)
+    v.core.close_el(had_key)
+}
+
+/// Keyed list with interruptible enter/exit springs. Removed items stay mounted (frozen and
+/// `inert`) in their slot until their exit spring lands at 0, then unmount cleanly.
+pub fn View.presence<M, T: Wire + Storable>(
+    mut v: View<M>,
+    key: str,
+    items: [T],
+    key_of: T -> str,
+    o: PresenceOpts = PresenceOpts {},
+    body: (move T, move Presence, mut View<M>) -> (),
+) {
+    let list_id = v.core.scope_id().child("pres:${key}").raw()
+    let schema = Wire.schema<T>()
+    let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
+    let is_ssr = v.core.is_ssr()
+    let is_route = v.core.is_route()
+    let animate_in = (v.core.store.hydrated || o.appear) && !is_ssr
+    let stagger_s: f32 = if o.stagger.ns <= 0i64 { 0.0 } else { (o.stagger.ns.to_f64() / 1_000_000_000.0).to_f32() }
+
+    if is_ssr || is_route {
+        for i in 0..items.len() {
+            let k = key_of(items[i])
+            let sid = v.core.scope_id().child("pres:${key}:${k}").raw()
+            let p = Num.spring(sid)
+            let had_key = v.core.open_el(tag, Attrs { key: k, class: o.class })
+            let item_bytes = encode_raw<T>(items[i])
+            let dec: Result<T, WireError> = try { decode_raw<T>(item_bytes)? }
+            match move dec {
+                .Ok(owned) => body(move owned, Presence { progress: p, signed: Num.of(0.0), leaving: false }, mut v),
+                .Err(_) => (),
+            }
+            v.core.close_el(had_key)
+        }
+        return
+    }
+
+    // Reconcile incoming live items with previously tracked (possibly exiting) items.
+    let prev_items: Vec<PresenceItem> = []
+    let found_idx: Option<u64> = .None
+    for i in 0..v.core.store.presences.len() {
+        if v.core.store.presences[i].id == list_id {
+            found_idx = .Some(i)
+            prev_items = std.mem.replace(mut v.core.store.presences[i].items, [])
+            break
+        }
+    }
+
+    let merged: Vec<PresenceItem> = []
+    let live_keys: Vec<str> = []
+    for i in 0..items.len() {
+        let k = key_of(items[i])
+        live_keys.push(k.clone())
+        merged.push(PresenceItem {
+            key: k,
+            schema,
+            bytes: encode_raw<T>(items[i]),
+            alive: true,
+            order: i,
+        })
+    }
+
+    // Keep removed items in place (near their previous order) while their exit spring runs.
+    let ordered: Vec<PresenceItem> = []
+    let live_used = Vec.filled<bool>(merged.len(), false)
+    for pi in 0..prev_items.len() {
+        let pk = prev_items[pi].key.clone()
+        let match_li: Option<u64> = .None
+        for li in 0..merged.len() {
+            if !live_used[li] && merged[li].key == pk {
+                match_li = .Some(li)
+                break
+            }
+        }
+        if match_li is .Some(li) {
+            // Emit any newly-inserted live items that appear before `li`.
+            for pre in 0..li {
+                if !live_used[pre] {
+                    live_used[pre] = true
+                    ordered.push(PresenceItem {
+                        key: merged[pre].key.clone(),
+                        schema: merged[pre].schema,
+                        bytes: merged[pre].bytes.clone(),
+                        alive: true,
+                        order: pre,
+                    })
+                }
+            }
+            live_used[li] = true
+            ordered.push(PresenceItem {
+                key: merged[li].key.clone(),
+                schema: merged[li].schema,
+                bytes: merged[li].bytes.clone(),
+                alive: true,
+                order: li,
+            })
+        } else if prev_items[pi].schema == schema {
+            ordered.push(PresenceItem {
+                key: pk,
+                schema,
+                bytes: prev_items[pi].bytes.clone(),
+                alive: false,
+                order: prev_items[pi].order,
+            })
+        }
+    }
+    for li in 0..merged.len() {
+        if !live_used[li] {
+            ordered.push(PresenceItem {
+                key: merged[li].key.clone(),
+                schema: merged[li].schema,
+                bytes: merged[li].bytes.clone(),
+                alive: true,
+                order: li,
+            })
+        }
+    }
+
+    let kept: Vec<PresenceItem> = []
+    let enter_rank: u64 = 0u64
+    for i in 0..ordered.len() {
+        let it = ordered[i]
+        let sid = v.core.scope_id().child("pres:${key}:${it.key}").raw()
+        let target: f32 = if it.alive { 1.0 } else { 0.0 }
+        let sp = if it.alive { o.token.enter } else { o.token.exit }
+        let was_present = v.core.store.spring_value(Num.spring(sid)) is .Some(_)
+        let delay = if it.alive && !was_present && animate_in {
+            let raw_d = enter_rank.to_f32() * stagger_s
+            enter_rank += 1u64
+            if raw_d > 0.12 { 0.12 } else { raw_d }
+        } else {
+            0.0
+        }
+        let start: f32 = if it.alive && animate_in { 0.0 } else { target }
+        v.core.store.touch_spring(sid, target, sp, .Fade, .Some(start), false, delay, true)
+        let p = Num.spring(sid)
+        let cur = v.core.store.spring_value(p) ?? target
+        if !it.alive && cur <= 0.002 {
+            continue
+        }
+        let dec: Result<T, WireError> = try { decode_raw<T>(it.bytes)? }
+        match move dec {
+            .Ok(owned) => {
+                let had_key = v.core.open_el(tag, Attrs { key: it.key, class: o.class, inert: !it.alive })
+                if o.fit_height { v.core.add_binding(.Collapse, p) }
+                let signed = if it.alive { p.lerp(1.0, 0.0) } else { p.lerp(-1.0, 0.0) }
+                body(move owned, Presence { progress: p, signed, leaving: !it.alive }, mut v)
+                v.core.close_el(had_key)
+                kept.push(PresenceItem {
+                    key: it.key.clone(),
+                    schema: it.schema,
+                    bytes: it.bytes.clone(),
+                    alive: it.alive,
+                    order: it.order,
+                })
+            },
+            .Err(_) => (),
+        }
+    }
+
+    if found_idx is .Some(fi) {
+        v.core.store.presences[fi].items = move kept
+        v.core.store.presences[fi].seen = true
+    } else {
+        v.core.store.presences.push(PresenceList { id: list_id, items: move kept, seen: true })
     }
 }
 
@@ -477,7 +660,7 @@ pub fn page(head: Head, body: (mut View<Empty>) -> ()) -> str {
     body(mut v)
     let out = std.bytes.Bytes.with_capacity(4096u64)
     out.push_str("<!doctype html><html lang=\"")
-    push_escaped(mut out, if head.lang.is_empty() { "en" } else { own_str(head.lang) })
+    push_escaped(mut out, if head.lang.is_empty() { "en" } else { head.lang.to_owned() })
     out.push_byte('"')
     match head.dir {
         .Rtl => out.push_str(" dir=\"rtl\""),
@@ -487,35 +670,35 @@ pub fn page(head: Head, body: (mut View<Empty>) -> ()) -> str {
     out.push_str("><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
     if !head.title.is_empty() {
         out.push_str("<title>")
-        push_escaped(mut out, own_str(head.title))
+        push_escaped(mut out, head.title.to_owned())
         out.push_str("</title>")
     }
     if !head.description.is_empty() {
         out.push_str("<meta name=\"description\" content=\"")
-        push_escaped(mut out, own_str(head.description))
+        push_escaped(mut out, head.description.to_owned())
         out.push_str("\">")
     }
     if !head.theme_color.is_empty() {
         out.push_str("<meta name=\"theme-color\" content=\"")
-        push_escaped(mut out, own_str(head.theme_color))
+        push_escaped(mut out, head.theme_color.to_owned())
         out.push_str("\">")
     }
     if head.noindex {
         out.push_str("<meta name=\"robots\" content=\"noindex\">")
     }
-    if !head.icon.is_empty() && is_safe_url(own_str(head.icon)) {
+    if !head.icon.is_empty() && is_safe_url(head.icon.to_owned()) {
         out.push_str("<link rel=\"icon\" href=\"")
-        push_escaped(mut out, own_str(head.icon))
+        push_escaped(mut out, head.icon.to_owned())
         out.push_str("\">")
     }
-    if !head.styles.is_empty() && is_safe_url(own_str(head.styles)) {
+    if !head.styles.is_empty() && is_safe_url(head.styles.to_owned()) {
         out.push_str("<link rel=\"stylesheet\" href=\"")
-        push_escaped(mut out, own_str(head.styles))
+        push_escaped(mut out, head.styles.to_owned())
         out.push_str("\">")
     }
-    if !head.preload.is_empty() && is_safe_url(own_str(head.preload)) {
+    if !head.preload.is_empty() && is_safe_url(head.preload.to_owned()) {
         out.push_str("<link rel=\"preload\" href=\"")
-        push_escaped(mut out, own_str(head.preload))
+        push_escaped(mut out, head.preload.to_owned())
         out.push_str("\" as=\"fetch\" crossorigin>")
     }
     for i in 0..head.more.len() {

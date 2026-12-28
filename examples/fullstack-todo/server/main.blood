@@ -1,7 +1,7 @@
 /// Entrypoint for the full-stack Blood To-Do server.
 /// Wires `sql.sqlite.Open` (WAL), `http.SseHub.Memory`, `@derive(http.Api) Todos`,
 /// 0-JS form POST routes, static/WASM assets, and `http.BoundServer`.
-namespace todo_server
+namespace todo.server
 
 priv const R_HOME: u32 = 100u32
 priv const R_ACTIVE: u32 = 101u32
@@ -28,19 +28,19 @@ priv fn next_target(req: http.Request) -> str {
 }
 
 priv fn serve_named_asset(name: str) -> http.Response needs { std.sys.Fs, AppCfg } {
-    if !web_http.is_safe_asset_name(name) {
+    if !web.http.is_safe_asset_name(name) {
         return http.Response.status(400u16)
     }
     let no_store = AppCfg.dev_mode()
     if name == "todo.wasm" {
-        return web_http.serve_file(AppCfg.wasm_path(), true)
+        return web.http.serve_file(AppCfg.wasm_path(), true)
     }
     if name == "app.css" || name == "inspector.js" {
-        return web_http.serve_file("${AppCfg.public_dir()}/${name}", true)
+        return web.http.serve_file("${AppCfg.public_dir()}/${name}", true)
     }
     if name == "blood-tap.js" || name == "blood-boot.js" || name == "blood-core.js"
         || name == "blood-motion.js" || name == "blood-net.js" {
-        return web_http.serve_file("${AppCfg.js_dir()}/${name}", no_store)
+        return web.http.serve_file("${AppCfg.js_dir()}/${name}", no_store)
     }
     http.Response.status(404u16)
 }
@@ -77,7 +77,7 @@ pub layer TodoExchange: http.Exchange needs {
             return .Reply(http.Response.no_content())
         }
         if rid == R_EVENTS {
-            let out = web_http.sse_subscribe(meta.conn_id, SSE_TOPIC, 15_000u64)
+            let out = web.http.sse_subscribe(meta.conn_id, SSE_TOPIC, 15_000u64)
             let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
                 event: "hello",
                 id: "0",
@@ -94,8 +94,15 @@ pub layer TodoExchange: http.Exchange needs {
             let active = web.query(q, "src") ?? "ui"
             let tabs = load_source_tabs(AppCfg.root_dir())
             let html = render_source_panels_html(tabs, active)
-            return .Reply(http.Response.text(200u16, move html)
+            let base = if web.http.accepts_gzip(req) && html.len() > 1024u64 {
+                let gz = std.compress.gzip.compress_level(std.bytes.of_str(html), 4u8)
+                http.Response.bytes(200u16, move gz).with_header("Content-Encoding", "gzip")
+            } else {
+                http.Response.text(200u16, move html)
+            }
+            return .Reply(base
                 .with_content_type("text/html; charset=utf-8")
+                .with_header("Vary", "Accept-Encoding")
                 .with_header("Cache-Control", "no-store"))
         }
         if rid == R_ASSET {
@@ -103,16 +110,17 @@ pub layer TodoExchange: http.Exchange needs {
             return .Reply(serve_named_asset(name))
         }
         if rid == R_HOME || rid == R_ACTIVE || rid == R_DONE {
-            let filter: todo_contract.Filter = if rid == R_ACTIVE { .Active } else if rid == R_DONE { .Done } else { .All }
+            let filter: todo.contract.Filter = if rid == R_ACTIVE { .Active } else if rid == R_DONE { .Done } else { .All }
             let q = std.text.from_utf8_lossy(req.query())
             let nojs = (web.query(q, "nojs") ?? "") == "1"
             let src = web.query(q, "src") ?? "ui"
+            let gzip = web.http.accepts_gzip(req)
             let todos = db_list() ?? []
-            return .Reply(render_showcase(todos, filter, nojs, src))
+            return .Reply(render_showcase(todos, filter, nojs, src, gzip))
         }
         // 0-JS progressive HTML form POSTs (CSRF-checked).
         if rid == R_FORM_ADD || rid == R_FORM_TOGGLE || rid == R_FORM_DELETE || rid == R_FORM_CLEAR {
-            if !web_http.check_csrf(req, "") {
+            if !web.http.check_csrf(req, "") {
                 return .Reply(http.Response.text(403u16, "CSRF check failed"))
             }
             let dest = next_target(req)
@@ -120,31 +128,31 @@ pub layer TodoExchange: http.Exchange needs {
                 let raw = std.text.from_utf8_lossy(req.body_bytes())
                 let pairs = http.Form.parse(raw)
                 let title = http.Form.get_cloned(pairs, "title") ?? ""
-                let res: Result<todo_contract.Todo, TodoErr> = try { db_create(title)? }
+                let res: Result<todo.contract.Todo, TodoErr> = try { db_create(title)? }
                 if res is .Ok(todo) {
-                    publish_event(todo_contract.TodoEvent { kind: "created", todo: .Some(todo.clone()), id: todo.id })
+                    publish_event(todo.contract.TodoEvent { kind: "created", todo: .Some(todo.clone()), id: .Some(todo.id) })
                 }
             } else if rid == R_FORM_TOGGLE {
-                let id = std.num.parse_i64(req.param(0u64) ?? "") ?? 0i64
-                if id > 0i64 {
-                    let res: Result<todo_contract.Todo, TodoErr> = try { db_toggle(id)? }
+                let raw_id = std.num.parse_i64(req.param(0u64) ?? "") ?? 0i64
+                if todo.contract.TodoId.from_db(raw_id) is .Some(id) {
+                    let res: Result<todo.contract.Todo, TodoErr> = try { db_toggle(id)? }
                     if res is .Ok(todo) {
-                        publish_event(todo_contract.TodoEvent { kind: "updated", todo: .Some(todo.clone()), id: todo.id })
+                        publish_event(todo.contract.TodoEvent { kind: "updated", todo: .Some(todo.clone()), id: .Some(todo.id) })
                     }
                 }
             } else if rid == R_FORM_DELETE {
-                let id = std.num.parse_i64(req.param(0u64) ?? "") ?? 0i64
-                if id > 0i64 {
+                let raw_id = std.num.parse_i64(req.param(0u64) ?? "") ?? 0i64
+                if todo.contract.TodoId.from_db(raw_id) is .Some(id) {
                     let ok = db_delete(id) ?? false
                     if ok {
-                        publish_event(todo_contract.TodoEvent { kind: "deleted", todo: .None, id })
+                        publish_event(todo.contract.TodoEvent { kind: "deleted", todo: .None, id: .Some(id) })
                     }
                 }
             } else if rid == R_FORM_CLEAR {
                 let _ = db_clear_done() ?? 0i64
-                publish_event(todo_contract.TodoEvent { kind: "cleared", todo: .None, id: 0i64 })
+                publish_event(todo.contract.TodoEvent { kind: "cleared", todo: .None, id: .None })
             }
-            return .Reply(web_http.see_other(dest))
+            return .Reply(web.http.see_other(dest))
         }
         // Delegate `@derive(http.Api)` routes (IDs starting at R_API_BASE).
         let _ = R_API_BASE
@@ -187,7 +195,6 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
         let contract_hash = compute_contract_hash(root_dir)
         let js_dir = "${root_dir}/js"
         let public_dir = "${root_dir}/examples/fullstack-todo/public"
-        let bundle_sizes = collect_bundle_sizes(wasm_path, release_wasm_path, js_dir, public_dir, dev_mode)
         let cfg = Config {
             root_dir: root_dir.clone(),
             wasm_path,
@@ -197,7 +204,6 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
             contract_hash,
             dev_mode,
             demo_edits,
-            bundle_sizes,
         }
         let seq = Atomic.new<u64>(0u64)
         provide {

@@ -33,6 +33,8 @@ pub const OP_CMD_NAVIGATE: u8 = 25u8
 pub const OP_CMD_ROUTE_SUB: u8 = 26u8
 pub const OP_CLEAR_ROOT: u8 = 27u8
 pub const OP_META_RESTORE: u8 = 28u8
+pub const OP_SET_COLLAPSE: u8 = 29u8
+pub const OP_NEED_COMMIT: u8 = 30u8
 
 pub struct OpBuf {
     pub body: std.bytes.Bytes
@@ -266,6 +268,18 @@ pub fn OpBuf.meta_restore(mut b: OpBuf, status: u8, note: str) {
     b.body.push_byte(OP_META_RESTORE)
     b.body.push_byte(status)
     push_str(mut b, note)
+    b.count += 1u32
+}
+
+pub fn OpBuf.set_collapse(mut b: OpBuf, h: u32, progress: f32) {
+    b.body.push_byte(OP_SET_COLLAPSE)
+    b.body.push_u32_le(h)
+    b.body.push_u32_le(std.f32.to_bits(progress))
+    b.count += 1u32
+}
+
+pub fn OpBuf.need_commit(mut b: OpBuf) {
+    b.body.push_byte(OP_NEED_COMMIT)
     b.count += 1u32
 }
 
@@ -582,205 +596,4 @@ pub fn Reconciler.commit(mut r: Reconciler, move next: Tree, mut ops: OpBuf) {
     let new_roots = next.roots.clone()
     diff_children(r.current, old_roots, mut next, new_roots, 0u32, mut r.next_dom_id, mut ops)
     r.current = move next
-}
-
-/// Emits bound spring CSS styles for every node in `tree` whose spring is initialized.
-pub fn emit_bindings(tree: Tree, store: Store, mut ops: OpBuf) {
-    for i in 0..tree.nodes.len() {
-        let n = tree.nodes[i]
-        if n.bindings.is_empty() || n.dom_id == 0u32 { continue }
-        let has_tf = false
-        let tf = std.bytes.Bytes.new()
-        for j in 0..n.bindings.len() {
-            let b = n.bindings[j]
-            let .Some(val) = store.spring_value(b.num) else { continue }
-            let vs = fmt_f32_2(val)
-            match b.prop {
-                .X(u) => {
-                    if has_tf { tf.push_byte(' ') }
-                    tf.push_str("translateX(")
-                    tf.push_str(vs)
-                    tf.push_str(u.suffix())
-                    tf.push_byte(')')
-                    has_tf = true
-                },
-                .Y(u) => {
-                    if has_tf { tf.push_byte(' ') }
-                    tf.push_str("translateY(")
-                    tf.push_str(vs)
-                    tf.push_str(u.suffix())
-                    tf.push_byte(')')
-                    has_tf = true
-                },
-                .Scale => {
-                    if has_tf { tf.push_byte(' ') }
-                    tf.push_str("scale(")
-                    tf.push_str(vs)
-                    tf.push_byte(')')
-                    has_tf = true
-                },
-                .Opacity => ops.set_style(n.dom_id, "opacity", vs),
-                .Width(u) => ops.set_style(n.dom_id, "width", "${vs}${u.suffix()}"),
-                .Height(u) => ops.set_style(n.dom_id, "height", "${vs}${u.suffix()}"),
-                .Style(name, u) => ops.set_style(n.dom_id, name, "${vs}${u.suffix()}"),
-            }
-        }
-        if has_tf {
-            ops.set_style(n.dom_id, "transform", std.text.from_utf8_lossy(tf.view_of()))
-        }
-    }
-}
-
-/// Diffs declared SSE/timer/route/load subscriptions and emits host commands.
-pub fn emit_effects(
-    mut store: Store,
-    aims: [AimReq],
-    sse_decls: [SseDecl],
-    timer_decls: [TimerDecl],
-    wants_route: bool,
-    cmds: [HostCmd],
-    mut ops: OpBuf,
-) {
-    // 1. v.load fetches
-    for i in 0..store.loads.len() {
-        let need = store.loads[i].force_refresh || (store.loads[i].requested_url != store.loads[i].url)
-        if need {
-            store.loads[i].force_refresh = false
-            store.loads[i].requested_url = store.loads[i].url.clone()
-            store.loads[i].loading = true
-            let empty: [u8; 0] = []
-            ops.cmd_fetch(1u8, store.loads[i].key, "GET", store.loads[i].url, "", empty)
-        }
-    }
-
-    // 2. SSE streams: close removed/changed, open added/changed
-    for i in 0..store.active_sse.len() {
-        let cur = store.active_sse[i]
-        let keep = false
-        for j in 0..sse_decls.len() {
-            if sse_decls[j].key == cur.key && sse_decls[j].url == cur.url {
-                keep = true
-                break
-            }
-        }
-        if !keep { ops.cmd_sse_close(cur.key) }
-    }
-    let next_sse: Vec<SseDecl> = []
-    for j in 0..sse_decls.len() {
-        let d = sse_decls[j]
-        let exists = false
-        for i in 0..store.active_sse.len() {
-            if store.active_sse[i].key == d.key && store.active_sse[i].url == d.url {
-                exists = true
-                break
-            }
-        }
-        if !exists { ops.cmd_sse_open(d.key, d.url) }
-        next_sse.push(SseDecl { key: d.key.clone(), url: d.url.clone() })
-    }
-    store.active_sse = move next_sse
-
-    // 3. Timers
-    for i in 0..store.active_timers.len() {
-        let cur = store.active_timers[i]
-        let keep = false
-        for j in 0..timer_decls.len() {
-            if timer_decls[j].key == cur.key && timer_decls[j].ms == cur.ms {
-                keep = true
-                break
-            }
-        }
-        if !keep { ops.cmd_timer_cancel(cur.key) }
-    }
-    let next_timers: Vec<TimerDecl> = []
-    for j in 0..timer_decls.len() {
-        let d = timer_decls[j]
-        let exists = false
-        for i in 0..store.active_timers.len() {
-            if store.active_timers[i].key == d.key && store.active_timers[i].ms == d.ms {
-                exists = true
-                break
-            }
-        }
-        if !exists { ops.cmd_timer(d.key, d.ms) }
-        next_timers.push(TimerDecl { key: d.key.clone(), ms: d.ms })
-    }
-    store.active_timers = move next_timers
-
-    // 4. Route subscription
-    if wants_route != store.active_route {
-        store.active_route = wants_route
-        ops.cmd_route_sub(wants_route)
-    }
-
-    // 5. Imperative Cmds
-    for i in 0..cmds.len() {
-        let c = cmds[i]
-        if c.kind == 1u8 {
-            ops.cmd_fetch(0u8, c.key, c.method, c.url, c.content_type, c.body)
-        } else if c.kind == 2u8 {
-            ops.cmd_abort(c.key)
-        } else if c.kind == 3u8 {
-            ops.cmd_focus(c.id)
-        } else if c.kind == 4u8 {
-            ops.cmd_navigate(c.url, c.flag)
-        }
-    }
-
-    // 6. Layout measurement aims (read before paint)
-    for i in 0..aims.len() {
-        ops.measure_aim(aims[i])
-    }
-
-    // 7. Schedule rAF if any spring is moving
-    if store.any_moving() {
-        ops.need_frame(true)
-    }
-}
-
-/// Applies measured `(spring_id: u64, value: f32)` pairs from the browser before paint.
-pub fn apply_layout_measures(mut store: Store, tree: Tree, epoch: u32, input: [u8]) -> Vec<u8> {
-    let r = WireIn.new(input)
-    let count: u64 = (r.u32() ?? 0u32).to_u64()
-    for _i in 0..count {
-        let .Ok(sid) = try { r.u64()? } else { break }
-        let .Ok(val) = try { r.f32()? } else { break }
-        for j in 0..store.springs.len() {
-            if store.springs[j].id == sid {
-                if !store.springs[j].initialized || (store.reduced_motion && store.springs[j].lane is .Geometry) {
-                    store.springs[j].val = motion.rest(val)
-                    store.springs[j].initialized = true
-                } else {
-                    motion.retarget(mut store.springs[j].val, val)
-                }
-                break
-            }
-        }
-    }
-    let ops = OpBuf.new()
-    ops.clear(epoch)
-    emit_bindings(tree, store, mut ops)
-    if store.any_moving() { ops.need_frame(true) }
-    ops.encode()
-}
-
-/// Advances all active springs by `dt_s` seconds. Returns empty `Vec` when everything rests.
-pub fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) -> Vec<u8> {
-    let dt = if dt_s <= 0.0 { 0.016 } else if dt_s > 0.064 { 0.064 } else { dt_s }
-    let any_was_moving = false
-    let any_still_moving = false
-    for i in 0..store.springs.len() {
-        if store.springs[i].initialized && motion.moving(store.springs[i].val) {
-            any_was_moving = true
-            let sp = store.springs[i].spring
-            let still = motion.advance(mut store.springs[i].val, sp, dt, 0.001)
-            if still { any_still_moving = true }
-        }
-    }
-    if !any_was_moving { return [] }
-    let ops = OpBuf.new()
-    ops.clear(epoch)
-    emit_bindings(tree, store, mut ops)
-    ops.need_frame(any_still_moving)
-    ops.encode()
 }

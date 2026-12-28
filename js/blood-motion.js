@@ -7,15 +7,17 @@ export function createMotion(host) {
   function readEdge(el, container, edge) {
     const r = el.getBoundingClientRect();
     const c = container ? container.getBoundingClientRect() : { left: 0, top: 0 };
+    const cl = c.left + (container?.clientLeft || 0);
+    const ct = c.top + (container?.clientTop || 0);
     switch (edge) {
-      case 0: case 4: return r.left - c.left;
-      case 1: return r.top - c.top;
-      case 2: case 5: return r.right - c.left;
-      case 3: return r.bottom - c.top;
+      case 0: case 4: return r.left - cl;
+      case 1: return r.top - ct;
+      case 2: case 5: return r.right - cl;
+      case 3: return r.bottom - ct;
       case 6: return r.width;
       case 7: return r.height;
-      case 8: return r.left - c.left + r.width / 2;
-      case 9: return r.top - c.top + r.height / 2;
+      case 8: return r.left - cl + r.width / 2;
+      case 9: return r.top - ct + r.height / 2;
       default: return 0;
     }
   }

@@ -1,6 +1,6 @@
 /// Thin adapter connecting `pkg/http` to `blood-web` SSR, CSP, CSRF, static assets, and SSE.
 Package {
-    name: "web_http"
+    name: "web.http"
     src: "."
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [

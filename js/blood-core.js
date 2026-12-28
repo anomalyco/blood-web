@@ -60,6 +60,7 @@ class Reader {
   u16() { const v = this.dv.getUint16(this.p, true); this.p += 2; return v; }
   u32() { const v = this.dv.getUint32(this.p, true); this.p += 4; return v; }
   u64() { const v = this.dv.getBigUint64(this.p, true); this.p += 8; return v; }
+  f32() { const v = this.dv.getFloat32(this.p, true); this.p += 4; return v; }
   bytes() { const n = this.u32(); const s = this.u8a.subarray(this.p, this.p + n); this.p += n; return s; }
   str() { return td.decode(this.bytes()); }
 }
@@ -265,6 +266,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
     const aims = [];
     const postCmds = [];
     let needFrame = null;
+    let needCommit = false;
     let adopted = 0;
     let created = 0;
     let mismatch = false;
@@ -381,7 +383,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
         }
         case 15: { // SET_STYLE
           const el = nodes.get(r.u32()), prop = r.str(), val = r.str();
-          if (el?.style) el.style.setProperty(prop, val);
+          if (el?.style) {
+            if (val === "") el.style.removeProperty(prop);
+            else el.style.setProperty(prop, val);
+          }
           break;
         }
         case 16: { // MEASURE_AIM
@@ -417,6 +422,25 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           restoreMeta = { status: r.u8(), note: r.str() };
           break;
         }
+        case 29: { // SET_COLLAPSE
+          const el = nodes.get(r.u32()), p = r.f32();
+          if (el?.style) {
+            if (p >= 0.999) {
+              el.style.removeProperty("height");
+              el.style.removeProperty("overflow");
+            } else {
+              const inner = el.firstElementChild;
+              const full = inner ? inner.offsetHeight : el.scrollHeight;
+              el.style.overflow = "hidden";
+              el.style.height = `${Math.max(0, full * p).toFixed(2)}px`;
+            }
+          }
+          break;
+        }
+        case 30: { // NEED_COMMIT
+          needCommit = true;
+          break;
+        }
         default:
           throw new Error(`unknown BWOP opcode ${op}`);
       }
@@ -426,6 +450,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
     if (aims.length) motion.measure(aims);
     if (needFrame !== null) motion.setNeedFrame(needFrame);
     for (const fn of postCmds) fn();
+    if (needCommit && curGen === gen) {
+      const cp = rt.call(ABI.COMMIT, islandId, new Uint8Array(0), "COMMIT:exit");
+      if (cp.byteLength) applyPatch(cp, "exit-unmount", true);
+    }
     if (!quiet) {
       emitTrace("bwop", { reason, ops: count, bytes: bytes.byteLength, adopted, created, epoch });
     }

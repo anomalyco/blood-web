@@ -1,10 +1,10 @@
-/// Pure-Blood hot-reload dev supervisor (`pkg/web_dev`).
+/// Pure-Blood hot-reload dev supervisor (`pkg/web/dev`).
 /// Holds the stable public port, serves `/__bw_dev/*` + SSE HMR hub, proxies all other
 /// traffic (including long-lived SSE) to the active `--dev` child over `http.PipeLane.Live`,
 /// watches source directories with `pkg/watch`, rebuilds client WASM (`--dev --emit cdylib`)
 /// and native server (`--dev`), health-checks the new child over the same SQLite WAL file,
 /// and atomically swaps traffic.
-namespace web_dev
+namespace web.dev
 
 pub const DEV_TOPIC: str = "__bw_dev"
 
@@ -330,6 +330,7 @@ priv fn build_upstream(req: http.Request, port: u16, is_sse: bool) -> http.Clien
     }
     let cr = http.ClientRequest.new(req.method(), url)
     cr = forward_header(move cr, req, "Accept")
+    if !is_sse { cr = forward_header(move cr, req, "Accept-Encoding") }
     cr = forward_header(move cr, req, "Content-Type")
     cr = forward_header(move cr, req, "Origin")
     cr = forward_header(move cr, req, "Sec-Fetch-Site")
@@ -383,7 +384,7 @@ pub layer DevExchange: http.Exchange needs { DevCtx, http.SseHub, std.sys.Fs } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let rid = meta.route_id
         if rid == R_DEV_EVENTS {
-            let out = web_http.sse_subscribe(meta.conn_id, DEV_TOPIC, 15_000u64)
+            let out = web.http.sse_subscribe(meta.conn_id, DEV_TOPIC, 15_000u64)
             let st = DevCtx.status()
             let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
                 event: "hello",
@@ -393,10 +394,10 @@ pub layer DevExchange: http.Exchange needs { DevCtx, http.SseHub, std.sys.Fs } {
             return out
         }
         if rid == R_DEV_JS {
-            return .Reply(web_http.serve_file("${DevCtx.js_dir()}/blood-dev.js", true))
+            return .Reply(web.http.serve_file("${DevCtx.js_dir()}/blood-dev.js", true))
         }
         if rid == R_DEV_WASM {
-            return .Reply(web_http.serve_file(DevCtx.wasm_out(), true))
+            return .Reply(web.http.serve_file(DevCtx.wasm_out(), true))
         }
         if rid == R_DEV_STATUS {
             return .Reply(http.Response.json(200u16, DevCtx.status()).with_header("Cache-Control", "no-store"))
@@ -405,7 +406,7 @@ pub layer DevExchange: http.Exchange needs { DevCtx, http.SseHub, std.sys.Fs } {
             if !DevCtx.demo_enabled() {
                 return .Reply(http.Response.status(404u16))
             }
-            if !web_http.check_csrf(req, "") {
+            if !web.http.check_csrf(req, "") {
                 return .Reply(http.Response.text(403u16, "CSRF check failed"))
             }
             let q = std.text.from_utf8_lossy(req.query())

@@ -143,7 +143,8 @@ priv fn count_op(patch: [u8], want: u8) -> u32 {
             let _ = r.u64() ?? 0u64; let _ = r.u64() ?? 0u64; let _ = r.u64() ?? 0u64; let _ = r.u8() ?? 0u8
         }
         else if op == OP_NEED_FRAME || op == OP_CMD_ROUTE_SUB { let _ = r.u8() ?? 0u8 }
-        else if op == OP_CLEAR_ROOT {}
+        else if op == OP_CLEAR_ROOT || op == OP_NEED_COMMIT {}
+        else if op == OP_SET_COLLAPSE { let _ = r.u32() ?? 0u32; let _ = r.f32() ?? 0.0 }
         else if op == OP_META_RESTORE { let _ = r.u8() ?? 0u8; let _ = r.str() ?? "" }
         else { break }
     }
@@ -256,4 +257,63 @@ test "csrf check and local_path" {
     assert local_path("https://evil.com", "/") == "/"
     assert query("nojs=1&src=server", "src") == .Some("server")
     assert query("/?next=/done", "next") == .Some("/done")
+}
+
+@derive(Copy, Eq, Show, web.Wire)
+priv struct WId {
+    priv raw: i64
+}
+
+@derive(Eq, Show, web.Wire)
+priv enum WKind {
+    Empty
+    Tag(str)
+    Pair { a: u32, b: bool }
+}
+
+@derive(Eq, Show, web.Wire)
+priv struct WRec {
+    pub id: WId
+    pub items: Vec<str>
+    pub note: Option<WKind>
+}
+
+@derive(Eq, Show, web.Wire)
+priv struct WRecRenamed {
+    pub id: WId
+    pub items: Vec<str>
+    pub note: Option<WKind>
+}
+
+@derive(Eq, Show, web.Wire)
+priv struct WRecField {
+    pub id: WId
+    pub items: Vec<str>
+    pub memo: Option<WKind>
+}
+
+test "@derive(web.Wire) structs, priv fields, enums, and schema hashes" {
+    let r1 = WRec {
+        id: WId { raw: 42i64 },
+        items: ["alpha", "beta"],
+        note: .Some(.Pair { a: 7u32, b: true }),
+    }
+    let b1 = encode(r1)
+    let g1 = decode<WRec>(b1)?
+    assert g1 == WRec {
+        id: WId { raw: 42i64 },
+        items: ["alpha", "beta"],
+        note: .Some(.Pair { a: 7u32, b: true }),
+    }
+
+    let r2 = WRec { id: WId { raw: -1i64 }, items: [], note: .Some(.Tag("hi")) }
+    assert decode<WRec>(encode(r2))? == WRec { id: WId { raw: -1i64 }, items: [], note: .Some(.Tag("hi")) }
+
+    let r3 = WRec { id: WId { raw: 0i64 }, items: [], note: .Some(.Empty) }
+    assert decode<WRec>(encode(r3))? == WRec { id: WId { raw: 0i64 }, items: [], note: .Some(.Empty) }
+
+    assert WRec.schema() != WRecRenamed.schema()
+    assert WRec.schema() != WRecField.schema()
+    let bad: Result<WRecRenamed, WireError> = try { decode<WRecRenamed>(b1)? }
+    assert bad is .Err(.SchemaMismatch { .. })
 }

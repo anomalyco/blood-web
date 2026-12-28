@@ -121,7 +121,7 @@ pub fn View.island<M, S: Wire, C, P: Wire + Default + Storable>(
     o: IslandOpts = IslandOpts {},
 ) {
     v.core.has_island = true
-    let tag = if o.tag.is_empty() { "div" } else { own_str(o.tag) }
+    let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
     let had_key = v.core.open_el(tag, Attrs { key: o.key, class: o.class })
     let p_opt = part.props
     part.props = .None
@@ -132,9 +132,9 @@ pub fn View.island<M, S: Wire, C, P: Wire + Default + Storable>(
     let prop_bytes = encode<P>(props)
     v.core.set_attr("data-bw-island", part.name)
     v.core.set_attr("data-bw-props", hex_encode(prop_bytes))
-    v.core.set_attr("data-bw-build", if o.build_id.is_empty() { "1" } else { own_str(o.build_id) })
+    v.core.set_attr("data-bw-build", if o.build_id.is_empty() { "1" } else { o.build_id.to_owned() })
     if !o.src.is_empty() {
-        v.core.set_attr("data-bw-src", own_str(o.src))
+        v.core.set_attr("data-bw-src", o.src.to_owned())
     }
     let boot_str = match o.boot {
         .Eager => "eager",
@@ -221,6 +221,7 @@ priv fn run_commit<S: Wire, M, P>(
     let cmds = std.mem.replace(mut entry.pending_cmds, [])
     emit_bindings(entry.rec.current, next_store, mut ops)
     emit_effects(mut next_store, aims, sse_decls, timer_decls, wants_route, cmds, mut ops)
+    next_store.hydrated = true
     entry.store = move next_store
     entry.dirty = false
     ops.encode()

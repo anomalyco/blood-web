@@ -516,6 +516,8 @@ pub enum Prop {
     Y(Unit)
     Scale
     Opacity
+    Blur
+    Collapse
     Width(Unit)
     Height(Unit)
     Style(str, Unit)
@@ -531,6 +533,7 @@ pub struct MoveOpts {
     pub token: motion.Token = motion.SETTLE
     pub lane: Lane = .Geometry
     pub from: Option<f32> = .None
+    pub delay: std.time.Duration = std.time.millis(0)
 }
 
 pub struct AnimateOpts {
@@ -542,14 +545,21 @@ pub struct AnimateOpts {
 
 pub struct PresenceOpts {
     pub token: motion.Token = motion.SETTLE
+    pub tag: view str = "div"
+    pub class: view str = ""
+    pub fit_height: bool = false
+    pub appear: bool = false
+    pub stagger: std.time.Duration = std.time.millis(0)
 }
 
-/// Handle to a moving spring number (or constant / linear remap).
+/// Handle to a moving spring number (constant, linear remap, or two-spring difference).
 @derive(Copy, Eq, Show)
 pub struct Num {
     pub spring_id: u64
     pub scale: f32
     pub offset: f32
+    pub spring_id2: u64 = 0u64
+    pub scale2: f32 = 0.0
 }
 
 pub fn Num.of(x: f32) -> Num {
@@ -562,11 +572,31 @@ pub fn Num.spring(id: u64) -> Num {
 
 pub fn Num.lerp(t: Num, lo: f32, hi: f32) -> Num {
     let span = hi - lo
-    Num { spring_id: t.spring_id, scale: t.scale * span, offset: lo + t.offset * span }
+    Num {
+        spring_id: t.spring_id,
+        scale: t.scale * span,
+        offset: lo + t.offset * span,
+        spring_id2: t.spring_id2,
+        scale2: t.scale2 * span,
+    }
+}
+
+/// Returns `a - b` for two single-spring (or constant) handles, e.g. `right.sub(left)`.
+pub fn Num.sub(a: Num, b: Num) -> Num {
+    if b.spring_id == 0u64 {
+        Num { spring_id: a.spring_id, scale: a.scale, offset: a.offset - b.offset, spring_id2: a.spring_id2, scale2: a.scale2 }
+    } else if a.spring_id == 0u64 {
+        Num { spring_id: b.spring_id, scale: 0.0 - b.scale, offset: a.offset - b.offset }
+    } else if a.spring_id == b.spring_id {
+        Num { spring_id: a.spring_id, scale: a.scale - b.scale, offset: a.offset - b.offset, spring_id2: a.spring_id2, scale2: a.scale2 }
+    } else {
+        Num { spring_id: a.spring_id, scale: a.scale, offset: a.offset - b.offset, spring_id2: b.spring_id, scale2: 0.0 - b.scale }
+    }
 }
 
 @derive(Copy, Eq, Show)
 pub struct Presence {
     pub progress: Num
     pub signed: Num
+    pub leaving: bool = false
 }

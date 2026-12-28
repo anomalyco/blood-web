@@ -1,6 +1,6 @@
 /// Thin seam connecting `pkg/http` to `blood-web` SSR, per-tier CSP, CSRF checks,
-/// static/WASM/JS asset serving, bundle sizing (raw/gzip/brotli), and SSE streams.
-namespace web_http
+/// gzip HTML compression, static/WASM/JS asset serving, bundle sizing, and SSE streams.
+namespace web.http
 
 @derive(Copy, Eq, Show)
 pub enum Tier {
@@ -31,10 +31,25 @@ pub fn csp_for(tier: Tier) -> str {
     }
 }
 
-/// Wraps an SSR HTML string into an `http.Response` with security headers and per-tier CSP.
-pub fn html_response(status: u16, move markup: str, tier: Tier) -> http.Response {
-    http.Response.text(status, move markup)
-        .with_content_type("text/html; charset=utf-8")
+/// Returns true if the request's `Accept-Encoding` header advertises `gzip`.
+pub fn accepts_gzip(req: http.Request) -> bool {
+    let ae = req.header("Accept-Encoding") ?? ""
+    ae.contains("gzip")
+}
+
+/// Wraps an SSR HTML string into an `http.Response` with security headers, per-tier CSP,
+/// and optional gzip compression (level 4) when `gzip` is true and the body exceeds 1 KiB.
+pub fn html_response(status: u16, move markup: str, tier: Tier, gzip: bool = false) -> http.Response {
+    let base = if gzip && markup.len() > 1024u64 {
+        let raw = std.bytes.of_str(markup)
+        let gz = std.compress.gzip.compress_level(raw, 4u8)
+        http.Response.bytes(status, move gz)
+            .with_header("Content-Encoding", "gzip")
+    } else {
+        http.Response.text(status, move markup)
+    }
+    base.with_content_type("text/html; charset=utf-8")
+        .with_header("Vary", "Accept-Encoding")
         .with_header("Cache-Control", "private, no-store")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("Referrer-Policy", "same-origin")
@@ -45,7 +60,13 @@ pub fn html_response(status: u16, move markup: str, tier: Tier) -> http.Response
 /// Renders a `web.page` directly into an `http.Response`.
 pub fn page(head: web.Head, tier: Tier, body: (mut web.View<web.Empty>) -> ()) -> http.Response {
     let markup = web.page(head, body)
-    html_response(200u16, move markup, tier)
+    html_response(200u16, move markup, tier, false)
+}
+
+/// Renders a `web.page`, gzip-compressing it when `gzip` is true.
+pub fn page_encoded(head: web.Head, tier: Tier, gzip: bool, body: (mut web.View<web.Empty>) -> ()) -> http.Response {
+    let markup = web.page(head, body)
+    html_response(200u16, move markup, tier, gzip)
 }
 
 /// Builds a `303 See Other` redirect to a validated local path.
@@ -57,8 +78,6 @@ pub fn see_other(target: str) -> http.Response {
 }
 
 /// Checks CSRF on a mutating `http.Request` using `Sec-Fetch-Site` and `Origin`.
-/// When `allowed_origin` is empty, compares `Origin`'s host against the request's `Host`
-/// (or `X-Forwarded-Host`) header so local and reverse-proxied origins both work safely.
 pub fn check_csrf(req: http.Request, allowed_origin: str) -> bool {
     let origin = req.header("Origin") ?? ""
     let sfs = req.header("Sec-Fetch-Site") ?? ""

@@ -5,8 +5,8 @@ Workspace {
     toolchain: "0.0.26"
     members: [
         "pkg/web",
-        "pkg/web_http",
-        "pkg/web_dev",
+        "pkg/web/http",
+        "pkg/web/dev",
         "examples/fullstack-todo/contract",
         "examples/fullstack-todo/ui",
         "examples/fullstack-todo/wasm",

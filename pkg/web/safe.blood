@@ -21,12 +21,6 @@ pub fn Html.escaped(s: str) -> Html {
 
 pub fn Html.as_str(h: Html) -> view str { h.text }
 
-/// Copies a borrowed `view str` into an owned `str`.
-pub fn own_str(s: view str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() { out.push_byte(s.byte(i)) }
-    std.text.from_utf8_lossy(out.view_of())
-}
 
 
 pub fn to_lower_ascii(b: u8) -> u8 {
@@ -220,7 +214,7 @@ pub fn query(url: str, name: str) -> Option<str> {
     let start: u64 = if qpos < url.len() { qpos + 1u64 } else { 0u64 }
     let end: u64 = url.find_from("#", start) ?? url.len()
     if start >= end { return .None }
-    let raw = own_str(url[start..end])
+    let raw = url[start..end].clone()
     let parts = raw.split("&")
     for i in 0..parts.len() {
         let p = parts[i]

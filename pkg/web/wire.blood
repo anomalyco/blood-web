@@ -190,6 +190,7 @@ pub fn wire_mix(a: u64, b: u64) -> u64 {
 }
 
 /// Binary wire codec with a 64-bit schema fingerprint.
+@deriver(web.derive_wire, uses: [web.wire_mix, web.WireError])
 pub trait Wire {
     fn schema() -> u64
     fn put(x: Self, mut out: WireOut)

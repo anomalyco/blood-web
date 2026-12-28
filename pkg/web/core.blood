@@ -147,8 +147,25 @@ pub struct SpringSlot {
     pub id: u64
     pub val: motion.Value
     pub spring: motion.Spring
+    pub spring_neg: motion.Spring
     pub lane: Lane
+    pub delay_s: f32
+    pub is_presence: bool
     pub initialized: bool
+    pub seen: bool
+}
+
+pub struct PresenceItem {
+    pub key: str
+    pub schema: u64
+    pub bytes: Vec<u8>
+    pub alive: bool
+    pub order: u64
+}
+
+pub struct PresenceList {
+    pub id: u64
+    pub items: Vec<PresenceItem>
     pub seen: bool
 }
 
@@ -191,6 +208,8 @@ pub struct Store {
     pub active_sse: Vec<SseDecl>
     pub active_timers: Vec<TimerDecl>
     pub active_route: bool
+    pub presences: Vec<PresenceList>
+    pub hydrated: bool
     pub reduced_motion: bool
     pub reset_notes: Vec<str>
 }
@@ -203,6 +222,8 @@ pub fn Store.new() -> Store {
         active_sse: [],
         active_timers: [],
         active_route: false,
+        presences: [],
+        hydrated: false,
         reduced_motion: false,
         reset_notes: [],
     }
@@ -212,6 +233,7 @@ pub fn Store.begin_render(mut s: Store) {
     for i in 0..s.locals.len() { s.locals[i].seen = false }
     for i in 0..s.loads.len() { s.loads[i].seen = false }
     for i in 0..s.springs.len() { s.springs[i].seen = false }
+    for i in 0..s.presences.len() { s.presences[i].seen = false }
 }
 
 pub fn Store.sweep(mut s: Store) {
@@ -235,6 +257,13 @@ pub fn Store.sweep(mut s: Store) {
         if item.seen { keep_springs.push(move item) }
     }
     s.springs = move keep_springs
+
+    let keep_pres: Vec<PresenceList> = []
+    let old_pres = std.mem.replace(mut s.presences, [])
+    for item in move old_pres {
+        if item.seen { keep_pres.push(move item) }
+    }
+    s.presences = move keep_pres
 }
 
 pub fn Store.get_local_bytes(mut s: Store, id: u64, schema: u64) -> Option<Vec<u8>> {
@@ -331,17 +360,22 @@ pub fn Store.finish_load(mut s: Store, key: str, ok: bool, status: u16, body: st
     false
 }
 
-pub fn Store.touch_spring(mut s: Store, id: u64, to: f32, sp: motion.Spring, lane: Lane, from: Option<f32>, is_follow: bool) {
+pub fn Store.touch_spring(mut s: Store, id: u64, to: f32, sp: motion.Spring, lane: Lane, from: Option<f32>, is_follow: bool, delay_s: f32 = 0.0, is_presence: bool = false) {
+    let snap = s.reduced_motion && (lane is .Geometry)
     for i in 0..s.springs.len() {
         if s.springs[i].id == id {
             s.springs[i].seen = true
             s.springs[i].spring = sp
+            s.springs[i].spring_neg = sp
             s.springs[i].lane = lane
+            s.springs[i].is_presence = is_presence
             if !is_follow {
-                if s.reduced_motion && lane is .Geometry {
+                if snap {
                     s.springs[i].val = motion.rest(to)
-                } else {
+                    s.springs[i].delay_s = 0.0
+                } else if s.springs[i].val.to != to {
                     motion.retarget(mut s.springs[i].val, to)
+                    s.springs[i].delay_s = 0.0
                 }
                 s.springs[i].initialized = true
             }
@@ -354,37 +388,64 @@ pub fn Store.touch_spring(mut s: Store, id: u64, to: f32, sp: motion.Spring, lan
     }
     let val = if is_follow {
         motion.rest(0.0)
-    } else if s.reduced_motion && lane is .Geometry {
+    } else if snap {
         motion.rest(to)
     } else {
         let m = motion.rest(start)
         motion.retarget(mut m, to)
         m
     }
+    let d = if snap || is_follow || start == to { 0.0 } else { delay_s }
     s.springs.push(SpringSlot {
         id,
         val,
         spring: sp,
+        spring_neg: sp,
         lane,
+        delay_s: d,
+        is_presence,
         initialized: !is_follow,
         seen: true,
     })
 }
 
-pub fn Store.spring_value(s: Store, n: Num) -> Option<f32> {
-    if n.spring_id == 0u64 { return .Some(n.offset) }
+/// Sets directional springs for a `v.follow` slot (`enter` for `val >= x`, `exit` for `val < x`).
+pub fn Store.set_follow_token(mut s: Store, id: u64, tok: motion.Token) {
     for i in 0..s.springs.len() {
-        if s.springs[i].id == n.spring_id {
+        if s.springs[i].id == id {
+            s.springs[i].spring = tok.enter
+            s.springs[i].spring_neg = tok.exit
+            return
+        }
+    }
+}
+
+priv fn lookup_spring_x(s: Store, id: u64) -> Option<f32> {
+    for i in 0..s.springs.len() {
+        if s.springs[i].id == id {
             if !s.springs[i].initialized { return .None }
-            return .Some(s.springs[i].val.x * n.scale + n.offset)
+            return .Some(s.springs[i].val.x)
         }
     }
     .None
 }
 
+pub fn Store.spring_value(s: Store, n: Num) -> Option<f32> {
+    let acc = n.offset
+    if n.spring_id != 0u64 {
+        let .Some(x1) = lookup_spring_x(s, n.spring_id) else { return .None }
+        acc += x1 * n.scale
+    }
+    if n.spring_id2 != 0u64 {
+        let .Some(x2) = lookup_spring_x(s, n.spring_id2) else { return .None }
+        acc += x2 * n.scale2
+    }
+    .Some(acc)
+}
+
 pub fn Store.any_moving(s: Store) -> bool {
     for i in 0..s.springs.len() {
-        if s.springs[i].initialized && motion.moving(s.springs[i].val) {
+        if s.springs[i].initialized && (s.springs[i].delay_s > 0.0 || motion.moving(s.springs[i].val)) {
             return true
         }
     }
@@ -507,10 +568,10 @@ pub fn ViewCore.next_handler_id(mut c: ViewCore, ev_code: u8) -> u64 {
 
 pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
     let has_key = !a.key.is_empty()
-    let key_id: u64 = if has_key { c.push_scope(own_str(a.key)).raw() } else { 0u64 }
+    let key_id: u64 = if has_key { c.push_scope(a.key.to_owned()).raw() } else { 0u64 }
     if c.is_route() { return has_key }
     let idx = c.tree.nodes.len().to_u32()
-    let node = Node.elem(tag, key_id, own_str(a.key))
+    let node = Node.elem(tag, key_id, a.key.to_owned())
     c.tree.nodes.push(move node)
     let depth = c.open_stack.len()
     if depth == 0u64 {
@@ -520,11 +581,11 @@ pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
         c.tree.nodes[p].children.push(idx)
     }
     c.open_stack.push(idx)
-    if !a.id.is_empty() { c.set_attr("id", own_str(a.id)) }
-    if !a.class.is_empty() { c.set_attr("class", own_str(a.class)) }
-    if !a.role.is_empty() { c.set_attr("role", own_str(a.role)) }
-    if !a.label.is_empty() { c.set_attr("aria-label", own_str(a.label)) }
-    if !a.title.is_empty() { c.set_attr("title", own_str(a.title)) }
+    if !a.id.is_empty() { c.set_attr("id", a.id.to_owned()) }
+    if !a.class.is_empty() { c.set_attr("class", a.class.to_owned()) }
+    if !a.role.is_empty() { c.set_attr("role", a.role.to_owned()) }
+    if !a.label.is_empty() { c.set_attr("aria-label", a.label.to_owned()) }
+    if !a.title.is_empty() { c.set_attr("title", a.title.to_owned()) }
     match a.tab {
         .Natural => (),
         .Yes => c.set_attr("tabindex", "0"),
@@ -541,7 +602,7 @@ pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
         .Ltr => c.set_attr("dir", "ltr"),
         .Rtl => c.set_attr("dir", "rtl"),
     }
-    if !a.lang.is_empty() { c.set_attr("lang", own_str(a.lang)) }
+    if !a.lang.is_empty() { c.set_attr("lang", a.lang.to_owned()) }
     has_key
 }
 

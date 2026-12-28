@@ -2,7 +2,7 @@
 /// `http.api` package with pure `Req`/`Decode` helpers from `@derive(http.Api)`).
 /// Every method and path below is asserted against `Todos.Http.contract()` in
 /// `examples/fullstack-todo/server/server_tests.blood`.
-namespace todo_contract
+namespace todo.contract
 
 pub const API_LIST_PATH: str = "/api/todos"
 pub const API_ITEM_PATTERN: str = "/api/todos/{id}"
@@ -11,7 +11,7 @@ pub const API_META_PATH: str = "/api/meta"
 pub const API_EVENTS_PATH: str = "/api/events"
 
 pub fn url_list() -> str { API_LIST_PATH }
-pub fn url_item(id: i64) -> str { "/api/todos/${id}" }
+pub fn url_item(id: TodoId) -> str { "/api/todos/${id.raw()}" }
 pub fn url_clear_done() -> str { API_CLEAR_PATH }
 pub fn url_meta() -> str { API_META_PATH }
 pub fn url_events() -> str { API_EVENTS_PATH }

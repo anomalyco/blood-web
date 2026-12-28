@@ -1,5 +1,5 @@
-/// Build runner, child supervisor, and `pkg/watch` loop for `web_dev`.
-namespace web_dev
+/// Build runner, child supervisor, and `pkg/watch` loop for `web.dev`.
+namespace web.dev
 
 priv fn emit_dev(event: str, data: str) needs { http.SseHub } {
     let _ = http.SseHub.publish(DEV_TOPIC, http.SseFrame {
@@ -16,7 +16,7 @@ priv fn compute_contract_hash(root_dir: str) -> str needs { std.sys.Fs } {
     let out = web.WireOut.new()
     out.u64(h)
     let hex = web.hex_encode(out.view_of())
-    web.own_str(hex[0u64..12u64])
+    hex[0u64..12u64].clone()
 }
 
 priv fn make_build_env(cfg: DevConfig, x64: bool) -> Vec<str> needs { std.sys.Env } {
@@ -181,15 +181,16 @@ priv fn classify_path(path: str) -> (bool, bool, bool, bool) {
     if !path.ends_with(".blood") { return (false, false, false, false) }
     if path.ends_with("_tests.blood") { return (false, false, false, false) }
     if path.contains("/contract/") { return (true, false, false, false) }
+    if path.contains("/pkg/web/dev/") { return (false, false, false, false) }
+    if path.contains("/server/") || path.contains("/pkg/web/http/") { return (false, false, true, false) }
     if path.contains("/ui/") || path.contains("/pkg/web/") { return (false, true, false, false) }
-    if path.contains("/server/") || path.contains("/pkg/web_http/") { return (false, false, true, false) }
     (false, false, false, false)
 }
 
-priv fn supervisor_loop(cfg: DevConfig)
+priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
     needs {
         DevCtx, http.SseHub, http.Client,
-        std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc
+        std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.os.Libc
     }
 {
     let _ = try { std.sys.Fs.make_dir_all(cfg.server_out_dir)? }
@@ -197,14 +198,14 @@ priv fn supervisor_loop(cfg: DevConfig)
     // Initial builds
     let ch = compute_contract_hash(cfg.root_dir)
     if !cfg.skip_initial_build || !(std.sys.Fs.exists(cfg.wasm_out) ?? false) {
-        std.sys.Stdio.eprintln("[web_dev] building initial client wasm32 --dev…")
+        std.sys.Stdio.eprintln("[web.dev] building initial client wasm32 --dev…")
         match build_wasm(cfg) {
             .Ok(ms) => {
-                std.sys.Stdio.eprintln("[web_dev] client wasm ready in ${ms} ms")
+                std.sys.Stdio.eprintln("[web.dev] client wasm ready in ${ms} ms")
                 DevCtx.record_wasm(ms, ch)
             },
             .Err(msg) => {
-                std.sys.Stdio.eprintln("[web_dev] initial wasm build failed:\n${msg}")
+                std.sys.Stdio.eprintln("[web.dev] initial wasm build failed:\n${msg}")
                 DevCtx.set_error(msg)
             },
         }
@@ -213,26 +214,26 @@ priv fn supervisor_loop(cfg: DevConfig)
     let active_child: Option<std.sys.IoChild> = .None
     let active_bin = ""
     let init_seq = DevCtx.next_seq()
-    std.sys.Stdio.eprintln("[web_dev] building initial server --dev…")
+    std.sys.Stdio.eprintln("[web.dev] building initial server --dev…")
     match build_server(cfg, init_seq) {
         .Ok((bin, bms)) => {
-            std.sys.Stdio.eprintln("[web_dev] server built in ${bms} ms; starting child…")
+            std.sys.Stdio.eprintln("[web.dev] server built in ${bms} ms; starting child…")
             match spawn_and_wait(cfg, bin, init_seq) {
                 .Ok((child, port, sms)) => {
                     DevCtx.record_server(port, bms, sms, ch)
                     let prev = std.mem.replace(mut active_child, .Some(move child))
                     match move prev { .Some(pc) => pc.abort(), .None => () }
                     active_bin = bin
-                    std.sys.Stdio.eprintln("[web_dev] child healthy on 127.0.0.1:${port} (boot ${sms} ms)")
+                    std.sys.Stdio.eprintln("[web.dev] child healthy on 127.0.0.1:${port} (boot ${sms} ms)")
                 },
                 .Err(e) => {
-                    std.sys.Stdio.eprintln("[web_dev] child boot failed: ${e}")
+                    std.sys.Stdio.eprintln("[web.dev] child boot failed: ${e}")
                     DevCtx.set_error(e)
                 },
             }
         },
         .Err(msg) => {
-            std.sys.Stdio.eprintln("[web_dev] initial server build failed:\n${msg}")
+            std.sys.Stdio.eprintln("[web.dev] initial server build failed:\n${msg}")
             DevCtx.set_error(msg)
         },
     }
@@ -245,18 +246,24 @@ priv fn supervisor_loop(cfg: DevConfig)
     }
     let watcher_res: Result<watch.Watch, std.sys.IoError> = try { watch.Watch.open(move wcfg)? }
     let .Ok(watcher) = watcher_res else {
-        std.sys.Stdio.eprintln("[web_dev] failed to open file watcher")
+        std.sys.Stdio.eprintln("[web.dev] failed to open file watcher")
         match move active_child { .Some(c) => c.abort(), .None => () }
         return
     }
     for i in 0..cfg.watch_dirs.len() {
         let _ = watcher.attach(cfg.watch_dirs[i])
     }
-    std.sys.Stdio.eprintln("[web_dev] watching ${cfg.watch_dirs.len()} directories")
+    std.sys.Stdio.eprintln("[web.dev] watching ${cfg.watch_dirs.len()} directories")
 
     let events: Vec<watch.Event> = []
     loop {
         if DevCtx.should_stop() { break }
+        let sig = std.sys.Signals.try_recv(signals) ?? .None
+        if sig is .Some(_) {
+            std.sys.Stdio.eprintln("[web.dev] received shutdown signal; stopping child…")
+            DevCtx.request_stop()
+            break
+        }
         events.clear()
         let _ = watcher.next_batch(mut events, 60u64) ?? 0u64
         let (rc, rs, rcs, sup_until) = DevCtx.take_requests()
@@ -282,7 +289,7 @@ priv fn supervisor_loop(cfg: DevConfig)
         if do_css {
             let seq = DevCtx.next_seq()
             emit_dev("css", std.json.encode(CssEv { path: "/assets/app.css", v: seq }))
-            std.sys.Stdio.eprintln("[web_dev] css swapped (v=${seq})")
+            std.sys.Stdio.eprintln("[web.dev] css swapped (v=${seq})")
         }
 
         let new_ch = compute_contract_hash(cfg.root_dir)
@@ -312,7 +319,7 @@ priv fn supervisor_loop(cfg: DevConfig)
                                 swap_ms,
                                 contract_hash: new_ch,
                             }))
-                            std.sys.Stdio.eprintln("[web_dev] contract pair swap: wasm ${wms} ms, server ${sms} ms, boot ${swap_ms} ms")
+                            std.sys.Stdio.eprintln("[web.dev] contract pair swap: wasm ${wms} ms, server ${sms} ms, boot ${swap_ms} ms")
                         },
                         .Err(e) => {
                             DevCtx.set_error(e)
@@ -347,12 +354,12 @@ priv fn supervisor_loop(cfg: DevConfig)
                         elapsed_ms: wms,
                         contract_hash: new_ch.clone(),
                     }))
-                    std.sys.Stdio.eprintln("[web_dev] wasm rebuilt in ${wms} ms (v=${seq})")
+                    std.sys.Stdio.eprintln("[web.dev] wasm rebuilt in ${wms} ms (v=${seq})")
                 },
                 .Err(e) => {
                     DevCtx.set_error(e)
                     emit_dev("error", std.json.encode(ErrEv { target: "client", message: e.clone() }))
-                    std.sys.Stdio.eprintln("[web_dev] wasm build error (old instance kept alive)")
+                    std.sys.Stdio.eprintln("[web.dev] wasm build error (old instance kept alive)")
                 },
             }
         }
@@ -382,7 +389,7 @@ priv fn supervisor_loop(cfg: DevConfig)
                                 contract_hash: new_ch,
                                 silent,
                             }))
-                            std.sys.Stdio.eprintln("[web_dev] server swapped -> :${port} (build ${sms} ms, boot ${swap_ms} ms, silent=${silent})")
+                            std.sys.Stdio.eprintln("[web.dev] server swapped -> :${port} (build ${sms} ms, boot ${swap_ms} ms, silent=${silent})")
                         },
                         .Err(e) => {
                             DevCtx.set_error(e)
@@ -393,7 +400,7 @@ priv fn supervisor_loop(cfg: DevConfig)
                 .Err(e) => {
                     DevCtx.set_error(e)
                     emit_dev("error", std.json.encode(ErrEv { target: "server", message: e.clone() }))
-                    std.sys.Stdio.eprintln("[web_dev] server build error (old child kept alive)")
+                    std.sys.Stdio.eprintln("[web.dev] server build error (old child kept alive)")
                 },
             }
         }
@@ -407,16 +414,19 @@ priv fn supervisor_loop(cfg: DevConfig)
     match move active_child { .Some(c) => c.abort(), .None => () }
 }
 
-/// Runs the `web_dev` supervisor on `127.0.0.1:<cfg.port>`.
+/// Runs the `web.dev` supervisor on `127.0.0.1:<cfg.port>`.
 pub fn run(cfg: DevConfig)
     needs {
         std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
         std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
-        std.os.Libc, std.tasks.Tasks
+        std.sys.Signals, std.os.Libc, std.tasks.Tasks
     }
     fails { std.sys.IoError, http.RouteConflict }
 {
     std.sys.Process.ignore_sigpipe()
+    // Open signal watcher before forking worker threads so they inherit the blocked mask.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
     let ch = compute_contract_hash(cfg.root_dir)
     let state = Shared.new_mutex<SharedState>(SharedState.new(ch))
     defer state.release_mutex()
@@ -434,7 +444,7 @@ pub fn run(cfg: DevConfig)
         http.SseHub.Memory(http.SseHubConfig {}),
         DevCtx.Live(cfg, state),
     } {
-        std.sys.Stdio.eprintln("[web_dev] supervisor listening on http://127.0.0.1:${port} (demo_edits=${cfg_sup.demo_edits_enabled})")
+        std.sys.Stdio.eprintln("[web.dev] supervisor listening on http://127.0.0.1:${port} (demo_edits=${cfg_sup.demo_edits_enabled})")
         scope {
             let t_srv = fork {
                 let _: Option<()> = try {
@@ -455,7 +465,7 @@ pub fn run(cfg: DevConfig)
                 }
                 DevCtx.request_stop()
             }
-            supervisor_loop(cfg_sup)
+            supervisor_loop(cfg_sup, signals)
             t_srv.cancel()
         }
     }

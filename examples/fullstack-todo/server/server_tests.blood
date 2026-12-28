@@ -1,6 +1,6 @@
 /// Server tests: temporary API bridge parity with `Todos.Http.contract()`,
-/// SQLite WAL migrations + CRUD, and `pkg/syntax` highlighting.
-namespace todo_server
+/// SQLite WAL migrations + CRUD, `TodoId` JSON transparency, and `pkg/syntax` highlighting.
+namespace todo.server
 
 test "temporary contract/api.blood bridge matches @derive(http.Api) Todos.Http.contract()" {
     let c = Todos.Http.contract()
@@ -8,40 +8,50 @@ test "temporary contract/api.blood bridge matches @derive(http.Api) Todos.Http.c
     assert list is .Some(_)
     if list is .Some(ep) {
         assert ep.method is .Get
-        assert ep.path == todo_contract.API_LIST_PATH
+        assert ep.path == todo.contract.API_LIST_PATH
     }
     let create = c.find("create")
     assert create is .Some(_)
     if create is .Some(ep) {
         assert ep.method is .Post
-        assert ep.path == todo_contract.API_LIST_PATH
+        assert ep.path == todo.contract.API_LIST_PATH
     }
     let update = c.find("update")
     assert update is .Some(_)
     if update is .Some(ep) {
         assert ep.method is .Patch
-        assert ep.path == todo_contract.API_ITEM_PATTERN
+        assert ep.path == todo.contract.API_ITEM_PATTERN
     }
     let remove = c.find("remove")
     assert remove is .Some(_)
     if remove is .Some(ep) {
         assert ep.method is .Delete
-        assert ep.path == todo_contract.API_ITEM_PATTERN
+        assert ep.path == todo.contract.API_ITEM_PATTERN
     }
     let clear = c.find("clear_done")
     assert clear is .Some(_)
     if clear is .Some(ep) {
         assert ep.method is .Post
-        assert ep.path == todo_contract.API_CLEAR_PATH
+        assert ep.path == todo.contract.API_CLEAR_PATH
     }
     let meta = c.find("meta")
     assert meta is .Some(_)
     if meta is .Some(ep) {
         assert ep.method is .Get
-        assert ep.path == todo_contract.API_META_PATH
+        assert ep.path == todo.contract.API_META_PATH
     }
     let spec = c.openapi()
     assert spec.contains("/api/todos")
+}
+
+test "TodoId encodes transparently as a JSON integer" {
+    let id = todo.contract.TodoId.from_raw(7i64)
+    let enc = std.json.encode(id)
+    assert enc == "7"
+    let dec = std.json.decode<todo.contract.TodoId>("7")?
+    assert dec == id
+    assert todo.contract.TodoId.from_db(0i64) is .None
+    assert todo.contract.TodoId.pending(1u64).is_pending()
 }
 
 test "sqlite migrations, seed, and CRUD round-trip" {
@@ -60,7 +70,7 @@ test "sqlite migrations, seed, and CRUD round-trip" {
         let toggled = db_toggle(created.id)?
         assert toggled.done
 
-        let patched = db_patch(created.id, todo_contract.PatchTodo { title: .Some("Shipped"), done: .Some(false) })?
+        let patched = db_patch(created.id, todo.contract.PatchTodo { title: .Some("Shipped"), done: .Some(false) })?
         assert patched.title == "Shipped"
         assert !patched.done
 
@@ -73,10 +83,11 @@ test "sqlite migrations, seed, and CRUD round-trip" {
     }
 }
 
-test "pkg/syntax highlights Blood source into escaped spans" {
+test "pkg/syntax highlights Blood source into escaped spans without trailing newlines" {
     let (html, lines) = highlight_source("blood", "pub fn hi() -> str {\n    \"<ok>\"\n}\n")
     assert lines >= 3u64
     assert html.contains("tk-kw")
     assert html.contains("&lt;ok&gt;")
     assert !html.contains("<ok>")
+    assert !html.contains("</span></span>\n")
 }
