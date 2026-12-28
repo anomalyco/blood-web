@@ -1144,6 +1144,36 @@ if (existsSync(dist)) {
   app.host.apply(makeFrame([[27, { u8: 20 }, 0, "[data-sec]\n2"]]));
   assert(focuses.length === 2 && focuses[1]?.preventScroll === true && s1.tabIndex === -1, "focus mode 2");
 
+  // CMD_EVENT_SOURCE (37): events, backoff after CLOSED, and no reconnect after close
+  const sources = [], timers = [];
+  doc.defaultView.EventSource = class {
+    constructor(url) { this.url = url; this.readyState = 0; this.on = {}; sources.push(this); }
+    addEventListener(name, fn) { (this.on[name] ||= []).push(fn); }
+    close() { this.readyState = 2; this.closed = true; }
+    fire(name, data) { for (const fn of this.on[name] || []) fn({ data }); }
+    fail(state) { this.readyState = state; this.fire("error"); }
+  };
+  doc.defaultView.setTimeout = (fn, ms) => timers.push({ fn, ms });
+  doc.defaultView.clearTimeout = (id) => { timers[id - 1].cleared = true; };
+  app.host.apply(makeFrame([[27, { u8: 37 }, 20, "/events\nfill"]]));
+  sources[0].fire("open");
+  sources[0].fire("fill", "a\nb");
+  sources[0].fire("other", "x");
+  assert(JSON.stringify(notifications.splice(0)) === '[[25,20,"open\\n"],[25,20,"fill\\na\\nb"]]', "CMD_EVENT_SOURCE events");
+  sources[0].fail(0);
+  assert(timers.length === 0, "the browser itself retries while CONNECTING");
+  sources[0].fail(2);
+  for (let i = 0; i < 6; i++) { timers.at(-1).fn(); sources.at(-1).fail(2); }
+  assert(timers.map((t) => t.ms).join() === "1000,2000,4000,8000,16000,30000,30000", `backoff got ${timers.map((t) => t.ms)}`);
+  timers.at(-1).fn();
+  sources.at(-1).fire("open");
+  sources.at(-1).fail(2);
+  assert(timers.at(-1).ms === 1000 && sources.every((s) => s.url === "/events"), "open resets the backoff");
+  const pendingReconnect = timers.at(-1);
+  app.host.apply(makeFrame([[27, { u8: 37 }, 21, "/live"]]));
+  const liveSource = sources.at(-1);
+  notifications.length = 0;
+
   // CMD_SUBSCRIBE keydown-capture + synchronous preventDefault/stopPropagation + interact channels
   app.host.apply(makeFrame([
     [27, { u8: 22 }, 10, "keydown-capture"],
@@ -1184,6 +1214,7 @@ if (existsSync(dist)) {
 
   app.close();
   assert(winListeners.length === 0, "close removes window listeners");
+  assert(liveSource.closed && pendingReconnect.cleared, "close ends event sources and pending reconnects");
   console.log("PASS blood-dom.js new commands + keydown preventDefault");
 }
 
