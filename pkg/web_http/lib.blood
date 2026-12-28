@@ -1,0 +1,138 @@
+/// Thin seam connecting `pkg/http` to `blood-web` SSR, per-tier CSP, CSRF checks,
+/// static/WASM/JS asset serving, bundle sizing (raw/gzip/brotli), and SSE streams.
+namespace web_http
+
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    /// Pure HTML/CSS (0 B JS, no WASM).
+    Static
+    /// Tier 1 declarative `blood-tap.js` (no WASM).
+    Tap
+    /// Tier 2 hydrated WASM island (`'wasm-unsafe-eval'`).
+    Island
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AssetSize {
+    pub name: str
+    pub kind: str
+    pub raw: u64
+    pub gzip: u64
+    pub brotli: u64
+}
+
+/// Returns the Content-Security-Policy string for `tier`.
+/// `'wasm-unsafe-eval'` is included only on `Tier.Island`.
+pub fn csp_for(tier: Tier) -> str {
+    match tier {
+        .Static => "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        .Tap => "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        .Island => "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    }
+}
+
+/// Wraps an SSR HTML string into an `http.Response` with security headers and per-tier CSP.
+pub fn html_response(status: u16, move markup: str, tier: Tier) -> http.Response {
+    http.Response.text(status, move markup)
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Cache-Control", "private, no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Content-Security-Policy", csp_for(tier))
+}
+
+/// Renders a `web.page` directly into an `http.Response`.
+pub fn page(head: web.Head, tier: Tier, body: (mut web.View<web.Empty>) -> ()) -> http.Response {
+    let markup = web.page(head, body)
+    html_response(200u16, move markup, tier)
+}
+
+/// Builds a `303 See Other` redirect to a validated local path.
+pub fn see_other(target: str) -> http.Response {
+    let safe = web.local_path(target, "/")
+    http.Response.empty(303u16)
+        .with_header("Location", safe)
+        .with_header("Cache-Control", "no-store")
+}
+
+/// Checks CSRF on a mutating `http.Request` using `Sec-Fetch-Site` and `Origin`.
+/// When `allowed_origin` is empty, compares `Origin`'s host against the request's `Host`
+/// (or `X-Forwarded-Host`) header so local and reverse-proxied origins both work safely.
+pub fn check_csrf(req: http.Request, allowed_origin: str) -> bool {
+    let origin = req.header("Origin") ?? ""
+    let sfs = req.header("Sec-Fetch-Site") ?? ""
+    if !allowed_origin.is_empty() {
+        return web.check_csrf(origin, sfs, allowed_origin)
+    }
+    if !sfs.is_empty() {
+        let s = sfs.trim()
+        if s != "same-origin" && s != "none" { return false }
+        if origin.is_empty() { return true }
+    }
+    let host = req.header("X-Forwarded-Host") ?? (req.header("Host") ?? "")
+    if origin.is_empty() || host.is_empty() { return false }
+    let h = host.trim()
+    web.check_csrf(origin, sfs, "https://${h}") || web.check_csrf(origin, sfs, "http://${h}")
+}
+
+/// Maps a file path or extension to its HTTP `Content-Type`.
+pub fn mime_for(path: str) -> str {
+    if path.ends_with(".wasm") { return "application/wasm" }
+    if path.ends_with(".js") || path.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".json") { return "application/json; charset=utf-8" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".ico") { return "image/x-icon" }
+    if path.ends_with(".woff2") { return "font/woff2" }
+    "application/octet-stream"
+}
+
+/// Rejects traversal segments or control characters in a single asset filename.
+pub fn is_safe_asset_name(name: str) -> bool {
+    if name.is_empty() || name.contains("..") || name.contains("/") || name.contains("\\") {
+        return false
+    }
+    if name.byte(0u64) == '.' { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Reads and serves a single file with the right MIME type and cache header.
+pub fn serve_file(path: str, no_store: bool) -> http.Response needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return http.Response.status(404u16),
+    }
+    let cc = if no_store { "no-store" } else { "public, max-age=31536000, immutable" }
+    http.Response.bytes(200u16, move data)
+        .with_content_type(mime_for(path))
+        .with_header("Cache-Control", cc)
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+/// Measures raw, gzip (level 6), and brotli (quality 4) byte sizes for `path`.
+pub fn measure_asset(name: str, kind: str, path: str) -> Option<AssetSize> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let raw = data.len()
+    let gz = std.compress.gzip.compress(data).len()
+    let br = brotli.compress(data).len()
+    .Some(AssetSize { name: name.clone(), kind: kind.clone(), raw, gzip: gz, brotli: br })
+}
+
+/// Subscribes `conn` to `topic` on `http.SseHub` and returns a streaming `Outcome.Sse`.
+pub fn sse_subscribe(conn: http.ConnId, topic: str, heartbeat_ms: u64 = 15_000u64) -> http.Outcome needs { http.SseHub } {
+    let _ = http.SseHub.subscribe(conn, topic)
+    let head = http.ResponseHead.sse()
+    http.Outcome.Sse {
+        head,
+        config: http.SseConfig { heartbeat_ms },
+        flight: http.FlightId.new(0u64),
+    }
+}

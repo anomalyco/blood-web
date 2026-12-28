@@ -1,0 +1,690 @@
+/// Non-generic `ViewCore`, persistent keyed `Store`, SSR HTML serializer,
+/// and `SNAPSHOT` / `RESTORE` codec. Keeps `Msg` strictly at the edge.
+namespace web
+
+pub const TREE_WIRE_VERSION: u32 = 1u32
+pub const SNAP_MAGIC: u32 = 0x4e53_5742u32 // "BWSN" LE
+pub const SNAP_VERSION: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Elem
+    Text
+    RawHtml
+}
+
+@derive(Eq, Show)
+pub struct Attr {
+    pub name: str
+    pub val: str
+}
+
+@derive(Eq, Show)
+pub struct StrProp {
+    pub name: str
+    pub val: str
+}
+
+@derive(Eq, Show)
+pub struct BoolProp {
+    pub name: str
+    pub val: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct HandlerSpec {
+    pub ev_code: u8
+    pub flags: u8
+    pub id: u64
+}
+
+@derive(Eq, Show)
+pub struct BindSpec {
+    pub prop: Prop
+    pub num: Num
+}
+
+pub struct Node {
+    pub kind: NodeKind
+    pub tag: str
+    pub key_id: u64
+    pub key_str: str
+    pub text: str
+    pub attrs: Vec<Attr>
+    pub str_props: Vec<StrProp>
+    pub bool_props: Vec<BoolProp>
+    pub handlers: Vec<HandlerSpec>
+    pub bindings: Vec<BindSpec>
+    pub children: Vec<u32>
+    pub dom_id: u32
+}
+
+pub fn Node.elem(tag: str, key_id: u64, key_str: str) -> Node {
+    Node {
+        kind: .Elem,
+        tag: tag.clone(),
+        key_id,
+        key_str: key_str.clone(),
+        text: "",
+        attrs: [],
+        str_props: [],
+        bool_props: [],
+        handlers: [],
+        bindings: [],
+        children: [],
+        dom_id: 0u32,
+    }
+}
+
+pub fn Node.text_node(s: str) -> Node {
+    Node {
+        kind: .Text,
+        tag: "",
+        key_id: 0u64,
+        key_str: "",
+        text: s.clone(),
+        attrs: [],
+        str_props: [],
+        bool_props: [],
+        handlers: [],
+        bindings: [],
+        children: [],
+        dom_id: 0u32,
+    }
+}
+
+pub fn Node.raw_html(s: str) -> Node {
+    Node {
+        kind: .RawHtml,
+        tag: "",
+        key_id: 0u64,
+        key_str: "",
+        text: s.clone(),
+        attrs: [],
+        str_props: [],
+        bool_props: [],
+        handlers: [],
+        bindings: [],
+        children: [],
+        dom_id: 0u32,
+    }
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    pub roots: Vec<u32>
+}
+
+pub fn Tree.new() -> Tree {
+    Tree { nodes: [], roots: [] }
+}
+
+pub fn Tree.is_empty(t: Tree) -> bool { t.roots.is_empty() }
+
+pub struct LocalSlot {
+    pub id: u64
+    pub schema: u64
+    pub bytes: Vec<u8>
+    pub seen: bool
+}
+
+pub struct LoadSlot {
+    pub key: str
+    pub url: str
+    pub schema: u64
+    pub has_value: bool
+    pub json: str
+    pub error: Option<FetchErr>
+    pub loading: bool
+    pub seeded: bool
+    pub fresh: bool
+    pub requested_url: str
+    pub force_refresh: bool
+    pub seen: bool
+}
+
+pub struct SpringSlot {
+    pub id: u64
+    pub val: motion.Value
+    pub spring: motion.Spring
+    pub lane: Lane
+    pub initialized: bool
+    pub seen: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct AimReq {
+    pub spring_id: u64
+    pub target_key: u64
+    pub container_key: u64
+    pub edge: u8
+}
+
+@derive(Eq, Show)
+pub struct SseDecl {
+    pub key: str
+    pub url: str
+}
+
+@derive(Eq, Show)
+pub struct TimerDecl {
+    pub key: str
+    pub ms: u32
+}
+
+pub struct HostCmd {
+    pub kind: u8 // 1=fetch, 2=abort, 3=focus, 4=navigate
+    pub key: str
+    pub method: str
+    pub url: str
+    pub content_type: str
+    pub body: Vec<u8>
+    pub id: u64
+    pub flag: bool
+}
+
+/// Persistent per-island state owned by the runtime (no `fn` pointers, `std.Storable`).
+pub struct Store {
+    pub locals: Vec<LocalSlot>
+    pub loads: Vec<LoadSlot>
+    pub springs: Vec<SpringSlot>
+    pub active_sse: Vec<SseDecl>
+    pub active_timers: Vec<TimerDecl>
+    pub active_route: bool
+    pub reduced_motion: bool
+    pub reset_notes: Vec<str>
+}
+
+pub fn Store.new() -> Store {
+    Store {
+        locals: [],
+        loads: [],
+        springs: [],
+        active_sse: [],
+        active_timers: [],
+        active_route: false,
+        reduced_motion: false,
+        reset_notes: [],
+    }
+}
+
+pub fn Store.begin_render(mut s: Store) {
+    for i in 0..s.locals.len() { s.locals[i].seen = false }
+    for i in 0..s.loads.len() { s.loads[i].seen = false }
+    for i in 0..s.springs.len() { s.springs[i].seen = false }
+}
+
+pub fn Store.sweep(mut s: Store) {
+    let keep_locals: Vec<LocalSlot> = []
+    let old_locals = std.mem.replace(mut s.locals, [])
+    for item in move old_locals {
+        if item.seen { keep_locals.push(move item) }
+    }
+    s.locals = move keep_locals
+
+    let keep_loads: Vec<LoadSlot> = []
+    let old_loads = std.mem.replace(mut s.loads, [])
+    for item in move old_loads {
+        if item.seen { keep_loads.push(move item) }
+    }
+    s.loads = move keep_loads
+
+    let keep_springs: Vec<SpringSlot> = []
+    let old_springs = std.mem.replace(mut s.springs, [])
+    for item in move old_springs {
+        if item.seen { keep_springs.push(move item) }
+    }
+    s.springs = move keep_springs
+}
+
+pub fn Store.get_local_bytes(mut s: Store, id: u64, schema: u64) -> Option<Vec<u8>> {
+    for i in 0..s.locals.len() {
+        if s.locals[i].id == id {
+            s.locals[i].seen = true
+            if s.locals[i].schema == schema {
+                return .Some(s.locals[i].bytes.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn Store.set_local_bytes(mut s: Store, id: u64, schema: u64, move bytes: Vec<u8>) {
+    for i in 0..s.locals.len() {
+        if s.locals[i].id == id {
+            s.locals[i].schema = schema
+            s.locals[i].bytes = move bytes
+            s.locals[i].seen = true
+            return
+        }
+    }
+    s.locals.push(LocalSlot { id, schema, bytes: move bytes, seen: true })
+}
+
+pub fn Store.mark_refresh(mut s: Store, key: str) {
+    for i in 0..s.loads.len() {
+        if s.loads[i].key == key {
+            s.loads[i].force_refresh = true
+            s.loads[i].loading = true
+            return
+        }
+    }
+}
+
+pub fn Store.touch_load(mut s: Store, key: str, url: str, schema: u64, seeded: bool, fresh: bool, is_ssr: bool) -> u64 {
+    for i in 0..s.loads.len() {
+        if s.loads[i].key == key {
+            s.loads[i].seen = true
+            if s.loads[i].schema != schema {
+                s.loads[i].schema = schema
+                s.loads[i].has_value = false
+                s.loads[i].json = ""
+                s.loads[i].error = .None
+                s.loads[i].requested_url = ""
+            }
+            if s.loads[i].url != url {
+                s.loads[i].url = url.clone()
+                if !is_ssr {
+                    s.loads[i].loading = true
+                }
+            }
+            s.loads[i].fresh = fresh
+            return i
+        }
+    }
+    let idx = s.loads.len()
+    let req_url = if seeded { url.clone() } else { "" }
+    s.loads.push(LoadSlot {
+        key: key.clone(),
+        url: url.clone(),
+        schema,
+        has_value: false,
+        json: "",
+        error: .None,
+        loading: !seeded && !is_ssr,
+        seeded,
+        fresh,
+        requested_url: req_url,
+        force_refresh: false,
+        seen: true,
+    })
+    idx
+}
+
+pub fn Store.finish_load(mut s: Store, key: str, ok: bool, status: u16, body: str) -> bool {
+    for i in 0..s.loads.len() {
+        if s.loads[i].key == key {
+            s.loads[i].loading = false
+            if ok && status >= 200u16 && status < 300u16 {
+                s.loads[i].has_value = true
+                s.loads[i].json = body.clone()
+                s.loads[i].error = .None
+            } else if ok {
+                s.loads[i].error = .Some(.Status(status, body.clone()))
+            } else {
+                s.loads[i].error = .Some(.Offline)
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn Store.touch_spring(mut s: Store, id: u64, to: f32, sp: motion.Spring, lane: Lane, from: Option<f32>, is_follow: bool) {
+    for i in 0..s.springs.len() {
+        if s.springs[i].id == id {
+            s.springs[i].seen = true
+            s.springs[i].spring = sp
+            s.springs[i].lane = lane
+            if !is_follow {
+                if s.reduced_motion && lane is .Geometry {
+                    s.springs[i].val = motion.rest(to)
+                } else {
+                    motion.retarget(mut s.springs[i].val, to)
+                }
+                s.springs[i].initialized = true
+            }
+            return
+        }
+    }
+    let start = match from {
+        .Some(f) => f,
+        .None => to,
+    }
+    let val = if is_follow {
+        motion.rest(0.0)
+    } else if s.reduced_motion && lane is .Geometry {
+        motion.rest(to)
+    } else {
+        let m = motion.rest(start)
+        motion.retarget(mut m, to)
+        m
+    }
+    s.springs.push(SpringSlot {
+        id,
+        val,
+        spring: sp,
+        lane,
+        initialized: !is_follow,
+        seen: true,
+    })
+}
+
+pub fn Store.spring_value(s: Store, n: Num) -> Option<f32> {
+    if n.spring_id == 0u64 { return .Some(n.offset) }
+    for i in 0..s.springs.len() {
+        if s.springs[i].id == n.spring_id {
+            if !s.springs[i].initialized { return .None }
+            return .Some(s.springs[i].val.x * n.scale + n.offset)
+        }
+    }
+    .None
+}
+
+pub fn Store.any_moving(s: Store) -> bool {
+    for i in 0..s.springs.len() {
+        if s.springs[i].initialized && motion.moving(s.springs[i].val) {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum PassMode {
+    Render
+    Ssr
+    Route
+}
+
+pub enum RouteTarget {
+    None
+    Dom { handler_id: u64, ev_code: u8 }
+    Fetch { key: str }
+    Sse { key: str }
+    Timer { key: str }
+    Route
+}
+
+@derive(Copy)
+pub struct ScopeFrame {
+    pub id: Id
+    pub ordinal: u64
+}
+
+/// Non-generic builder/router backing `View<M>`.
+pub struct ViewCore {
+    pub mode: PassMode
+    pub tree: Tree
+    pub open_stack: Vec<u32>
+    pub scope_stack: Vec<ScopeFrame>
+    pub store: Store
+    pub aims: Vec<AimReq>
+    pub sse_decls: Vec<SseDecl>
+    pub timer_decls: Vec<TimerDecl>
+    pub wants_route: bool
+    pub faults: Vec<Fault>
+    pub target: RouteTarget
+    pub payload: Vec<u8>
+    pub local_dirty: bool
+    pub pending_cmds: Vec<HostCmd>
+    pub has_island: bool
+    pub has_tap: bool
+}
+
+pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
+    store.begin_render()
+    ViewCore {
+        mode: if is_ssr { .Ssr } else { .Render },
+        tree: Tree.new(),
+        open_stack: [],
+        scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
+        store: move store,
+        aims: [],
+        sse_decls: [],
+        timer_decls: [],
+        wants_route: false,
+        faults: [],
+        target: .None,
+        payload: [],
+        local_dirty: false,
+        pending_cmds: [],
+        has_island: false,
+        has_tap: false,
+    }
+}
+
+pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payload: Vec<u8>) -> ViewCore {
+    ViewCore {
+        mode: .Route,
+        tree: Tree.new(),
+        open_stack: [],
+        scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
+        store: move store,
+        aims: [],
+        sse_decls: [],
+        timer_decls: [],
+        wants_route: false,
+        faults: [],
+        target: move target,
+        payload: move payload,
+        local_dirty: false,
+        pending_cmds: [],
+        has_island: false,
+        has_tap: false,
+    }
+}
+
+pub fn ViewCore.is_route(c: ViewCore) -> bool { c.mode is .Route }
+pub fn ViewCore.is_ssr(c: ViewCore) -> bool { c.mode is .Ssr }
+
+pub fn ViewCore.scope_id(c: ViewCore) -> Id {
+    let n = c.scope_stack.len()
+    if n == 0u64 { Id.root() } else { c.scope_stack[n - 1u64].id }
+}
+
+pub fn ViewCore.push_scope(mut c: ViewCore, key: str) -> Id {
+    let id = c.scope_id().child(key)
+    c.scope_stack.push(ScopeFrame { id, ordinal: 0u64 })
+    id
+}
+
+pub fn ViewCore.pop_scope(mut c: ViewCore) {
+    if c.scope_stack.len() > 1u64 {
+        let _ = c.scope_stack.pop() ?? ScopeFrame { id: Id.root(), ordinal: 0u64 }
+    }
+}
+
+pub fn ViewCore.next_handler_id(mut c: ViewCore, ev_code: u8) -> u64 {
+    let n = c.scope_stack.len()
+    let top = n - 1u64
+    let ord = c.scope_stack[top].ordinal
+    c.scope_stack[top].ordinal = ord + 1u64
+    let base = c.scope_stack[top].id.raw()
+    wire_mix(wire_mix(base, ord), ev_code.to_u64())
+}
+
+pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
+    let has_key = !a.key.is_empty()
+    let key_id: u64 = if has_key { c.push_scope(own_str(a.key)).raw() } else { 0u64 }
+    if c.is_route() { return has_key }
+    let idx = c.tree.nodes.len().to_u32()
+    let node = Node.elem(tag, key_id, own_str(a.key))
+    c.tree.nodes.push(move node)
+    let depth = c.open_stack.len()
+    if depth == 0u64 {
+        c.tree.roots.push(idx)
+    } else {
+        let p = c.open_stack[depth - 1u64].to_u64()
+        c.tree.nodes[p].children.push(idx)
+    }
+    c.open_stack.push(idx)
+    if !a.id.is_empty() { c.set_attr("id", own_str(a.id)) }
+    if !a.class.is_empty() { c.set_attr("class", own_str(a.class)) }
+    if !a.role.is_empty() { c.set_attr("role", own_str(a.role)) }
+    if !a.label.is_empty() { c.set_attr("aria-label", own_str(a.label)) }
+    if !a.title.is_empty() { c.set_attr("title", own_str(a.title)) }
+    match a.tab {
+        .Natural => (),
+        .Yes => c.set_attr("tabindex", "0"),
+        .Skip => c.set_attr("tabindex", "-1"),
+    }
+    if a.decorative { c.set_attr("aria-hidden", "true") }
+    if a.hidden { c.set_attr("hidden", "") }
+    if a.inert { c.set_attr("inert", "") }
+    if a.disabled { c.set_attr("disabled", "") }
+    if a.autofocus { c.set_attr("autofocus", "") }
+    match a.dir {
+        .Inherit => (),
+        .Auto => c.set_attr("dir", "auto"),
+        .Ltr => c.set_attr("dir", "ltr"),
+        .Rtl => c.set_attr("dir", "rtl"),
+    }
+    if !a.lang.is_empty() { c.set_attr("lang", own_str(a.lang)) }
+    has_key
+}
+
+pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
+    if !c.is_route() && !c.open_stack.is_empty() {
+        let _ = c.open_stack.pop() ?? 0u32
+    }
+    if had_key { c.pop_scope() }
+}
+
+pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
+    if c.is_route() { return }
+    let idx = c.tree.nodes.len().to_u32()
+    c.tree.nodes.push(Node.text_node(s))
+    let depth = c.open_stack.len()
+    if depth == 0u64 {
+        c.tree.roots.push(idx)
+    } else {
+        let p = c.open_stack[depth - 1u64].to_u64()
+        c.tree.nodes[p].children.push(idx)
+    }
+}
+
+pub fn ViewCore.push_raw_html(mut c: ViewCore, s: str) {
+    if c.is_route() { return }
+    let idx = c.tree.nodes.len().to_u32()
+    c.tree.nodes.push(Node.raw_html(s))
+    let depth = c.open_stack.len()
+    if depth == 0u64 {
+        c.tree.roots.push(idx)
+    } else {
+        let p = c.open_stack[depth - 1u64].to_u64()
+        c.tree.nodes[p].children.push(idx)
+    }
+}
+
+pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
+    if c.is_route() || c.open_stack.is_empty() { return }
+    if !is_safe_attr_name(name) {
+        c.faults.push(Fault { what: "unsafe attr: ${name}", path: "", part: "" })
+        return
+    }
+    if is_url_attr(name) && !is_safe_url(val) {
+        c.faults.push(Fault { what: "unsafe url in ${name}", path: "", part: "" })
+        return
+    }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    for i in 0..c.tree.nodes[idx].attrs.len() {
+        if c.tree.nodes[idx].attrs[i].name == name {
+            c.tree.nodes[idx].attrs[i].val = val.clone()
+            return
+        }
+    }
+    c.tree.nodes[idx].attrs.push(Attr { name: name.clone(), val: val.clone() })
+}
+
+pub fn ViewCore.add_class(mut c: ViewCore, cls: str) {
+    if c.is_route() || c.open_stack.is_empty() || cls.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    for i in 0..c.tree.nodes[idx].attrs.len() {
+        if c.tree.nodes[idx].attrs[i].name == "class" {
+            let cur = c.tree.nodes[idx].attrs[i].val.clone()
+            if cur.is_empty() {
+                c.tree.nodes[idx].attrs[i].val = cls.clone()
+            } else {
+                c.tree.nodes[idx].attrs[i].val = "${cur} ${cls}"
+            }
+            return
+        }
+    }
+    c.tree.nodes[idx].attrs.push(Attr { name: "class", val: cls.clone() })
+}
+
+pub fn ViewCore.set_str_prop(mut c: ViewCore, name: str, val: str) {
+    if c.is_route() || c.open_stack.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    for i in 0..c.tree.nodes[idx].str_props.len() {
+        if c.tree.nodes[idx].str_props[i].name == name {
+            c.tree.nodes[idx].str_props[i].val = val.clone()
+            return
+        }
+    }
+    c.tree.nodes[idx].str_props.push(StrProp { name: name.clone(), val: val.clone() })
+}
+
+pub fn ViewCore.set_bool_prop(mut c: ViewCore, name: str, val: bool) {
+    if c.is_route() || c.open_stack.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    for i in 0..c.tree.nodes[idx].bool_props.len() {
+        if c.tree.nodes[idx].bool_props[i].name == name {
+            c.tree.nodes[idx].bool_props[i].val = val
+            return
+        }
+    }
+    c.tree.nodes[idx].bool_props.push(BoolProp { name: name.clone(), val })
+}
+
+pub fn ViewCore.register_handler(mut c: ViewCore, ev_code: u8, flags: u8) -> bool {
+    let hid = c.next_handler_id(ev_code)
+    if c.is_route() {
+        match c.target {
+            .Dom { handler_id, ev_code: target_ev } => handler_id == hid && target_ev == ev_code,
+            _ => false,
+        }
+    } else {
+        if !c.open_stack.is_empty() {
+            let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+            c.tree.nodes[idx].handlers.push(HandlerSpec { ev_code, flags, id: hid })
+        }
+        false
+    }
+}
+
+pub fn ViewCore.add_binding(mut c: ViewCore, move prop: Prop, num: Num) {
+    if c.is_route() || c.open_stack.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    c.tree.nodes[idx].bindings.push(BindSpec { prop: move prop, num })
+}
+
+pub fn ViewCore.matches_fetch(c: ViewCore, key: str) -> bool {
+    if !c.is_route() { return false }
+    match c.target {
+        .Fetch { key: k } => k == key,
+        _ => false,
+    }
+}
+
+pub fn ViewCore.matches_sse(c: ViewCore, key: str) -> bool {
+    if !c.is_route() { return false }
+    match c.target {
+        .Sse { key: k } => k == key,
+        _ => false,
+    }
+}
+
+pub fn ViewCore.matches_timer(c: ViewCore, key: str) -> bool {
+    if !c.is_route() { return false }
+    match c.target {
+        .Timer { key: k } => k == key,
+        _ => false,
+    }
+}
+
+pub fn ViewCore.matches_route(c: ViewCore) -> bool {
+    c.is_route() && (c.target is .Route)
+}

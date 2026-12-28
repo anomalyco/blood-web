@@ -1,0 +1,11 @@
+/// Dev-server entrypoint for `examples/fullstack-todo` powered by `pkg/web_dev`.
+Package {
+    name: "todo_dev"
+    src: "."
+    entry: "todo_dev.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "web_dev", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+}

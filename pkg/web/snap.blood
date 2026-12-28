@@ -1,0 +1,241 @@
+/// SSR HTML rendering, CSS float formatting, and `SNAPSHOT` / `RESTORE` codecs.
+namespace web
+
+/// Renders `tree` to clean SSR HTML with zero hydration comment markers.
+pub fn render_tree_html(tree: Tree, mut out: std.bytes.Bytes) {
+    for i in 0..tree.roots.len() {
+        render_node_html(tree, tree.roots[i].to_u64(), mut out)
+    }
+}
+
+priv fn render_node_html(tree: Tree, idx: u64, mut out: std.bytes.Bytes) {
+    let n = tree.nodes[idx]
+    match n.kind {
+        .Text => push_escaped(mut out, n.text),
+        .RawHtml => out.push_str(n.text),
+        .Elem => {
+            out.push_byte('<')
+            out.push_str(n.tag)
+            for i in 0..n.attrs.len() {
+                let a = n.attrs[i]
+                out.push_byte(' ')
+                out.push_str(a.name)
+                if !a.val.is_empty() || (a.name != "hidden" && a.name != "disabled" && a.name != "required" && a.name != "readonly" && a.name != "autofocus" && a.name != "inert" && a.name != "checked") {
+                    out.push_str("=\"")
+                    push_escaped(mut out, a.val)
+                    out.push_byte('"')
+                }
+            }
+            for i in 0..n.str_props.len() {
+                let p = n.str_props[i]
+                if p.name == "value" && n.tag != "textarea" {
+                    out.push_str(" value=\"")
+                    push_escaped(mut out, p.val)
+                    out.push_byte('"')
+                }
+            }
+            for i in 0..n.bool_props.len() {
+                let p = n.bool_props[i]
+                if p.name == "checked" && p.val {
+                    out.push_str(" checked")
+                }
+            }
+            out.push_byte('>')
+            if is_void_tag(n.tag) { return }
+            if n.tag == "textarea" {
+                for i in 0..n.str_props.len() {
+                    if n.str_props[i].name == "value" {
+                        push_escaped(mut out, n.str_props[i].val)
+                    }
+                }
+            }
+            for i in 0..n.children.len() {
+                render_node_html(tree, n.children[i].to_u64(), mut out)
+            }
+            out.push_str("</")
+            out.push_str(n.tag)
+            out.push_byte('>')
+        },
+    }
+}
+
+/// Formats a `f32` to at most 2 decimal places for CSS style writes.
+pub fn fmt_f32_2(x: f32) -> str {
+    let neg = x < 0.0
+    let ax = if neg { 0.0 - x } else { x }
+    let scaled: u64 = (ax * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let out = std.bytes.Bytes.new()
+    if neg && scaled > 0u64 { out.push_byte('-') }
+    out.push_u64(whole)
+    if frac > 0u64 {
+        out.push_byte('.')
+        if frac < 10u64 {
+            out.push_byte('0')
+            out.push_u64(frac)
+        } else if frac % 10u64 == 0u64 {
+            out.push_u64(frac / 10u64)
+        } else {
+            out.push_u64(frac)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Serializes `Store` (locals, loads, springs) into a snapshot stream.
+pub fn write_store_snap(s: Store, mut out: WireOut) {
+    out.u32(s.locals.len().to_u32())
+    for i in 0..s.locals.len() {
+        out.u64(s.locals[i].id)
+        out.u64(s.locals[i].schema)
+        out.bytes(s.locals[i].bytes)
+    }
+    out.u32(s.loads.len().to_u32())
+    for i in 0..s.loads.len() {
+        out.str(s.loads[i].key)
+        out.str(s.loads[i].url)
+        out.u64(s.loads[i].schema)
+        out.bool(s.loads[i].has_value)
+        out.str(s.loads[i].json)
+        out.bool(s.loads[i].seeded)
+    }
+    out.u32(s.springs.len().to_u32())
+    for i in 0..s.springs.len() {
+        out.u64(s.springs[i].id)
+        out.f32(s.springs[i].val.x)
+        out.f32(s.springs[i].val.v)
+        out.f32(s.springs[i].val.to)
+        out.bool(s.springs[i].initialized)
+    }
+}
+
+pub fn read_store_snap(mut src: WireIn) -> Store fails { WireError } {
+    let s = Store.new()
+    let nl = src.u32()?.to_u64()
+    for _i in 0..nl {
+        let id = src.u64()?
+        let schema = src.u64()?
+        let bytes = src.bytes()?
+        s.locals.push(LocalSlot { id, schema, bytes, seen: true })
+    }
+    let nd = src.u32()?.to_u64()
+    for _i in 0..nd {
+        let key = src.str()?
+        let url = src.str()?
+        let schema = src.u64()?
+        let has_value = src.bool()?
+        let json = src.str()?
+        let seeded = src.bool()?
+        let req_url = if has_value || seeded { url.clone() } else { "" }
+        s.loads.push(LoadSlot {
+            key, url, schema, has_value, json, error: .None,
+            loading: false, seeded, fresh: false, requested_url: req_url,
+            force_refresh: false, seen: true,
+        })
+    }
+    let ns = src.u32()?.to_u64()
+    for _i in 0..ns {
+        let id = src.u64()?
+        let x = src.f32()?
+        let v = src.f32()?
+        let to = src.f32()?
+        let initialized = src.bool()?
+        s.springs.push(SpringSlot {
+            id,
+            val: motion.Value { x, v, to },
+            spring: motion.SETTLE.enter,
+            lane: .Geometry,
+            initialized,
+            seen: true,
+        })
+    }
+    s
+}
+
+/// Serializes the non-generic DOM `Tree` (with `dom_id` handles) for in-place HMR diffing.
+pub fn write_tree_snap(t: Tree, next_dom_id: u32, mut out: WireOut) {
+    out.u32(TREE_WIRE_VERSION)
+    out.u32(next_dom_id)
+    out.u32(t.roots.len().to_u32())
+    for i in 0..t.roots.len() { out.u32(t.roots[i]) }
+    out.u32(t.nodes.len().to_u32())
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        let k: u8 = match n.kind { .Elem => 0u8, .Text => 1u8, .RawHtml => 2u8 }
+        out.u8(k)
+        out.u32(n.dom_id)
+        out.str(n.tag)
+        out.u64(n.key_id)
+        out.str(n.key_str)
+        out.str(n.text)
+        out.u32(n.attrs.len().to_u32())
+        for j in 0..n.attrs.len() {
+            out.str(n.attrs[j].name)
+            out.str(n.attrs[j].val)
+        }
+        out.u32(n.str_props.len().to_u32())
+        for j in 0..n.str_props.len() {
+            out.str(n.str_props[j].name)
+            out.str(n.str_props[j].val)
+        }
+        out.u32(n.bool_props.len().to_u32())
+        for j in 0..n.bool_props.len() {
+            out.str(n.bool_props[j].name)
+            out.bool(n.bool_props[j].val)
+        }
+        out.u32(n.handlers.len().to_u32())
+        for j in 0..n.handlers.len() {
+            out.u8(n.handlers[j].ev_code)
+            out.u8(n.handlers[j].flags)
+            out.u64(n.handlers[j].id)
+        }
+        out.u32(n.children.len().to_u32())
+        for j in 0..n.children.len() { out.u32(n.children[j]) }
+    }
+}
+
+pub fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
+    let r: Result<(Tree, u32), WireError> = try {
+        let ver = src.u32()?
+        if ver != TREE_WIRE_VERSION { fail WireError.BadData }
+        let next_dom_id = src.u32()?
+        let nr = src.u32()?.to_u64()
+        let roots: Vec<u32> = []
+        for _i in 0..nr { roots.push(src.u32()?) }
+        let nn = src.u32()?.to_u64()
+        let nodes: Vec<Node> = []
+        for _i in 0..nn {
+            let kb = src.u8()?
+            let kind: NodeKind = if kb == 0u8 { .Elem } else if kb == 1u8 { .Text } else { .RawHtml }
+            let dom_id = src.u32()?
+            let tag = src.str()?
+            let key_id = src.u64()?
+            let key_str = src.str()?
+            let text = src.str()?
+            let na = src.u32()?.to_u64()
+            let attrs: Vec<Attr> = []
+            for _j in 0..na { attrs.push(Attr { name: src.str()?, val: src.str()? }) }
+            let nsp = src.u32()?.to_u64()
+            let str_props: Vec<StrProp> = []
+            for _j in 0..nsp { str_props.push(StrProp { name: src.str()?, val: src.str()? }) }
+            let nbp = src.u32()?.to_u64()
+            let bool_props: Vec<BoolProp> = []
+            for _j in 0..nbp { bool_props.push(BoolProp { name: src.str()?, val: src.bool()? }) }
+            let nh = src.u32()?.to_u64()
+            let handlers: Vec<HandlerSpec> = []
+            for _j in 0..nh {
+                handlers.push(HandlerSpec { ev_code: src.u8()?, flags: src.u8()?, id: src.u64()? })
+            }
+            let nc = src.u32()?.to_u64()
+            let children: Vec<u32> = []
+            for _j in 0..nc { children.push(src.u32()?) }
+            nodes.push(Node {
+                kind, tag, key_id, key_str, text, attrs, str_props, bool_props,
+                handlers, bindings: [], children, dom_id,
+            })
+        }
+        (Tree { nodes, roots }, next_dom_id)
+    }
+    r.ok()
+}

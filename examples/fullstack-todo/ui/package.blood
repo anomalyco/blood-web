@@ -1,0 +1,11 @@
+/// Shared `caps: []` v4 Part: SSR on native, hydrated on zero-import wasm32-unknown-unknown.
+Package {
+    name: "todo_ui"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "todo_contract" }
+    ]
+}

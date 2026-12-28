@@ -1,0 +1,176 @@
+/// Shared `caps: []` domain types for the full-stack To-Do showcase.
+/// Compiled identically into the native server and the zero-import `wasm32` island.
+namespace todo_contract
+
+@derive(Copy, Eq, Show, Default, std.Json)
+pub enum Filter {
+    @std.Default(default)
+    All
+    Active
+    Done
+}
+
+pub fn Filter.as_str(f: Filter) -> str {
+    match f {
+        .All => "all",
+        .Active => "active",
+        .Done => "done",
+    }
+}
+
+pub fn Filter.label(f: Filter) -> str {
+    match f {
+        .All => "All",
+        .Active => "Active",
+        .Done => "Done",
+    }
+}
+
+pub fn Filter.from_str(s: str) -> Filter {
+    if s == "active" { .Active }
+    else if s == "done" { .Done }
+    else { .All }
+}
+
+impl web.Route for Filter {
+    fn parse(path: str) -> Option<Self> {
+        if path == "/" || path == "" { .Some(.All) }
+        else if path == "/active" { .Some(.Active) }
+        else if path == "/done" { .Some(.Done) }
+        else { .None }
+    }
+    fn href(r: Self) -> str {
+        match r {
+            .All => "/",
+            .Active => "/active",
+            .Done => "/done",
+        }
+    }
+}
+
+impl web.Wire for Filter {
+    fn schema() -> u64 { web.wire_hash(web.FNV_OFFSET, "todo.Filter:All|Active|Done") }
+    fn put(x: Self, mut out: web.WireOut) {
+        out.u8(match x { .All => 0u8, .Active => 1u8, .Done => 2u8 })
+    }
+    fn take(mut src: web.WireIn) -> Self fails { web.WireError } {
+        let b = src.u8()?
+        if b == 0u8 { .All } else if b == 1u8 { .Active } else if b == 2u8 { .Done } else { fail .BadTag }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Todo {
+    pub id: i64
+    pub title: str
+    pub done: bool
+    pub created_at: i64 = 0i64
+}
+
+impl web.Wire for Todo {
+    fn schema() -> u64 {
+        let h = web.wire_hash(web.FNV_OFFSET, "todo.Todo:id:i64,title:str,done:bool,created_at:i64")
+        h
+    }
+    fn put(x: Self, mut out: web.WireOut) {
+        out.i64(x.id)
+        out.str(x.title)
+        out.bool(x.done)
+        out.i64(x.created_at)
+    }
+    fn take(mut src: web.WireIn) -> Self fails { web.WireError } {
+        Todo {
+            id: src.i64()?,
+            title: src.str()?,
+            done: src.bool()?,
+            created_at: src.i64()?,
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NewTodo {
+    pub title: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PatchTodo {
+    pub title: Option<str> = .None
+    pub done: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClearResult {
+    pub removed: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeleteResult {
+    pub id: i64
+    pub deleted: bool
+}
+
+/// Real-time event broadcast over `GET /api/events` (SSE).
+@derive(Eq, Show, std.Json)
+pub struct TodoEvent {
+    pub kind: str // "created" | "updated" | "deleted" | "cleared"
+    pub todo: Option<Todo> = .None
+    pub id: i64 = 0i64
+}
+
+/// Lightweight server metadata returned by `GET /api/meta` (read via `v.load`).
+@derive(Eq, Show, Default, std.Json)
+pub struct ServerMeta {
+    pub greeting: str = "SQLite WAL · pure Blood"
+    pub build_tag: str = "v0.0.26"
+    pub contract_hash: str = ""
+    pub total: i64 = 0i64
+}
+
+impl web.Wire for ServerMeta {
+    fn schema() -> u64 { web.wire_hash(web.FNV_OFFSET, "todo.ServerMeta:greeting,build_tag,contract_hash,total") }
+    fn put(x: Self, mut out: web.WireOut) {
+        out.str(x.greeting)
+        out.str(x.build_tag)
+        out.str(x.contract_hash)
+        out.i64(x.total)
+    }
+    fn take(mut src: web.WireIn) -> Self fails { web.WireError } {
+        ServerMeta {
+            greeting: src.str()?,
+            build_tag: src.str()?,
+            contract_hash: src.str()?,
+            total: src.i64()?,
+        }
+    }
+}
+
+/// Initial props passed from SSR into the hydrated `todo_app` island.
+@derive(Eq, Show, Default)
+pub struct InitialProps {
+    pub todos: Vec<Todo> = []
+    pub filter: Filter = .All
+    pub greeting: str = "SQLite WAL · pure Blood"
+    pub nojs: bool = false
+}
+
+impl web.Wire for InitialProps {
+    fn schema() -> u64 {
+        let h = web.wire_hash(web.FNV_OFFSET, "todo.InitialProps:todos,filter,greeting,nojs")
+        web.wire_mix(h, web.Wire.schema<Todo>())
+    }
+    fn put(x: Self, mut out: web.WireOut) {
+        web.Wire.put<Vec<Todo>>(x.todos, mut out)
+        web.Wire.put<Filter>(x.filter, mut out)
+        out.str(x.greeting)
+        out.bool(x.nojs)
+    }
+    fn take(mut src: web.WireIn) -> Self fails { web.WireError } {
+        InitialProps {
+            todos: web.Wire.take<Vec<Todo>>(mut src)?,
+            filter: web.Wire.take<Filter>(mut src)?,
+            greeting: src.str()?,
+            nojs: src.bool()?,
+        }
+    }
+}

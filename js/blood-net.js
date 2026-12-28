@@ -1,0 +1,157 @@
+// blood-net.js — fetch, SSE (EventSource), timers, and client-side routing for blood-web v4.
+const te = new TextEncoder();
+
+export function createNet(host, emitTrace) {
+  const fetches = new Map(); // `${kind}:${key}` -> AbortController
+  const streams = new Map(); // key -> EventSource
+  const timers = new Map();  // key -> timeoutId
+  let routeOn = false;
+
+  function onPopState() {
+    if (!routeOn) return;
+    host.sendRoute(location.pathname);
+  }
+
+  function onDocClick(e) {
+    if (!routeOn || e.defaultPrevented || e.button !== 0) return;
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = e.target?.closest?.("a[href]");
+    if (!a || !host.root.contains(a)) return;
+    if (a.hasAttribute("data-native") || a.hasAttribute("download") || a.target) return;
+    const href = a.getAttribute("href") || "";
+    if (!href.startsWith("/") || href.startsWith("//")) return;
+    const url = new URL(href, location.origin);
+    if (url.origin !== location.origin) return;
+    if (url.searchParams.get("nojs") === "1") return;
+    e.preventDefault();
+    if (url.pathname !== location.pathname) {
+      history.pushState(null, "", url.pathname + url.search);
+      host.sendRoute(url.pathname);
+    }
+  }
+
+  function setRouteSub(on) {
+    if (on === routeOn) return;
+    routeOn = on;
+    if (on) {
+      window.addEventListener("popstate", onPopState);
+      document.addEventListener("click", onDocClick);
+    } else {
+      window.removeEventListener("popstate", onPopState);
+      document.removeEventListener("click", onDocClick);
+    }
+  }
+
+  async function runFetch(kind, key, method, url, contentType, bodyBytes, gen) {
+    const mapKey = `${kind}:${key}`;
+    const prev = fetches.get(mapKey);
+    if (prev) prev.abort();
+    const ac = new AbortController();
+    fetches.set(mapKey, ac);
+    const t0 = performance.now();
+    const headers = {};
+    if (contentType) headers["Content-Type"] = contentType;
+    const init = { method, headers, signal: ac.signal, cache: "no-store" };
+    if (bodyBytes && bodyBytes.byteLength > 0 && method !== "GET" && method !== "HEAD") {
+      init.body = bodyBytes;
+    }
+    try {
+      const resp = await fetch(url, init);
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      const ms = Math.round(performance.now() - t0);
+      if (fetches.get(mapKey) === ac) fetches.delete(mapKey);
+      if (!host.isCurrentGen(gen)) return;
+      emitTrace("http", {
+        method, url, status: resp.status, bytes: buf.byteLength, ms,
+        kind: kind === 1 ? "v.load" : "c.fetch",
+        preview: new TextDecoder().decode(buf.subarray(0, 180)),
+      });
+      if (kind === 1) host.sendLoad(key, 1, resp.status, buf);
+      else host.sendFetch(key, 1, resp.status, buf);
+    } catch (err) {
+      if (fetches.get(mapKey) === ac) fetches.delete(mapKey);
+      if (!host.isCurrentGen(gen)) return;
+      const aborted = err?.name === "AbortError";
+      if (aborted) return;
+      const ms = Math.round(performance.now() - t0);
+      emitTrace("http", { method, url, status: 0, bytes: 0, ms, kind: "error", preview: String(err) });
+      if (kind === 1) host.sendLoad(key, 0, 0, new Uint8Array(0));
+      else host.sendFetch(key, 0, 0, new Uint8Array(0));
+    }
+  }
+
+  function abortFetch(key) {
+    for (const prefix of ["0:", "1:"]) {
+      const ac = fetches.get(prefix + key);
+      if (ac) { ac.abort(); fetches.delete(prefix + key); }
+    }
+  }
+
+  function openSse(key, url, gen) {
+    closeSse(key);
+    const es = new EventSource(url);
+    let retries = 0;
+    const onOpen = () => {
+      if (!host.isCurrentGen(gen)) return;
+      retries = 0;
+      emitTrace("sse", { name: "open", url, data: "connected" });
+      host.sendSse(key, 0, "", "", "");
+    };
+    const onMsg = (name) => (ev) => {
+      if (!host.isCurrentGen(gen)) return;
+      const id = ev.lastEventId || "";
+      const data = typeof ev.data === "string" ? ev.data : "";
+      emitTrace("sse", { name, id, data: data.slice(0, 200) });
+      host.sendSse(key, 1, id, name, data);
+    };
+    es.addEventListener("open", onOpen);
+    es.addEventListener("message", onMsg("message"));
+    es.addEventListener("todo", onMsg("todo"));
+    es.addEventListener("hello", (ev) => {
+      emitTrace("sse", { name: "hello", id: ev.lastEventId || "0", data: String(ev.data || "") });
+    });
+    es.addEventListener("error", () => {
+      if (!host.isCurrentGen(gen)) return;
+      retries += 1;
+      host.sendSse(key, 2, "", "", "", retries);
+    });
+    streams.set(key, es);
+  }
+
+  function closeSse(key) {
+    const es = streams.get(key);
+    if (es) { es.close(); streams.delete(key); }
+  }
+
+  function setTimer(key, ms, gen) {
+    cancelTimer(key);
+    const id = setTimeout(() => {
+      timers.delete(key);
+      if (host.isCurrentGen(gen)) host.sendTimer(key);
+    }, ms);
+    timers.set(key, id);
+  }
+
+  function cancelTimer(key) {
+    const id = timers.get(key);
+    if (id !== undefined) { clearTimeout(id); timers.delete(key); }
+  }
+
+  function navigate(url, replace) {
+    if (replace) history.replaceState(null, "", url);
+    else history.pushState(null, "", url);
+    host.sendRoute(new URL(url, location.origin).pathname);
+  }
+
+  function stopAll() {
+    for (const ac of fetches.values()) ac.abort();
+    fetches.clear();
+    for (const es of streams.values()) es.close();
+    streams.clear();
+    for (const id of timers.values()) clearTimeout(id);
+    timers.clear();
+    setRouteSub(false);
+  }
+
+  return { runFetch, abortFetch, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, stopAll, te };
+}

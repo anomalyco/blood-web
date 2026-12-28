@@ -1,0 +1,92 @@
+/// Single-entry WASM ABI dispatcher (`bw_call`).
+namespace web.abi
+
+/// Single entry point called by the generated `@export("bw_call")` WASM function.
+pub fn serve(
+    islands: fn(mut web.Bundle) -> (),
+    op: u32,
+    h: u64,
+    arg: u32,
+    input: [u8],
+    mut out: [u8],
+) -> u64 {
+    if op == web.ABI_INIT {
+        return std.hot.box_new(web.InstanceTable.new())
+    }
+    let .Some(table) = std.hot.try_box_take<web.InstanceTable>(h) else { return 0u64 }
+
+    if op == web.ABI_READ {
+        let n = web.copy_last_out(table.last_out, mut out)
+        let _ = std.hot.try_box_put<web.InstanceTable>(h, move table)
+        return n
+    }
+
+    if op == web.ABI_CLOSE {
+        let keep: Vec<web.IslandEntry> = []
+        let old = std.mem.replace(mut table.islands, [])
+        for item in move old {
+            if item.id != arg { keep.push(move item) }
+        }
+        table.islands = move keep
+        table.last_out = []
+        let _ = std.hot.try_box_put<web.InstanceTable>(h, move table)
+        return 0u64
+    }
+
+    if op == web.ABI_FRAME || op == web.ABI_LAYOUT {
+        let found: Option<u64> = .None
+        for i in 0..table.islands.len() {
+            if table.islands[i].id == arg { found = .Some(i); break }
+        }
+        if found is .Some(idx) {
+            let epoch = table.islands[idx].rec.epoch
+            let st = std.mem.replace(mut table.islands[idx].store, web.Store.new())
+            let res = if op == web.ABI_LAYOUT {
+                web.apply_layout_measures(mut st, table.islands[idx].rec.current, epoch, input)
+            } else {
+                let r = web.WireIn.new(input)
+                let dt = r.f32() ?? 0.016
+                web.step_springs_frame(mut st, table.islands[idx].rec.current, epoch, dt)
+            }
+            table.islands[idx].store = move st
+            table.last_out = move res
+        } else {
+            table.last_out = []
+        }
+        let n = web.copy_last_out(table.last_out, mut out)
+        let _ = std.hot.try_box_put<web.InstanceTable>(h, move table)
+        return n
+    }
+
+    let target_name = if op == web.ABI_OPEN || op == web.ABI_RESTORE {
+        let r = web.WireIn.new(input)
+        r.str() ?? ""
+    } else {
+        let name = ""
+        for i in 0..table.islands.len() {
+            if table.islands[i].id == arg {
+                name = table.islands[i].part_name.clone()
+                break
+            }
+        }
+        name
+    }
+
+    let in_vec = Vec.with_capacity<u8>(input.len())
+    for i in 0..input.len() { in_vec.push(input[i]) }
+
+    table.last_out = []
+    let b = web.Bundle {
+        op,
+        arg,
+        target_name,
+        input: move in_vec,
+        table: move table,
+        handled: false,
+    }
+    islands(mut b)
+    let web.Bundle { table: done_table, .. } = b
+    let n = web.copy_last_out(done_table.last_out, mut out)
+    let _ = std.hot.try_box_put<web.InstanceTable>(h, move done_table)
+    n
+}

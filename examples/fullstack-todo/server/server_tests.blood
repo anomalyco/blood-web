@@ -1,0 +1,82 @@
+/// Server tests: temporary API bridge parity with `Todos.Http.contract()`,
+/// SQLite WAL migrations + CRUD, and `pkg/syntax` highlighting.
+namespace todo_server
+
+test "temporary contract/api.blood bridge matches @derive(http.Api) Todos.Http.contract()" {
+    let c = Todos.Http.contract()
+    let list = c.find("list")
+    assert list is .Some(_)
+    if list is .Some(ep) {
+        assert ep.method is .Get
+        assert ep.path == todo_contract.API_LIST_PATH
+    }
+    let create = c.find("create")
+    assert create is .Some(_)
+    if create is .Some(ep) {
+        assert ep.method is .Post
+        assert ep.path == todo_contract.API_LIST_PATH
+    }
+    let update = c.find("update")
+    assert update is .Some(_)
+    if update is .Some(ep) {
+        assert ep.method is .Patch
+        assert ep.path == todo_contract.API_ITEM_PATTERN
+    }
+    let remove = c.find("remove")
+    assert remove is .Some(_)
+    if remove is .Some(ep) {
+        assert ep.method is .Delete
+        assert ep.path == todo_contract.API_ITEM_PATTERN
+    }
+    let clear = c.find("clear_done")
+    assert clear is .Some(_)
+    if clear is .Some(ep) {
+        assert ep.method is .Post
+        assert ep.path == todo_contract.API_CLEAR_PATH
+    }
+    let meta = c.find("meta")
+    assert meta is .Some(_)
+    if meta is .Some(ep) {
+        assert ep.method is .Get
+        assert ep.path == todo_contract.API_META_PATH
+    }
+    let spec = c.openapi()
+    assert spec.contains("/api/todos")
+}
+
+test "sqlite migrations, seed, and CRUD round-trip" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        init_db(true)?
+        let seeded = db_list()?
+        assert seeded.len() == 4u64
+        // Re-running init_db is idempotent.
+        init_db(true)?
+        assert db_count() == 4i64
+
+        let created = db_create("  Ship v4 slice  ")?
+        assert created.title == "Ship v4 slice"
+        assert !created.done
+
+        let toggled = db_toggle(created.id)?
+        assert toggled.done
+
+        let patched = db_patch(created.id, todo_contract.PatchTodo { title: .Some("Shipped"), done: .Some(false) })?
+        assert patched.title == "Shipped"
+        assert !patched.done
+
+        let removed = db_clear_done()?
+        assert removed == 1i64
+
+        assert db_delete(created.id)?
+        assert !db_delete(created.id)?
+        assert db_count() == 3i64
+    }
+}
+
+test "pkg/syntax highlights Blood source into escaped spans" {
+    let (html, lines) = highlight_source("blood", "pub fn hi() -> str {\n    \"<ok>\"\n}\n")
+    assert lines >= 3u64
+    assert html.contains("tk-kw")
+    assert html.contains("&lt;ok&gt;")
+    assert !html.contains("<ok>")
+}

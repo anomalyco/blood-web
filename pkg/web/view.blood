@@ -1,664 +1,547 @@
-/// Core `pkg/web` primitives: `Tier`, `Cell`, `Event`, `Cmds`, `IslandSpec`, and `View<Msg>`.
-/// All types are pure data (no stored closures, no bare `fn` pointers) so `View<Msg>` is
-/// always `std.Storable` for `std.hot`, WASM handles, HMR, and server-side Live sessions.
+/// Thin typed `View<M>` and `Cmds<M>` wrappers over the non-generic `ViewCore`,
+/// plus `web.page` for full-document SSR HTML.
 namespace web
 
-/// Automatically inferred client-runtime tier for a rendered view/page.
-@derive(Copy, Eq, Show)
-pub enum Tier {
-    /// 0 KB JS, 0 KB WASM — pure HTML/CSS and native browser primitives.
-    Static
-    /// Tiny `blood-dom.js` only (declarative ClientOps, streaming swaps, or Live SSE). 0 KB WASM.
-    Ops
-    /// `blood-dom.js` + one or more lazy/eager WASM islands (or full SPA).
-    Wasm
+pub struct View<M> {
+    pub core: ViewCore
+    pub routed: Vec<M>
 }
 
-pub fn Tier.rank(t: Tier) -> u8 {
-    match t { .Static => 0u8, .Ops => 1u8, .Wasm => 2u8 }
+pub fn View.from_core<M>(move core: ViewCore) -> View<M> {
+    View { core: move core, routed: [] }
 }
 
-pub fn Tier.max(a: Tier, b: Tier) -> Tier {
-    if a.rank() >= b.rank() { a } else { b }
-}
-
-pub fn Tier.label(t: Tier) -> str {
-    match t { .Static => "0 (static)", .Ops => "1 (ops)", .Wasm => "2 (wasm)" }
-}
-
-/// Scope governing when a `Cell` resolves and who owns its updates.
-@derive(Copy, Eq, Show)
-pub enum CellScope {
-    Build
-    Load
-    Live
-}
-
-/// The single unit of async data, streaming holes, and live updates.
-@derive(Eq, Show)
-pub enum Cell<T, E> {
-    Pending
-    Ready(T)
-    Failed(E)
-}
-
-pub fn Cell.is_pending<T, E>(c: Cell<T, E>) -> bool { c is .Pending }
-pub fn Cell.is_ready<T, E>(c: Cell<T, E>) -> bool { c is .Ready(_) }
-pub fn Cell.is_failed<T, E>(c: Cell<T, E>) -> bool { c is .Failed(_) }
-
-/// Event payload delivered alongside a `Msg` (e.g. input `.value`, key name, or form body).
-@derive(Eq, Show)
-pub struct Event {
-    pub kind: u8
-    pub value: str
-}
-
-pub fn Event.empty() -> Event { Event { kind: EVENT_CLICK, value: "" } }
-pub fn Event.text(kind: u8, value: str) -> Event { Event { kind, value: value.clone() } }
-
-/// Host effect queued by an island reducer (delivered via `OP_CMD`).
-pub struct HostCmd {
-    pub kind: u8
-    pub req_id: u32
-    pub payload: Vec<u8>
-    pub is_bin: bool = false
-}
-
-/// Outbound commands returned from `on(mut state, move msg, ev, mut cmds)`.
-pub struct Cmds<Msg> {
-    pub queued: Vec<Msg>
+pub struct Cmds<M> {
+    pub queued: Vec<M>
     pub host: Vec<HostCmd>
-    pub prevent_def: bool
-    pub stop_prop: bool
+    pub refreshes: Vec<str>
+    pub skip: bool
 }
 
-pub fn Cmds.new<Msg>() -> Cmds<Msg> {
-    Cmds { queued: [], host: [], prevent_def: false, stop_prop: false }
-}
-pub fn Cmds.send<Msg>(mut c: Cmds<Msg>, move msg: Msg) { c.queued.push(move msg) }
-pub fn Cmds.clear<Msg>(mut c: Cmds<Msg>) {
-    c.queued.clear()
-    c.host.clear()
-    c.prevent_def = false
-    c.stop_prop = false
-}
-pub fn Cmds.is_empty<Msg>(c: Cmds<Msg>) -> bool {
-    c.queued.is_empty() && c.host.is_empty() && !c.prevent_def && !c.stop_prop
+pub fn Cmds.new<M>() -> Cmds<M> {
+    Cmds { queued: [], host: [], refreshes: [], skip: false }
 }
 
-/// Maps a child component's `Cmds<Child>` into a parent `Cmds<Msg>`.
-pub fn Cmds.scope<Msg, Child>(mut c: Cmds<Msg>, wrap: (move Child) -> Msg, body: (mut Cmds<Child>) -> ()) {
-    let sub = Cmds.new<Child>()
-    body(mut sub)
-    let Cmds { queued, host, prevent_def, stop_prop } = sub
-    let n = queued.len()
-    // Drain in FIFO order via reverse-pop into a small stack.
-    let rev: Vec<Child> = Vec.with_capacity<Child>(n)
-    while !queued.is_empty() {
-        let item = queued.pop() catch { NotFound { .. } => break }
-        rev.push(move item)
+pub fn Cmds.send<M>(mut c: Cmds<M>, move msg: M) {
+    c.queued.push(move msg)
+}
+
+pub fn Cmds.child_id<M>(_c: Cmds<M>, key: str) -> Id {
+    Id.root().child(key)
+}
+
+pub fn Cmds.focus<M>(mut c: Cmds<M>, id: Id) {
+    c.host.push(HostCmd {
+        kind: 3u8, key: "", method: "", url: "", content_type: "", body: [], id: id.raw(), flag: false,
+    })
+}
+
+pub fn Cmds.fetch<M>(mut c: Cmds<M>, key: str, url: str, move o: FetchOpts = FetchOpts {}) {
+    let (ct, bytes): (str, Vec<u8>) = match move o.body {
+        .None => ("", []),
+        .Text(s) => ("text/plain; charset=utf-8", std.bytes.of_str(s)),
+        .Bytes(b) => ("application/octet-stream", move b),
+        .Json(s) => ("application/json", std.bytes.of_str(s)),
+        .Form(f) => ("application/x-www-form-urlencoded", std.bytes.of_str(f.to_urlencoded())),
     }
-    while !rev.is_empty() {
-        let item = rev.pop() catch { NotFound { .. } => break }
-        c.queued.push(wrap(move item))
-    }
-    std.Vec.append_move(mut c.host, move host)
-    if prevent_def { c.prevent_def = true }
-    if stop_prop { c.stop_prop = true }
+    c.host.push(HostCmd {
+        kind: 1u8,
+        key: key.clone(),
+        method: o.method.as_str(),
+        url: url.clone(),
+        content_type: ct,
+        body: move bytes,
+        id: 0u64,
+        flag: false,
+    })
 }
 
-/// Appends the queued host effects and event-control ops into `ops`.
-pub fn Cmds.emit_into<Msg>(c: Cmds<Msg>, mut ops: OpBuf) {
-    if c.prevent_def { ops.prevent_default() }
-    if c.stop_prop { ops.stop_propagation() }
-    let n = c.host.len()
-    for i in 0..n {
-        let kind = c.host[i].kind
-        let req_id = c.host[i].req_id
-        let is_bin = c.host[i].is_bin
-        if is_bin {
-            ops.cmd_bytes(kind, req_id, c.host[i].payload.view_of())
-        } else {
-            ops.cmd_str(kind, req_id, std.text.from_utf8_lossy(c.host[i].payload.view_of()))
-        }
-    }
+pub fn Cmds.abort<M>(mut c: Cmds<M>, key: str) {
+    c.host.push(HostCmd {
+        kind: 2u8, key: key.clone(), method: "", url: "", content_type: "", body: [], id: 0u64, flag: false,
+    })
 }
 
-/// When a Tier 2 WASM island loads and resumes in the browser.
-@derive(Copy, Eq, Show)
-pub enum IslandTrigger {
-    Load
-    Idle
-    Visible
-    Interact
-    Manual
+pub fn Cmds.refresh<M>(mut c: Cmds<M>, key: str) {
+    c.refreshes.push(key.clone())
 }
 
-pub fn IslandTrigger.as_str(tr: IslandTrigger) -> str {
-    match tr {
-        .Load => "load",
-        .Idle => "idle",
-        .Visible => "visible",
-        .Interact => "interact",
-        .Manual => "manual",
-    }
+pub fn Cmds.navigate<M>(mut c: Cmds<M>, url: str, o: NavOpts = NavOpts {}) {
+    c.host.push(HostCmd {
+        kind: 4u8, key: "", method: "", url: url.clone(), content_type: "", body: [], id: 0u64, flag: o.replace,
+    })
 }
 
-/// Descriptor for a lazy or eager WASM island embedded inside an SSR/SSG page.
-pub struct IslandSpec {
-    pub name: str
-    pub src: str
-    pub trigger: IslandTrigger = .Visible
-    /// Optional initial integer or JSON state string passed to the island on boot.
-    pub state: str = ""
-    /// Optional CSS class on the island host container.
-    pub class_name: str = ""
-    /// If true, resume existing SSR `[data-b]` nodes; if false, mount fresh into the host.
-    pub resume: bool = true
-    /// Optional entry symbol passed to `bw_open_entry(entry, state)`.
-    pub entry: str = ""
+pub fn Cmds.skip_draw<M>(mut c: Cmds<M>) {
+    c.skip = true
 }
 
-/// Sentinel in `Node.memo_sub` marking a `.Memo` node whose previous subtree was retained (cache hit).
-priv const MEMO_RETAINED: u32 = 0xffff_ffffu32
+// ── Identity & elements ──────────────────────────────────────────────────────
 
-@derive(Copy, Eq, Show)
-pub enum NodeKind {
-    Element
-    Svg
-    Text
-    RawHtml
-    Memo
-}
+pub fn View.scope_id<M>(v: View<M>) -> Id { v.core.scope_id() }
+pub fn View.child_id<M>(v: View<M>, key: str) -> Id { v.core.scope_id().child(key) }
 
-pub struct Attr {
-    pub node: u32
-    pub name: str
-    pub val: str
-    pub is_bool: bool = false
-    pub is_prop: bool = false
-}
-
-pub struct Binding<Msg> {
-    pub node: u32
-    pub kind: u8
-    pub msg: Msg
-}
-
-pub struct Node {
-    pub id: u32
-    pub parent: u32
-    pub kind: NodeKind
-    /// Tag name for `Element`/`Svg`, raw UTF-8 text for `Text`, trusted HTML for `RawHtml`.
-    pub value: str
-    /// Optional reconciliation key for list items and memoized regions.
-    pub key: str = ""
-    /// Optional revision stamp (non-zero skips diffing the subtree when unchanged).
-    pub rev: u64 = 0u64
-    /// When true, `Reconciler` diffs this element's own attrs/props/bindings but skips its children.
-    pub ignore_children: bool = false
-    /// Island-unique key for `NodeKind.Memo` nodes.
-    pub memo_key: u64 = 0u64
-    /// Index into `View.memo_subs` for a rebuilt `NodeKind.Memo`, or `MEMO_RETAINED` on a hit.
-    pub memo_sub: u32 = 0xffff_ffffu32
-}
-
-/// HTML rendering policy: `Static` omits all hydration markers (0 KB pages);
-/// `Resumable` emits `data-b` node anchors for `resume_ops` adoption.
-@derive(Copy, Eq, Show)
-pub enum HtmlMode {
-    Static
-    Resumable
-}
-
-/// Placeholder message type for pure static / Tier 0 / Tier 1 pages with no WASM reducer.
-@derive(Copy, Eq, Show)
-pub enum NoMsg { Unused }
-
-/// Flat, non-recursive snapshot of one `View.memo` subtree (avoids recursive `View<Msg>` in
-/// `View.memo_subs` and keeps per-row staging compact).
-priv struct MemoSub<Msg> {
-    priv nodes: Vec<Node>
-    priv attrs: Vec<Attr>
-    priv bindings: Vec<Binding<Msg>>
-}
-
-/// Flat-arena semantic HTML/SVG tree built with scoped trailing-closure helpers.
-pub struct View<Msg> {
-    pub nodes: Vec<Node>
-    pub attrs: Vec<Attr>
-    pub bindings: Vec<Binding<Msg>>
-    pub tier: Tier
-    pub has_holes: bool
-    pub islands: Vec<str>
-    priv stack: Vec<u32>
-    priv next_id: u32
-    priv memo_enabled: bool
-    priv memo_revs: Map<u64, u64>
-    priv memo_seq_keys: Vec<u64>
-    priv memo_seq_revs: Vec<u64>
-    priv memo_cursor: u64
-    priv memo_next_keys: Vec<u64>
-    priv memo_next_revs: Vec<u64>
-    priv memo_subs: Vec<MemoSub<Msg>>
-}
-
-pub fn View.new<Msg>() -> View<Msg> {
-    View {
-        nodes: [],
-        attrs: [],
-        bindings: [],
-        tier: .Static,
-        has_holes: false,
-        islands: [],
-        stack: [],
-        next_id: 1u32,
-        memo_enabled: false,
-        memo_revs: Map.new<u64, u64>(),
-        memo_seq_keys: [],
-        memo_seq_revs: [],
-        memo_cursor: 0u64,
-        memo_next_keys: [],
-        memo_next_revs: [],
-        memo_subs: [],
-    }
-}
-
-pub fn View.clear<Msg>(mut v: View<Msg>) {
-    v.nodes.clear()
-    v.attrs.clear()
-    v.bindings.clear()
-    v.tier = .Static
-    v.has_holes = false
-    v.islands.clear()
-    v.stack.clear()
-    v.next_id = 1u32
-    v.memo_enabled = false
-    v.memo_revs.clear()
-    v.memo_seq_keys.clear()
-    v.memo_seq_revs.clear()
-    v.memo_cursor = 0u64
-    v.memo_next_keys.clear()
-    v.memo_next_revs.clear()
-    v.memo_subs.clear()
-}
-
-pub fn View.current_parent<Msg>(v: View<Msg>) -> u32 {
-    let n = v.stack.len()
-    if n == 0u64 { ROOT_ID } else { v.stack[n - 1u64] }
-}
-
-pub fn View.bump_tier<Msg>(mut v: View<Msg>, t: Tier) {
-    v.tier = Tier.max(v.tier, t)
-}
-
-pub fn View.open_kind<Msg>(mut v: View<Msg>, kind: NodeKind, tag: str) -> u32 {
-    let id = v.next_id
-    v.next_id += 1u32
-    let parent = v.current_parent()
-    v.nodes.push(Node { id, parent, kind, value: tag.clone() })
-    v.stack.push(id)
-    id
-}
-
-pub fn View.open<Msg>(mut v: View<Msg>, tag: str) -> u32 {
-    v.open_kind(.Element, tag)
-}
-
-pub fn View.open_svg<Msg>(mut v: View<Msg>, tag: str) -> u32 {
-    v.open_kind(.Svg, tag)
-}
-
-pub fn View.close<Msg>(mut v: View<Msg>) {
-    let _ = v.stack.pop() catch { NotFound { .. } => 0u32 }
-}
-
-pub fn View.el<Msg>(mut v: View<Msg>, tag: str, body: (mut View<Msg>) -> ()) {
-    let _ = v.open(tag)
+pub fn View.el<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
+    let had_key = v.core.open_el(tag, a)
     body(mut v)
-    v.close()
+    v.core.close_el(had_key)
 }
 
-pub fn View.svg_el<Msg>(mut v: View<Msg>, tag: str, body: (mut View<Msg>) -> ()) {
-    let _ = v.open_svg(tag)
+pub fn View.leaf<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}) {
+    let had_key = v.core.open_el(tag, a)
+    v.core.close_el(had_key)
+}
+
+pub fn View.div<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("div", a, body) }
+pub fn View.span<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("span", a, body) }
+pub fn View.p<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("p", a, body) }
+pub fn View.h1<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h1", a, body) }
+pub fn View.h2<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h2", a, body) }
+pub fn View.h3<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h3", a, body) }
+pub fn View.header<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("header", a, body) }
+pub fn View.main_el<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("main", a, body) }
+pub fn View.section<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("section", a, body) }
+pub fn View.aside<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("aside", a, body) }
+pub fn View.footer<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("footer", a, body) }
+pub fn View.nav<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("nav", a, body) }
+pub fn View.ul<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("ul", a, body) }
+pub fn View.li<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("li", a, body) }
+pub fn View.pre<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("pre", a, body) }
+pub fn View.code<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("code", a, body) }
+pub fn View.label<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("label", a, body) }
+
+pub fn View.text<M>(mut v: View<M>, s: str) { v.core.push_text(s) }
+pub fn View.html<M>(mut v: View<M>, h: Html) { v.core.push_raw_html(own_str(h.as_str())) }
+pub fn View.class<M>(mut v: View<M>, name: str) { v.core.add_class(name) }
+pub fn View.attr<M>(mut v: View<M>, name: str, value: str) { v.core.set_attr(name, value) }
+pub fn View.value<M>(mut v: View<M>, val: str) { v.core.set_str_prop("value", val) }
+
+pub fn View.aria<M>(mut v: View<M>, a: Aria) {
+    match a {
+        .Label(s) => v.core.set_attr("aria-label", s),
+        .Selected(b) => v.core.set_attr("aria-selected", if b { "true" } else { "false" }),
+        .Checked(b) => v.core.set_attr("aria-checked", if b { "true" } else { "false" }),
+        .Expanded(b) => v.core.set_attr("aria-expanded", if b { "true" } else { "false" }),
+        .Pressed(b) => v.core.set_attr("aria-pressed", if b { "true" } else { "false" }),
+        .Busy(b) => v.core.set_attr("aria-busy", if b { "true" } else { "false" }),
+        .Invalid(b) => v.core.set_attr("aria-invalid", if b { "true" } else { "false" }),
+        .Current(s) => v.core.set_attr("aria-current", s),
+        .Controls(id) => v.core.set_attr("aria-controls", "bw-${id.raw()}"),
+        .LabelledBy(id) => v.core.set_attr("aria-labelledby", "bw-${id.raw()}"),
+        .DescribedBy(id) => v.core.set_attr("aria-describedby", "bw-${id.raw()}"),
+        .Live(u) => v.core.set_attr("aria-live", if u is .Assertive { "assertive" } else { "polite" }),
+        .Other(k, val) => v.core.set_attr("aria-${k}", val),
+    }
+}
+
+pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
+    let had_key = v.core.open_el("a", a)
+    v.core.set_attr("href", href)
     body(mut v)
-    v.close()
+    v.core.close_el(had_key)
 }
 
-/// Sets a reconciliation key on the currently open element (for keyed lists).
-pub fn View.key<Msg>(mut v: View<Msg>, k: str) {
-    let id = v.current_parent()
-    if id == ROOT_ID { return }
-    let idx = (id - 1u32).to_u64()
-    if idx < v.nodes.len() && v.nodes[idx].id == id {
-        v.nodes[idx].key = k.clone()
+pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: ButtonOpts = ButtonOpts {}) {
+    let had_key = v.core.open_el("button", Attrs {
+        key,
+        class: o.class,
+        label: o.label,
+        title: o.title,
+        disabled: o.disabled,
+    })
+    v.core.set_attr("type", "button")
+    if v.core.register_handler(EV_CLICK, 0u8) {
+        v.routed.push(move msg)
     }
+    v.core.push_text(text)
+    v.core.close_el(had_key)
 }
 
-/// Sets a revision stamp on the currently open element. When `r != 0` equals the matched node's
-/// previous stamp, `Reconciler` skips attribute, text and child diffing for the whole subtree.
-/// The subtree is still drawn into the `View`, and its DOM IDs, handler slots and `Msg`s are still
-/// carried over. Change `r` whenever the content changes. Controlled props inside a skipped subtree
-/// are not re-sent, so leave `rev` off rows whose reducer can reject an edit.
-pub fn View.rev<Msg>(mut v: View<Msg>, r: u64) {
-    let id = v.current_parent()
-    if id == ROOT_ID { return }
-    let idx = (id - 1u32).to_u64()
-    if idx < v.nodes.len() && v.nodes[idx].id == id {
-        v.nodes[idx].rev = r
-    }
-}
-
-/// Renders a memoized single-root subtree keyed by an island-unique `key` and revision `rev`.
-/// When `rev != 0` matches the currently mounted entry for `key` (via `Reconciler.begin_view`
-/// or `IslandHost.dispatch*`), `body` is NOT called at all and the previous DOM subtree and
-/// event bindings are retained in O(1). `body` must emit exactly one root element.
-pub fn View.memo<Msg: std.Storable>(
-    mut v: View<Msg>,
-    key: u64,
-    rev: u64,
-    body: (mut View<Msg>) -> (),
+pub fn View.field<M>(
+    mut v: View<M>,
+    key: str,
+    label: str,
+    value: str,
+    o: FieldOpts = FieldOpts {},
+    send: (move str) -> M,
 ) {
-    if !v.memo_enabled {
-        body(mut v)
-        return
+    let name = if o.name.is_empty() { key.clone() } else { own_str(o.name) }
+    let had_key = v.core.open_el("input", Attrs {
+        key,
+        class: o.class,
+        label,
+        disabled: o.disabled,
+    })
+    let ty = match o.kind {
+        .Text => "text",
+        .Area => "text",
+        .Email => "email",
+        .Number => "number",
+        .Search => "search",
+        .Tel => "tel",
+        .Url => "url",
+        .Date => "date",
     }
-    let hit: bool = false
-    let cur = v.memo_cursor
-    if cur < v.memo_seq_keys.len() && v.memo_seq_keys[cur] == key {
-        v.memo_cursor = cur + 1u64
-        hit = rev != 0u64 && v.memo_seq_revs[cur] == rev
-    } else if rev != 0u64 {
-        match v.memo_revs.lookup(key) {
-            .Some(prev_rev) => { hit = prev_rev == rev }
-            .None => { hit = false }
-        }
+    v.core.set_attr("type", ty)
+    v.core.set_attr("name", name)
+    if !o.placeholder.is_empty() { v.core.set_attr("placeholder", own_str(o.placeholder)) }
+    if !o.autocomplete.is_empty() { v.core.set_attr("autocomplete", own_str(o.autocomplete)) }
+    if o.required { v.core.set_attr("required", "") }
+    if o.readonly { v.core.set_attr("readonly", "") }
+    if !o.error.is_empty() { v.core.set_attr("aria-invalid", "true") }
+    v.core.set_str_prop("value", value)
+    if v.core.register_handler(EV_INPUT, 0u8) {
+        let ev = decode_raw<InputEv>(v.core.payload) ?? InputEv { value: std.text.from_utf8_lossy(v.core.payload) }
+        v.routed.push(send(move ev.value))
     }
+    v.core.close_el(had_key)
+}
+
+pub fn View.checkbox<M>(mut v: View<M>, key: str, label: str, on: bool, send: bool -> M) {
+    let had_key = v.core.open_el("input", Attrs { key, label })
+    v.core.set_attr("type", "checkbox")
+    v.core.set_bool_prop("checked", on)
+    if v.core.register_handler(EV_CHANGE, 0u8) {
+        let ev = decode_raw<InputEv>(v.core.payload) ?? InputEv { checked: !on }
+        v.routed.push(send(ev.checked))
+    }
+    v.core.close_el(had_key)
+}
+
+/// Progressive-enhancement POST form: submits natively with 0 JS, sends `Form` once hydrated.
+pub fn View.form<M>(
+    mut v: View<M>,
+    key: str,
+    action: str,
+    send: (move Form) -> M,
+    body: (mut View<M>) -> (),
+) {
+    let had_key = v.core.open_el("form", Attrs { key })
+    v.core.set_attr("method", "post")
+    v.core.set_attr("action", action)
+    let hit = v.core.register_handler(EV_SUBMIT, 1u8)
+    body(mut v)
     if hit {
-        let id = v.next_id
-        v.next_id += 1u32
-        let parent = v.current_parent()
-        v.nodes.push(Node { id, parent, kind: .Memo, value: "", rev, memo_key: key, memo_sub: MEMO_RETAINED })
-        v.memo_next_keys.push(key)
-        v.memo_next_revs.push(rev)
+        let raw = std.text.from_utf8_lossy(v.core.payload)
+        let f = Form.from_urlencoded(raw)
+        let msg = send(move f)
+        v.routed.push(move msg)
+    }
+    v.core.close_el(had_key)
+}
+
+pub fn View.submit<M>(mut v: View<M>, label: str, a: Attrs = Attrs {}) {
+    let had_key = v.core.open_el("button", a)
+    v.core.set_attr("type", "submit")
+    v.core.push_text(label)
+    v.core.close_el(had_key)
+}
+
+pub fn View.each<M, T>(mut v: View<M>, items: [T], key: T -> str, body: (T, mut View<M>) -> ()) {
+    for i in 0..items.len() {
+        let k = key(items[i])
+        let _ = v.core.push_scope(k)
+        body(items[i], mut v)
+        v.core.pop_scope()
+    }
+}
+
+// ── Tier 1 declarative actions (zero WASM) ───────────────────────────────────
+
+pub fn View.tap<M>(mut v: View<M>, move t: Tap) {
+    v.core.has_tap = true
+    match move t {
+        .Copy { text, done } => {
+            v.core.set_attr("data-bw-tap", "copy")
+            v.core.set_attr("data-bw-copy", text)
+            v.core.set_attr("data-bw-done", done)
+        },
+        .Tab { group, panel, selected, query } => {
+            v.core.set_attr("data-bw-tap", "tab")
+            v.core.set_attr("data-bw-group", group)
+            v.core.set_attr("data-bw-panel", panel)
+            v.core.set_attr("role", "tab")
+            v.core.set_attr("aria-selected", if selected { "true" } else { "false" })
+            if !query.is_empty() { v.core.set_attr("data-bw-query", query) }
+        },
+        .Toggle { target } => {
+            v.core.set_attr("data-bw-tap", "toggle")
+            v.core.set_attr("data-bw-target", target)
+        },
+        .DocAttr { name, value, remember } => {
+            v.core.set_attr("data-bw-tap", "doc-attr")
+            v.core.set_attr("data-bw-name", name)
+            v.core.set_attr("data-bw-value", value)
+            if remember { v.core.set_attr("data-bw-remember", "1") }
+        },
+    }
+}
+
+// ── Local widget state ───────────────────────────────────────────────────────
+
+pub fn View.local<M, T: Wire>(mut v: View<M>, key: str, move initial: T) -> Local<T> {
+    let id = v.core.scope_id().child("local:${key}")
+    let schema = Wire.schema<T>()
+    if v.core.store.get_local_bytes(id.raw(), schema) is .Some(bytes) {
+        if (try { decode_raw<T>(bytes)? }) is .Ok(val) {
+            return Local { id, value: move val }
+        }
+    }
+    let encoded = encode_raw<T>(initial)
+    v.core.store.set_local_bytes(id.raw(), schema, move encoded)
+    Local { id, value: move initial }
+}
+
+pub fn View.on_local<M, E: Wire, T: Wire + Storable>(
+    mut v: View<M>,
+    ev: On<E>,
+    l: Local<T>,
+    o: Listen = Listen {},
+    edit: (mut T, E) -> (),
+) {
+    if v.core.register_handler(ev.code, o.flags()) {
+        let .Ok(decoded) = try { decode_raw<E>(v.core.payload)? } else { return }
+        let schema = Wire.schema<T>()
+        let cur_opt = v.core.store.get_local_bytes(l.id.raw(), schema)
+        let .Some(bytes) = cur_opt else { return }
+        let cur_res: Result<T, WireError> = try { decode_raw<T>(bytes)? }
+        match move cur_res {
+            .Ok(cur) => {
+                edit(mut cur, decoded)
+                v.core.store.set_local_bytes(l.id.raw(), schema, encode_raw<T>(cur))
+            },
+            .Err(_) => return,
+        }
+        v.core.local_dirty = true
+    }
+}
+
+// ── Events, timers, routing, fetch, load ─────────────────────────────────────
+
+pub fn View.on<M, E: Wire>(mut v: View<M>, ev: On<E>, o: Listen = Listen {}, f: E -> Option<M>) {
+    if v.core.register_handler(ev.code, o.flags()) {
+        let .Ok(decoded) = try { decode_raw<E>(v.core.payload)? } else { return }
+        if f(decoded) is .Some(msg) {
+            v.routed.push(move msg)
+        }
+    }
+}
+
+pub fn View.on_click<M>(mut v: View<M>, move msg: M) {
+    if v.core.register_handler(EV_CLICK, 0u8) {
+        v.routed.push(move msg)
+    }
+}
+
+pub fn View.on_double_tap<M>(mut v: View<M>, move msg: M) {
+    if v.core.register_handler(EV_DBL_CLICK, 0u8) {
+        v.routed.push(move msg)
+    }
+}
+
+pub fn View.after<M>(mut v: View<M>, key: str, wait: std.time.Duration, move msg: M) {
+    if v.core.is_route() {
+        if v.core.matches_timer(key) {
+            v.routed.push(move msg)
+        }
         return
     }
-    let sub = View.new<Msg>()
-    body(mut sub)
-    if sub.nodes.is_empty() { return }
-    v.bump_tier(sub.tier)
-    let View { nodes, attrs, bindings, .. } = sub
-    let si = v.memo_subs.len().to_u32()
-    v.memo_subs.push(MemoSub { nodes: move nodes, attrs: move attrs, bindings: move bindings })
-    let id = v.next_id
-    v.next_id += 1u32
-    let parent = v.current_parent()
-    v.nodes.push(Node { id, parent, kind: .Memo, value: "", rev, memo_key: key, memo_sub: si })
-    v.memo_next_keys.push(key)
-    v.memo_next_revs.push(rev)
+    let ms: u32 = if wait.ns <= 0i64 { 0u32 } else { (wait.ns / 1_000_000i64).to_u32() }
+    v.core.timer_decls.push(TimerDecl { key: key.clone(), ms })
 }
 
-/// Marks the currently open element as an opaque JS-widget host (`data-b-ignore=""`).
-/// Its own attributes, properties, and event bindings continue to be diffed, while its
-/// children are left untouched during reconciliation and unadopted during `resume_ops`.
-pub fn View.ignore_children<Msg>(mut v: View<Msg>) {
-    let id = v.current_parent()
-    if id == ROOT_ID { return }
-    let idx = (id - 1u32).to_u64()
-    if idx < v.nodes.len() && v.nodes[idx].id == id {
-        v.nodes[idx].ignore_children = true
+pub fn View.on_route<R: Route + Storable, M>(mut v: View<M>, _o: NavOpts = NavOpts {}, f: (move R) -> M) {
+    if v.core.is_route() {
+        if v.core.matches_route() {
+            let path = std.text.from_utf8_lossy(v.core.payload)
+            let parsed_opt = Route.parse<R>(path)
+            match move parsed_opt {
+                .Some(parsed) => {
+                    let msg = f(move parsed)
+                    v.routed.push(move msg)
+                },
+                .None => (),
+            }
+        }
+        return
     }
-    v.attr("data-b-ignore", "")
+    v.core.wants_route = true
 }
 
-/// Attaches a named client-side JS lifecycle hook (`data-bw-hook`) to the currently open element.
-pub fn View.hook<Msg>(mut v: View<Msg>, name: str) {
-    v.attr("data-bw-hook", name)
-}
-
-/// Attaches a named client-side JS lifecycle hook (`data-bw-hook`) and its ES module URL
-/// (`data-bw-hook-src`), sanitized through `SafeUrl.parse`. Unsafe URLs are omitted.
-pub fn View.hook_src<Msg>(mut v: View<Msg>, name: str, src: str) {
-    v.attr("data-bw-hook", name)
-    match SafeUrl.parse(src) {
-        .Some(u) => v.attr("data-bw-hook-src", u.as_str().to_owned()),
-        .None => (),
+pub fn decode_fetch_payload(payload: [u8]) -> Result<Reply, FetchErr> {
+    let r = WireIn.new(payload)
+    let ok = r.u8() ?? 0u8
+    let status = r.u16() ?? 0u16
+    let body = r.bytes() ?? []
+    if ok == 1u8 {
+        if status >= 200u16 && status < 300u16 {
+            .Ok(Reply { status, headers: [], body })
+        } else {
+            .Err(.Status(status, std.text.from_utf8_lossy(body)))
+        }
+    } else if ok == 2u8 {
+        .Err(.Aborted)
+    } else if ok == 3u8 {
+        .Err(.Timeout)
+    } else {
+        .Err(.Offline)
     }
 }
 
-/// Shared by `attr` and `prop_str`: refuses `on*`, `srcdoc`, raw-HTML sinks and unsafe URLs.
-/// Trusted markup goes through `View.raw_html` with a `SafeHtml`.
-priv fn view_is_safe_field(name: str, val: str) -> bool {
-    if eq_ci(name, "innerHTML") || eq_ci(name, "outerHTML") { return false }
-    if (eq_ci(name, "data") || eq_ci(name, "background")) && !is_safe_url(val) { return false }
-    is_safe_attr(name, val)
+pub fn View.on_fetch<M>(mut v: View<M>, key: str, f: (move Result<Reply, FetchErr>) -> M) {
+    if v.core.matches_fetch(key) {
+        let res = decode_fetch_payload(v.core.payload)
+        v.routed.push(f(move res))
+    }
 }
 
-/// Sets an attribute on the currently open element (see `view_is_safe_field` for what is refused).
-pub fn View.attr<Msg>(mut v: View<Msg>, name: str, val: str) {
-    let node = v.current_parent()
-    if node == ROOT_ID || !view_is_safe_field(name, val) { return }
-    v.attrs.push(Attr { node, name: name.clone(), val: val.clone() })
+pub fn View.load<T: std.Json + Wire, M>(
+    mut v: View<M>,
+    key: str,
+    url: str,
+    o: ReadOpts = ReadOpts {},
+) -> Loaded<T> {
+    let schema = Wire.schema<T>()
+    let is_ssr = v.core.is_ssr()
+    let idx = v.core.store.touch_load(key, url, schema, o.seeded, o.fresh, is_ssr)
+    let has_val = v.core.store.loads[idx].has_value
+    let loading = v.core.store.loads[idx].loading
+    let err = v.core.store.loads[idx].error.clone()
+    if has_val {
+        let raw = v.core.store.loads[idx].json.clone()
+        match try { std.json.decode<T>(raw)? } {
+            .Ok(val) => Loaded { value: .Some(move val), error: err, loading },
+            .Err(_) => Loaded { value: .None, error: .Some(.BadJson(key.clone())), loading },
+        }
+    } else {
+        Loaded { value: .None, error: err, loading }
+    }
 }
 
-/// Sets a boolean HTML attribute (e.g. `hidden`, `disabled`, `open`, `required`) when `on` is true.
-pub fn View.bool_attr<Msg>(mut v: View<Msg>, name: str, on: bool) {
-    if !on { return }
-    let node = v.current_parent()
-    if node == ROOT_ID || !is_safe_attr_name(name) { return }
-    v.attrs.push(Attr { node, name: name.clone(), val: "", is_bool: true })
+// ── Motion ───────────────────────────────────────────────────────────────────
+
+pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOpts = MoveOpts {}) -> Num {
+    let id = v.core.scope_id().child("spring:${key}").raw()
+    if !v.core.is_route() {
+        v.core.store.touch_spring(id, to, o.token.enter, o.lane, o.from, false)
+    }
+    Num.spring(id)
 }
 
-/// Sets a live DOM string property (e.g. `value` on `<input>`) while also emitting it in SSR HTML.
-/// Applies the same name and URL checks as `attr`.
-/// `value` is controlled: every update writes it back over what the user typed, so pair it with
-/// `on_input`, or use `attr("value", ...)` for an initial value only.
-pub fn View.prop_str<Msg>(mut v: View<Msg>, name: str, val: str) {
-    let node = v.current_parent()
-    if node == ROOT_ID || !view_is_safe_field(name, val) { return }
-    v.attrs.push(Attr { node, name: name.clone(), val: val.clone(), is_prop: true })
+pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOpts = MoveOpts {}) -> Num {
+    let id = v.core.scope_id().child("follow:${key}").raw()
+    if !v.core.is_route() {
+        v.core.store.touch_spring(id, 0.0, o.token.enter, o.lane, o.from, true)
+        if !v.core.is_ssr() {
+            v.core.aims.push(AimReq {
+                spring_id: id,
+                target_key: aim.target.raw(),
+                container_key: aim.container.raw(),
+                edge: aim.edge.code(),
+            })
+        }
+    }
+    Num.spring(id)
 }
 
-/// Sets a live DOM boolean property (e.g. `checked` on `<input type="checkbox">`).
-pub fn View.prop_bool<Msg>(mut v: View<Msg>, name: str, on: bool) {
-    let node = v.current_parent()
-    if node == ROOT_ID || !is_safe_attr_name(name) { return }
-    v.attrs.push(Attr { node, name: name.clone(), val: if on { "1" } else { "0" }, is_bool: true, is_prop: true })
+pub fn View.bind<M>(mut v: View<M>, move prop: Prop, n: Num) {
+    v.core.add_binding(move prop, n)
 }
 
-pub fn View.text<Msg>(mut v: View<Msg>, content: str) {
-    let id = v.next_id
-    v.next_id += 1u32
-    let parent = v.current_parent()
-    v.nodes.push(Node { id, parent, kind: .Text, value: content.clone() })
+pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOpts = AnimateOpts {}) {
+    if !(o.when is .Always) { return }
+    let n = v.spring("anim", to, MoveOpts { token: o.token, lane: o.lane, from: o.from })
+    v.bind(move prop, n)
 }
 
-/// Inserts sealed, pre-trusted HTML (e.g. pre-rendered island SSR or sanitized markdown).
-pub fn View.raw_html<Msg>(mut v: View<Msg>, html: SafeHtml) {
-    let id = v.next_id
-    v.next_id += 1u32
-    let parent = v.current_parent()
-    v.nodes.push(Node { id, parent, kind: .RawHtml, value: html.as_str().to_owned() })
-}
-
-pub fn View.on<Msg>(mut v: View<Msg>, kind: u8, move msg: Msg) {
-    let node = v.current_parent()
-    if node == ROOT_ID { return }
-    v.bindings.push(Binding { node, kind, msg: move msg })
-}
-
-pub fn View.on_click<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_CLICK, move msg) }
-pub fn View.on_input<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_INPUT, move msg) }
-pub fn View.on_submit<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_SUBMIT, move msg) }
-pub fn View.on_change<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_CHANGE, move msg) }
-pub fn View.on_keydown<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_KEYDOWN, move msg) }
-pub fn View.on_keyup<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_KEYUP, move msg) }
-pub fn View.on_focus<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_FOCUS, move msg) }
-pub fn View.on_blur<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_BLUR, move msg) }
-pub fn View.on_pointer_down<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_DOWN, move msg) }
-pub fn View.on_pointer_move<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_MOVE, move msg) }
-pub fn View.on_pointer_up<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_UP, move msg) }
-pub fn View.on_pointer_cancel<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_CANCEL, move msg) }
-pub fn View.on_pointer_enter<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_ENTER, move msg) }
-pub fn View.on_pointer_leave<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_LEAVE, move msg) }
-pub fn View.on_lost_pointer_capture<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_LOST_POINTER_CAPTURE, move msg) }
-pub fn View.on_wheel<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_WHEEL, move msg) }
-pub fn View.on_scroll<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_SCROLL, move msg) }
-pub fn View.on_copy<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_COPY, move msg) }
-pub fn View.on_select<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_SELECT, move msg) }
-
-pub fn View.has_events<Msg>(v: View<Msg>) -> bool { !v.bindings.is_empty() }
-
-/// Composes a child component with its own `Child` message type into `v` with zero wrapper DOM node.
-pub fn View.scope<Msg, Child>(
-    mut v: View<Msg>,
-    wrap: (move Child) -> Msg,
-    body: (mut View<Child>) -> (),
+pub fn View.show<M>(
+    mut v: View<M>,
+    key: str,
+    on: bool,
+    o: PresenceOpts = PresenceOpts {},
+    body: (move Presence, mut View<M>) -> (),
 ) {
-    let sub = View.new<Child>()
-    body(mut sub)
-    let base = v.next_id - 1u32
-    let host_parent = v.current_parent()
-    v.bump_tier(sub.tier)
-    if sub.has_holes { v.has_holes = true }
-    for i in 0..sub.islands.len() { v.islands.push(sub.islands[i].clone()) }
-    for i in 0..sub.nodes.len() {
-        let n = sub.nodes[i]
-        let mapped_parent = if n.parent == ROOT_ID { host_parent } else { n.parent + base }
-        v.nodes.push(Node {
-            id: n.id + base,
-            parent: mapped_parent,
-            kind: n.kind,
-            value: n.value.clone(),
-            key: n.key.clone(),
-            rev: n.rev,
-            ignore_children: n.ignore_children,
-        })
-    }
-    for i in 0..sub.attrs.len() {
-        let a = sub.attrs[i]
-        v.attrs.push(Attr {
-            node: a.node + base,
-            name: a.name.clone(),
-            val: a.val.clone(),
-            is_bool: a.is_bool,
-            is_prop: a.is_prop,
-        })
-    }
-    v.next_id = base + sub.next_id
-    let View { bindings, .. } = sub
-    let rev: Vec<Binding<Child>> = Vec.with_capacity<Binding<Child>>(bindings.len())
-    while !bindings.is_empty() {
-        let b = bindings.pop() catch { NotFound { .. } => break }
-        rev.push(move b)
-    }
-    while !rev.is_empty() {
-        let b = rev.pop() catch { NotFound { .. } => break }
-        let Binding { node, kind, msg } = b
-        v.bindings.push(Binding { node: node + base, kind, msg: wrap(move msg) })
+    let target: f32 = if on { 1.0 } else { 0.0 }
+    let p = v.spring("show:${key}", target, MoveOpts { token: o.token, lane: .Fade, from: .Some(target) })
+    let cur = v.core.store.spring_value(p) ?? target
+    if on || cur > 0.01 {
+        let pres = Presence { progress: p, signed: p.lerp(1.0, 0.0) }
+        body(move pres, mut v)
     }
 }
 
-/// Embeds a Tier 2 WASM island whose SSR subtree is rendered with independent `data-b` anchors
-/// (starting at 1) so `bw_resume` adopts it cleanly while the surrounding page stays marker-free.
-/// Prefer `island_of` / `island_client_only` for drift-proof ergonomic bindings.
-pub fn View.island<Msg, IslandMsg>(
-    mut v: View<Msg>,
-    spec: IslandSpec,
-    ssr_body: (mut View<IslandMsg>) -> (),
-) {
-    let resume = spec.resume
-    let sub = View.new<IslandMsg>()
-    ssr_body(mut sub)
-    let inner = sub.render_html(if resume { .Resumable } else { .Static })
-    view_emit_island(mut v, spec, resume, move inner)
-}
+// ── Full-document SSR ────────────────────────────────────────────────────────
 
-/// Embeds a resumable SSR island rendered directly by its own `init_state` and
-/// `draw` functions, preventing empty-shell flicker and SSR/client DOM drift.
-pub fn View.island_of<Msg, S, IslandMsg>(
-    mut v: View<Msg>,
-    spec: IslandSpec,
-    init_state: fn(str) -> S,
-    draw: fn(S, mut View<IslandMsg>) -> (),
-) {
-    let sub = View.new<IslandMsg>()
-    let s = init_state(spec.state)
-    draw(s, mut sub)
-    let inner = sub.render_html(.Resumable)
-    view_emit_island(mut v, spec, true, move inner)
-}
-
-/// Embeds a client-only island (no SSR resume). Renders `fallback` as static
-/// HTML until the island mounts and replaces it.
-pub fn View.island_client_only<Msg>(
-    mut v: View<Msg>,
-    spec: IslandSpec,
-    fallback: (mut View<NoMsg>) -> (),
-) {
-    let sub = View.new<NoMsg>()
-    fallback(mut sub)
-    let inner = sub.render_html(.Static)
-    view_emit_island(mut v, spec, false, move inner)
-}
-
-priv fn view_emit_island<Msg>(
-    mut v: View<Msg>,
-    spec: IslandSpec,
-    resume: bool,
-    move inner: str,
-) {
-    v.bump_tier(.Wasm)
-    v.islands.push(spec.src.clone())
-    let _ = v.open("div")
-    if !spec.class_name.is_empty() { v.attr("class", spec.class_name) }
-    v.attr("data-bw-island", spec.name)
-    v.attr("data-bw-src", spec.src)
-    v.attr("data-bw-on", spec.trigger.as_str())
-    if !spec.state.is_empty() { v.attr("data-bw-state", spec.state) }
-    if !spec.entry.is_empty() { v.attr("data-bw-entry", spec.entry) }
-    if !resume { v.attr("data-bw-mode", "mount") }
-    v.raw_html(SafeHtml.raw_trusted(move inner))
-    v.close()
-}
-
-/// Emits a streaming SSR placeholder hole that `web.stream_chunk(id, view)` fills out of order.
-pub fn View.hole<Msg>(mut v: View<Msg>, id: str, fallback: (mut View<Msg>) -> ()) {
-    v.has_holes = true
-    let _ = v.open("div")
-    v.attr("data-bw-hole", id)
-    fallback(mut v)
-    v.close()
-}
-
-/// Renders a `Cell<T, E>`: emits a streaming hole while `.Pending`, or renders `.Ready` / `.Failed`.
-pub fn View.cell<Msg: std.Storable, T, E>(
-    mut v: View<Msg>,
-    hole_id: str,
-    c: Cell<T, E>,
-    on_pending: (mut View<Msg>) -> (),
-    on_ready: (T, mut View<Msg>) -> (),
-    on_failed: (E, mut View<Msg>) -> (),
-) {
-    match c {
-        .Pending => v.hole(hole_id, on_pending),
-        .Ready(val) => on_ready(val, mut v),
-        .Failed(err) => on_failed(err, mut v),
+pub fn page(head: Head, body: (mut View<Empty>) -> ()) -> str {
+    let v = View.from_core<Empty>(ViewCore.new_render(Store.new(), true))
+    body(mut v)
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<!doctype html><html lang=\"")
+    push_escaped(mut out, if head.lang.is_empty() { "en" } else { own_str(head.lang) })
+    out.push_byte('"')
+    match head.dir {
+        .Rtl => out.push_str(" dir=\"rtl\""),
+        .Auto => out.push_str(" dir=\"auto\""),
+        _ => (),
     }
-}
-
-/// Renders a `Cell<T, E>` inline without setting `has_holes` or emitting a `data-bw-hole` wrapper
-/// (for SPAs and client-side islands that do not use out-of-order streaming SSR).
-pub fn View.cell_inline<Msg: std.Storable, T, E>(
-    mut v: View<Msg>,
-    c: Cell<T, E>,
-    on_pending: (mut View<Msg>) -> (),
-    on_ready: (T, mut View<Msg>) -> (),
-    on_failed: (E, mut View<Msg>) -> (),
-) {
-    match c {
-        .Pending => on_pending(mut v),
-        .Ready(val) => on_ready(val, mut v),
-        .Failed(err) => on_failed(err, mut v),
+    out.push_str("><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    if !head.title.is_empty() {
+        out.push_str("<title>")
+        push_escaped(mut out, own_str(head.title))
+        out.push_str("</title>")
     }
+    if !head.description.is_empty() {
+        out.push_str("<meta name=\"description\" content=\"")
+        push_escaped(mut out, own_str(head.description))
+        out.push_str("\">")
+    }
+    if !head.theme_color.is_empty() {
+        out.push_str("<meta name=\"theme-color\" content=\"")
+        push_escaped(mut out, own_str(head.theme_color))
+        out.push_str("\">")
+    }
+    if head.noindex {
+        out.push_str("<meta name=\"robots\" content=\"noindex\">")
+    }
+    if !head.icon.is_empty() && is_safe_url(own_str(head.icon)) {
+        out.push_str("<link rel=\"icon\" href=\"")
+        push_escaped(mut out, own_str(head.icon))
+        out.push_str("\">")
+    }
+    if !head.styles.is_empty() && is_safe_url(own_str(head.styles)) {
+        out.push_str("<link rel=\"stylesheet\" href=\"")
+        push_escaped(mut out, own_str(head.styles))
+        out.push_str("\">")
+    }
+    if !head.preload.is_empty() && is_safe_url(own_str(head.preload)) {
+        out.push_str("<link rel=\"preload\" href=\"")
+        push_escaped(mut out, own_str(head.preload))
+        out.push_str("\" as=\"fetch\" crossorigin>")
+    }
+    for i in 0..head.more.len() {
+        let t = head.more[i]
+        out.push_byte('<')
+        out.push_str(t.kind)
+        for j in 0..t.attrs.len() {
+            let (k, val) = t.attrs[j]
+            if is_safe_attr_name(k) && (!is_url_attr(k) || is_safe_url(val)) {
+                out.push_byte(' ')
+                out.push_str(k)
+                out.push_str("=\"")
+                push_escaped(mut out, val)
+                out.push_byte('"')
+            }
+        }
+        out.push_byte('>')
+        if !is_void_tag(t.kind) {
+            out.push_str(t.body)
+            out.push_str("</")
+            out.push_str(t.kind)
+            out.push_byte('>')
+        }
+    }
+    out.push_str("</head><body>")
+    render_tree_html(v.core.tree, mut out)
+    out.push_str("</body></html>")
+    std.text.from_utf8_lossy(out.view_of())
 }

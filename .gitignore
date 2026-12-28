@@ -1,8 +1,5 @@
-.blood/
 target/
-out/
-*.wasm
-*.wasm.gz
-*.wasm.br
-node_modules/
-.DS_Store
+.blood/
+*.db
+*.db-wal
+*.db-shm
