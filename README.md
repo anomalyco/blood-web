@@ -35,11 +35,11 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 
 ## Measured sizes
 
-JS measured Dec 27, 2026:
+JS measured Dec 28, 2026:
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` | Tier 1 and up | 39,338 B | 13,845 B | **12,409 B** |
+| `blood-dom.min.js` | Tier 1 and up | 39,327 B | 13,838 B | **12,412 B** |
 | `blood-canvas2d.min.js` | Canvas 2D | 5,308 B | 1,913 B | **1,711 B** |
 | `blood-gpu.min.js` | WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
 | `blood-audio.min.js` | Web Audio | 8,306 B | 3,210 B | **2,936 B** |

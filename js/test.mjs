@@ -8,7 +8,7 @@ import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
 import { gzipSync, brotliCompressSync, constants } from "node:zlib";
-import { mountWasm, createHost, decodeBase64, selectTab, guessPlatform } from "./blood-dom.js";
+import { mountWasm, createHost, decodeBase64, initClientOps, selectTab, guessPlatform } from "./blood-dom.js";
 import { createWorker } from "./blood-worker.js";
 import { applyCanvas2d } from "./blood-canvas2d.js";
 import { resolveSafePath, startServer } from "./serve.mjs";
@@ -848,6 +848,63 @@ function makeFrame(ops, flags = 0) {
   const raw = decodeBase64("QldPUA==");
   assert(String.fromCharCode(...raw) === "BWOP", "decodeBase64");
   console.log("PASS Tier 1 helpers + base64 BWOP");
+}
+
+// 4b. data-bw-copy only flashes Copied when clipboard.writeText resolves
+{
+  const makeCopyDoc = (btn) => {
+    const doc = {
+      handlers: new Map(),
+      addEventListener(n, fn) { doc.handlers.set(n, fn); },
+      querySelectorAll() { return []; },
+      querySelector() { return null; },
+      dispatchClick(target) {
+        doc.handlers.get("click")?.({ target });
+      },
+    };
+    btn.closest = (sel) => (sel.includes("[data-bw-copy]") ? btn : null);
+    return doc;
+  };
+
+  // No navigator.clipboard (e.g. plain HTTP): stay unchanged.
+  const bNo = new FakeNode("button");
+  bNo.textContent = "Copy";
+  bNo.setAttribute("data-bw-copy", "hello");
+  bNo.setAttribute("data-bw-copied", "Copied!");
+  const dNo = makeCopyDoc(bNo);
+  initClientOps(dNo, { navigator: {} });
+  dNo.dispatchClick(bNo);
+  await Promise.resolve();
+  assert(!bNo.hasAttribute("data-copied") && bNo.textContent === "Copy", "copy without clipboard must not flash");
+
+  // writeText rejects: stay unchanged.
+  const bRej = new FakeNode("button");
+  bRej.textContent = "Copy";
+  bRej.setAttribute("data-bw-copy", "hello");
+  bRej.setAttribute("data-bw-copied", "Copied!");
+  const dRej = makeCopyDoc(bRej);
+  initClientOps(dRej, { navigator: { clipboard: { writeText: () => Promise.reject(new Error("denied")) } } });
+  dRej.dispatchClick(bRej);
+  await new Promise((r) => setTimeout(r, 0));
+  assert(!bRej.hasAttribute("data-copied") && bRej.textContent === "Copy", "rejected copy must not flash");
+
+  // writeText resolves: flash Copied! and set data-copied="true".
+  const bOk = new FakeNode("button");
+  bOk.textContent = "Copy";
+  bOk.setAttribute("data-bw-copy", "hello");
+  bOk.setAttribute("data-bw-copied", "Copied!");
+  const dOk = makeCopyDoc(bOk);
+  let wrote = "";
+  initClientOps(dOk, { navigator: { clipboard: { writeText: (s) => { wrote = s; return Promise.resolve(); } } } });
+  dOk.dispatchClick(bOk);
+  await Promise.resolve();
+  try {
+    assert(wrote === "hello", "writeText should receive copy text");
+    assert(bOk.getAttribute("data-copied") === "true" && bOk.textContent === "Copied!", "resolved copy should flash");
+  } finally {
+    if (bOk.__bwTimer) clearTimeout(bOk.__bwTimer);
+  }
+  console.log("PASS data-bw-copy clipboard availability");
 }
 
 // 5. Built landing site invariants
