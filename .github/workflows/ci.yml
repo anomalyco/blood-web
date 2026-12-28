@@ -21,8 +21,8 @@ jobs:
     permissions:
       contents: read
     env:
-      BLOOD_VERSION: "0.0.23"
-      BLOOD_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
       SOURCE_DATE_EPOCH: "1700000000"
     steps:
       - name: Configure Git LF line endings
@@ -84,10 +84,10 @@ jobs:
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/blood-web-dl/blood-0.0.23-linux-x86_64.tar.gz
-          key: blood-0.0.23-linux-x86_64-22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          path: ${{ runner.temp }}/blood-web-dl/blood-0.0.25-linux-x86_64.tar.gz
+          key: blood-0.0.25-linux-x86_64-0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
 
-      - name: Install and verify Blood 0.0.23
+      - name: Install and verify Blood 0.0.25
         shell: bash
         run: |
           set -euo pipefail
@@ -183,8 +183,8 @@ jobs:
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/blood-web-tc/downloads/blood-0.0.23-windows-x86_64.zip
-          key: blood-0.0.23-windows-x86_64-5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+          path: ${{ runner.temp }}/blood-web-tc/downloads/blood-0.0.25-windows-x86_64.zip
+          key: blood-0.0.25-windows-x86_64-5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914
 
       - name: Verify LLVM, Bun, and PowerShell script hygiene
         shell: pwsh
@@ -250,7 +250,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $bloodExe = Join-Path $env:RUNNER_TEMP 'blood-web-tc\blood-0.0.23\bin\blood.exe'
+          $bloodExe = Join-Path $env:RUNNER_TEMP 'blood-web-tc\blood-0.0.25\bin\blood.exe'
           $env:BLOOD_CC = 'C:\Program Files\LLVM\bin\clang.exe'
           $env:PATH = "C:\Program Files\LLVM\bin;$($env:PATH)"
           $env:BLOOD_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'blood-web-cache'
