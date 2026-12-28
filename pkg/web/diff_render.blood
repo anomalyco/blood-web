@@ -5,7 +5,8 @@ namespace web
 pub fn View.render_html<Msg>(v: View<Msg>, mode: HtmlMode) -> str {
     let out = std.bytes.Bytes.new()
     let idx = diff_build_index(v)
-    render_children_idx(v, idx, ROOT_ID, "", false, mode, mut out)
+    let sel = select_none()
+    render_children_idx(v, idx, ROOT_ID, "", false, mode, mut sel, mut out)
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -244,6 +245,71 @@ priv fn diff_build_index_parts<Msg>(nodes: [Node], vattrs: [Attr], bindings: [Bi
     DiffIndex { child_off, children, attr_off, attrs, bind_off, binds }
 }
 
+priv struct SelectState {
+    priv active: bool
+    priv value: str
+    priv matched: bool
+}
+
+priv fn select_none() -> SelectState {
+    SelectState { active: false, value: "", matched: false }
+}
+
+priv fn is_select_value(n: Node, a: Attr) -> bool {
+    a.is_prop && a.name == "value" && n.value == "select"
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+/// Strips leading/trailing ASCII whitespace and collapses internal runs to a single space
+/// (HTML `<option>` text-content fallback when no `value` attribute is present).
+priv fn option_text_value(nodes: [Node], idx: DiffIndex, opt_id: u32) -> str {
+    let raw = std.bytes.Bytes.new()
+    let ou = opt_id.to_u64()
+    let lo = idx.child_off[ou].to_u64()
+    let hi = idx.child_off[ou + 1u64].to_u64()
+    for ck in lo..hi {
+        let c = nodes[idx.children[ck].to_u64()]
+        if c.kind is .Text { raw.push_str(c.value) }
+    }
+    let s = std.text.from_utf8_lossy(raw.view_of())
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_ws: bool = false
+    let started: bool = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_ws(b) {
+            if started { in_ws = true }
+        } else {
+            if in_ws {
+                out.push_byte(' ')
+                in_ws = false
+            }
+            out.push_byte(b)
+            started = true
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn option_value(nodes: [Node], attrs: [Attr], idx: DiffIndex, opt_id: u32) -> str {
+    let ou = opt_id.to_u64()
+    let alo = idx.attr_off[ou].to_u64()
+    let ahi = idx.attr_off[ou + 1u64].to_u64()
+    let has_val: bool = false
+    let val: str = ""
+    for ak in alo..ahi {
+        let a = attrs[idx.attrs[ak].to_u64()]
+        if !a.is_bool && a.name == "value" {
+            has_val = true
+            val = a.val.clone()
+        }
+    }
+    if has_val { val } else { option_text_value(nodes, idx, opt_id) }
+}
+
 priv fn render_nodes_idx(
     nodes: [Node],
     attrs: [Attr],
@@ -252,6 +318,7 @@ priv fn render_nodes_idx(
     parent_tag: str,
     in_svg: bool,
     mode: HtmlMode,
+    mut sel: SelectState,
     mut out: std.bytes.Bytes,
 ) {
     let pu = parent.to_u64()
@@ -290,11 +357,22 @@ priv fn render_nodes_idx(
                     out.push_u64(n.id.to_u64())
                     out.push_byte('"')
                 }
+                let has_select_val: bool = false
+                let select_val: str = ""
+                let suppress_selected: bool = sel.active && n.value == "option"
                 let nu = n.id.to_u64()
                 let alo = idx.attr_off[nu].to_u64()
                 let ahi = idx.attr_off[nu + 1u64].to_u64()
                 for ak in alo..ahi {
                     let a = attrs[idx.attrs[ak].to_u64()]
+                    if is_select_value(n, a) {
+                        has_select_val = true
+                        select_val = a.val.clone()
+                        continue
+                    }
+                    if suppress_selected && a.name == "selected" {
+                        continue
+                    }
                     if a.is_bool {
                         if !a.is_prop || a.val == "1" {
                             out.push_byte(' ')
@@ -308,11 +386,27 @@ priv fn render_nodes_idx(
                         out.push_byte('"')
                     }
                 }
+                if sel.active && !sel.matched && n.value == "option" {
+                    let ov = option_value(nodes, attrs, idx, n.id)
+                    if ov == sel.value {
+                        sel.matched = true
+                        out.push_str(" selected")
+                    }
+                }
                 out.push_byte('>')
                 if !is_void_tag(n.value) {
                     let child_svg = in_svg || (n.kind is .Svg)
                     let child_mode = if n.ignore_children { HtmlMode.Static } else { mode }
-                    render_nodes_idx(nodes, attrs, idx, n.id, n.value, child_svg, child_mode, mut out)
+                    if n.value == "optgroup" {
+                        render_nodes_idx(nodes, attrs, idx, n.id, n.value, child_svg, child_mode, mut sel, mut out)
+                    } else {
+                        let child_sel = if n.value == "select" && has_select_val {
+                            SelectState { active: true, value: select_val, matched: false }
+                        } else {
+                            select_none()
+                        }
+                        render_nodes_idx(nodes, attrs, idx, n.id, n.value, child_svg, child_mode, mut child_sel, mut out)
+                    }
                     out.push_str("</")
                     out.push_str(n.value)
                     out.push_byte('>')
@@ -329,6 +423,7 @@ priv fn render_children_idx<Msg>(
     parent_tag: str,
     in_svg: bool,
     mode: HtmlMode,
+    mut sel: SelectState,
     mut out: std.bytes.Bytes,
 ) {
     let pu = parent.to_u64()
@@ -364,7 +459,7 @@ priv fn render_children_idx<Msg>(
                     if si < v.memo_subs.len() {
                         let s = v.memo_subs[si]
                         let sidx = diff_build_index_parts(s.nodes.view_of(), s.attrs.view_of(), s.bindings.view_of())
-                        render_nodes_idx(s.nodes.view_of(), s.attrs.view_of(), sidx, ROOT_ID, parent_tag, in_svg, mode, mut out)
+                        render_nodes_idx(s.nodes.view_of(), s.attrs.view_of(), sidx, ROOT_ID, parent_tag, in_svg, mode, mut sel, mut out)
                     }
                 }
             }
@@ -376,11 +471,22 @@ priv fn render_children_idx<Msg>(
                     out.push_u64(n.id.to_u64())
                     out.push_byte('"')
                 }
+                let has_select_val: bool = false
+                let select_val: str = ""
+                let suppress_selected: bool = sel.active && n.value == "option"
                 let nu = n.id.to_u64()
                 let alo = idx.attr_off[nu].to_u64()
                 let ahi = idx.attr_off[nu + 1u64].to_u64()
                 for ak in alo..ahi {
                     let a = v.attrs[idx.attrs[ak].to_u64()]
+                    if is_select_value(n, a) {
+                        has_select_val = true
+                        select_val = a.val.clone()
+                        continue
+                    }
+                    if suppress_selected && a.name == "selected" {
+                        continue
+                    }
                     if a.is_bool {
                         if !a.is_prop || a.val == "1" {
                             out.push_byte(' ')
@@ -394,11 +500,27 @@ priv fn render_children_idx<Msg>(
                         out.push_byte('"')
                     }
                 }
+                if sel.active && !sel.matched && n.value == "option" {
+                    let ov = option_value(v.nodes.view_of(), v.attrs.view_of(), idx, n.id)
+                    if ov == sel.value {
+                        sel.matched = true
+                        out.push_str(" selected")
+                    }
+                }
                 out.push_byte('>')
                 if !is_void_tag(n.value) {
                     let child_svg = in_svg || (n.kind is .Svg)
                     let child_mode = if n.ignore_children { HtmlMode.Static } else { mode }
-                    render_children_idx(v, idx, n.id, n.value, child_svg, child_mode, mut out)
+                    if n.value == "optgroup" {
+                        render_children_idx(v, idx, n.id, n.value, child_svg, child_mode, mut sel, mut out)
+                    } else {
+                        let child_sel = if n.value == "select" && has_select_val {
+                            SelectState { active: true, value: select_val, matched: false }
+                        } else {
+                            select_none()
+                        }
+                        render_children_idx(v, idx, n.id, n.value, child_svg, child_mode, mut child_sel, mut out)
+                    }
                     out.push_str("</")
                     out.push_str(n.value)
                     out.push_byte('>')

@@ -714,3 +714,49 @@ test "cell_inline renders all states without setting has_holes or emitting data-
     assert !vf.has_holes
     assert vf.render_html(.Static) == "boom"
 }
+
+test "select value_prop marks matching option selected in SSR" {
+    let v = web.View.new<Msg>()
+    v.select { v =>
+        v.value_prop("b")
+        v.option { v => v.attr("value", "a"); v.text("A") }
+        v.option { v => v.attr("value", "b"); v.text("B") }
+    }
+    assert v.render_html(.Static) == "<select><option value=\"a\">A</option><option value=\"b\" selected>B</option></select>"
+    let res = v.render_html(.Resumable)
+    assert res == "<select data-b=\"1\"><option data-b=\"2\" value=\"a\">A</option><option data-b=\"4\" value=\"b\" selected>B</option></select>"
+
+    let vg = web.View.new<Msg>()
+    vg.select { v =>
+        v.value_prop("Two Words")
+        v.option { v => v.bool_attr("selected", true); v.attr("value", "one"); v.text("One") }
+        v.el("optgroup") { v =>
+            v.option { v => v.text("  Two\n  Words  ") }
+            v.option { v => v.attr("value", "Two Words"); v.text("Dup") }
+        }
+    }
+    assert vg.render_html(.Static) == "<select><option value=\"one\">One</option><optgroup><option selected>  Two\n  Words  </option><option value=\"Two Words\">Dup</option></optgroup></select>"
+
+    let ve = web.View.new<Msg>()
+    ve.select { v =>
+        v.value_prop("")
+        v.option { v => v.attr("value", ""); v.text("None") }
+        v.option { v => v.attr("value", "x"); v.text("X") }
+    }
+    assert ve.render_html(.Static) == "<select><option value=\"\" selected>None</option><option value=\"x\">X</option></select>"
+
+    let rec = web.Reconciler.new<Msg>()
+    let vm = rec.begin_view()
+    vm.memo(1u64, 1u64) { v =>
+        v.select { v =>
+            v.value_prop("b")
+            v.option { v => v.attr("value", "a"); v.text("A") }
+            v.option { v => v.attr("value", "b"); v.text("B") }
+        }
+    }
+    vm.select { v =>
+        v.option { v => v.attr("value", "x"); v.text("X") }
+        v.option { v => v.attr("value", "y"); v.prop_bool("selected", true); v.text("Y") }
+    }
+    assert vm.render_html(.Static) == "<select><option value=\"a\">A</option><option value=\"b\" selected>B</option></select><select><option value=\"x\">X</option><option value=\"y\" selected>Y</option></select>"
+}
