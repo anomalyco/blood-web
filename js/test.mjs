@@ -867,6 +867,7 @@ if (existsSync(dist)) {
   assert(home.includes("application/ld+json"), "/ must include JSON-LD");
   assert(demo.includes("data-bw-island=\"counter\"") && demo.includes("data-bw-island=\"todo\""), "/demo must have both islands");
   assert(!sm.includes("404"), "sitemap must exclude 404.html");
+  assert(sm.includes("<loc>https://anoma.ly/demo/</loc>") && sm.includes("<loc>https://anoma.ly/privacy/</loc>"), "sitemap must match canonical URLs");
   assert(existsSync(join(dist, "favicon.svg")), "public/favicon.svg copied");
   assert(existsSync(join(dist, "llms.txt")), "llms.txt written");
   assert(existsSync(join(dist, "_headers")), "_headers written");

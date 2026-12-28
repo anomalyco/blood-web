@@ -419,3 +419,52 @@ test "rewrite_css_urls rebases matching url() targets only" {
     assert web_build.rewrite_css_urls("a{src:url(", from, to) == "a{src:url("
     assert web_build.rewrite_css_urls("a{src:url(\"", from, to) == "a{src:url(\""
 }
+
+test "sitemap uses same-origin page canonical URL and falls back otherwise" {
+    provide { std.sys.MemFs } {
+        let site = web_build.Site.new("dist")
+        site.origin = "https://anoma.ly"
+
+        let v_demo = web.View.new<web.NoMsg>()
+        let h_demo = web.Head.new("Demo")
+        h_demo.canonical = site.canonical("/demo/")
+        site.add_page("/demo", web.Document.from_view(move h_demo, v_demo))
+
+        let v_cl = web.View.new<web.NoMsg>()
+        let h_cl = web.Head.new("Changelog")
+        h_cl.canonical = site.canonical("/changelog")
+        site.add_page("/changelog.html", web.Document.from_view(move h_cl, v_cl))
+
+        let v_empty = web.View.new<web.NoMsg>()
+        site.add_page("/plain", web.Document.from_view(web.Head.new("Plain"), v_empty))
+
+        let v_ext = web.View.new<web.NoMsg>()
+        let h_ext = web.Head.new("Ext")
+        h_ext.canonical = "https://other.example/ext"
+        site.add_page("/ext", web.Document.from_view(move h_ext, v_ext))
+
+        let v_spoof = web.View.new<web.NoMsg>()
+        let h_spoof = web.Head.new("Spoof")
+        h_spoof.canonical = "https://anoma.ly.evil.test/x"
+        site.add_page("/spoof", web.Document.from_view(move h_spoof, v_spoof))
+
+        let v_frag = web.View.new<web.NoMsg>()
+        let h_frag = web.Head.new("Frag")
+        h_frag.canonical = "https://anoma.ly/frag#top"
+        site.add_page("/frag", web.Document.from_view(move h_frag, v_frag))
+
+        let _ = site.build()?
+        let sm = std.sys.Fs.read_text("dist/sitemap.xml")?
+        assert sm.contains("<loc>https://anoma.ly/demo/</loc>")
+        assert !sm.contains("<loc>https://anoma.ly/demo</loc>")
+        assert sm.contains("<loc>https://anoma.ly/changelog</loc>")
+        assert !sm.contains("<loc>https://anoma.ly/changelog.html</loc>")
+        assert sm.contains("<loc>https://anoma.ly/plain</loc>")
+        assert sm.contains("<loc>https://anoma.ly/ext</loc>")
+        assert !sm.contains("other.example")
+        assert sm.contains("<loc>https://anoma.ly/spoof</loc>")
+        assert !sm.contains("evil.test")
+        assert sm.contains("<loc>https://anoma.ly/frag</loc>")
+        assert !sm.contains("#top")
+    }
+}

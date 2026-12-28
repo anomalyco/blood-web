@@ -626,6 +626,20 @@ priv fn copy_dir_recursive(flavor: std.path.PathFlavor, src: str, dst: str) -> u
     count
 }
 
+priv fn sitemap_url(s: Site, p: PageEntry) -> str {
+    let canon = p.doc.head.canonical.trim()
+    if !canon.is_empty() && !canon.contains("#") && web.is_safe_url(canon) {
+        let orig = web.trim_trailing_slash(s.origin.trim())
+        if !orig.is_empty() && canon.starts_with(orig) {
+            let olen = orig.len()
+            if canon.len() == olen || canon.byte(olen) == '/' {
+                return canon
+            }
+        }
+    }
+    s.canonical(p.route)
+}
+
 priv fn render_sitemap(s: Site) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
@@ -634,7 +648,7 @@ priv fn render_sitemap(s: Site) -> str {
         let p = s.pages[i]
         if !p.doc.in_sitemap || p.out_rel == "404.html" { continue }
         out.push_str("  <url><loc>")
-        web.push_escaped(mut out, s.canonical(p.route))
+        web.push_escaped(mut out, sitemap_url(s, p))
         out.push_str("</loc></url>\n")
     }
     out.push_str("</urlset>\n")
