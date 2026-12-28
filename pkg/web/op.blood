@@ -70,6 +70,7 @@ pub const EVENT_WHEEL: u8 = 16u8
 pub const EVENT_SCROLL: u8 = 17u8
 pub const EVENT_COPY: u8 = 18u8
 pub const EVENT_SELECT: u8 = 19u8
+pub const EVENT_CLOSE: u8 = 20u8
 
 pub const CMD_RAF: u8 = 1u8
 pub const CMD_TIMEOUT: u8 = 2u8
@@ -106,6 +107,7 @@ pub const CMD_LOCATION: u8 = 32u8
 pub const CMD_MEASURE_ALL: u8 = 33u8
 pub const CMD_SET_ATTR_SEL: u8 = 34u8
 pub const CMD_TEXT_WORDS: u8 = 35u8
+pub const CMD_DIALOG: u8 = 36u8
 
 /// Encoder-only `HostCmd` kind (see `OpBuf.cmd_bytes`); it never reaches the wire.
 pub const CMD_BIN_PREFIX: u8 = 0u8

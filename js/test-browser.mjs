@@ -229,7 +229,11 @@ async function openPage(send, path) {
     throw new Error(`timed out waiting for ${what}`);
   };
   await until(`location.href !== "about:blank" && document.body !== null`, path);
-  return { run, evaluate, mouse, click, until, close: () => send("Target.closeTarget", { targetId }) };
+  const key = async (params) => {
+    await cdp("Input.dispatchKeyEvent", { type: params.text ? "keyDown" : "rawKeyDown", ...params });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...params, text: undefined });
+  };
+  return { run, evaluate, mouse, click, key, until, close: () => send("Target.closeTarget", { targetId }) };
 }
 
 function eq(got, want, what) {
@@ -750,6 +754,39 @@ const tests = [
       return { afterInner, afterOuter: got, errors: h.errors };
     });
     eq(r, { afterInner: [], afterOuter: [[0, 17]], errors: [] }, "scroll target-only");
+  }],
+
+  ["dialog commands open in the top layer, and close reaches only its own dialog, also after Esc", "/blank", async (p) => {
+    await p.run(async ({ h, dom }) => {
+      const { EL, ATTR, APPEND, bind } = h;
+      window.log = [];
+      h.islands.x = {
+        mount: () => [
+          [EL, 1, "dialog"], [ATTR, 1, "id", "outer"], [EL, 2, "dialog"], [ATTR, 2, "id", "inner"], [EL, 3, "dialog"], [ATTR, 3, "id", "quiet"],
+          [EL, 4, "div"], [ATTR, 4, "id", "pop"], [ATTR, 4, "popover", ""],
+          [APPEND, 1, 2], [APPEND, 1, 3], [APPEND, 0, 1], [APPEND, 0, 4], bind(1, 20, 0), bind(2, 20, 1),
+        ],
+        event: (slot, value) => { log.push(["outer", "inner"][slot] + value); },
+      };
+      const app = await dom.mountWasm(h.mod, document.body.appendChild(h.div()), { entry: "x" });
+      window.send = (...cmds) => app.host.apply(h.frame(cmds.map((c) => h.cmd(36, 0, c.replace(" ", "\n")))));
+      window.modal = () => [...document.querySelectorAll(":modal")].map((d) => d.id);
+      window.popped = () => document.querySelector("#pop").matches(":popover-open");
+      window.errors = h.errors;
+    });
+    const step = async (js) => p.evaluate(`(async () => { ${js}; await new Promise((r) => setTimeout(r, 50)); return [modal(), log.splice(0)]; })()`);
+    const esc = () => p.key({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    // Without a user gesture, Chrome lets one Esc close every open dialog.
+    await p.mouse("mousePressed", 5, 5, { button: "left", clickCount: 1 });
+    await p.mouse("mouseReleased", 5, 5, { button: "left", clickCount: 1 });
+    eq(await step(`send("#outer modal", "#outer modal", "#inner modal")`), [["outer", "inner"], []], "both open");
+    await esc();
+    eq(await step(""), [["outer"], ["inner"]], "Esc closes the top dialog");
+    eq(await step(`send("#quiet modal", "#quiet close")`), [["outer"], []], "an unbound dialog's close stays off its ancestor");
+    eq(await step(`send("#outer close", "#outer close")`), [[], ["outer"]], "close command");
+    const pops = ["show", "show", "hide", "hide", "toggle", "toggle"].map((a) => `(send("#pop ${a}"), popped())`);
+    eq(await p.evaluate(`[${pops}]`), [true, true, false, false, true, false], "popover states");
+    eq(await p.evaluate(`(send("#missing modal", "#pop show"), [popped(), errors])`), [true, []], "a missing element does not stop later commands");
   }],
 ];
 

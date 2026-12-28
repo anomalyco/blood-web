@@ -189,6 +189,13 @@ pub fn Cmds.focus_sel_no_scroll<Msg>(mut c: Cmds<Msg>, selector: str) { c.push_h
 
 pub fn Cmds.focus_sel_section<Msg>(mut c: Cmds<Msg>, selector: str) { c.push_host_str(CMD_FOCUS_SEL, 0u32, "$selector\n2") }
 
+/// Opens a `<dialog>` with `showModal()` unless it is already open. `View.on_close` tells when it closes.
+pub fn Cmds.show_modal<Msg>(mut c: Cmds<Msg>, selector: str) { c.push_host_str(CMD_DIALOG, 0u32, "$selector\nmodal") }
+pub fn Cmds.close_dialog<Msg>(mut c: Cmds<Msg>, selector: str) { c.push_host_str(CMD_DIALOG, 0u32, "$selector\nclose") }
+pub fn Cmds.show_popover<Msg>(mut c: Cmds<Msg>, selector: str) { c.push_host_str(CMD_DIALOG, 0u32, "$selector\nshow") }
+pub fn Cmds.hide_popover<Msg>(mut c: Cmds<Msg>, selector: str) { c.push_host_str(CMD_DIALOG, 0u32, "$selector\nhide") }
+pub fn Cmds.toggle_popover<Msg>(mut c: Cmds<Msg>, selector: str) { c.push_host_str(CMD_DIALOG, 0u32, "$selector\ntoggle") }
+
 pub fn Cmds.set_style_sel<Msg>(mut c: Cmds<Msg>, selector: str, prop: str, val: str) {
     let payload = "$selector\n$prop\n$val"
     c.push_host_str(CMD_SET_STYLE_SEL, 0u32, payload)

@@ -85,9 +85,9 @@ const EVENTS = {
   1: "click", 2: "input", 3: "submit", 4: "change", 5: "keydown", 6: "focus", 7: "blur",
   8: "keyup", 9: "pointerdown", 10: "pointermove", 11: "pointerup", 12: "pointercancel",
   13: "pointerenter", 14: "pointerleave", 15: "lostpointercapture", 16: "wheel",
-  17: "scroll", 18: "copy", 19: "select",
+  17: "scroll", 18: "copy", 19: "select", 20: "close",
 };
-const CAPTURE_EVENTS = new Set([6, 7, 13, 14, 17]);
+const CAPTURE_EVENTS = new Set([6, 7, 13, 14, 17, 20]);
 const RAW_TEXT_TAG = /^(textarea|title|option|style|script)$/i;
 
 export function decodeBase64(b64) {
@@ -306,8 +306,8 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
     if (attached.has(kind)) return;
     const name = EVENTS[kind];
     if (!name) return;
-    // Browsers send enter/leave/scroll to each element separately, so ancestors must not receive a child's event.
-    const targetOnly = kind === 13 || kind === 14 || kind === 17;
+    // Browsers send enter/leave/scroll/close to each element separately, so ancestors must not receive a child's event.
+    const targetOnly = kind === 13 || kind === 14 || kind === 17 || kind === 20;
     const onRoot = (ev) => {
       let cur = ev.target;
       while (cur && cur !== root.parentNode) {
@@ -1528,6 +1528,16 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       }
       case 35: { // CMD_TEXT_WORDS
         runTextWords(reqId, td.decode(payload));
+        return;
+      }
+      case 36: { // CMD_DIALOG
+        const [sel, action] = td.decode(payload).split("\n");
+        const el = resolveEl(sel);
+        try {
+          if (action === "modal") { if (!el.open) el.showModal(); }
+          else if (action === "close") el.close();
+          else el.togglePopover(action === "toggle" ? undefined : action === "show");
+        } catch {}
         return;
       }
       default:

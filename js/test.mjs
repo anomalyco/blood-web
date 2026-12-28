@@ -1144,6 +1144,18 @@ if (existsSync(dist)) {
   app.host.apply(makeFrame([[27, { u8: 20 }, 0, "[data-sec]\n2"]]));
   assert(focuses.length === 2 && focuses[1]?.preventScroll === true && s1.tabIndex === -1, "focus mode 2");
 
+  // CMD_DIALOG (36)
+  const calls = [];
+  Object.assign(s1, {
+    open: false,
+    showModal() { s1.open = true; calls.push("showModal"); },
+    close() { s1.open = false; calls.push("close"); },
+    togglePopover(force) { calls.push(`togglePopover ${force}`); },
+  });
+  for (const a of ["modal", "modal", "close", "show", "hide", "toggle"]) app.host.apply(makeFrame([[27, { u8: 36 }, 0, `[data-sec]\n${a}`]]));
+  assert(calls.join() === "showModal,close,togglePopover true,togglePopover false,togglePopover undefined", `CMD_DIALOG got ${calls}`);
+  app.host.apply(makeFrame([[27, { u8: 36 }, 0, "[data-none]\nmodal"]]));
+
   // CMD_SUBSCRIBE keydown-capture + synchronous preventDefault/stopPropagation + interact channels
   app.host.apply(makeFrame([
     [27, { u8: 22 }, 10, "keydown-capture"],

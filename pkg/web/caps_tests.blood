@@ -394,6 +394,25 @@ test "IslandHost.mount_with clears stale cmds, runs init, and mounts drawn view"
     assert host.cmds.host.is_empty()
 }
 
+test "dialog and popover commands, and View.on_close" {
+    let cmds = web.Cmds.new<M>()
+    cmds.show_modal("#edit")
+    cmds.close_dialog("#edit")
+    cmds.show_popover("#menu")
+    cmds.hide_popover("#menu")
+    cmds.toggle_popover("#menu")
+    let want = ["#edit\nmodal", "#edit\nclose", "#menu\nshow", "#menu\nhide", "#menu\ntoggle"]
+    assert cmds.host.len() == want.len()
+    for i in 0..want.len() {
+        assert cmds.host[i].kind == web.CMD_DIALOG
+        assert std.text.from_utf8_lossy(cmds.host[i].payload) == want[i]
+    }
+
+    let v = web.View.new<M>()
+    v.dialog { v => v.on_close(.Ping) }
+    assert v.bindings.len() == 1u64 && v.bindings[0].kind == web.EVENT_CLOSE
+}
+
 test "Cmds.set_attr_sel refuses unsafe attributes and URLs" {
     let cmds = web.Cmds.new<M>()
     cmds.set_attr_sel("#a", "href", "javascript:alert(1)")
