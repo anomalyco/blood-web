@@ -348,6 +348,27 @@ priv fn same_node_shape(a: Node, b: Node) -> bool {
     }
 }
 
+priv fn create_child_node<Msg>(
+    next: View<Msg>,
+    idx: DiffIndex,
+    ni: u64,
+    use_tpl: bool,
+    mut st: DiffState,
+    mut mc: MemoCtx<Msg>,
+    mut ops: OpBuf,
+) -> u32 {
+    let n = next.nodes[ni]
+    if n.kind is .Memo {
+        let mdid = memo_create_node(n, use_tpl, mut st, mut mc, mut ops)
+        st.ids[ni] = mdid
+        mdid
+    } else if use_tpl {
+        tpl_create_or_fallback(next, idx, ni, mut st, mut mc, mut ops)
+    } else {
+        create_subtree(next, idx, ni, mut st, mut mc, mut ops)
+    }
+}
+
 priv fn create_batch<Msg>(
     next: View<Msg>,
     idx: DiffIndex,
@@ -362,15 +383,7 @@ priv fn create_batch<Msg>(
     let use_tpl = st.tpls.enabled && (hi - lo) >= 4u64
     for k in lo..hi {
         let ni = idx.children[k].to_u64()
-        let did = if next.nodes[ni].kind is .Memo {
-            let mdid = memo_create_node(next.nodes[ni], use_tpl, mut st, mut mc, mut ops)
-            st.ids[ni] = mdid
-            mdid
-        } else if use_tpl {
-            tpl_create_or_fallback(next, idx, ni, mut st, mut mc, mut ops)
-        } else {
-            create_subtree(next, idx, ni, mut st, mut mc, mut ops)
-        }
+        let did = create_child_node(next, idx, ni, use_tpl, mut st, mut mc, mut ops)
         if anchor == 0u32 { ops.append(parent_did, did) }
         else { ops.insert_before(parent_did, did, anchor) }
     }

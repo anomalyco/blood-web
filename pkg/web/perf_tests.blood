@@ -654,3 +654,123 @@ test "View.memo renders inline on plain View.new() for Static and Resumable SSR"
     let res = v.render_html(.Resumable)
     assert res == "<ul data-b=\"1\"><li data-b=\"2\"><!--b:3-->alpha</li><li data-b=\"4\"><!--b:5-->beta</li></ul>"
 }
+
+priv fn draw_keyed_rich_ids(ids: [u32], changed_id: u32, mut v: web.View<PMsg>) {
+    v.tbody { v =>
+        for i in 0..ids.len() {
+            let id = ids[i]
+            v.tr { v =>
+                v.key("r-$id")
+                v.class("row")
+                v.td { v =>
+                    v.class("col-id")
+                    v.text("$id")
+                }
+                v.td { v =>
+                    v.class("col-lbl")
+                    v.on_click(.Click(id))
+                    v.text(if id == changed_id { "updated-$id" } else { "item-$id" })
+                }
+            }
+        }
+    }
+}
+
+test "reconcile_middle uses auto-template cloning for keyed and View.memo bulk inserts" {
+    let all: [u32; 10] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32]
+    let kept: [u32; 2] = [3u32, 7u32]
+    let ops = web.OpBuf.new()
+
+    // 1. Keyed rows: mount 10, filter to [3, 7], then unfilter back to 10 (8 inserted in reconcile_middle).
+    let rec = web.Reconciler.new<PMsg>()
+    let v0 = web.View.new<PMsg>()
+    v0.tbody { _ => }
+    rec.mount(move v0, mut ops)
+
+    ops.clear()
+    let v1 = web.View.new<PMsg>()
+    draw_keyed_rich_ids(all, 0u32, mut v1)
+    rec.update(move v1, mut ops)
+    assert ops.count_opcode(web.OP_DEF_TEMPLATE) == 1u32
+    assert ops.count_opcode(web.OP_CLONE_SEQ) == 10u32
+
+    ops.clear()
+    let v2 = web.View.new<PMsg>()
+    draw_keyed_rich_ids(kept, 0u32, mut v2)
+    rec.update(move v2, mut ops)
+
+    ops.clear()
+    let v3 = web.View.new<PMsg>()
+    draw_keyed_rich_ids(all, 0u32, mut v3)
+    rec.update(move v3, mut ops)
+    assert ops.count_opcode(web.OP_DEF_TEMPLATE) == 0u32
+    assert ops.count_opcode(web.OP_CLONE_SEQ) == 8u32
+    assert ops.count_opcode(web.OP_CREATE_EL) == 0u32
+    assert ops.count_opcode(web.OP_BIND_EVENT) == 8u32
+    assert memo_find_slot(rec, .Click(3u32), 64u32).is_some()
+    assert memo_find_slot(rec, .Click(5u32), 64u32).is_some()
+
+    // Patching a newly cloned row hits its exact DFS text node did.
+    ops.clear()
+    let v4 = web.View.new<PMsg>()
+    draw_keyed_rich_ids(all, 5u32, mut v4)
+    rec.update(move v4, mut ops)
+    assert ops.count == 1u32
+    assert ops.count_opcode(web.OP_SET_TEXT) == 1u32
+
+    // Fewer than 4 new inserts in reconcile_middle stays on OP_CREATE_EL.
+    ops.clear()
+    let small: [u32; 4] = [3u32, 11u32, 7u32, 12u32]
+    let v5 = web.View.new<PMsg>()
+    draw_keyed_rich_ids(kept, 0u32, mut v5)
+    rec.update(move v5, mut ops)
+    ops.clear()
+    let v6 = web.View.new<PMsg>()
+    draw_keyed_rich_ids(small, 0u32, mut v6)
+    rec.update(move v6, mut ops)
+    assert ops.count_opcode(web.OP_CLONE_SEQ) == 0u32
+    assert ops.count_opcode(web.OP_CREATE_EL) == 6u32
+
+    // 2. View.memo rows: mount 10, filter to [3, 7], then unfilter back to 10 (8 inserted in reconcile_middle).
+    let mrec = web.Reconciler.new<PMsg>()
+    ops.clear()
+    let m0 = mrec.begin_view()
+    m0.tbody { _ => }
+    mrec.mount(move m0, mut ops)
+
+    let calls: u32 = 0u32
+    ops.clear()
+    let m1 = mrec.begin_view()
+    draw_memo_rows(all, 0u32, 1u64, mut calls, mut m1)
+    mrec.update(move m1, mut ops)
+    assert ops.count_opcode(web.OP_DEF_TEMPLATE) == 1u32
+    assert ops.count_opcode(web.OP_CLONE_SEQ) == 10u32
+
+    ops.clear()
+    let m2 = mrec.begin_view()
+    draw_memo_rows(kept, 0u32, 1u64, mut calls, mut m2)
+    mrec.update(move m2, mut ops)
+
+    calls = 0u32
+    ops.clear()
+    let m3 = mrec.begin_view()
+    draw_memo_rows(all, 0u32, 1u64, mut calls, mut m3)
+    mrec.update(move m3, mut ops)
+    assert calls == 8u32
+    assert ops.count_opcode(web.OP_DEF_TEMPLATE) == 0u32
+    assert ops.count_opcode(web.OP_CLONE_SEQ) == 8u32
+    assert ops.count_opcode(web.OP_CREATE_EL) == 0u32
+    assert ops.count_opcode(web.OP_BIND_EVENT) == 8u32
+    assert memo_find_slot(mrec, .Click(3u32), 64u32).is_some()
+    assert memo_find_slot(mrec, .Click(5u32), 64u32).is_some()
+
+    // Patching a newly cloned memo row updates only its text node in place.
+    calls = 0u32
+    ops.clear()
+    let m4 = mrec.begin_view()
+    draw_memo_rows(all, 5u32, 2u64, mut calls, mut m4)
+    mrec.update(move m4, mut ops)
+    assert calls == 1u32
+    assert ops.count == 1u32
+    assert ops.count_opcode(web.OP_SET_TEXT) == 1u32
+}

@@ -214,6 +214,7 @@ priv fn reconcile_middle<Msg>(
         }
     }
 
+    let use_tpl = st.tpls.enabled && (nm - matched_count) >= 4u64
     for off in 0..nm {
         let ni = nidx.children[nlo + s + off].to_u64()
         let m = matched[off]
@@ -221,7 +222,7 @@ priv fn reconcile_middle<Msg>(
             let pi = pidx.children[plo + m].to_u64()
             patch_matched_node(prev, pidx, prev_ids, prev_slots, next, nidx, mut st, mut mc, pi, ni, parent_did, mut ops)
         } else {
-            let _ = create_subtree(next, nidx, ni, mut st, mut mc, mut ops)
+            let _ = create_child_node(next, nidx, ni, use_tpl, mut st, mut mc, mut ops)
         }
     }
 
