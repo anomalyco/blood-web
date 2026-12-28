@@ -5,7 +5,7 @@
 
 A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and islands in one language; each page ships only the runtime it uses, from **0 B of JS and WASM** up to a full client-side app.
 
-- **No user-written JS or TS.** Apps are Blood only. The framework itself ships about 3,300 lines of dependency-free JS (six files in `js/`): a DOM patcher plus optional canvas, WebGL2, audio, and Worker adapters.
+- **No user-written JS or TS.** Apps are Blood only. The framework itself ships about 3,300 lines of dependency-free JS (seven files in `js/`): a DOM patcher plus optional canvas, WebGL2, WebGPU, audio, and Worker adapters.
 - **Zero-import WASM.** Islands are freestanding `wasm32` with no host imports, no `wasm-bindgen`, and no Node, npm, or Vite in the build.
 - **Server HTML stays put.** Islands hydrate in place: the browser downloads the WASM, runs `init`, builds the view, and adopts the server's DOM nodes instead of recreating them.
 
@@ -21,7 +21,7 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 | Many islands, one module | `bw_open_entry` picks the island; instances share the WASM |
 | Lazy loading | `.Load`, `.Idle`, `.Visible`, `.Interact`, and `.Manual` (booted by another island) |
 | Messages between islands | `broadcast`, and `broadcast_sticky` for islands that load later |
-| Browser graphics and audio | Canvas 2D, WebGL2, Web Audio, and `AudioWorklet` command buffers |
+| Browser graphics and audio | Canvas 2D, WebGL2, WebGPU, Web Audio, and `AudioWorklet` command buffers |
 | Edge handler | Cloudflare Worker adapter (`web.WorkerReq` / `WorkerAction`) |
 | Pure SPA | `bw_mount` with a keyed reconciler |
 
@@ -33,15 +33,18 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 
 **Not built:** `web.serve` or any other HTTP host, a dev server, and hot reload. Hydration is not resumability: every island runs `init` and builds its view once on load.
 
+The WebGPU bridge also accepts descriptor-driven `invoke`, `get_prop`, `set_prop`, `listen`, `unlisten`, and `release` operations. JSON arguments may contain `{"$ref": id}` object references, `{"$bytes": [...]}`, `{"$f32": [...]}`, `{"$i32": [...]}`, `{"$u32": [...]}` typed arrays, and `{"$bigint": [...]}` arrays or `{"$bigint": "..."}` scalar values, allowing Blood apps to address WebGPU objects without a fixed opcode for every method. `js/test-webgpu.mjs` exercises this surface against a mock device.
+
 ## Measured sizes
 
-JS measured Dec 27, 2026:
+JS measured Dec 28, 2026:
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` | Tier 1 and up | 33,681 B | 11,720 B | **10,527 B** |
+| `blood-dom.min.js` | Tier 1 and up | 34,018 B | 11,840 B | **10,627 B** |
 | `blood-canvas2d.min.js` | Canvas 2D | 5,308 B | 1,913 B | **1,711 B** |
 | `blood-gpu.min.js` | WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
+| `blood-webgpu.min.js` | WebGPU | 6,662 B | 2,366 B | **2,107 B** |
 | `blood-audio.min.js` | Web Audio | 8,306 B | 3,210 B | **2,936 B** |
 | `blood-worklet.min.js` | `AudioWorklet` | 4,685 B | 1,492 B | **1,327 B** |
 | `blood-worker.min.js` | Cloudflare Worker, never sent to browsers | 7,679 B | 2,894 B | **2,625 B** |
@@ -72,7 +75,7 @@ About 25 KB of Brotli is the floor for any island: it includes the allocator, th
   - `island.blood`, `cmd.blood` — `IslandHost<State, Msg>`, typed host commands (fetch, history, focus, timers), and event parsers
   - `safe.blood`, `route.blood` — `SafeHtml`, `SafeUrl`, URL and attribute checks, `Router`, forms, and `check_csrf`
   - `doc.blood`, `stream.blood`, `worker.blood` — documents and SEO, streaming and SSE helpers, Worker protocol
-  - `canvas2d.blood`, `gpu.blood`, `audio.blood` — command buffers for the matching `js/` files
+  - `canvas2d.blood`, `gpu.blood`, `webgpu.blood`, `audio.blood` — command buffers for the matching `js/` files
 - `pkg/web_build/` — static site builder, plus `rewrite_css_urls` for bundled stylesheets
 - `js/` — the runtime, its tests, and `serve.mjs` for local previews
 - `examples/`
@@ -102,6 +105,7 @@ blood build landing.main -o target/landing-build
 
 # Headless JS + WASM checks, size report, and a local preview
 bun js/test.mjs
+bun js/test-webgpu.mjs
 bun js/serve.mjs target/landing-dist 4173
 ```
 

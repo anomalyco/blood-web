@@ -1,0 +1,166 @@
+/// `BWGP` v1 — compact binary WebGPU command buffer consumed by `js/blood-webgpu.js`.
+///
+/// Frame layout (little-endian):
+///   0..4   magic   "BWGP" (0x42, 0x57, 0x47, 0x50)
+///   4..6   version u16 (1)
+///   6..8   flags   u16 (0)
+///   8..12  ops_len u32
+///   12..16 data_len u32
+///   16..   ops bytes (1-byte opcode + unsigned LEB128 operands, raw f32 LE for resize)
+///   ...    data arena (method names and JSON descriptors)
+///
+/// `invoke`, `get_prop`, `set_prop`, `listen`, `unlisten`, and `release` provide a
+/// descriptor-driven bridge to the WebGPU object model.
+/// JSON object references use `{"$ref": id}`; typed arrays use `{"$bytes": [...]}`,
+/// `{"$f32": [...]}`, `{"$i32": [...]}`, and `{"$u32": [...]}`; BigInt values use
+/// `{"$bigint": [...]}` arrays or `{"$bigint": "..."}` scalar values.
+namespace web
+
+pub const WEBGPU_MAGIC: u32 = 0x50475742u32
+pub const WEBGPU_VERSION: u16 = 1u16
+
+pub const WEBGPU_OP_RESIZE: u8 = 1u8
+pub const WEBGPU_OP_INVOKE: u8 = 2u8
+pub const WEBGPU_OP_GET_PROP: u8 = 3u8
+pub const WEBGPU_OP_SET_PROP: u8 = 4u8
+pub const WEBGPU_OP_LISTEN: u8 = 5u8
+pub const WEBGPU_OP_RELEASE: u8 = 6u8
+pub const WEBGPU_OP_UNLISTEN: u8 = 7u8
+
+/// Well-known object IDs used by the browser runtime.
+pub const WEBGPU_ID_DEVICE: u32 = 0u32
+pub const WEBGPU_ID_QUEUE: u32 = 1u32
+pub const WEBGPU_ID_CONTEXT: u32 = 2u32
+pub const WEBGPU_ID_ADAPTER: u32 = 3u32
+pub const WEBGPU_ID_GPU: u32 = 4u32
+
+/// Reusable batch encoder for `BWGP` v1 frames.
+pub struct WebgpuBuf {
+    priv ops: std.bytes.Bytes
+    priv data: std.bytes.Bytes
+    pub count: u32
+}
+
+pub fn WebgpuBuf.new() -> WebgpuBuf {
+    WebgpuBuf {
+        ops: std.bytes.Bytes.new(),
+        data: std.bytes.Bytes.new(),
+        count: 0u32,
+    }
+}
+
+pub fn WebgpuBuf.clear(mut b: WebgpuBuf) {
+    b.ops.clear()
+    b.data.clear()
+    b.count = 0u32
+}
+
+pub fn WebgpuBuf.is_empty(b: WebgpuBuf) -> bool { b.count == 0u32 }
+
+pub fn WebgpuBuf.encoded_len(b: WebgpuBuf) -> u64 {
+    16u64 + b.ops.len() + b.data.len()
+}
+
+/// Returns an owned `Vec<u8>` containing the framed `BWGP` v1 batch.
+pub fn WebgpuBuf.to_vec(b: WebgpuBuf) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b.encoded_len())
+    out.push_byte(0x42u8)
+    out.push_byte(0x57u8)
+    out.push_byte(0x47u8)
+    out.push_byte(0x50u8)
+    out.push_u16_le(WEBGPU_VERSION)
+    out.push_u16_le(0u16)
+    out.push_u32_le(b.ops.len().to_u32())
+    out.push_u32_le(b.data.len().to_u32())
+    out.push_bytes(b.ops.view_of())
+    out.push_bytes(b.data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn WebgpuBuf.push_var(mut b: WebgpuBuf, val: u32) {
+    let v: u32 = val
+    while v >= 128u32 {
+        b.ops.push_byte(((v & 127u32) | 128u32).to_u8())
+        v = v >> 7u32
+    }
+    b.ops.push_byte(v.to_u8())
+}
+
+priv fn WebgpuBuf.push_f32(mut b: WebgpuBuf, x: f32) {
+    b.ops.push_u32_le(std.f32.to_bits(x))
+}
+
+priv fn WebgpuBuf.push_str_ref(mut b: WebgpuBuf, s: str) {
+    let off = b.data.len().to_u32()
+    let len = s.len().to_u32()
+    b.data.push_str(s)
+    b.push_var(off)
+    b.push_var(len)
+}
+
+/// Updates the canvas backing-store size when `css_w*dpr`/`css_h*dpr` changed.
+pub fn WebgpuBuf.resize(mut b: WebgpuBuf, css_w: f32, css_h: f32, dpr: f32) {
+    b.ops.push_byte(WEBGPU_OP_RESIZE)
+    b.push_f32(css_w)
+    b.push_f32(css_h)
+    b.push_f32(dpr)
+    b.count += 1u32
+}
+
+/// Invokes a WebGPU method with a JSON argument array and no result object.
+pub fn WebgpuBuf.invoke(mut b: WebgpuBuf, object: u32, method: str, args_json: str) {
+    b.invoke_result(object, 0u32, method, args_json)
+}
+
+/// Invokes a WebGPU method and registers a non-null result under `result_id`.
+/// ID 0 means that the result is intentionally discarded.
+pub fn WebgpuBuf.invoke_result(mut b: WebgpuBuf, object: u32, result_id: u32, method: str, args_json: str) {
+    b.ops.push_byte(WEBGPU_OP_INVOKE)
+    b.push_var(object)
+    b.push_var(result_id)
+    b.push_str_ref(method)
+    b.push_str_ref(args_json)
+    b.count += 1u32
+}
+
+/// Reads a WebGPU property and stores it under `result_id` in the runtime registry.
+pub fn WebgpuBuf.get_prop(mut b: WebgpuBuf, object: u32, result_id: u32, property: str) {
+    b.ops.push_byte(WEBGPU_OP_GET_PROP)
+    b.push_var(object)
+    b.push_var(result_id)
+    b.push_str_ref(property)
+    b.count += 1u32
+}
+
+/// Assigns a WebGPU property from a JSON value.
+pub fn WebgpuBuf.set_prop(mut b: WebgpuBuf, object: u32, property: str, value_json: str) {
+    b.ops.push_byte(WEBGPU_OP_SET_PROP)
+    b.push_var(object)
+    b.push_str_ref(property)
+    b.push_str_ref(value_json)
+    b.count += 1u32
+}
+
+/// Registers an event listener; `req_id` is available to the host notification callback.
+pub fn WebgpuBuf.listen(mut b: WebgpuBuf, object: u32, event: str, req_id: u32) {
+    b.ops.push_byte(WEBGPU_OP_LISTEN)
+    b.push_var(object)
+    b.push_str_ref(event)
+    b.push_var(req_id)
+    b.count += 1u32
+}
+
+/// Forgets a registered object ID without invoking a WebGPU destructor.
+pub fn WebgpuBuf.release(mut b: WebgpuBuf, object: u32) {
+    b.ops.push_byte(WEBGPU_OP_RELEASE)
+    b.push_var(object)
+    b.count += 1u32
+}
+
+/// Removes a listener previously registered with `listen`.
+pub fn WebgpuBuf.unlisten(mut b: WebgpuBuf, object: u32, event: str) {
+    b.ops.push_byte(WEBGPU_OP_UNLISTEN)
+    b.push_var(object)
+    b.push_str_ref(event)
+    b.count += 1u32
+}

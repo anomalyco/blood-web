@@ -94,7 +94,7 @@ test "Event payload parsers handle valid and short inputs" {
     assert short.pointer_id == 0u32
 }
 
-test "BWC2, BWGL, and BWAU frame headers and synth helpers" {
+test "BWC2, BWGL, BWGP, and BWAU frame headers and synth helpers" {
     let c = web.Canvas2d.new()
     c.size(320.0, 200.0, 2.0)
     c.fill_rgba(232u8, 25u8, 44u8, 1.0)
@@ -113,6 +113,19 @@ test "BWC2, BWGL, and BWAU frame headers and synth helpers" {
     let gb = g.to_vec()
     assert gb[0] == 0x42u8 && gb[1] == 0x57u8 && gb[2] == 0x47u8 && gb[3] == 0x4cu8
     assert g.count == 6u32
+
+    let wg = web.WebgpuBuf.new()
+    wg.resize(320.0, 200.0, 2.0)
+    wg.invoke_result(0u32, 10u32, "createBuffer", "[]")
+    wg.invoke(10u32, "destroy", "[]")
+    wg.get_prop(0u32, 11u32, "queue")
+    wg.set_prop(0u32, "label", "\"buffer\"")
+    wg.listen(0u32, "deviceLost", 1u32)
+    wg.unlisten(0u32, "deviceLost")
+    wg.release(10u32)
+    let wgb = wg.to_vec()
+    assert wgb[0] == 0x42u8 && wgb[1] == 0x57u8 && wgb[2] == 0x47u8 && wgb[3] == 0x50u8
+    assert wg.count == 8u32
 
     let pcm = web.synth_click(880.0, 0.4)
     assert pcm.len() > 400u64
@@ -262,12 +275,13 @@ test "Cmds.fetch and fetch_abort wire format" {
     assert raw[25u64] == 0u8
 }
 
-test "owned canvas, gpu, and audio batches encode exactly like the borrowed forms" {
+test "owned canvas, gpu, webgpu, and audio batches encode exactly like the borrowed forms" {
     let data: Vec<u8> = [7u8, 0u8, 255u8, 10u8, 42u8]
     let a = web.Cmds.new<M>()
     a.set_title("before")
     a.canvas2d_bytes("#cv", data)
     a.gpu_bytes("#gl", data)
+    a.webgpu_bytes("#gpu", data)
     a.audio_bytes(data)
     a.set_title("after")
     let ops_a = web.OpBuf.new()
@@ -277,13 +291,14 @@ test "owned canvas, gpu, and audio batches encode exactly like the borrowed form
     b.set_title("before")
     b.canvas2d_owned("#cv", data.clone())
     b.gpu_owned("#gl", data.clone())
+    b.webgpu_owned("#gpu", data.clone())
     b.audio_owned(move data)
     b.set_title("after")
     let ops_b = web.OpBuf.new()
     b.emit_into(mut ops_b)
 
-    assert ops_b.count == 5u32
-    assert ops_b.count_opcode(web.OP_CMD) == 5u32
+    assert ops_b.count == 6u32
+    assert ops_b.count_opcode(web.OP_CMD) == 6u32
     let raw_a = ops_a.to_vec()
     let raw_b = ops_b.to_vec()
     assert raw_a.view_of().eq(raw_b.view_of())

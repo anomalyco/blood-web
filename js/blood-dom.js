@@ -837,6 +837,11 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
     return (win || (typeof globalThis !== "undefined" ? globalThis : undefined))?.__bw_caps;
   }
 
+  function cleanupWebGpuCanvas(el) {
+    const cleanup = getCaps()?.webgpuCleanup;
+    if (el && typeof cleanup === "function") cleanup(el);
+  }
+
   function addWinListener(name, fn, opts) {
     if (!win?.addEventListener) return;
     win.addEventListener(name, fn, opts);
@@ -1078,22 +1083,30 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         const sel = td.decode(payload.subarray(2, 2 + selLen));
         const data = payload.subarray(2 + selLen);
         const el = resolveEl(sel);
+        const known = el ? gpuCanvases.get(sel) : undefined;
+        const previous = known?.deref();
+        const replaced = !!el && known !== undefined && previous !== el;
+        if (replaced) cleanupWebGpuCanvas(previous);
+        if (el && (!known || replaced)) gpuCanvases.set(sel, new WeakRef(el));
+        const onContextEvent = (ev, eventReqId) => {
+          if (closed || gpuCanvases.get(sel)?.deref() !== el) return;
+          let lost = true;
+          if (typeof ev === "boolean") lost = ev;
+          else if (ev === "0" || ev === "restored" || ev === "webglcontextrestored") lost = false;
+          else if (ev === "1" || ev === "lost" || ev === "webglcontextlost") lost = true;
+          else if (ev && typeof ev === "object") {
+            lost = ev.lost !== undefined ? !!ev.lost : ev.type !== "restored" && ev.type !== "webglcontextrestored";
+          }
+          notify(HOST_GPU_CONTEXT_LOST, eventReqId ?? reqId, lost ? "1" : "0");
+        };
+        // BWGP shares CMD_GPU with BWGL; the frame magic selects the adapter.
+        if (data.byteLength >= 4 && new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(0, true) === 0x50475742) {
+          const webgpu = getCaps()?.webgpu;
+          if (el && typeof webgpu === "function") webgpu(el, data, onContextEvent, reqId);
+          return;
+        }
         const fn = getCaps()?.gpu;
         if (el && typeof fn === "function") {
-          const known = gpuCanvases.get(sel);
-          const replaced = known !== undefined && known.deref() !== el;
-          if (!known || replaced) gpuCanvases.set(sel, new WeakRef(el));
-          const onContextEvent = (ev) => {
-            if (closed || gpuCanvases.get(sel)?.deref() !== el) return;
-            let lost = true;
-            if (typeof ev === "boolean") lost = ev;
-            else if (ev === "0" || ev === "restored" || ev === "webglcontextrestored") lost = false;
-            else if (ev === "1" || ev === "lost" || ev === "webglcontextlost") lost = true;
-            else if (ev && typeof ev === "object") {
-              lost = ev.lost !== undefined ? !!ev.lost : ev.type !== "restored" && ev.type !== "webglcontextrestored";
-            }
-            notify(HOST_GPU_CONTEXT_LOST, reqId, lost ? "1" : "0");
-          };
           fn(el, data, onContextEvent);
           if (replaced) {
             // A new canvas has an empty but working WebGL2 context: lost, then immediately restored.
@@ -1351,6 +1364,8 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       try { fn(); } catch {}
     }
     cleanups.length = 0;
+    for (const ref of gpuCanvases.values()) cleanupWebGpuCanvas(ref.deref());
+    gpuCanvases.clear();
     host.detach();
     run(() => {
       try { if (typeof ex.bw_close === "function") ex.bw_close(handle); } catch {}

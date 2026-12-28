@@ -498,6 +498,29 @@ const tests = [
     eq(r, { log: ["draw 2", "draw 2", "draw 3", "16=1", "16=0", "draw 3", "16=1"], errors: [] }, "canvas remount");
   }],
 
+  ["WebGPU context events preserve listener request IDs and close cleans up", "/blank", async (p) => {
+    const r = await p.run(async ({ h, dom }) => {
+      const { EL, ATTR, APPEND, cmd } = h;
+      const log = [], hooks = [], cleaned = [];
+      window.__bw_caps = {
+        webgpu: (el, _data, onContext, reqId) => { hooks.push({ el, onContext, reqId }); },
+        webgpuCleanup: (el) => cleaned.push(el),
+      };
+      const canvas = [[EL, 1, "canvas"], [ATTR, 1, "id", "cv"], [APPEND, 0, 1]];
+      const draw = cmd(18, 7, new Uint8Array([3, 0, 35, 99, 118, 0x42, 0x57, 0x47, 0x50]));
+      h.islands.x = {
+        mount: () => [...canvas, draw],
+        notify: (kind, value, reqId) => { log.push(`${kind}:${reqId}:${value}`); return null; },
+      };
+      const root = document.body.appendChild(h.div());
+      const app = await dom.mountWasm(h.mod, root, { entry: "x" });
+      hooks[0].onContext(true, 42);
+      app.close();
+      return { log, cleaned: cleaned.length, errors: h.errors };
+    });
+    eq(r, { log: ["16:42:1"], cleaned: 1, errors: [] }, "WebGPU request ID + cleanup");
+  }],
+
   ...["", "?async"].map((q) => [`strict-CSP streaming fills holes with no inline script${q ? " while the page is still loading" : ""}`, `/stream${q}`, async (p) => {
     if (q) {
       await p.until(`document.querySelector("#two-b") !== null`, "first fill");

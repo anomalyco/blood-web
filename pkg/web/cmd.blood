@@ -266,6 +266,19 @@ pub fn Cmds.gpu_owned<Msg>(mut c: Cmds<Msg>, selector: str, move bwgl: Vec<u8>) 
     c.push_sel_owned(CMD_GPU, selector, move bwgl)
 }
 
+/// Sends a `BWGP` frame through the shared GPU command channel. The browser runtime
+/// selects the WebGPU adapter from the frame magic, so WebGL2 and WebGPU can coexist.
+pub fn Cmds.webgpu_bytes<Msg>(mut c: Cmds<Msg>, selector: str, bwgp: [u8]) {
+    let out = cmd_sel_prefix(selector, bwgp.len())
+    out.push_bytes(bwgp)
+    c.push_host_bin(CMD_GPU, 0u32, std.bytes.Bytes.into_vec(move out))
+}
+
+/// Like `webgpu_bytes`, but takes ownership of the batch instead of copying it.
+pub fn Cmds.webgpu_owned<Msg>(mut c: Cmds<Msg>, selector: str, move bwgp: Vec<u8>) {
+    c.push_sel_owned(CMD_GPU, selector, move bwgp)
+}
+
 pub fn Cmds.audio_bytes<Msg>(mut c: Cmds<Msg>, bwau: [u8]) {
     c.audio_bytes_req(0u32, bwau)
 }
