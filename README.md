@@ -52,7 +52,7 @@ WASM built with `blood 0.0.23` and `--opt z`, without `wasm-opt`:
 | --- | ---: | ---: | ---: |
 | `counter.wasm` | 125,380 B | 47,759 B | **40,043 B** |
 | `todo.wasm` (keyed list, forms, child component) | 143,726 B | 54,351 B | **45,476 B** |
-| `crud.wasm` (router, auth, forms, 1k-row list) | 209,876 B | 87,664 B | **74,367 B** |
+| `crud.wasm` (router, auth, forms, 1k-row list) | 185,245 B | 70,365 B | **58,524 B** |
 
 About 25 KB of Brotli is the floor for any island: it includes the allocator, the view builder, and the reconciler. For one tiny widget, hand-written JS is smaller. Islands on a page can share one module, so the floor is paid once.
 

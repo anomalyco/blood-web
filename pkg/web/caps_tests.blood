@@ -94,6 +94,14 @@ test "Event payload parsers handle valid and short inputs" {
     assert short.pointer_id == 0u32
 }
 
+test "payload numbers read like std.num.parse_f64" {
+    for text in ["0", "-0.5", "390", "12.5", "-17.299999237060547", "1234.5678901234567", "1766899999999.9", "1.5e-7", "-2e+21"] {
+        let exact = std.num.parse_f64(text)?
+        assert std.f64.abs(web.Rect.parse(text).left - exact) <= std.f64.abs(exact) * 1e-15
+    }
+    for text in ["", "-", "auto", "12px", "1.2.3", "1e", "1e3", "NaN", "Infinity"] { assert web.Rect.parse(text).left == 0.0 }
+}
+
 test "BWC2, BWGL, and BWAU frame headers and synth helpers" {
     let c = web.Canvas2d.new()
     c.size(320.0, 200.0, 2.0)
