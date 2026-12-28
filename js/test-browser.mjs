@@ -229,7 +229,11 @@ async function openPage(send, path) {
     throw new Error(`timed out waiting for ${what}`);
   };
   await until(`location.href !== "about:blank" && document.body !== null`, path);
-  return { run, evaluate, mouse, click, until, close: () => send("Target.closeTarget", { targetId }) };
+  const key = async (params) => {
+    await cdp("Input.dispatchKeyEvent", { type: params.text ? "keyDown" : "rawKeyDown", ...params });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...params, text: undefined });
+  };
+  return { run, evaluate, mouse, click, key, until, close: () => send("Target.closeTarget", { targetId }) };
 }
 
 function eq(got, want, what) {
@@ -455,6 +459,30 @@ const tests = [
     for (const m of [0, 8, 2, 1, 4, 2 | 8]) await p.click("a", m);
     eq(await p.evaluate("log"), ["0,0", "1,0", "2,0", "4,0", "8,0", "3,0"], "click payloads");
     eq(await p.evaluate("location.hash"), "", "prevented navigation");
+  }],
+
+  ["window keydown: the app can cancel a shortcut, and keyCode 229 counts as composing", "/blank", async (p) => {
+    await p.run(async ({ h, dom }) => {
+      window.log = [];
+      window.prevented = [];
+      h.islands.x = {
+        mount: () => [[h.EL, 1, "input"], [h.APPEND, 0, 1], h.bind(1, 5, 0), h.cmd(22, 1, "keydown")],
+        event: (_slot, value) => { log.push("input " + value.split("\t")[4]); },
+        notify: (_kind, value) => {
+          const [key, , mods, , composing] = value.split("\t");
+          log.push(`window ${key} ${composing}`);
+          return key === "k" && mods === "2" ? [[25]] : null;
+        },
+      };
+      await dom.mountWasm(h.mod, document.body.appendChild(h.div()), { entry: "x" });
+      addEventListener("keydown", (ev) => prevented.push(ev.defaultPrevented));
+      document.querySelector("input").focus();
+    });
+    await p.key({ key: "k", code: "KeyK", windowsVirtualKeyCode: 75, modifiers: 2 });
+    await p.key({ key: "k", code: "KeyK", windowsVirtualKeyCode: 75, text: "k" });
+    await p.key({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 229 });
+    eq(await p.evaluate("log"), ["input 0", "window k 0", "input 0", "window k 0", "input 1", "window Enter 1"], "key payloads");
+    eq(await p.evaluate("[prevented, document.querySelector('input').value]"), [[true, false, false], "k"], "default actions");
   }],
 
   ["a hydration mismatch warns once and names the island; matching markup stays silent", "/blank", async (p) => {

@@ -707,6 +707,14 @@ function makeFrame(ops, flags = 0) {
   app.host.apply(makeFrame([[27, { u8: 22 }, 0, "keydown"]]));
   winHandlers.get("keydown")({ key: "Process", code: "KeyK", isComposing: true });
   assert(root2.textContent === "Process\tKeyK\t0\t0\t1\t0\t0\t", `window key got ${JSON.stringify(root2.textContent)}`);
+
+  // Older Safari: the Enter that ends a composition has isComposing false and keyCode 229.
+  got.length = 0;
+  root.dispatch("keydown", outer, { key: "Enter", code: "Enter", isComposing: false, keyCode: 229 });
+  root.dispatch("keydown", outer, { key: "Enter", code: "Enter", isComposing: false, keyCode: 13 });
+  assert(JSON.stringify(got.map((g) => g[2])) === '["Enter\\tEnter\\t0\\t0\\t1","Enter\\tEnter\\t0\\t0\\t0"]', `keyCode 229 got ${JSON.stringify(got)}`);
+  winHandlers.get("keydown")({ key: "Enter", code: "Enter", isComposing: false, keyCode: 229 });
+  assert(root2.textContent === "Enter\tEnter\t0\t0\t1\t0\t0\t", `window keyCode 229 got ${JSON.stringify(root2.textContent)}`);
   app.close();
   console.log("PASS on_scroll target-only + KeyEvent isComposing");
 }

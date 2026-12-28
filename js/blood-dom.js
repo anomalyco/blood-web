@@ -109,6 +109,12 @@ function modBits(ev) {
   return (ev?.shiftKey ? 1 : 0) | (ev?.ctrlKey ? 2 : 0) | (ev?.altKey ? 4 : 0) | (ev?.metaKey ? 8 : 0);
 }
 
+// Safari without the fix for WebKit bug 165004 (April 2026) ends the composition before the keydown that ended it, and
+// marks that key only with keyCode 229.
+function composingBit(ev) {
+  return ev?.isComposing || ev?.keyCode === 229 ? 1 : 0;
+}
+
 function eventPayload(kind, ev, el) {
   const t = ev?.target;
   if (kind === 1) return `${modBits(ev)},${num(ev?.button)}`;
@@ -117,7 +123,7 @@ function eventPayload(kind, ev, el) {
     return t && typeof t.value === "string" ? t.value : "";
   }
   if (kind === 5 || kind === 8) {
-    return `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}\t${ev?.isComposing ? 1 : 0}`;
+    return `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}\t${composingBit(ev)}`;
   }
   if (kind === 3 && t && typeof FormData !== "undefined" && t.tagName === "FORM") {
     try { return new URLSearchParams(new FormData(t)).toString(); } catch { return ""; }
@@ -1329,7 +1335,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
             const tag = typeof t?.tagName === "string" ? t.tagName.toLowerCase() : "";
             const inEd = t && (tag === "input" || tag === "textarea" || tag === "select" || t.isContentEditable || t.closest?.('[contenteditable=""],[contenteditable="true"]')) ? 1 : 0;
             const inCtl = inEd || (t && typeof t.closest === "function" && t.closest("[role=slider],[role=radio],[role=img],[role=listbox],[role=spinbutton],svg [role=button],canvas[role=button],.draggable-star")) ? 1 : 0;
-            notify(HOST_WINDOW_KEY, reqId, `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}\t${ev?.isComposing ? 1 : 0}\t${inEd}\t${inCtl}\t${tag}`, ev);
+            notify(HOST_WINDOW_KEY, reqId, `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}\t${composingBit(ev)}\t${inEd}\t${inCtl}\t${tag}`, ev);
           }, capture ? { capture: true } : undefined);
         } else if (type === "wheel" || type === "pointerdown" || type === "touchstart") {
           const opts = type === "pointerdown" ? { capture: true, passive: true } : { passive: true };
