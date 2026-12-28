@@ -38,6 +38,7 @@ const HOST_CLOCK = 21;
 const HOST_MEASURE_ALL = 22;
 const HOST_WINDOW_INTERACT = 23;
 const HOST_TEXT_WORDS = 24;
+const HOST_EVENT_SOURCE = 25;
 
 const TRAP_NAMES = [
   "", "integer_overflow", "division_by_zero", "shift_out_of_bounds", "bounds_check",
@@ -1637,6 +1638,29 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       }
       case 35: { // CMD_TEXT_WORDS
         runTextWords(reqId, td.decode(payload));
+        return;
+      }
+      case 37: { // CMD_EVENT_SOURCE
+        const [url, ...names] = td.decode(payload).split("\n");
+        const ES = win?.EventSource || (typeof EventSource !== "undefined" ? EventSource : undefined);
+        let es = null;
+        let wait = 1000;
+        const connect = () => {
+          try { es = new ES(url); } catch { notify(HOST_EVENT_SOURCE, reqId, "error\n"); return; }
+          for (const name of new Set(["open", "error", ...names])) {
+            es.addEventListener(name, (ev) => notify(HOST_EVENT_SOURCE, reqId, `${name}\n${ev.data ?? ""}`));
+          }
+          es.addEventListener("open", () => { wait = 1000; });
+          // The browser retries a lost connection, but gives up (CLOSED) on an HTTP error such as a proxy's 502.
+          es.addEventListener("error", () => {
+            if (closed || es.readyState !== 2) return;
+            const id = setT(() => { timeoutIds.delete(id); connect(); }, wait);
+            timeoutIds.add(id);
+            wait = Math.min(wait * 2, 30000);
+          });
+        };
+        connect();
+        cleanups.push(() => es?.close());
         return;
       }
       default:
