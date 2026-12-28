@@ -680,18 +680,21 @@ function laneFor(ex) {
 
 const moduleCache = new Map();
 
+async function compileResponse(res) {
+  if (WebAssembly.compileStreaming) {
+    try { return await WebAssembly.compileStreaming(res.clone()); } catch {}
+  }
+  return WebAssembly.compile(await res.arrayBuffer());
+}
+
 async function loadModule(srcOrBytes) {
   if (typeof srcOrBytes !== "string") {
-    return srcOrBytes instanceof WebAssembly.Module ? srcOrBytes : WebAssembly.compile(srcOrBytes);
+    const src = await srcOrBytes;
+    if (typeof src?.arrayBuffer === "function") return compileResponse(src);
+    return src instanceof WebAssembly.Module ? src : WebAssembly.compile(src);
   }
   if (!moduleCache.has(srcOrBytes)) {
-    const p = (async () => {
-      const res = await fetch(srcOrBytes);
-      if (WebAssembly.compileStreaming) {
-        try { return await WebAssembly.compileStreaming(res.clone()); } catch {}
-      }
-      return WebAssembly.compile(await res.arrayBuffer());
-    })();
+    const p = (async () => compileResponse(await fetch(srcOrBytes)))();
     p.catch(() => {
       if (moduleCache.get(srcOrBytes) === p) moduleCache.delete(srcOrBytes);
     });
@@ -742,7 +745,9 @@ async function acquireInstance(srcOrBytes) {
 }
 
 // Resolves to null, leaving `root` untouched, when `signal` aborts before the module is ready.
-export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resume = false, doc, initialOutCap = 4096, signal } = {}) {
+// A page can start requests before this file has loaded: `srcOrBytes` may be a promise of the module's Response, and
+// `earlyFetch` maps URLs to promises of Responses. The app's first plain GET of each URL takes that one out of the map.
+export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resume = false, doc, initialOutCap = 4096, signal, earlyFetch } = {}) {
   const { ex, release } = await acquireInstance(srcOrBytes);
   if (signal?.aborted) { release(); return null; }
   const run = laneFor(ex);
@@ -1069,7 +1074,9 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         const m = (method || "GET").toUpperCase();
         const init = { method: m };
         if (body !== "" && m !== "GET" && m !== "HEAD") init.body = body;
-        Promise.resolve(fetchFn.call(win || globalThis, url, init))
+        const early = m === "GET" && earlyFetch && Object.hasOwn(earlyFetch, url) ? earlyFetch[url] : null;
+        if (early) delete earlyFetch[url];
+        Promise.resolve(early || fetchFn.call(win || globalThis, url, init))
           .then(async (res) => {
             const text = await res.text();
             if (!closed) notify(HOST_FETCH_OK, reqId, `${res.status}\n${text}`);

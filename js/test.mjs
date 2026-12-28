@@ -742,6 +742,32 @@ function makeFrame(ops, flags = 0) {
   console.log("PASS loadModule retry after failed fetch");
 }
 
+// 2i2. mountWasm takes a Response in flight, and CMD_FETCH uses each earlyFetch entry once
+{
+  const wasm = (type) => Promise.resolve(new Response(stickyWasm(), { headers: { "content-type": type } }));
+  const fetched = [];
+  const doc = makeDoc();
+  doc.defaultView = { fetch: async (url, init) => { fetched.push(`${init.method} ${url}`); return new Response("network"); } };
+  const earlyFetch = { "/a": Promise.resolve(new Response("early", { status: 203 })), "/b": Promise.reject(new Error("offline")), "/c": Promise.resolve(new Response("unused")) };
+  earlyFetch["/b"].catch(() => {});
+  const root = new FakeNode("div");
+  // The second type is one that streaming compilation refuses.
+  (await mountWasm(wasm("text/plain"), new FakeNode("div"), { doc })).close();
+  const app = await mountWasm(wasm("application/wasm"), root, { doc, earlyFetch });
+  const ask = async (req) => {
+    app.host.apply(makeFrame([[27, { u8: 3 }, 0, req]]));
+    await new Promise((r) => setTimeout(r, 5));
+    return root.textContent;
+  };
+  const got = [];
+  for (const req of ["GET\n/a\n", "GET\n/a\n", "GET\n/b\n", "POST\n/c\nx", "GET\ntoString\n"]) got.push(await ask(req));
+  assert(JSON.stringify(got) === '["203\\nearly","200\\nnetwork","offline","200\\nnetwork","200\\nnetwork"]', `early fetch got ${JSON.stringify(got)}`);
+  assert(fetched.join() === "GET /a,POST /c,GET toString", `network fetches got ${fetched}`);
+  assert(Object.keys(earlyFetch).join() === "/c", "used entries leave the map");
+  app.close();
+  console.log("PASS mountWasm Response + earlyFetch");
+}
+
 // 2j. Readable WASM trap diagnostics via __blood_last_trap_ptr
 {
   const emptyMod = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));

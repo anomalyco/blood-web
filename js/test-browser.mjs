@@ -100,6 +100,7 @@ const RUNTIME = `<script type="module" src="/blood-dom.js"></script>`;
 const html = (body, headers = {}) => new Response(body, { headers: { "content-type": "text/html; charset=utf-8", ...headers } });
 const b64 = (f) => Buffer.from(f).toString("base64");
 const liveLog = [];
+const hits = {};
 
 function streamed(chunks, headers) {
   const enc = new TextEncoder();
@@ -135,6 +136,7 @@ const routes = {
       [`</body></html>`, 0],
     ], { "content-security-policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'" });
   },
+  "/data": (url) => new Response("data " + url.searchParams.get("q")),
   // Drops the connection after id 3; on reconnect replays id 3 (inclusive resume) before sending id 4.
   "/live": (_url, req) => {
     const last = req.headers.get("last-event-id");
@@ -156,6 +158,7 @@ const server = Bun.serve({
   idleTimeout: 30,
   async fetch(req) {
     const url = new URL(req.url);
+    hits[url.pathname + url.search] = (hits[url.pathname + url.search] || 0) + 1;
     await sleep(Number(url.searchParams.get("delay")) || 0);
     if (url.pathname === "/blood-dom.js") return new Response(Bun.file(join(here, "blood-dom.js")), { headers: { "content-type": "text/javascript" } });
     if (url.pathname === "/harness.js") return new Response(HARNESS, { headers: { "content-type": "text/javascript" } });
@@ -750,6 +753,27 @@ const tests = [
       return { afterInner, afterOuter: got, errors: h.errors };
     });
     eq(r, { afterInner: [], afterOuter: [[0, 17]], errors: [] }, "scroll target-only");
+  }],
+
+  ["mountWasm uses requests the page already started, and fetches the rest", "/blank", async (p) => {
+    const r = await p.run(async ({ h, dom }) => {
+      const early = { wasm: fetch("/counter.wasm?early"), "/data?q=1": fetch("/data?q=1") };
+      const { wasm, ...earlyFetch } = early;
+      const counter = document.body.appendChild(h.div());
+      await dom.mountWasm(wasm, counter, { state: "7" });
+      const got = [];
+      const ask = (url) => h.cmd(3, 1, `GET\n${url}\n`);
+      h.islands.x = {
+        mount: () => [ask("/data?q=1"), ask("/data?q=2")],
+        notify: (kind, value) => { got.push(kind + " " + value); return got.length === 2 ? [ask("/data?q=1")] : null; },
+      };
+      await dom.mountWasm(fetch("/fake.wasm?early"), document.body.appendChild(h.div()), { entry: "x", earlyFetch });
+      for (let i = 0; i < 40 && got.length < 3; i++) await h.sleep(25);
+      return { count: counter.querySelector("span").textContent, got: got.sort(), errors: h.errors };
+    });
+    eq(r, { count: "7", got: ["3 200\ndata 1", "3 200\ndata 1", "3 200\ndata 2"], errors: [] }, "replies");
+    // /data?q=1 went out twice: once early, and once when the app asked again.
+    eq(["/counter.wasm?early", "/fake.wasm?early", "/data?q=1", "/data?q=2"].map((u) => hits[u]), [1, 1, 2, 1], "requests");
   }],
 ];
 
