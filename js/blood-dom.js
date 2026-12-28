@@ -1203,11 +1203,9 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
           } catch {}
           return;
         }
-        const i = s.indexOf("\n");
-        const sel = i < 0 ? s : s.slice(0, i);
-        const smooth = i >= 0 && s.slice(i + 1).trim() === "1";
+        const [sel, smooth, block] = s.split("\n");
         const el = resolveEl(sel);
-        if (typeof el?.scrollIntoView === "function") el.scrollIntoView({ behavior: smooth ? "smooth" : "auto" });
+        if (typeof el?.scrollIntoView === "function") el.scrollIntoView({ behavior: smooth === "1" ? "smooth" : "auto", block: block || "start" });
         return;
       }
       case 16: { // CMD_BROADCAST

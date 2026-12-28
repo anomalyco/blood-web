@@ -1144,6 +1144,12 @@ if (existsSync(dist)) {
   app.host.apply(makeFrame([[27, { u8: 20 }, 0, "[data-sec]\n2"]]));
   assert(focuses.length === 2 && focuses[1]?.preventScroll === true && s1.tabIndex === -1, "focus mode 2");
 
+  // CMD_SCROLL_TO (15): block defaults to start
+  const scrolls = [];
+  s1.scrollIntoView = (opts) => scrolls.push(`${opts.behavior} ${opts.block}`);
+  for (const p of ["1", "1\nnearest", "0\ncenter"]) app.host.apply(makeFrame([[27, { u8: 15 }, 0, `[data-sec]\n${p}`]]));
+  assert(scrolls.join() === "smooth start,smooth nearest,auto center", `CMD_SCROLL_TO got ${scrolls}`);
+
   // CMD_SUBSCRIBE keydown-capture + synchronous preventDefault/stopPropagation + interact channels
   app.host.apply(makeFrame([
     [27, { u8: 22 }, 10, "keydown-capture"],

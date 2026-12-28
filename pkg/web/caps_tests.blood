@@ -394,6 +394,20 @@ test "IslandHost.mount_with clears stale cmds, runs init, and mounts drawn view"
     assert host.cmds.host.is_empty()
 }
 
+test "Cmds.scroll_to_sel aligns to the start unless told otherwise" {
+    let cmds = web.Cmds.new<M>()
+    cmds.scroll_to_sel("#row-3", true)
+    cmds.scroll_to_sel("#row-3", false, .Nearest)
+    cmds.scroll_to_sel("#row-3", false, .Center)
+    cmds.scroll_to_sel("#row-3", false, .End)
+    assert cmds.host.len() == 4u64
+    assert cmds.host[0].kind == web.CMD_SCROLL_TO
+    assert std.text.from_utf8_lossy(cmds.host[0].payload) == "#row-3\n1\nstart"
+    assert std.text.from_utf8_lossy(cmds.host[1].payload) == "#row-3\n0\nnearest"
+    assert std.text.from_utf8_lossy(cmds.host[2].payload) == "#row-3\n0\ncenter"
+    assert std.text.from_utf8_lossy(cmds.host[3].payload) == "#row-3\n0\nend"
+}
+
 test "Cmds.set_attr_sel refuses unsafe attributes and URLs" {
     let cmds = web.Cmds.new<M>()
     cmds.set_attr_sel("#a", "href", "javascript:alert(1)")

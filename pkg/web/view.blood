@@ -124,6 +124,19 @@ pub fn Cmds.emit_into<Msg>(c: Cmds<Msg>, mut ops: OpBuf) {
     }
 }
 
+/// Vertical alignment for `Cmds.scroll_to_sel` (the `block` option of `scrollIntoView`).
+@derive(Copy, Eq, Show)
+pub enum ScrollBlock {
+    Start
+    Center
+    End
+    Nearest
+}
+
+pub fn ScrollBlock.as_str(b: ScrollBlock) -> str {
+    match b { .Start => "start", .Center => "center", .End => "end", .Nearest => "nearest" }
+}
+
 /// When a Tier 2 WASM island loads and resumes in the browser.
 @derive(Copy, Eq, Show)
 pub enum IslandTrigger {

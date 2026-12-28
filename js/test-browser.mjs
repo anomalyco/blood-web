@@ -751,6 +751,19 @@ const tests = [
     });
     eq(r, { afterInner: [], afterOuter: [[0, 17]], errors: [] }, "scroll target-only");
   }],
+
+  ["scroll_to_sel with block nearest moves only for rows out of view; the default always aligns to the top", "/blank", async (p) => {
+    const r = await p.run(async ({ h, dom }) => {
+      const rows = Array.from({ length: 20 }, (_, i) => `<div id="r${i}" style="height:20px"></div>`).join("");
+      const root = document.body.appendChild(h.div(`<div id="list" style="height:100px;overflow:auto">${rows}</div>`));
+      h.islands.x = {};
+      const app = await dom.mountWasm(h.mod, root, { entry: "x" });
+      const list = root.querySelector("#list");
+      const to = (row, ...block) => { app.host.apply(h.frame([h.cmd(15, 0, ["#r" + row, "0", ...block].join("\n"))])); return list.scrollTop; };
+      return { visible: to(3, "nearest"), below: to(7, "nearest"), above: to(1, "nearest"), byDefault: to(3), start: to(5, "start"), errors: h.errors };
+    });
+    eq(r, { visible: 0, below: 60, above: 20, byDefault: 60, start: 100, errors: [] }, "scroll positions");
+  }],
 ];
 
 let failed = 0;

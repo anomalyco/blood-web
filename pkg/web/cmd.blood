@@ -157,9 +157,11 @@ pub fn Cmds.set_title<Msg>(mut c: Cmds<Msg>, title: str) {
     c.push_host_str(CMD_SET_TITLE, 0u32, title)
 }
 
-pub fn Cmds.scroll_to_sel<Msg>(mut c: Cmds<Msg>, selector: str, smooth: bool) {
+/// Scrolls `selector` into view. `.Nearest` leaves an element that is already visible where it is.
+pub fn Cmds.scroll_to_sel<Msg>(mut c: Cmds<Msg>, selector: str, smooth: bool, block: ScrollBlock = .Start) {
     let flag = if smooth { "1" } else { "0" }
-    let payload = "$selector\n$flag"
+    let align = block.as_str()
+    let payload = "$selector\n$flag\n$align"
     c.push_host_str(CMD_SCROLL_TO, 0u32, payload)
 }
 
