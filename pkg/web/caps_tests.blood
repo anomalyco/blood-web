@@ -409,3 +409,14 @@ test "Cmds.set_attr_sel refuses unsafe attributes and URLs" {
     assert std.text.from_utf8_lossy(cmds.host[0].payload) == "#a\nhref\nhttps://example.com/docs"
     assert std.text.from_utf8_lossy(cmds.host[1].payload) == "#a\ndata-state\nopen"
 }
+
+test "fetch_bytes: a GET whose body comes back as it came" {
+    let c = web.Cmds.new<u8>()
+    c.fetch_bytes(9u32, "/m/1/2/model.stl")
+    assert c.host[0].kind == web.CMD_FETCH_BYTES && std.text.from_utf8_lossy(c.host[0].payload) == "/m/1/2/model.stl"
+    let raw: Vec<u8> = [200u8, 0u8, 0u8, 255u8, 128u8]
+    assert web.HostEvent.decode_raw(web.HOST_FETCH_BYTES.to_u32(), 9u32, raw) == web.HostEvent.FetchBytes(9u32, 200u32, [0u8, 255u8, 128u8])
+    let missing: Vec<u8> = [148u8, 1u8]
+    assert web.HostEvent.decode_raw(web.HOST_FETCH_BYTES.to_u32(), 9u32, missing) == web.HostEvent.FetchBytes(9u32, 404u32, [])
+    assert web.HostEvent.decode_raw(web.HOST_TIMEOUT.to_u32(), 4u32, std.bytes.of_str("").view_of()) == web.HostEvent.Timeout(4u32)
+}
