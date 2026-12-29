@@ -378,7 +378,7 @@ pub fn render_showcase(
                         if nojs {
                             v.text("Zero <script> tags loaded. Every add, toggle, delete, and clear submits a real CSRF-checked HTML form POST to SQLite.")
                         } else {
-                            v.text("Double-click any task to edit inline (stored in v.local). Open a second tab to verify live SSE sync.")
+                            v.text("Press / to add a task. Double-click or press Enter to edit inline (stored in v.local). Open a second tab for live SSE sync.")
                         }
                     }
                 }

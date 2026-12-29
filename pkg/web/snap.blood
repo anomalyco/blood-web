@@ -3,24 +3,59 @@ namespace web
 
 /// Renders `tree` to clean SSR HTML with zero hydration comment markers.
 pub fn render_tree_html(tree: Tree, mut out: std.bytes.Bytes) {
+    let none_sel: Option<str> = .None
     for i in 0..tree.roots.len() {
-        render_node_html(tree, tree.roots[i].to_u64(), mut out)
+        render_node_html(tree, tree.roots[i].to_u64(), none_sel, mut out)
     }
 }
 
-priv fn render_node_html(tree: Tree, idx: u64, mut out: std.bytes.Bytes) {
+priv fn is_bool_attr(name: str) -> bool {
+    match name {
+        "hidden" | "disabled" | "required" | "readonly" | "autofocus" | "inert"
+        | "checked" | "selected" | "multiple" | "open" | "novalidate" => true,
+        _ => false,
+    }
+}
+
+priv fn node_value_of(n: Node) -> Option<str> {
+    for i in 0..n.str_props.len() {
+        if n.str_props[i].name == "value" { return .Some(n.str_props[i].val.clone()) }
+    }
+    for i in 0..n.attrs.len() {
+        if n.attrs[i].name == "value" { return .Some(n.attrs[i].val.clone()) }
+    }
+    .None
+}
+
+priv fn option_effective_value(tree: Tree, n: Node) -> str {
+    if node_value_of(n) is .Some(v) { return v }
+    let buf = std.bytes.Bytes.new()
+    for i in 0..n.children.len() {
+        let ch = tree.nodes[n.children[i].to_u64()]
+        if ch.kind is .Text { buf.push_str(ch.text) }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn render_node_html(tree: Tree, idx: u64, selected_val: Option<str>, mut out: std.bytes.Bytes) {
     let n = tree.nodes[idx]
     match n.kind {
         .Text => push_escaped(mut out, n.text),
         .RawHtml => out.push_str(n.text),
         .Elem => {
+            let is_textarea = n.tag == "textarea"
+            let is_select = n.tag == "select"
+            let is_option = n.tag == "option"
+            let has_selected = false
             out.push_byte('<')
             out.push_str(n.tag)
             for i in 0..n.attrs.len() {
                 let a = n.attrs[i]
+                if a.name == "value" && (is_textarea || is_select) { continue }
+                if a.name == "selected" { has_selected = true }
                 out.push_byte(' ')
                 out.push_str(a.name)
-                if !a.val.is_empty() || (a.name != "hidden" && a.name != "disabled" && a.name != "required" && a.name != "readonly" && a.name != "autofocus" && a.name != "inert" && a.name != "checked") {
+                if !a.val.is_empty() || !is_bool_attr(a.name) {
                     out.push_str("=\"")
                     push_escaped(mut out, a.val)
                     out.push_byte('"')
@@ -28,7 +63,7 @@ priv fn render_node_html(tree: Tree, idx: u64, mut out: std.bytes.Bytes) {
             }
             for i in 0..n.str_props.len() {
                 let p = n.str_props[i]
-                if p.name == "value" && n.tag != "textarea" {
+                if p.name == "value" && !is_textarea && !is_select {
                     out.push_str(" value=\"")
                     push_escaped(mut out, p.val)
                     out.push_byte('"')
@@ -36,21 +71,45 @@ priv fn render_node_html(tree: Tree, idx: u64, mut out: std.bytes.Bytes) {
             }
             for i in 0..n.bool_props.len() {
                 let p = n.bool_props[i]
-                if p.name == "checked" && p.val {
-                    out.push_str(" checked")
+                if !p.val { continue }
+                if p.name == "checked" { out.push_str(" checked") }
+                else if p.name == "disabled" { out.push_str(" disabled") }
+                else if p.name == "selected" && !has_selected {
+                    out.push_str(" selected")
+                    has_selected = true
+                }
+            }
+            if is_option && !has_selected {
+                if selected_val is .Some(sv) {
+                    if option_effective_value(tree, n) == sv {
+                        out.push_str(" selected")
+                    }
                 }
             }
             out.push_byte('>')
             if is_void_tag(n.tag) { return }
-            if n.tag == "textarea" {
-                for i in 0..n.str_props.len() {
-                    if n.str_props[i].name == "value" {
-                        push_escaped(mut out, n.str_props[i].val)
+            if is_textarea {
+                if node_value_of(n) is .Some(tv) {
+                    // HTML parsers strip a single leading LF immediately after `<textarea>`.
+                    if tv.starts_with("\n") { out.push_byte('\n') }
+                    push_escaped(mut out, tv)
+                } else {
+                    let none_sel: Option<str> = .None
+                    for i in 0..n.children.len() {
+                        render_node_html(tree, n.children[i].to_u64(), none_sel, mut out)
                     }
                 }
-            }
-            for i in 0..n.children.len() {
-                render_node_html(tree, n.children[i].to_u64(), mut out)
+            } else {
+                let child_sel: Option<str> = if is_select {
+                    node_value_of(n)
+                } else if n.tag == "optgroup" {
+                    selected_val.clone()
+                } else {
+                    .None
+                }
+                for i in 0..n.children.len() {
+                    render_node_html(tree, n.children[i].to_u64(), child_sel, mut out)
+                }
             }
             out.push_str("</")
             out.push_str(n.tag)

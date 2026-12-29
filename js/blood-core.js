@@ -13,7 +13,7 @@ const ABI = {
 
 const EV_NAMES = {
   1: "click", 2: "pointerdown", 3: "pointermove", 4: "pointerup", 5: "pointercancel",
-  10: "keydown", 12: "input", 13: "change",
+  10: "keydown", 11: "keyup", 12: "input", 13: "change",
   14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick",
 };
 
@@ -149,7 +149,30 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
   const nodes = new Map([[0, root]]);
   const keys = new Map(); // BigInt -> Node
   const nodeKeys = new WeakMap(); // Node -> BigInt
+  const nodeHandles = new WeakMap(); // Node -> handle
   const listeners = new Map(); // handle -> Array<[evName, fn]>
+
+  function trackNode(h, node) {
+    nodes.set(h, node);
+    nodeHandles.set(node, h);
+  }
+
+  function dropSubtree(el) {
+    if (!el) return;
+    let ch = el.firstChild;
+    while (ch) {
+      dropSubtree(ch);
+      ch = ch.nextSibling;
+    }
+    const h = nodeHandles.get(el);
+    if (h !== undefined) {
+      clearListeners(h);
+      nodes.delete(h);
+      nodeHandles.delete(el);
+    }
+    const k = nodeKeys.get(el);
+    if (k && keys.get(k) === el) keys.delete(k);
+  }
   const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ? 1 : 0;
 
   function setKey(node, keyId) {
@@ -168,16 +191,23 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
     listeners.delete(h);
   }
 
+  function encodeKeyPayload(e) {
+    const composing = !!(e.isComposing || e.keyCode === 229);
+    const m = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0)
+      | (e.metaKey ? 8 : 0) | (composing ? 16 : 0) | (e.repeat ? 32 : 0);
+    return new Writer(32).str(e.key || "").u8(m).done();
+  }
+
   function encodeDomPayload(evCode, e, el) {
     if ((evCode >= 1 && evCode <= 5) || evCode === 37) {
       return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).done();
     }
-    if (evCode === 10) {
-      const m = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
-      return new Writer(32).str(e.key || "").u8(m).done();
+    if (evCode === 10 || evCode === 11) {
+      return encodeKeyPayload(e);
     }
     if (evCode === 12 || evCode === 13) {
-      return new Writer(64).str(String(el.value ?? "")).u8(el.checked ? 1 : 0).done();
+      const composing = !!(e.isComposing || el._bwComposing);
+      return new Writer(64).str(String(el.value ?? "")).u8(el.checked ? 1 : 0).u8(composing ? 1 : 0).done();
     }
     if (evCode === 36) {
       const fd = new FormData(el, e.submitter || undefined);
@@ -198,17 +228,28 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
     for (const { evCode, flags, id } of specs) {
       const name = EV_NAMES[evCode];
       if (!name) continue;
-      const fn = (e) => {
-        if (evCode === 12 && e.isComposing) return;
-        if (flags & 1) e.preventDefault();
-        if (flags & 2) e.stopPropagation();
+      const dispatch = (e) => {
         const pl = encodeDomPayload(evCode, e, el);
         const msg = new Writer(32 + pl.byteLength).u8(1).u32(epoch).u8(evCode).u64(id).bytes(pl).done();
         const patch = rt.call(ABI.EVENT, islandId, msg, `EVENT:${name}`);
         if (patch.byteLength) applyPatch(patch, `event:${name}`);
       };
+      const fn = (e) => {
+        if (flags & 1) e.preventDefault();
+        if (flags & 2) e.stopPropagation();
+        dispatch(e);
+      };
       el.addEventListener(name, fn);
       list.push([name, fn]);
+      if (evCode === 12) {
+        // Track IME composition so SET_PROP_STR never clobbers preedit text, and flush
+        // the committed value on compositionend (Safari/Firefox may omit a trailing input).
+        const onStart = () => { el._bwComposing = true; };
+        const onEnd = () => { el._bwComposing = false; dispatch({ isComposing: false }); };
+        el.addEventListener("compositionstart", onStart);
+        el.addEventListener("compositionend", onEnd);
+        list.push(["compositionstart", onStart], ["compositionend", onEnd]);
+      }
     }
     listeners.set(h, list);
   }
@@ -257,6 +298,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
       const patch = rt.call(ABI.EVENT, islandId, msg, "ROUTE");
       if (patch.byteLength) applyPatch(patch, "route");
     },
+    sendShortcut(id, e) {
+      const pl = encodeKeyPayload(e);
+      const msg = new Writer(16 + id.length + pl.byteLength).u8(8).str(id).bytes(pl).done();
+      const patch = rt.call(ABI.EVENT, islandId, msg, `SHORTCUT:${id}`);
+      if (patch.byteLength) applyPatch(patch, `shortcut:${id}`);
+    },
   };
 
   const motion = createMotion(host);
@@ -286,14 +333,14 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
         case 1: { // CREATE_EL
           const h = r.u32(), tag = r.str(), keyId = r.u64();
           const el = document.createElement(tag);
-          nodes.set(h, el);
+          trackNode(h, el);
           setKey(el, keyId);
           created++;
           break;
         }
         case 2: { // CREATE_TEXT
           const h = r.u32(), text = r.str();
-          nodes.set(h, document.createTextNode(text));
+          trackNode(h, document.createTextNode(text));
           created++;
           break;
         }
@@ -301,7 +348,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           const h = r.u32(), html = r.str();
           const span = document.createElement("span");
           span.innerHTML = html;
-          nodes.set(h, span);
+          trackNode(h, span);
           created++;
           break;
         }
@@ -317,14 +364,14 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
         }
         case 6: { // REMOVE
           const h = r.u32();
-          clearListeners(h);
           const el = nodes.get(h);
           if (el) {
-            const k = nodeKeys.get(el);
-            if (k && keys.get(k) === el) keys.delete(k);
             el.parentNode?.removeChild(el);
+            dropSubtree(el);
+          } else {
+            clearListeners(h);
+            nodes.delete(h);
           }
-          nodes.delete(h);
           break;
         }
         case 7: { // SET_TEXT
@@ -344,7 +391,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
         }
         case 10: { // SET_PROP_STR
           const el = nodes.get(r.u32()), name = r.str(), val = r.str();
-          if (el && el[name] !== val) el[name] = val;
+          if (el && !(name === "value" && el._bwComposing) && el[name] !== val) el[name] = val;
           break;
         }
         case 11: { // SET_PROP_BOOL
@@ -363,7 +410,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           const h = r.u32(), p = nodes.get(r.u32()), ci = r.u32(), tag = r.str(), keyId = r.u64();
           const el = p?.childNodes?.[ci];
           if (el && el.nodeType === 1 && el.tagName.toLowerCase() === tag.toLowerCase()) {
-            nodes.set(h, el);
+            trackNode(h, el);
             setKey(el, keyId);
             adopted++;
           } else {
@@ -378,10 +425,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
             // Empty text node inside an element (e.g. unchecked checkmark span): create lazily only if missing.
             el = document.createTextNode("");
             p.appendChild(el);
-            nodes.set(h, el);
+            trackNode(h, el);
             adopted++;
           } else if (el && el.nodeType === 3) {
-            nodes.set(h, el);
+            trackNode(h, el);
             adopted++;
           } else {
             mismatch = true;
@@ -458,6 +505,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
         }
         case 30: { // NEED_COMMIT
           needCommit = true;
+          break;
+        }
+        case 31: { // CMD_SHORTCUTS
+          const n = r.u16(), list = [];
+          for (let j = 0; j < n; j++) list.push({ id: r.str(), key: r.str(), flags: r.u8() });
+          postCmds.push(() => net.setShortcuts(list, curGen));
           break;
         }
         default:
@@ -565,5 +618,16 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
     if (patch.byteLength) applyPatch(patch, "refresh-all");
   }
 
-  return { partName, root, swap, refreshLoads };
+  function unmount() {
+    gen += 1;
+    motion.stop();
+    net.stopAll();
+    for (const h of [...listeners.keys()]) clearListeners(h);
+    nodes.clear();
+    keys.clear();
+    try { rt.call(ABI.CLOSE, islandId, new Uint8Array(0), "CLOSE"); } catch {}
+    root.removeAttribute("data-bw-hydrated");
+  }
+
+  return { partName, root, swap, refreshLoads, unmount };
 }

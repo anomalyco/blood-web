@@ -140,6 +140,7 @@ pub enum RouteTarget {
     Fetch { key: str }
     Sse { key: str }
     Timer { key: str }
+    Shortcut { id: str }
     Route
 }
 
@@ -159,6 +160,7 @@ pub struct ViewCore {
     pub aims: Vec<AimReq>
     pub sse_decls: Vec<SseDecl>
     pub timer_decls: Vec<TimerDecl>
+    pub shortcut_decls: Vec<ShortcutDecl>
     pub wants_route: bool
     pub faults: Vec<Fault>
     pub target: RouteTarget
@@ -180,6 +182,7 @@ pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
         aims: [],
         sse_decls: [],
         timer_decls: [],
+        shortcut_decls: [],
         wants_route: false,
         faults: [],
         target: .None,
@@ -201,6 +204,7 @@ pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payl
         aims: [],
         sse_decls: [],
         timer_decls: [],
+        shortcut_decls: [],
         wants_route: false,
         faults: [],
         target: move target,
@@ -422,6 +426,14 @@ pub fn ViewCore.matches_timer(c: ViewCore, key: str) -> bool {
     if !c.is_route() { return false }
     match c.target {
         .Timer { key: k } => k == key,
+        _ => false,
+    }
+}
+
+pub fn ViewCore.matches_shortcut(c: ViewCore, id: str) -> bool {
+    if !c.is_route() { return false }
+    match c.target {
+        .Shortcut { id: k } => k == id,
         _ => false,
     }
 }

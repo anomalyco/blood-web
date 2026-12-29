@@ -6,6 +6,61 @@ export function createNet(host, emitTrace) {
   const streams = new Map(); // key -> EventSource
   const timers = new Map();  // key -> timeoutId
   let routeOn = false;
+  let shortcuts = [];
+  let shortcutGen = 0;
+  let keyDownOn = false;
+  let keyUpOn = false;
+
+  function isEditableTarget(t) {
+    if (!t || t.nodeType !== 1) return false;
+    const tag = t.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    return !!t.isContentEditable;
+  }
+
+  function matchShortcuts(e, isUp) {
+    if (!shortcuts.length || !host.isCurrentGen(shortcutGen)) return;
+    if (e.isComposing || e.keyCode === 229) return;
+    const rawKey = typeof e.key === "string" ? e.key : "";
+    const ek = rawKey.length === 1 ? rawKey.toLowerCase() : rawKey;
+    const editable = isEditableTarget(e.target);
+    for (const s of shortcuts) {
+      const f = s.flags;
+      if (!!(f & 128) !== isUp) continue;
+      if (e.repeat && !(f & 64)) continue;
+      if ((f & 32) && editable) continue;
+      if (!!e.shiftKey !== !!(f & 1)) continue;
+      if (!!e.ctrlKey !== !!(f & 2)) continue;
+      if (!!e.altKey !== !!(f & 4)) continue;
+      if (!!e.metaKey !== !!(f & 8)) continue;
+      const sk = s.key.length === 1 ? s.key.toLowerCase() : s.key;
+      if (ek !== sk) continue;
+      if (f & 16) e.preventDefault?.();
+      host.sendShortcut(s.id, e);
+      return;
+    }
+  }
+
+  const onKeyDown = (e) => matchShortcuts(e, false);
+  const onKeyUp = (e) => matchShortcuts(e, true);
+
+  function setShortcuts(list, gen) {
+    shortcuts = Array.isArray(list) ? list : [];
+    shortcutGen = gen;
+    const wantDown = shortcuts.some((s) => !(s.flags & 128));
+    const wantUp = shortcuts.some((s) => !!(s.flags & 128));
+    if (typeof window === "undefined") return;
+    if (wantDown !== keyDownOn) {
+      keyDownOn = wantDown;
+      if (wantDown) window.addEventListener("keydown", onKeyDown);
+      else window.removeEventListener("keydown", onKeyDown);
+    }
+    if (wantUp !== keyUpOn) {
+      keyUpOn = wantUp;
+      if (wantUp) window.addEventListener("keyup", onKeyUp);
+      else window.removeEventListener("keyup", onKeyUp);
+    }
+  }
 
   function onPopState() {
     if (!routeOn) return;
@@ -169,7 +224,8 @@ export function createNet(host, emitTrace) {
     for (const id of timers.values()) clearTimeout(id);
     timers.clear();
     setRouteSub(false);
+    setShortcuts([], 0);
   }
 
-  return { runFetch, abortFetch, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, stopAll, te };
+  return { runFetch, abortFetch, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setShortcuts, stopAll, te };
 }

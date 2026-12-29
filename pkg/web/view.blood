@@ -82,13 +82,21 @@ pub fn Cmds.skip_draw<M>(mut c: Cmds<M>) {
 pub fn View.scope_id<M>(v: View<M>) -> Id { v.core.scope_id() }
 pub fn View.child_id<M>(v: View<M>, key: str) -> Id { v.core.scope_id().child(key) }
 
+/// True during a `Route` pass once a handler has matched (or mutated `v.local`),
+/// allowing subsequent subtrees to exit immediately without walking their closures.
+pub fn View.route_done<M>(v: View<M>) -> bool {
+    v.core.is_route() && (!v.routed.is_empty() || v.core.local_dirty)
+}
+
 pub fn View.el<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
+    if v.route_done() { return }
     let had_key = v.core.open_el(tag, a)
     body(mut v)
     v.core.close_el(had_key)
 }
 
 pub fn View.leaf<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}) {
+    if v.core.is_route() { return }
     let had_key = v.core.open_el(tag, a)
     v.core.close_el(had_key)
 }
@@ -136,6 +144,7 @@ pub fn View.aria<M>(mut v: View<M>, a: Aria) {
 }
 
 pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
+    if v.route_done() { return }
     let had_key = v.core.open_el("a", a)
     v.core.set_attr("href", href)
     body(mut v)
@@ -143,6 +152,7 @@ pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut V
 }
 
 pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: ButtonOptions = ButtonOptions {}) {
+    if v.route_done() { return }
     let had_key = v.core.open_el("button", Attrs {
         key,
         class: o.class,
@@ -167,39 +177,48 @@ pub fn View.field<M>(
     o: FieldOptions = FieldOptions {},
     send: (move str) -> M,
 ) {
-    let name = if o.name.is_empty() { key.clone() } else { o.name.to_owned() }
-    let had_key = v.core.open_el("input", Attrs {
+    if v.route_done() { return }
+    let is_area = o.kind is .Area
+    let tag = if is_area { "textarea" } else { "input" }
+    let had_key = v.core.open_el(tag, Attrs {
         key,
         class: o.class,
         label,
         disabled: o.disabled,
     })
-    let ty = match o.kind {
-        .Text => "text",
-        .Area => "text",
-        .Email => "email",
-        .Number => "number",
-        .Search => "search",
-        .Tel => "tel",
-        .Url => "url",
-        .Date => "date",
+    if !v.core.is_route() {
+        let name = if o.name.is_empty() { key.clone() } else { o.name.to_owned() }
+        if !is_area {
+            let ty = match o.kind {
+                .Text | .Area => "text",
+                .Email => "email",
+                .Number => "number",
+                .Search => "search",
+                .Tel => "tel",
+                .Url => "url",
+                .Date => "date",
+            }
+            v.core.set_attr("type", ty)
+        }
+        v.core.set_attr("name", name)
+        if !o.placeholder.is_empty() { v.core.set_attr("placeholder", o.placeholder.to_owned()) }
+        if !o.autocomplete.is_empty() { v.core.set_attr("autocomplete", o.autocomplete.to_owned()) }
+        if o.required { v.core.set_attr("required", "") }
+        if o.readonly { v.core.set_attr("readonly", "") }
+        if !o.error.is_empty() { v.core.set_attr("aria-invalid", "true") }
+        v.core.set_str_prop("value", value)
     }
-    v.core.set_attr("type", ty)
-    v.core.set_attr("name", name)
-    if !o.placeholder.is_empty() { v.core.set_attr("placeholder", o.placeholder.to_owned()) }
-    if !o.autocomplete.is_empty() { v.core.set_attr("autocomplete", o.autocomplete.to_owned()) }
-    if o.required { v.core.set_attr("required", "") }
-    if o.readonly { v.core.set_attr("readonly", "") }
-    if !o.error.is_empty() { v.core.set_attr("aria-invalid", "true") }
-    v.core.set_str_prop("value", value)
     if v.core.register_handler(EV_INPUT, 0u8) {
         let ev = decode_raw<InputEv>(v.core.payload) ?? InputEv { value: std.text.from_utf8_lossy(v.core.payload) }
-        v.routed.push(send(move ev.value))
+        if !ev.composing {
+            v.routed.push(send(move ev.value))
+        }
     }
     v.core.close_el(had_key)
 }
 
 pub fn View.checkbox<M>(mut v: View<M>, key: str, label: str, on: bool, send: bool -> M) {
+    if v.route_done() { return }
     let had_key = v.core.open_el("input", Attrs { key, label })
     v.core.set_attr("type", "checkbox")
     v.core.set_bool_prop("checked", on)
@@ -218,21 +237,23 @@ pub fn View.form<M>(
     send: (move Form) -> M,
     body: (mut View<M>) -> (),
 ) {
+    if v.route_done() { return }
     let had_key = v.core.open_el("form", Attrs { key })
     v.core.set_attr("method", "post")
     v.core.set_attr("action", action)
-    let hit = v.core.register_handler(EV_SUBMIT, 1u8)
-    body(mut v)
-    if hit {
+    if v.core.register_handler(EV_SUBMIT, 1u8) {
         let raw = std.text.from_utf8_lossy(v.core.payload)
         let f = Form.from_urlencoded(raw)
-        let msg = send(move f)
-        v.routed.push(move msg)
+        v.routed.push(send(move f))
+        v.core.close_el(had_key)
+        return
     }
+    body(mut v)
     v.core.close_el(had_key)
 }
 
 pub fn View.submit<M>(mut v: View<M>, label: str, a: Attrs = Attrs {}) {
+    if v.core.is_route() { return }
     let had_key = v.core.open_el("button", a)
     v.core.set_attr("type", "submit")
     v.core.push_text(label)
@@ -241,6 +262,7 @@ pub fn View.submit<M>(mut v: View<M>, label: str, a: Attrs = Attrs {}) {
 
 pub fn View.each<M, T>(mut v: View<M>, items: [T], key: T -> str, body: (T, mut View<M>) -> ()) {
     for i in 0..items.len() {
+        if v.route_done() { return }
         let k = key(items[i])
         let _ = v.core.push_scope(k)
         body(items[i], mut v)
@@ -338,6 +360,28 @@ pub fn View.on_click<M>(mut v: View<M>, move msg: M) {
 pub fn View.on_double_tap<M>(mut v: View<M>, move msg: M) {
     if v.core.register_handler(EV_DBL_CLICK, 0u8) {
         v.routed.push(move msg)
+    }
+}
+
+/// Subscribes to a global `window` keyboard shortcut while `draw` calls it.
+/// `id` uniquely names the subscription within the island; `key` is a DOM `KeyboardEvent.key`
+/// (e.g. `"/"`, `"Escape"`, `"k"` — single-character keys match case-insensitively).
+pub fn View.on_shortcut<M>(
+    mut v: View<M>,
+    id: str,
+    key: str,
+    o: ShortcutOptions = ShortcutOptions {},
+    f: (move KeyEv) -> M,
+) {
+    if v.core.is_route() {
+        if !v.route_done() && v.core.matches_shortcut(id) {
+            let ev = decode_raw<KeyEv>(v.core.payload) ?? KeyEv { key: key.clone() }
+            v.routed.push(f(move ev))
+        }
+        return
+    }
+    if !v.core.is_ssr() {
+        v.core.shortcut_decls.push(ShortcutDecl { id: id.clone(), key: key.clone(), flags: o.flags() })
     }
 }
 
@@ -464,6 +508,7 @@ pub fn View.show<M>(
     o: PresenceOptions = PresenceOptions {},
     body: (move Presence, mut View<M>) -> (),
 ) {
+    if v.route_done() { return }
     if v.core.is_ssr() {
         if !on { return }
         let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }

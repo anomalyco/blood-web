@@ -72,6 +72,13 @@ pub struct TimerDecl {
     pub ms: u32
 }
 
+@derive(Eq, Show)
+pub struct ShortcutDecl {
+    pub id: str
+    pub key: str
+    pub flags: u8
+}
+
 pub struct HostCmd {
     pub kind: u8 // 1=fetch, 2=abort, 3=focus, 4=navigate
     pub key: str
@@ -93,6 +100,7 @@ pub struct Store {
     pub dirty_ids: Vec<u64>
     pub active_sse: Vec<SseDecl>
     pub active_timers: Vec<TimerDecl>
+    pub active_shortcuts: Vec<ShortcutDecl>
     pub active_route: bool
     pub presences: Vec<PresenceList>
     pub hydrated: bool
@@ -109,6 +117,7 @@ pub fn Store.new() -> Store {
         dirty_ids: [],
         active_sse: [],
         active_timers: [],
+        active_shortcuts: [],
         active_route: false,
         presences: [],
         hydrated: false,

@@ -22,6 +22,7 @@ pub const IN_SSE: u8 = 4u8
 pub const IN_TIMER: u8 = 5u8
 pub const IN_ROUTE: u8 = 6u8
 pub const IN_REFRESH_ALL: u8 = 7u8
+pub const IN_SHORTCUT: u8 = 8u8
 
 pub struct Part<S, M, P = Empty> {
     pub name: str
@@ -204,7 +205,7 @@ priv fn run_commit_with_state<S, M, P>(
     draw_fn(state, mut v)
     let View { core, routed: _ } = v
     let ViewCore {
-        tree, store: next_store, aims, sse_decls, timer_decls, wants_route, ..
+        tree, store: next_store, aims, sse_decls, timer_decls, shortcut_decls, wants_route, ..
     } = core
     next_store.sweep()
     let ops = OpBuf.new()
@@ -218,7 +219,7 @@ priv fn run_commit_with_state<S, M, P>(
     }
     let cmds = std.mem.replace(mut entry.pending_cmds, [])
     emit_bindings(entry.rec.current, mut next_store, mut ops, true)
-    emit_effects(mut next_store, aims, sse_decls, timer_decls, wants_route, cmds, mut ops)
+    emit_effects(mut next_store, aims, sse_decls, timer_decls, shortcut_decls, wants_route, cmds, mut ops)
     next_store.hydrated = true
     entry.store = move next_store
     entry.dirty = false
@@ -281,6 +282,10 @@ priv fn run_event<S: Wire + Storable, M: Storable, P>(
     } else if kind == IN_ROUTE {
         let path = r.str() ?? "/"
         (.Route, std.bytes.of_str(path))
+    } else if kind == IN_SHORTCUT {
+        let id = r.str() ?? ""
+        let pl = r.bytes() ?? []
+        (.Shortcut { id }, pl)
     } else {
         return []
     }

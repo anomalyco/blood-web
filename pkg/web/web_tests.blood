@@ -494,7 +494,8 @@ test "Cmds.fetch forwards FetchOptions.headers and View.button supports stop: tr
     let no_aims: [AimReq; 0] = []
     let no_sse: [SseDecl; 0] = []
     let no_tm: [TimerDecl; 0] = []
-    emit_effects(mut st, no_aims, no_sse, no_tm, false, c.host, mut ops)
+    let no_sc: [ShortcutDecl; 0] = []
+    emit_effects(mut st, no_aims, no_sse, no_tm, no_sc, false, c.host, mut ops)
     let raw = ops.encode()
     let r = WireIn.new(raw)
     let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?
@@ -516,4 +517,106 @@ test "Cmds.fetch forwards FetchOptions.headers and View.button supports stop: tr
     v.button("b2", "Stop", Empty {}, stop: true)
     assert v.core.tree.nodes[0u64].handlers[0u64].flags == 0u8
     assert v.core.tree.nodes[2u64].handlers[0u64].flags == 2u8
+}
+
+test "global shortcuts encode, diff, skip SSR, and route KeyEv" {
+    let ssr = View.from_core<str>(ViewCore.new_render(Store.new(), true))
+    ssr.on_shortcut("find", "/") { move _ev => "find" }
+    assert ssr.core.shortcut_decls.is_empty()
+
+    let v = View.from_core<str>(ViewCore.new_render(Store.new(), false))
+    v.on_shortcut("find", "/") { move _ev => "find" }
+    v.on_shortcut("pal", "k", meta: true, shift: true, ignore_inputs: false) { move _ev => "pal" }
+    assert v.core.shortcut_decls.len() == 2u64
+    // Default: prevent (16) | ignore_inputs (32) = 48
+    assert v.core.shortcut_decls[0u64].flags == 48u8
+    // shift (1) | meta (8) | prevent (16) = 25
+    assert v.core.shortcut_decls[1u64].flags == 25u8
+
+    let st = Store.new()
+    let no_aims: [AimReq; 0] = []
+    let no_sse: [SseDecl; 0] = []
+    let no_tm: [TimerDecl; 0] = []
+    let no_cmd: [HostCmd; 0] = []
+    let o1 = OpBuf.new()
+    o1.clear(1u32)
+    emit_effects(mut st, no_aims, no_sse, no_tm, v.core.shortcut_decls, false, no_cmd, mut o1)
+    assert o1.count == 1u32
+
+    // Unchanged list emits nothing on the next commit.
+    let o2 = OpBuf.new()
+    o2.clear(2u32)
+    emit_effects(mut st, no_aims, no_sse, no_tm, v.core.shortcut_decls, false, no_cmd, mut o2)
+    assert o2.count == 0u32
+
+    // Clearing shortcuts emits OP_CMD_SHORTCUTS with count 0.
+    let no_sc: [ShortcutDecl; 0] = []
+    let o3 = OpBuf.new()
+    o3.clear(3u32)
+    emit_effects(mut st, no_aims, no_sse, no_tm, no_sc, false, no_cmd, mut o3)
+    assert o3.count == 1u32
+
+    // Routing IN_SHORTCUT delivers KeyEv.
+    let kw = WireOut.new()
+    Wire.put(KeyEv { key: "k", meta: true, shift: true }, mut kw)
+    let rv = View.from_core<str>(ViewCore.new_route(Store.new(), .Shortcut { id: "pal" }, kw.into_vec()))
+    rv.on_shortcut("find", "/") { move _ev => "find" }
+    rv.on_shortcut("pal", "k", meta: true, shift: true) { move ev => if ev.meta { "pal-ok" } else { "bad" } }
+    assert rv.routed == ["pal-ok"]
+    assert rv.route_done()
+}
+
+test "KeyEv and InputEv preserve IME composing and View.field ignores composing input" {
+    let ke = KeyEv { key: "Enter", composing: true, repeat: true }
+    assert decode<KeyEv>(encode(ke))? == KeyEv { key: "Enter", composing: true, repeat: true }
+    assert KEY_UP.code == EV_KEY_UP
+
+    let ie = InputEv { value: "に", checked: false, composing: true }
+    assert decode<InputEv>(encode(ie))? == InputEv { value: "に", checked: false, composing: true }
+
+    let fid = Id.root().child("title").raw()
+    let hid = wire_mix(wire_mix(fid, 0u64), EV_INPUT.to_u64())
+    let v1 = View.from_core<str>(ViewCore.new_route(
+        Store.new(),
+        .Dom { handler_id: hid, ev_code: EV_INPUT },
+        encode_raw(InputEv { value: "に", composing: true }),
+    ))
+    v1.field("title", "Title", "") { move s => s }
+    assert v1.routed.is_empty()
+
+    let v2 = View.from_core<str>(ViewCore.new_route(
+        Store.new(),
+        .Dom { handler_id: hid, ev_code: EV_INPUT },
+        encode_raw(InputEv { value: "日本", composing: false }),
+    ))
+    v2.field("title", "Title", "") { move s => s }
+    assert v2.routed == ["日本"]
+}
+
+test "SSR renders textarea (including FieldKind.Area and leading LF) and select/optgroup selected option" {
+    let v = View.from_core<Empty>(ViewCore.new_render(Store.new(), true))
+    v.field("bio", "Bio", "\n<b>hi</b>", kind: .Area) { move _s => Empty {} }
+    v.el("select") { v =>
+        v.value("b")
+        v.el("option") { v => v.attr("value", "a"); v.text("Alpha") }
+        v.el("optgroup") { v =>
+            v.attr("label", "More")
+            v.el("option") { v => v.attr("value", "b"); v.text("Beta") }
+        }
+    }
+    v.el("select") { v =>
+        v.value("Gamma")
+        v.el("option") { v => v.text("Gamma") }
+    }
+    let out = std.bytes.Bytes.new()
+    render_tree_html(v.core.tree, mut out)
+    let html = std.text.from_utf8_lossy(out.view_of())
+    assert html.contains("<textarea ")
+    assert !html.contains("type=\"text\"")
+    assert !html.contains("<textarea value=")
+    assert html.contains(">\n\n&lt;b&gt;hi&lt;/b&gt;</textarea>")
+    assert !html.contains("<select value=")
+    assert html.contains("<option value=\"a\">Alpha</option>")
+    assert html.contains("<option value=\"b\" selected>Beta</option>")
+    assert html.contains("<option selected>Gamma</option>")
 }

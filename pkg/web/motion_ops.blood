@@ -136,6 +136,7 @@ pub fn emit_effects(
     aims: [AimReq],
     sse_decls: [SseDecl],
     timer_decls: [TimerDecl],
+    shortcut_decls: [ShortcutDecl],
     wants_route: bool,
     cmds: [HostCmd],
     mut ops: OpBuf,
@@ -191,7 +192,20 @@ pub fn emit_effects(
     }
     store.active_timers = move next_timers
 
-    // 4. Route subscription
+    // 4. Global keyboard shortcuts (diffed atomically; cleared on unmount/HMR)
+    let sc_same = store.active_shortcuts.len() == shortcut_decls.len() && (for i in 0..shortcut_decls.len() {
+        if store.active_shortcuts[i] != shortcut_decls[i] { break false }
+    } else { true })
+    if !sc_same {
+        ops.cmd_shortcuts(shortcut_decls)
+        let next_sc = Vec.with_capacity<ShortcutDecl>(shortcut_decls.len())
+        for i in 0..shortcut_decls.len() {
+            next_sc.push(shortcut_decls[i].clone())
+        }
+        store.active_shortcuts = move next_sc
+    }
+
+    // 5. Route subscription
     if wants_route != store.active_route {
         store.active_route = wants_route
         ops.cmd_route_sub(wants_route)

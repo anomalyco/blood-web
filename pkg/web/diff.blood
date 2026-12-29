@@ -35,6 +35,7 @@ pub const OP_CLEAR_ROOT: u8 = 27u8
 pub const OP_META_RESTORE: u8 = 28u8
 pub const OP_SET_COLLAPSE: u8 = 29u8
 pub const OP_NEED_COMMIT: u8 = 30u8
+pub const OP_CMD_SHORTCUTS: u8 = 31u8
 
 pub struct OpBuf {
     pub body: std.bytes.Bytes
@@ -292,6 +293,18 @@ pub fn OpBuf.need_commit(mut b: OpBuf) {
     b.count += 1u32
 }
 
+pub fn OpBuf.cmd_shortcuts(mut b: OpBuf, list: [ShortcutDecl]) {
+    b.body.push_byte(OP_CMD_SHORTCUTS)
+    let n = if list.len() > 65535u64 { 65535u64 } else { list.len() }
+    b.body.push_u16_le(n.to_u16())
+    for i in 0..n {
+        push_str(mut b, list[i].id)
+        push_str(mut b, list[i].key)
+        b.body.push_byte(list[i].flags)
+    }
+    b.count += 1u32
+}
+
 pub fn OpBuf.encode(b: OpBuf) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(16u64 + b.body.len())
     out.push_u32_le(BWOP_MAGIC)
@@ -343,18 +356,19 @@ priv fn emit_create(mut tree: Tree, idx: u64, parent_dom: u32, before_dom: u32, 
             for i in 0..tree.nodes[idx].attrs.len() {
                 ops.set_attr(h, tree.nodes[idx].attrs[i].name, tree.nodes[idx].attrs[i].val)
             }
-            for i in 0..tree.nodes[idx].str_props.len() {
-                ops.set_prop_str(h, tree.nodes[idx].str_props[i].name, tree.nodes[idx].str_props[i].val)
-            }
-            for i in 0..tree.nodes[idx].bool_props.len() {
-                ops.set_prop_bool(h, tree.nodes[idx].bool_props[i].name, tree.nodes[idx].bool_props[i].val)
-            }
             if !tree.nodes[idx].handlers.is_empty() {
                 ops.set_handlers(h, tree.nodes[idx].handlers)
             }
             let children = tree.nodes[idx].children.clone()
             for i in 0..children.len() {
                 let _ = emit_create(mut tree, children[i].to_u64(), h, 0u32, mut next_id, mut ops)
+            }
+            // Apply controlled props after children so `<select>.value` matches appended `<option>`s.
+            for i in 0..tree.nodes[idx].str_props.len() {
+                ops.set_prop_str(h, tree.nodes[idx].str_props[i].name, tree.nodes[idx].str_props[i].val)
+            }
+            for i in 0..tree.nodes[idx].bool_props.len() {
+                ops.set_prop_bool(h, tree.nodes[idx].bool_props[i].name, tree.nodes[idx].bool_props[i].val)
             }
         },
     }

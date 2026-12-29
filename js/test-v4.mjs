@@ -110,4 +110,80 @@ import { emitTrace, isTracing, loadWasmInstance } from "./blood-core.js";
   assert.equal(sources[1].closed, true);
 }
 
-console.log("ok: test-v4.mjs (4/4 groups passed)");
+// 5. blood-net: setShortcuts filters synchronously, respects prevent/ignore_inputs/repeat/keyup/IME, and cleans up.
+{
+  const winListeners = new Map();
+  globalThis.window = {
+    __bwTrace: false,
+    dispatchEvent() {},
+    addEventListener(name, fn) { winListeners.set(name, fn); },
+    removeEventListener(name, fn) { if (winListeners.get(name) === fn) winListeners.delete(name); },
+  };
+  const fired = [];
+  const net = createNet({
+    isCurrentGen: (g) => g === 1,
+    sendShortcut: (id, e) => fired.push({ id, key: e.key }),
+  }, () => {});
+
+  // "/" -> prevent (16) | ignore_inputs (32) = 48
+  // "k" -> meta (8) | prevent (16) = 24 (allowed inside inputs)
+  // "Escape" -> keyup (128) = 128 (no prevent, allowed inside inputs)
+  net.setShortcuts([
+    { id: "find", key: "/", flags: 48 },
+    { id: "pal", key: "k", flags: 24 },
+    { id: "esc", key: "Escape", flags: 128 },
+  ], 1);
+  assert.equal(winListeners.has("keydown"), true);
+  assert.equal(winListeners.has("keyup"), true);
+
+  const mkEv = (over) => {
+    let prevented = false;
+    return {
+      key: "", shiftKey: false, ctrlKey: false, altKey: false, metaKey: false,
+      repeat: false, isComposing: false, keyCode: 0,
+      target: { nodeType: 1, tagName: "DIV", isContentEditable: false },
+      preventDefault() { prevented = true; },
+      get prevented() { return prevented; },
+      ...over,
+    };
+  };
+
+  // Ignored while typing in INPUT
+  const eIn = mkEv({ key: "/", target: { nodeType: 1, tagName: "INPUT" } });
+  winListeners.get("keydown")(eIn);
+  assert.equal(eIn.prevented, false);
+  assert.equal(fired.length, 0);
+
+  // Ignored during IME composition (isComposing or keyCode 229)
+  winListeners.get("keydown")(mkEv({ key: "/", isComposing: true }));
+  winListeners.get("keydown")(mkEv({ key: "/", keyCode: 229 }));
+  assert.equal(fired.length, 0);
+
+  // Ignored on repeat when repeat flag is off
+  winListeners.get("keydown")(mkEv({ key: "/", repeat: true }));
+  assert.equal(fired.length, 0);
+
+  // Fires and calls preventDefault synchronously outside inputs
+  const eOk = mkEv({ key: "/" });
+  winListeners.get("keydown")(eOk);
+  assert.equal(eOk.prevented, true);
+  assert.deepEqual(fired, [{ id: "find", key: "/" }]);
+
+  // Cmd+K fires even inside INPUT, case-insensitive
+  const ePal = mkEv({ key: "K", metaKey: true, target: { nodeType: 1, tagName: "INPUT" } });
+  winListeners.get("keydown")(ePal);
+  assert.equal(ePal.prevented, true);
+  assert.equal(fired.length, 2);
+
+  // keyup shortcut fires on keyup without preventDefault
+  const eEsc = mkEv({ key: "Escape" });
+  winListeners.get("keyup")(eEsc);
+  assert.equal(eEsc.prevented, false);
+  assert.equal(fired.length, 3);
+
+  // stopAll removes both listeners
+  net.stopAll();
+  assert.equal(winListeners.size, 0);
+}
+
+console.log("ok: test-v4.mjs (5/5 groups passed)");

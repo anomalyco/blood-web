@@ -8,7 +8,7 @@ Web framework for Blood (`v4` branch, Blood `0.0.26`). The active workspace (`wo
 - **Small core:** `Part<S, M, P>`, `View<M>`, `Cmds<M>`, `@derive(web.Wire)`, `Store`, and `web.abi.serve` (`bw_call`). No `"use client"`/`"use server"`, no JSX/RSX. Option structs use `*Options` (not `*Opts`).
 - **Honest claims:** islands hydrate, they do not resume: the client downloads the WASM, runs `init`, builds the view, and adopts server DOM nodes in place by position/tag with zero `<!--b:N-->` comment markers. "0 user JS" means no user-written JS/TS; the framework ships its own dependency-free JS in `js/`.
 - **v4 JS runtime (4-file Tier 2):** `js/blood-tap.js` is Tier 1 (declarative tabs/copy, 0 WASM). Tier 2 loads `js/blood-boot.js`, which imports `js/blood-core.js`, which statically imports `js/blood-motion.js` and `js/blood-net.js` (serve all four for hydrated islands). `js/blood-dev.js` is dev-only HMR. `bw:trace` events are gated behind `window.__bwTrace = true`.
-- **One wire format:** `BWOP` v4 binary opcode stream consumed by `js/blood-core.js` (zero-import WASM, zero Node/npm/Vite required for apps). Keep `pkg/web/diff.blood` and `js/blood-core.js` opcode layouts in sync (including `OP_CMD_FETCH` headers and `OP_CMD_SSE_OPEN` event names).
+- **One wire format:** `BWOP` v4 binary opcode stream consumed by `js/blood-core.js` (zero-import WASM, zero Node/npm/Vite required for apps). Keep `pkg/web/diff.blood` and `js/blood-core.js` opcode layouts in sync (including `OP_CMD_FETCH` headers `OP_CMD_SSE_OPEN` event names, and `OP_CMD_SHORTCUTS`).
 - **Pre-alpha:** no backwards-compatibility shims; keep every `.blood` file concise and under 800 lines.
 - **Branches:** `dev` is the default branch (no `main`).
 

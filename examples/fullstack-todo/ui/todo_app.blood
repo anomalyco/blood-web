@@ -96,6 +96,7 @@ pub enum Msg {
     Deleted(u64, Result<todo.DeleteResult, str>)
     Cleared(u64, Result<todo.ClearResult, str>)
     Sse(web.net.EventEv)
+    FocusNew
     DismissErr
 }
 
@@ -350,6 +351,7 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
                 c.refresh("meta")
             }
         },
+        .FocusNew => { c.focus(c.child_id("add-form").child("new-title")) },
         .DismissErr => { s.error = "" },
     }
 }
@@ -411,8 +413,11 @@ priv fn draw_row(t: todo.Todo, p: web.Presence, editing: bool, suffix: str, mut 
             v.el("input", key: "edit-input", class: "todo-edit-input", label: "Edit task") { v =>
                 v.attr("type", "text")
                 v.value(cur_val)
-                v.on_local(web.INPUT, edit_draft) { mut d, ev => d = ev.value.clone() }
+                v.on_local(web.INPUT, edit_draft) { mut d, ev =>
+                    if !ev.composing { d = ev.value.clone() }
+                }
                 v.on(web.KEY_DOWN) { ev =>
+                    if ev.composing { return .None }
                     match ev.key {
                         "Enter" => .Some(.CommitEdit(id, cur_val.clone())),
                         "Escape" => .Some(.CancelEdit),
@@ -441,6 +446,10 @@ priv fn draw_row(t: todo.Todo, p: web.Presence, editing: bool, suffix: str, mut 
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
     v.on_route<todo.Filter, Msg> { move f => .SetFilter(f) }
+    v.on_shortcut("focus-new", "/") { move _ev => .FocusNew }
+    if s.editing is .Some(_) {
+        v.on_shortcut("cancel-edit", "Escape", ignore_inputs: false, prevent: false) { move _ev => .CancelEdit }
+    }
     for i in 0..s.pending.len() {
         let op = s.pending[i]
         let op_id = op.id
