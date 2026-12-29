@@ -143,7 +143,17 @@ pub fn WorkerAction.asset_with(move headers: Vec<Header>, noindex: bool) -> Work
     WorkerAction.Asset { headers: move headers, cache_immutable_if_v: true, noindex: noindex }
 }
 
+priv fn wrk_push_single_line(mut out: std.bytes.Bytes, s: str, allow_space: bool) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || (!allow_space && b == ' ') { continue }
+        out.push_byte(b)
+    }
+}
+
 priv fn wrk_push_hdr(mut out: std.bytes.Bytes, tag: str, h: Header) {
+    if h.name.is_empty() || h.name.contains("\n") || h.name.contains("\r") || h.name.contains(":") { return }
+    if h.value.contains("\n") || h.value.contains("\r") { return }
     out.push_str(tag)
     out.push_str(h.name)
     out.push_byte(':')
@@ -180,15 +190,15 @@ pub fn WorkerAction.encode(a: WorkerAction) -> str {
             out.push_str("REDIRECT ")
             out.push_u64(status.to_u64())
             out.push_byte(' ')
-            out.push_str(location)
+            wrk_push_single_line(mut out, location, true)
             out.push_byte('\n')
             out.push_byte('\n')
         }
         .Proxy { url, method, headers, resp_headers } => {
             out.push_str("PROXY ")
-            out.push_str(method)
+            wrk_push_single_line(mut out, method, false)
             out.push_byte(' ')
-            out.push_str(url)
+            wrk_push_single_line(mut out, url, true)
             out.push_byte('\n')
             wrk_push_hdrs(mut out, "H:", headers)
             wrk_push_hdrs(mut out, "R:", resp_headers)
@@ -209,9 +219,9 @@ pub fn WorkerAction.encode(a: WorkerAction) -> str {
             out.push_byte(' ')
             out.push_u64(cache_ttl_s.to_u64())
             out.push_byte(' ')
-            out.push_str(method)
+            wrk_push_single_line(mut out, method, false)
             out.push_byte(' ')
-            out.push_str(url)
+            wrk_push_single_line(mut out, url, true)
             out.push_byte('\n')
             wrk_push_hdrs(mut out, "H:", headers)
             out.push_byte('\n')

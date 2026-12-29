@@ -29,6 +29,7 @@ class WasmAllocError extends Error {
 }
 
 const MAX_TIMEOUT_MS = 0x7fffffff;
+const SCOPED_REQUEST_HEADERS = ["authorization", "cookie", "proxy-authorization", "x-api-key"];
 
 function positiveLimit(value, fallback) {
   const n = Number(value);
@@ -36,10 +37,49 @@ function positiveLimit(value, fallback) {
 }
 
 function nonNegativeLimit(value, fallback) {
-  if (value === null || value === undefined) return fallback;
+  if (typeof value !== "number" && typeof value !== "string") return fallback;
   if (typeof value === "string" && value.trim() === "") return fallback;
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+function responseCachePolicy(headers) {
+  if (!headers) return { store: true, noStore: false };
+  let hasSetCookie = false;
+  if (typeof headers.getSetCookie === "function") {
+    const list = headers.getSetCookie();
+    if (Array.isArray(list) && list.length > 0) hasSetCookie = true;
+  }
+  if (!hasSetCookie && typeof headers.has === "function" && headers.has("set-cookie")) {
+    hasSetCookie = true;
+  }
+  if (!hasSetCookie && typeof headers.get === "function") {
+    const sc = headers.get("set-cookie");
+    if (sc !== null && sc !== undefined && sc !== "") hasSetCookie = true;
+  }
+  let noStore = false;
+  let isPrivate = false;
+  const cc = typeof headers.get === "function" ? headers.get("cache-control") : null;
+  if (typeof cc === "string" && cc.length > 0) {
+    // Split on commas outside double-quoted strings so field lists stay one directive.
+    let inQuote = false;
+    let start = 0;
+    for (let i = 0; i <= cc.length; i++) {
+      const ch = i < cc.length ? cc[i] : ",";
+      if (ch === '"' && (i === 0 || cc[i - 1] !== "\\")) {
+        inQuote = !inQuote;
+      } else if (ch === "," && !inQuote) {
+        const part = cc.slice(start, i).trim();
+        start = i + 1;
+        if (!part) continue;
+        const eq = part.indexOf("=");
+        const token = (eq === -1 ? part : part.slice(0, eq)).trim().toLowerCase();
+        if (token === "no-store") noStore = true;
+        else if (token === "private") isPrivate = true;
+      }
+    }
+  }
+  return { store: !noStore && !isPrivate && !hasSetCookie, noStore };
 }
 
 function checkContentLength(msg, maxBytes) {
@@ -361,7 +401,7 @@ async function runFetchAction(action, env, ctx, bodyText, runtime) {
   const cacheState = runtime.cacheState;
   const canon = canonicalHeaders(h);
   const cacheKey = canon ? `${action.url}\n${canon}` : action.url;
-  const hasScopedHeader = h.has("authorization") || h.has("cookie") || h.has("proxy-authorization") || h.has("x-api-key");
+  const hasScopedHeader = SCOPED_REQUEST_HEADERS.some((name) => h.has(name));
   const allowSharedCache = !hasScopedHeader || cachePublic;
   const cache = allowSharedCache && typeof caches !== "undefined" && caches && caches.default && typeof caches.default.match === "function"
     ? caches.default
@@ -411,6 +451,23 @@ async function runFetchAction(action, env, ctx, bodyText, runtime) {
     }
   };
 
+  const commitEntry = async (next, resHeaders) => {
+    const policy = responseCachePolicy(resHeaders);
+    if (policy.store) {
+      await storeEntry(next);
+      return;
+    }
+    cacheState.retryAt.delete(cacheKey);
+    if (policy.noStore) {
+      deleteLastGood(cacheState, cacheKey);
+      if (cache && typeof cache.delete === "function") {
+        const del = Promise.resolve(cache.delete(reqKey)).catch(() => {});
+        if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(del);
+        else await del;
+      }
+    }
+  };
+
   const refresh = (prev) => {
     const existing = cacheState.inflight.get(cacheKey);
     if (existing) return existing;
@@ -434,7 +491,7 @@ async function runFetchAction(action, env, ctx, bodyText, runtime) {
             etag: (res.headers && typeof res.headers.get === "function" && res.headers.get("etag")) || prev.etag,
             contentType: prev.contentType,
           };
-          await storeEntry(next);
+          await commitEntry(next, res.headers);
           return { ok: true, entry: next };
         }
         const skipBody = res.status === 204 || res.status === 304;
@@ -446,7 +503,7 @@ async function runFetchAction(action, env, ctx, bodyText, runtime) {
             etag: (res.headers && typeof res.headers.get === "function" && res.headers.get("etag")) || "",
             contentType: (res.headers && typeof res.headers.get === "function" && res.headers.get("content-type")) || "text/plain; charset=utf-8",
           };
-          await storeEntry(next);
+          await commitEntry(next, res.headers);
           return { ok: true, entry: next };
         }
         if (res.ok) {

@@ -13,7 +13,7 @@ A web framework for [Blood](https://github.com/anomalyco/blood) (`v4`, Blood `0.
 
 | Feature | How |
 | --- | --- |
-| Static sites | `web_build.Site`: hashed assets, Tier 0/1/2 script injection, sitemap, `robots.txt`, `_headers`, `build-manifest.json` |
+| Static sites | `web_build.Site`: hashed assets, Tier 0/1/2 script tags, sitemap, `robots.txt`, `_headers`, `build-manifest.json` |
 | Direct-to-bytes SSR + HTTP | `web.page_bytes` / `web.page` (`SsrSink`), `web.http` (gzip SSR, precompressed `.br`/`.gz` static serving, SSE, CSRF) |
 | Zero-marker hydration | `View.island` renders with the island's own `draw`; the client adopts server DOM nodes in place |
 | Automatic tiers | Tier 0: **0 B JS, 0 B WASM**. Tier 1 (tabs, copy, toggle, theme): `blood-tap.min.js`, **0 B WASM**. Tier 2: `blood-boot.min.js` + lazy `motion`/`net` chunks + WASM |
@@ -39,7 +39,7 @@ Measured Dec 29, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.26`, `--opt z --lto f
 | `blood-gpu.min.js` | Optional WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
 | `blood-audio.min.js` | Optional Web Audio | 11,966 B | 4,342 B | **3,966 B** |
 | `blood-worklet.min.js` | Optional `AudioWorklet` | 4,685 B | 1,492 B | **1,327 B** |
-| `blood-worker.min.js` | Cloudflare Worker (never sent to browsers) | 14,918 B | 5,379 B | **4,875 B** |
+| `blood-worker.min.js` | Cloudflare Worker (never sent to browsers) | 15,957 B | 5,717 B | **5,172 B** |
 
 ### WASM islands
 

@@ -93,3 +93,27 @@ test "WorkerAction.ReplyBytes and Stream encoding" {
     assert sse.starts_with("STREAM 3 200 250\nH:content-type:text/event-stream\n")
     assert sse.ends_with("\n\ndata: hi\n\n")
 }
+
+test "WorkerAction.encode keeps head and header fields on single lines" {
+    let hs: Vec<Header> = [
+        Header.new("x-ok", "1"),
+        Header.new("x-bad\nname", "2"),
+        Header.new("x:colon", "3"),
+        Header.new("x-val", "a\r\nH:x-extra:1"),
+        Header.new("", "empty"),
+    ]
+    let rep = WorkerAction.Reply { status: 200u16, headers: move hs, body: "line1\nline2" }.encode()
+    assert rep == "REPLY 200\nH:x-ok:1\n\nline1\nline2"
+
+    let redir = WorkerAction.redirect(302u16, "https://example.test/a\r\nH:x:1").encode()
+    assert redir == "REDIRECT 302 https://example.test/aH:x:1\n\n"
+
+    let f = WorkerAction.Fetch {
+        req_id: 1u32,
+        url: "https://example.test/p\nH:x:1",
+        method: "GET /x\r\n",
+        headers: [],
+        cache_ttl_s: 10u32,
+    }.encode()
+    assert f == "FETCH 1 10 GET/x https://example.test/pH:x:1\n\n"
+}
