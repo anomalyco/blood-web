@@ -909,6 +909,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
   const rafIds = new Set();
   const timeoutIds = new Set();
   const fetches = new Map(); // reqId -> AbortController
+  const sources = new Map(); // reqId -> what ends that event source
   const observers = new Set();
   const cleanups = [];
   const subs = new Set();
@@ -1640,12 +1641,23 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         runTextWords(reqId, td.decode(payload));
         return;
       }
-      case 37: { // CMD_EVENT_SOURCE
-        const [url, ...names] = td.decode(payload).split("\n");
+      case 37: { // CMD_EVENT_SOURCE: the same reqId replaces its stream, and an empty payload ends it
+        sources.get(reqId)?.();
+        const text = td.decode(payload);
+        if (!text) return;
+        const [url, ...names] = text.split("\n");
         const ES = win?.EventSource || (typeof EventSource !== "undefined" ? EventSource : undefined);
         let es = null;
         let wait = 1000;
+        let timer = null;
+        const stop = () => {
+          sources.delete(reqId);
+          es?.close();
+          if (timer !== null) { timeoutIds.delete(timer); clrT(timer); timer = null; }
+        };
+        sources.set(reqId, stop);
         const connect = () => {
+          timer = null;
           try { es = new ES(url); } catch { notify(HOST_EVENT_SOURCE, reqId, "error\n"); return; }
           for (const name of new Set(["open", "error", ...names])) {
             es.addEventListener(name, (ev) => notify(HOST_EVENT_SOURCE, reqId, `${name}\n${ev.data ?? ""}`));
@@ -1653,14 +1665,14 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
           es.addEventListener("open", () => { wait = 1000; });
           // The browser retries a lost connection, but gives up (CLOSED) on an HTTP error such as a proxy's 502.
           es.addEventListener("error", () => {
-            if (closed || es.readyState !== 2) return;
+            if (closed || sources.get(reqId) !== stop || es.readyState !== 2) return;
             const id = setT(() => { timeoutIds.delete(id); connect(); }, wait);
+            timer = id;
             timeoutIds.add(id);
             wait = Math.min(wait * 2, 30000);
           });
         };
         connect();
-        cleanups.push(() => es?.close());
         return;
       }
       default:
@@ -1704,6 +1716,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
     timeoutIds.clear();
     for (const ctl of fetches.values()) { try { ctl.abort(); } catch {} }
     fetches.clear();
+    for (const stop of [...sources.values()]) { try { stop(); } catch {} }
     for (const ob of observers) {
       try { ob.disconnect?.(); } catch {}
     }

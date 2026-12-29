@@ -406,6 +406,12 @@ test "Cmds.event_source lists the url and event names" {
     assert std.text.from_utf8_lossy(cmds.host[1].payload) == "/status"
 }
 
+test "Cmds.close_event_source sends the stream's id and no url" {
+    let cmds = web.Cmds.new<M>()
+    cmds.close_event_source(4u32)
+    assert cmds.host.len() == 1u64 && cmds.host[0].kind == web.CMD_EVENT_SOURCE && cmds.host[0].req_id == 4u32 && cmds.host[0].payload.is_empty()
+}
+
 test "Cmds.set_attr_sel refuses unsafe attributes and URLs" {
     let cmds = web.Cmds.new<M>()
     cmds.set_attr_sel("#a", "href", "javascript:alert(1)")

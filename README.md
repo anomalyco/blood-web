@@ -39,7 +39,7 @@ JS measured Dec 28, 2026:
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` | Tier 1 and up | 41,567 B | 14,791 B | **13,216 B** |
+| `blood-dom.min.js` | Tier 1 and up | 41,767 B | 14,854 B | **13,299 B** |
 | `blood-canvas2d.min.js` | Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
 | `blood-gpu.min.js` | WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
 | `blood-audio.min.js` | Web Audio | 11,966 B | 4,342 B | **3,966 B** |

@@ -1396,6 +1396,22 @@ if (existsSync(dist)) {
   const pendingReconnect = timers.at(-1);
   app.host.apply(makeFrame([[27, { u8: 37 }, 21, "/live"]]));
   const liveSource = sources.at(-1);
+  // The same id replaces its stream and the reconnect it waits for; an empty payload ends it.
+  app.host.apply(makeFrame([[27, { u8: 37 }, 22, "/a?pass=1"]]));
+  const old = sources.at(-1);
+  old.fail(2);
+  const oldRetry = timers.at(-1);
+  app.host.apply(makeFrame([[27, { u8: 37 }, 22, "/a?pass=2\nfill"]]));
+  const renewed = sources.at(-1);
+  assert(old.closed && oldRetry.cleared && renewed !== old && renewed.url === "/a?pass=2" && !renewed.closed, "the same id replaces its stream");
+  notifications.length = 0;
+  renewed.fire("fill", "c");
+  assert(JSON.stringify(notifications.splice(0)) === '[[25,22,"fill\\nc"]]', "the new stream's events");
+  renewed.fail(2);
+  const renewedRetry = timers.at(-1);
+  const opened = sources.length;
+  app.host.apply(makeFrame([[27, { u8: 37 }, 22, ""]]));
+  assert(renewed.closed && renewedRetry.cleared && sources.length === opened, "an empty payload ends the stream and its reconnect");
   notifications.length = 0;
 
   // CMD_SUBSCRIBE keydown-capture + synchronous preventDefault/stopPropagation + interact channels
