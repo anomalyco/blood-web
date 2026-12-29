@@ -24,6 +24,7 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 | Browser graphics and audio | Canvas 2D, WebGL2, Web Audio, and `AudioWorklet` command buffers |
 | Edge handler | Cloudflare Worker adapter (`web.WorkerReq` / `WorkerAction`) |
 | Pure SPA | `bw_mount` with a keyed reconciler |
+| Double clicks and the context menu | `View.on_dblclick`, and `View.on_contextmenu`, whose payload is a pointer's; `Cmds.prevent_default` in its handler keeps the browser's menu shut, for a canvas that pans with the right button |
 
 **Early or partial.** These are helpers with unit tests. You bring the server:
 
@@ -35,11 +36,11 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 
 ## Measured sizes
 
-JS measured Dec 28, 2026:
+JS measured Dec 29, 2026:
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` | Tier 1 and up | 41,106 B | 14,555 B | **13,058 B** |
+| `blood-dom.min.js` | Tier 1 and up | 41,133 B | 14,634 B | **13,133 B** |
 | `blood-canvas2d.min.js` | Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
 | `blood-gpu.min.js` | WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
 | `blood-audio.min.js` | Web Audio | 11,966 B | 4,342 B | **3,966 B** |

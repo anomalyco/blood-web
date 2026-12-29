@@ -409,3 +409,12 @@ test "Cmds.set_attr_sel refuses unsafe attributes and URLs" {
     assert std.text.from_utf8_lossy(cmds.host[0].payload) == "#a\nhref\nhttps://example.com/docs"
     assert std.text.from_utf8_lossy(cmds.host[1].payload) == "#a\ndata-state\nopen"
 }
+
+test "dblclick and contextmenu: views bind them, and their events have their codes" {
+    let v = web.View.new<u8>()
+    v.div { v =>
+        v.on_dblclick(1u8)
+        v.on_contextmenu(2u8)
+    }
+    assert v.has_events() && web.EVENT_DBLCLICK == 21u8 && web.EVENT_CONTEXTMENU == 22u8
+}
