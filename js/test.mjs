@@ -1684,7 +1684,8 @@ if (existsSync(dist)) {
     mode = "slow";
     const p1 = run(new Request("https://example.test/"), { GH_TOKEN: "tok123" });
     const p2 = run(new Request("https://example.test/"), { GH_TOKEN: "tok123" });
-    for (let i = 0; i < 20 && !releaseSlow; i++) await Promise.resolve();
+    for (let i = 0; i < 100 && !releaseSlow; i++) await new Promise((r) => setTimeout(r, 1));
+    await new Promise((r) => setTimeout(r, 5));
     assert(releaseSlow, "slow fetch should have started");
     releaseSlow();
     const [t1, t2] = await Promise.all([p1.then((r) => r.text()), p2.then((r) => r.text())]);

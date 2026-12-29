@@ -142,6 +142,7 @@ jobs:
           "$BLOOD_BIN" --db "$BLOOD_DB" build crud.root -o target/crud.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
           "$BLOOD_BIN" --db "$BLOOD_DB" build landing.main -o target/landing-build
           ./target/landing-build
+          bun js/test-worker.mjs
           bun js/test.mjs
 
       - name: Cross-target IR check (aarch64-apple-darwin)

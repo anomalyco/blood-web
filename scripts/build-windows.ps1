@@ -328,6 +328,8 @@ try {
         if ($null -eq $bunCmd) {
             throw 'build-windows: bun not found on PATH (install Bun or pass -SkipJs)'
         }
+        Write-Step 'Running bun js/test-worker.mjs'
+        Invoke-Native -Exe $bunCmd.Source -Arguments @('js/test-worker.mjs')
         Write-Step 'Running bun js/test.mjs'
         Invoke-Native -Exe $bunCmd.Source -Arguments @('js/test.mjs')
     }
