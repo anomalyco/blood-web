@@ -317,3 +317,163 @@ test "@derive(web.Wire) structs, priv fields, enums, and schema hashes" {
     let bad: Result<WRecRenamed, WireError> = try { decode<WRecRenamed>(b1)? }
     assert bad is .Err(.SchemaMismatch { .. })
 }
+test "SSR skips spring, follow, show-spring, and binding storage" {
+    let v = View.from_core<Empty>(ViewCore.new_render(Store.new(), true))
+    v.div(class: "root") { v =>
+        let sp = v.spring("a", 50.0)
+        let fl = v.follow("b", Id.root().child("t").edge(.Left))
+        v.span { v =>
+            v.bind(.X(.Px), sp)
+            v.bind(.Width(.Px), fl)
+        }
+        v.show("vis", true) { move _p, v => v.text("shown") }
+        v.show("hid", false) { move _p, v => v.text("hidden") }
+    }
+    assert v.core.store.springs.is_empty()
+    assert v.core.store.spring_idx.is_empty()
+    assert v.core.tree.bound_nodes.is_empty()
+    assert v.core.aims.is_empty()
+}
+
+priv fn build_ten_springs(move st: Store, active: u64) -> (Tree, Store) {
+    let v = View.from_core<Empty>(ViewCore.new_render(move st, false))
+    v.div { v =>
+        for i in 0..10u64 {
+            let to: f32 = if i == active { 100.0 } else { 0.0 }
+            let sp = v.spring("s-${i}", to)
+            let ks = "k-${i}"
+            v.div(key: ks) { v => v.bind(.X(.Px), sp) }
+        }
+    }
+    let View { core, routed: _ } = v
+    let ViewCore { tree, store, .. } = core
+    (tree, store)
+}
+
+test "dirty-spring emit writes only the moving spring and skips unchanged commits" {
+    let (t0, s0) = build_ten_springs(Store.new(), 99u64)
+    let rec = Reconciler.new()
+    let o0 = OpBuf.new()
+    rec.commit(move t0, mut o0)
+    emit_bindings(rec.current, mut s0, mut o0, true)
+    assert count_op(o0.encode(), OP_SET_STYLE) == 10u32
+
+    // Retarget only spring 3: commit has unchanged x values and unchanged binding specs -> 0 styles.
+    let (t1, s1) = build_ten_springs(move s0, 3u64)
+    s1.sweep()
+    let o1 = OpBuf.new()
+    rec.commit(move t1, mut o1)
+    emit_bindings(rec.current, mut s1, mut o1, true)
+    assert count_op(o1.encode(), OP_SET_STYLE) == 0u32
+
+    // One rAF frame advances only spring 3 -> exactly 1 OP_SET_STYLE (not 10).
+    let frame = step_springs_frame(mut s1, rec.current, rec.epoch, 0.016)
+    assert count_op(frame, OP_SET_STYLE) == 1u32
+}
+
+priv fn mk_keyed_list(keys: [str]) -> Tree {
+    let v = View.from_core<Empty>(ViewCore.new_render(Store.new(), false))
+    v.ul { v =>
+        for i in 0..keys.len() {
+            let k = keys[i]
+            v.li(key: k) { v => v.text(k) }
+        }
+    }
+    v.core.tree
+}
+
+test "keyed diff handles unchanged, reorder, insert, and delete in O(N)" {
+    let rec = Reconciler.new()
+    let o0 = OpBuf.new()
+    rec.commit(mk_keyed_list(["a", "b", "c", "d"]), mut o0)
+
+    // Unchanged -> 0 ops
+    let o1 = OpBuf.new()
+    rec.commit(mk_keyed_list(["a", "b", "c", "d"]), mut o1)
+    assert o1.count == 0u32
+
+    // Reorder -> 0 creates, 0 removes
+    let o2 = OpBuf.new()
+    rec.commit(mk_keyed_list(["d", "b", "a", "c"]), mut o2)
+    let p2 = o2.encode()
+    assert count_op(p2, OP_CREATE_EL) == 0u32
+    assert count_op(p2, OP_REMOVE) == 0u32
+
+    // Insert "e" and delete "b" -> 1 create_el, 1 remove
+    let o3 = OpBuf.new()
+    rec.commit(mk_keyed_list(["d", "e", "a", "c"]), mut o3)
+    let p3 = o3.encode()
+    assert count_op(p3, OP_CREATE_EL) == 1u32
+    assert count_op(p3, OP_REMOVE) == 1u32
+}
+
+test "Num.sub and Num.add preserve 3+ distinct springs and cancel matching terms" {
+    let st = Store.new()
+    st.touch_spring(1u64, 100.0, motion.SETTLE.enter, .Geometry, .None, false)
+    st.touch_spring(2u64, 30.0, motion.SETTLE.enter, .Geometry, .None, false)
+    st.touch_spring(3u64, 12.0, motion.SETTLE.enter, .Geometry, .None, false)
+    st.touch_spring(4u64, 5.0, motion.SETTLE.enter, .Geometry, .None, false)
+
+    let a = Num.spring(1u64)
+    let b = Num.spring(2u64)
+    let c = Num.spring(3u64)
+    let d = Num.spring(4u64)
+    let expr = a.sub(b).sub(c).add(d)
+    assert expr.term_count() == 4u64
+    assert st.spring_value(expr) == .Some(63.0)
+
+    // Dirty tracking inspects overflow terms too.
+    st.clear_dirty_springs()
+    assert !st.num_is_dirty(expr)
+    st.mark_spring_dirty(2u64) // spring 3 (index 2)
+    assert st.num_is_dirty(expr)
+
+    // Cancelling a term removes it cleanly.
+    let cancelled = a.sub(b).add(b)
+    assert cancelled.term_count() == 1u64
+    assert st.spring_value(cancelled) == .Some(100.0)
+}
+
+test "web.net.events encodes default and custom SSE event names" {
+    let v = View.from_core<Empty>(ViewCore.new_render(Store.new(), false))
+    web.net.events(mut v, "def", "/e1") { move _ev => Empty {} }
+    web.net.events(mut v, "custom", "/e2", events: ["delta", "done"]) { move _ev => Empty {} }
+    assert v.core.sse_decls.len() == 2u64
+    assert v.core.sse_decls[0u64].events == ["message"]
+    assert v.core.sse_decls[1u64].events == ["delta", "done"]
+
+    let ops = OpBuf.new()
+    ops.clear(1u32)
+    ops.cmd_sse_open("custom", "/e2", ["delta", "done"])
+    let raw = ops.encode()
+    let r = WireIn.new(raw)
+    let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?
+    assert r.u8()? == OP_CMD_SSE_OPEN
+    assert r.str()? == "custom"
+    assert r.str()? == "/e2"
+    assert r.u16()? == 2u16
+    assert r.str()? == "delta"
+    assert r.str()? == "done"
+}
+
+test "pointer event descriptors route PointerEv coordinates" {
+    let pad_id = Id.root().child("pad").raw()
+    let hid = wire_mix(wire_mix(pad_id, 0u64), EV_POINTER_MOVE.to_u64())
+    let pw = WireOut.new()
+    pw.u8(0u8)
+    pw.f32(12.5)
+    pw.f32(34.0)
+    let v = View.from_core<PointerEv>(ViewCore.new_route(
+        Store.new(),
+        .Dom { handler_id: hid, ev_code: EV_POINTER_MOVE },
+        pw.into_vec(),
+    ))
+    v.div(key: "pad") { v =>
+        v.on(POINTER_MOVE) { ev => .Some(ev) }
+    }
+    assert v.routed.len() == 1u64
+    assert v.routed[0u64] == PointerEv { button: 0u8, x: 12.5, y: 34.0 }
+    assert POINTER_DOWN.code == EV_POINTER_DOWN
+    assert POINTER_UP.code == EV_POINTER_UP
+    assert POINTER_CANCEL.code == EV_POINTER_CANCEL
+}

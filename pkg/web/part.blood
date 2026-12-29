@@ -194,12 +194,12 @@ pub struct Bundle {
     pub handled: bool
 }
 
-priv fn run_commit<S: Wire, M, P>(
+priv fn run_commit_with_state<S, M, P>(
     mut entry: IslandEntry,
     part: Part<S, M, P>,
+    state: S,
     adopt: bool,
 ) -> Vec<u8> {
-    let .Ok(state) = try { decode_raw<S>(entry.state_bytes)? } else { return [] }
     let store = std.mem.replace(mut entry.store, Store.new())
     let v = View.from_core<M>(ViewCore.new_render(move store, false))
     let draw_fn = part.draw
@@ -219,12 +219,21 @@ priv fn run_commit<S: Wire, M, P>(
         ops.meta_restore(st, note)
     }
     let cmds = std.mem.replace(mut entry.pending_cmds, [])
-    emit_bindings(entry.rec.current, next_store, mut ops)
+    emit_bindings(entry.rec.current, mut next_store, mut ops, true)
     emit_effects(mut next_store, aims, sse_decls, timer_decls, wants_route, cmds, mut ops)
     next_store.hydrated = true
     entry.store = move next_store
     entry.dirty = false
     ops.encode()
+}
+
+priv fn run_commit<S: Wire, M, P>(
+    mut entry: IslandEntry,
+    part: Part<S, M, P>,
+    adopt: bool,
+) -> Vec<u8> {
+    let .Ok(state) = try { decode_raw<S>(entry.state_bytes)? } else { return [] }
+    run_commit_with_state(mut entry, part, state, adopt)
 }
 
 priv fn run_event<S: Wire + Storable, M: Storable, P>(
@@ -291,6 +300,7 @@ priv fn run_event<S: Wire + Storable, M: Storable, P>(
         return []
     }
 
+    let had_msgs = !routed.is_empty()
     let queue = move routed
     let on_fn = part.on
     let all_skip = !local_dirty
@@ -315,12 +325,14 @@ priv fn run_event<S: Wire + Storable, M: Storable, P>(
             }
         }
     }
-    entry.state_bytes = encode_raw<S>(state)
+    if had_msgs {
+        entry.state_bytes = encode_raw<S>(state)
+    }
     if all_skip && entry.pending_cmds.is_empty() {
         return []
     }
     entry.dirty = true
-    run_commit(mut entry, part, false)
+    run_commit_with_state(mut entry, part, state, false)
 }
 
 pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>(

@@ -72,11 +72,11 @@ export function createNet(host, emitTrace) {
       const ms = Math.round(performance.now() - t0);
       release();
       if (!host.isCurrentGen(gen)) return;
-      emitTrace("http", {
+      emitTrace("http", () => ({
         method, url, status: resp.status, bytes: buf.byteLength, ms,
         kind: kind === 1 ? "v.load" : "c.fetch",
         preview: new TextDecoder().decode(buf.subarray(0, 180)),
-      });
+      }));
       if (kind === 1) host.sendLoad(key, 1, resp.status, buf);
       else host.sendFetch(key, 1, resp.status, buf);
     } catch (err) {
@@ -101,7 +101,7 @@ export function createNet(host, emitTrace) {
     }
   }
 
-  function openSse(key, url, gen) {
+  function openSse(key, url, events, gen) {
     closeSse(key);
     const es = new EventSource(url);
     let retries = 0;
@@ -115,15 +115,14 @@ export function createNet(host, emitTrace) {
       if (!host.isCurrentGen(gen)) return;
       const id = ev.lastEventId || "";
       const data = typeof ev.data === "string" ? ev.data : "";
-      emitTrace("sse", { name, id, data: data.slice(0, 200) });
+      emitTrace("sse", () => ({ name, id, data: data.slice(0, 200) }));
       host.sendSse(key, 1, id, name, data);
     };
     es.addEventListener("open", onOpen);
-    es.addEventListener("message", onMsg("message"));
-    es.addEventListener("todo", onMsg("todo"));
-    es.addEventListener("hello", (ev) => {
-      emitTrace("sse", { name: "hello", id: ev.lastEventId || "0", data: String(ev.data || "") });
-    });
+    const names = Array.isArray(events) && events.length > 0 ? events : ["message"];
+    for (const name of new Set(names)) {
+      es.addEventListener(name, onMsg(name));
+    }
     es.addEventListener("error", () => {
       if (!host.isCurrentGen(gen)) return;
       retries += 1;

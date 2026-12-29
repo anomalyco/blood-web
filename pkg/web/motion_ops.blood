@@ -1,93 +1,133 @@
 /// Spring binding emission, subscription diffing, pre-paint layout aiming, and `rAF` stepping.
 namespace web
 
-/// Emits bound spring CSS styles for every node in `tree` whose spring is initialized.
-/// Neutral values at rest emit `""` so the host removes the inline property cleanly.
-pub fn emit_bindings(tree: Tree, store: Store, mut ops: OpBuf) {
+priv fn is_transform_prop(p: Prop) -> bool {
+    match p {
+        .X(_) | .Y(_) | .Scale => true,
+        _ => false,
+    }
+}
+
+priv fn emit_node_bindings(n: Node, store: Store, force_all: bool, mut ops: OpBuf) {
     let reduced = store.reduced_motion
-    for i in 0..tree.nodes.len() {
-        let n = tree.nodes[i]
-        if n.bindings.is_empty() || n.dom_id == 0u32 { continue }
-        let touches_tf = false
-        let has_tf = false
-        let tf = std.bytes.Bytes.new()
+    let tf_dirty = force_all
+    if !tf_dirty {
         for j in 0..n.bindings.len() {
             let b = n.bindings[j]
-            let .Some(val) = store.spring_value(b.num) else { continue }
-            match b.prop {
-                .X(u) => {
-                    touches_tf = true
-                    let ax = if val < 0.0 { 0.0 - val } else { val }
-                    if ax > 0.02 {
-                        if has_tf { tf.push_byte(' ') }
-                        tf.push_str("translateX(")
-                        tf.push_str(fmt_f32_2(val))
-                        tf.push_str(u.suffix())
-                        tf.push_byte(')')
-                        has_tf = true
-                    }
-                },
-                .Y(u) => {
-                    touches_tf = true
-                    let ay = if val < 0.0 { 0.0 - val } else { val }
-                    if !reduced && ay > 0.02 {
-                        if has_tf { tf.push_byte(' ') }
-                        tf.push_str("translateY(")
-                        tf.push_str(fmt_f32_2(val))
-                        tf.push_str(u.suffix())
-                        tf.push_byte(')')
-                        has_tf = true
-                    }
-                },
-                .Scale => {
-                    touches_tf = true
-                    let ds = if val < 1.0 { 1.0 - val } else { val - 1.0 }
-                    if !reduced && ds > 0.001 {
-                        if has_tf { tf.push_byte(' ') }
-                        tf.push_str("scale(")
-                        tf.push_str(fmt_f32_3(val))
-                        tf.push_byte(')')
-                        has_tf = true
-                    }
-                },
-                .Opacity => {
-                    let clamped = if val < 0.0 { 0.0 } else if val > 1.0 { 1.0 } else { val }
-                    if clamped >= 0.999 {
-                        ops.set_style(n.dom_id, "opacity", "")
-                    } else {
-                        ops.set_style(n.dom_id, "opacity", fmt_f32_3(clamped))
-                    }
-                },
-                .Blur => {
-                    let clamped = if reduced || val <= 0.08 { 0.0 } else if val > 10.0 { 10.0 } else { val }
-                    if clamped == 0.0 {
-                        ops.set_style(n.dom_id, "filter", "")
-                    } else {
-                        ops.set_style(n.dom_id, "filter", "blur(${fmt_f32_2(clamped)}px)")
-                    }
-                },
-                .Collapse => {
-                    let p = if reduced {
-                        if val >= 0.5 { 1.0 } else { 0.0 }
-                    } else if val < 0.0 { 0.0 } else if val > 1.0 { 1.0 } else { val }
-                    ops.set_collapse(n.dom_id, p)
-                },
-                .Width(u) => {
-                    let w = if val < 0.0 { 0.0 } else { val }
-                    ops.set_style(n.dom_id, "width", "${fmt_f32_2(w)}${u.suffix()}")
-                },
-                .Height(u) => ops.set_style(n.dom_id, "height", "${fmt_f32_2(val)}${u.suffix()}"),
-                .Style(name, u) => ops.set_style(n.dom_id, name, "${fmt_f32_2(val)}${u.suffix()}"),
-            }
-        }
-        if touches_tf {
-            if has_tf {
-                ops.set_style(n.dom_id, "transform", std.text.from_utf8_lossy(tf.view_of()))
-            } else {
-                ops.set_style(n.dom_id, "transform", "")
+            if is_transform_prop(b.prop) && store.num_is_dirty(b.num) {
+                tf_dirty = true
+                break
             }
         }
     }
+    let touches_tf = false
+    let has_tf = false
+    let tf = std.bytes.Bytes.new()
+    for j in 0..n.bindings.len() {
+        let b = n.bindings[j]
+        let is_tf = is_transform_prop(b.prop)
+        if is_tf {
+            if !tf_dirty { continue }
+        } else if !force_all && !store.num_is_dirty(b.num) {
+            continue
+        }
+        let .Some(val) = store.spring_value(b.num) else { continue }
+        match b.prop {
+            .X(u) => {
+                touches_tf = true
+                let ax = if val < 0.0 { 0.0 - val } else { val }
+                if ax > 0.02 {
+                    if has_tf { tf.push_byte(' ') }
+                    tf.push_str("translateX(")
+                    tf.push_str(fmt_f32_2(val))
+                    tf.push_str(u.suffix())
+                    tf.push_byte(')')
+                    has_tf = true
+                }
+            },
+            .Y(u) => {
+                touches_tf = true
+                let ay = if val < 0.0 { 0.0 - val } else { val }
+                if !reduced && ay > 0.02 {
+                    if has_tf { tf.push_byte(' ') }
+                    tf.push_str("translateY(")
+                    tf.push_str(fmt_f32_2(val))
+                    tf.push_str(u.suffix())
+                    tf.push_byte(')')
+                    has_tf = true
+                }
+            },
+            .Scale => {
+                touches_tf = true
+                let ds = if val < 1.0 { 1.0 - val } else { val - 1.0 }
+                if !reduced && ds > 0.001 {
+                    if has_tf { tf.push_byte(' ') }
+                    tf.push_str("scale(")
+                    tf.push_str(fmt_f32_3(val))
+                    tf.push_byte(')')
+                    has_tf = true
+                }
+            },
+            .Opacity => {
+                let clamped = if val < 0.0 { 0.0 } else if val > 1.0 { 1.0 } else { val }
+                if clamped >= 0.999 {
+                    ops.set_style(n.dom_id, "opacity", "")
+                } else {
+                    ops.set_style(n.dom_id, "opacity", fmt_f32_3(clamped))
+                }
+            },
+            .Blur => {
+                let clamped = if reduced || val <= 0.08 { 0.0 } else if val > 10.0 { 10.0 } else { val }
+                if clamped == 0.0 {
+                    ops.set_style(n.dom_id, "filter", "")
+                } else {
+                    ops.set_style(n.dom_id, "filter", "blur(${fmt_f32_2(clamped)}px)")
+                }
+            },
+            .Collapse => {
+                let p = if reduced {
+                    if val >= 0.5 { 1.0 } else { 0.0 }
+                } else if val < 0.0 { 0.0 } else if val > 1.0 { 1.0 } else { val }
+                ops.set_collapse(n.dom_id, p)
+            },
+            .Width(u) => {
+                let w = if val < 0.0 { 0.0 } else { val }
+                ops.set_style(n.dom_id, "width", "${fmt_f32_2(w)}${u.suffix()}")
+            },
+            .Height(u) => ops.set_style(n.dom_id, "height", "${fmt_f32_2(val)}${u.suffix()}"),
+            .Style(name, u) => ops.set_style(n.dom_id, name, "${fmt_f32_2(val)}${u.suffix()}"),
+        }
+    }
+    if touches_tf {
+        if has_tf {
+            ops.set_style(n.dom_id, "transform", std.text.from_utf8_lossy(tf.view_of()))
+        } else {
+            ops.set_style(n.dom_id, "transform", "")
+        }
+    }
+}
+
+/// Emits bound spring CSS styles only for dirty springs (and, when `include_new_nodes` is true,
+/// nodes whose binding list is newly mounted or changed since the last commit).
+/// Clears `store`'s dirty-spring set after emitting.
+pub fn emit_bindings(tree: Tree, mut store: Store, mut ops: OpBuf, include_new_nodes: bool = true) {
+    let has_dirty = !store.dirty_ids.is_empty()
+    if !has_dirty && !include_new_nodes { return }
+    for bi in 0..tree.bound_nodes.len() {
+        let idx = tree.bound_nodes[bi].to_u64()
+        let n = tree.nodes[idx]
+        if n.dom_id == 0u32 || n.bindings.is_empty() { continue }
+        let force_all = include_new_nodes && n.bindings_dirty
+        if !force_all && !has_dirty { continue }
+        if !force_all {
+            let hit = for j in 0..n.bindings.len() {
+                if store.num_is_dirty(n.bindings[j].num) { break true }
+            } else { false }
+            if !hit { continue }
+        }
+        emit_node_bindings(n, store, force_all, mut ops)
+    }
+    store.clear_dirty_springs()
 }
 
 /// Diffs declared SSE/timer/route/load subscriptions and emits host commands.
@@ -115,52 +155,36 @@ pub fn emit_effects(
     // 2. SSE streams
     for i in 0..store.active_sse.len() {
         let cur = store.active_sse[i]
-        let keep = false
-        for j in 0..sse_decls.len() {
-            if sse_decls[j].key == cur.key && sse_decls[j].url == cur.url {
-                keep = true
-                break
-            }
-        }
+        let keep = for j in 0..sse_decls.len() {
+            if sse_decls[j] == cur { break true }
+        } else { false }
         if !keep { ops.cmd_sse_close(cur.key) }
     }
     let next_sse: Vec<SseDecl> = []
     for j in 0..sse_decls.len() {
         let d = sse_decls[j]
-        let exists = false
-        for i in 0..store.active_sse.len() {
-            if store.active_sse[i].key == d.key && store.active_sse[i].url == d.url {
-                exists = true
-                break
-            }
-        }
-        if !exists { ops.cmd_sse_open(d.key, d.url) }
-        next_sse.push(SseDecl { key: d.key.clone(), url: d.url.clone() })
+        let exists = for i in 0..store.active_sse.len() {
+            if store.active_sse[i] == d { break true }
+        } else { false }
+        if !exists { ops.cmd_sse_open(d.key, d.url, d.events) }
+        next_sse.push(SseDecl { key: d.key.clone(), url: d.url.clone(), events: d.events.clone() })
     }
     store.active_sse = move next_sse
 
     // 3. Timers
     for i in 0..store.active_timers.len() {
         let cur = store.active_timers[i]
-        let keep = false
-        for j in 0..timer_decls.len() {
-            if timer_decls[j].key == cur.key && timer_decls[j].ms == cur.ms {
-                keep = true
-                break
-            }
-        }
+        let keep = for j in 0..timer_decls.len() {
+            if timer_decls[j] == cur { break true }
+        } else { false }
         if !keep { ops.cmd_timer_cancel(cur.key) }
     }
     let next_timers: Vec<TimerDecl> = []
     for j in 0..timer_decls.len() {
         let d = timer_decls[j]
-        let exists = false
-        for i in 0..store.active_timers.len() {
-            if store.active_timers[i].key == d.key && store.active_timers[i].ms == d.ms {
-                exists = true
-                break
-            }
-        }
+        let exists = for i in 0..store.active_timers.len() {
+            if store.active_timers[i] == d { break true }
+        } else { false }
         if !exists { ops.cmd_timer(d.key, d.ms) }
         next_timers.push(TimerDecl { key: d.key.clone(), ms: d.ms })
     }
@@ -204,24 +228,23 @@ pub fn apply_layout_measures(mut store: Store, tree: Tree, epoch: u32, input: [u
     for _i in 0..count {
         let .Ok(sid) = try { r.u64()? } else { break }
         let .Ok(val) = try { r.f32()? } else { break }
-        for j in 0..store.springs.len() {
-            if store.springs[j].id == sid {
-                if !store.springs[j].initialized || (store.reduced_motion && store.springs[j].lane is .Geometry) {
-                    store.springs[j].val = motion.rest(val)
-                    store.springs[j].initialized = true
-                } else {
-                    if val < store.springs[j].val.x {
-                        store.springs[j].spring = store.springs[j].spring_neg
-                    }
-                    motion.retarget(mut store.springs[j].val, val)
+        if store.spring_idx.lookup(sid) is .Some(j) {
+            if !store.springs[j].initialized || (store.reduced_motion && store.springs[j].lane is .Geometry) {
+                let changed = !store.springs[j].initialized || store.springs[j].val.x != val
+                store.springs[j].val = motion.rest(val)
+                store.springs[j].initialized = true
+                if changed { store.mark_spring_dirty(j) }
+            } else {
+                if val < store.springs[j].val.x {
+                    store.springs[j].spring = store.springs[j].spring_neg
                 }
-                break
+                motion.retarget(mut store.springs[j].val, val)
             }
         }
     }
     let ops = OpBuf.new()
     ops.clear(epoch)
-    emit_bindings(tree, store, mut ops)
+    emit_bindings(tree, mut store, mut ops, false)
     if store.any_moving() { ops.need_frame(true) }
     ops.encode()
 }
@@ -246,8 +269,10 @@ pub fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) -
             store.springs[i].delay_s = 0.0
             let step_dt = 0.0 - rem
             if step_dt > 0.0 && motion.moving(store.springs[i].val) {
+                let prev_x = store.springs[i].val.x
                 let sp = store.springs[i].spring
                 let still = motion.advance(mut store.springs[i].val, sp, step_dt, 0.002)
+                if store.springs[i].val.x != prev_x { store.mark_spring_dirty(i) }
                 if still { any_still_moving = true }
             } else if motion.moving(store.springs[i].val) {
                 any_still_moving = true
@@ -256,8 +281,10 @@ pub fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) -
         }
         if motion.moving(store.springs[i].val) {
             any_was_moving = true
+            let prev_x = store.springs[i].val.x
             let sp = store.springs[i].spring
             let still = motion.advance(mut store.springs[i].val, sp, dt, 0.002)
+            if store.springs[i].val.x != prev_x { store.mark_spring_dirty(i) }
             if still {
                 any_still_moving = true
             } else if store.springs[i].is_presence && store.springs[i].val.to == 0.0 {
@@ -268,7 +295,7 @@ pub fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) -
     if !any_was_moving { return [] }
     let ops = OpBuf.new()
     ops.clear(epoch)
-    emit_bindings(tree, store, mut ops)
+    emit_bindings(tree, mut store, mut ops, false)
     if exit_finished { ops.need_commit() }
     ops.need_frame(any_still_moving)
     ops.encode()

@@ -145,9 +145,14 @@ pub fn measure_asset(name: str, kind: str, path: str) -> Option<AssetSize> needs
     .Some(AssetSize { name: name.clone(), kind: kind.clone(), raw, gzip: gz, brotli: br })
 }
 
-/// Subscribes `conn` to `topic` on `http.SseHub` and returns a streaming `Outcome.Sse`.
+/// Subscribes `conn` to `topic` on `http.SseHub` and returns a streaming `Outcome.Sse`,
+/// or a `503 Service Unavailable` reply when the hub refuses the subscription.
 pub fn sse_subscribe(conn: http.ConnId, topic: str, heartbeat_ms: u64 = 15_000u64) -> http.Outcome needs { http.SseHub } {
-    let _ = http.SseHub.subscribe(conn, topic)
+    if !http.SseHub.subscribe(conn, topic) {
+        return .Reply(http.Response.text(503u16, "SSE subscription unavailable")
+            .with_header("Cache-Control", "no-store")
+            .with_header("Retry-After", "1"))
+    }
     let head = http.ResponseHead.sse()
     http.Outcome.Sse {
         head,

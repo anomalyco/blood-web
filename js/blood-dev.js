@@ -3,6 +3,7 @@
 const badge = () => document.getElementById("hmr-badge");
 const demoNote = () => document.getElementById("demo-status");
 
+window.__bwTrace = true;
 function trace(kind, detail) {
   window.dispatchEvent(new CustomEvent("bw:trace", { detail: { kind, ts: Date.now(), ...detail } }));
 }

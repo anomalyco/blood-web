@@ -476,6 +476,10 @@ impl Wire for FocusEv {
 }
 
 pub const EV_CLICK: u8 = 1u8
+pub const EV_POINTER_DOWN: u8 = 2u8
+pub const EV_POINTER_MOVE: u8 = 3u8
+pub const EV_POINTER_UP: u8 = 4u8
+pub const EV_POINTER_CANCEL: u8 = 5u8
 pub const EV_KEY_DOWN: u8 = 10u8
 pub const EV_INPUT: u8 = 12u8
 pub const EV_CHANGE: u8 = 13u8
@@ -485,6 +489,10 @@ pub const EV_SUBMIT: u8 = 36u8
 pub const EV_DBL_CLICK: u8 = 37u8
 
 pub const CLICK: On<PointerEv> = On { code: 1u8 }
+pub const POINTER_DOWN: On<PointerEv> = On { code: 2u8 }
+pub const POINTER_MOVE: On<PointerEv> = On { code: 3u8 }
+pub const POINTER_UP: On<PointerEv> = On { code: 4u8 }
+pub const POINTER_CANCEL: On<PointerEv> = On { code: 5u8 }
 pub const KEY_DOWN: On<KeyEv> = On { code: 10u8 }
 pub const INPUT: On<InputEv> = On { code: 12u8 }
 pub const CHANGE: On<InputEv> = On { code: 13u8 }
@@ -552,14 +560,21 @@ pub struct PresenceOpts {
     pub stagger: std.time.Duration = std.time.millis(0)
 }
 
-/// Handle to a moving spring number (constant, linear remap, or two-spring difference).
 @derive(Copy, Eq, Show)
+pub struct NumTerm {
+    pub spring_id: u64
+    pub scale: f32
+}
+
+/// Exact affine combination of zero or more springs (`offset + sum(scale_i * spring_i)`).
+/// The first term lives inline so constants and single-spring handles allocate zero bytes;
+/// combining 2, 3, or more springs stores overflow terms in `extra` and never drops a term.
+@derive(Eq, Show)
 pub struct Num {
     pub spring_id: u64
     pub scale: f32
     pub offset: f32
-    pub spring_id2: u64 = 0u64
-    pub scale2: f32 = 0.0
+    pub extra: Vec<NumTerm> = []
 }
 
 pub fn Num.of(x: f32) -> Num {
@@ -570,31 +585,79 @@ pub fn Num.spring(id: u64) -> Num {
     Num { spring_id: id, scale: 1.0, offset: 0.0 }
 }
 
+priv fn push_num_term(mut out: Num, id: u64, delta: f32) {
+    if id == 0u64 || delta == 0.0 { return }
+    if out.spring_id == id {
+        out.scale += delta
+        if out.scale == 0.0 {
+            if !out.extra.is_empty() {
+                let last = out.extra.pop() ?? NumTerm { spring_id: 0u64, scale: 0.0 }
+                out.spring_id = last.spring_id
+                out.scale = last.scale
+            } else {
+                out.spring_id = 0u64
+            }
+        }
+        return
+    }
+    for i in 0..out.extra.len() {
+        if out.extra[i].spring_id == id {
+            out.extra[i].scale += delta
+            if out.extra[i].scale == 0.0 {
+                let _ = out.extra.swap_remove(i) ?? NumTerm { spring_id: 0u64, scale: 0.0 }
+            }
+            return
+        }
+    }
+    if out.spring_id == 0u64 {
+        out.spring_id = id
+        out.scale = delta
+    } else {
+        out.extra.push(NumTerm { spring_id: id, scale: delta })
+    }
+}
+
 pub fn Num.lerp(t: Num, lo: f32, hi: f32) -> Num {
     let span = hi - lo
+    if span == 0.0 { return Num.of(lo) }
+    let extra: Vec<NumTerm> = if t.extra.is_empty() {
+        []
+    } else {
+        let v = Vec.with_capacity<NumTerm>(t.extra.len())
+        for i in 0..t.extra.len() {
+            v.push(NumTerm { spring_id: t.extra[i].spring_id, scale: t.extra[i].scale * span })
+        }
+        v
+    }
     Num {
         spring_id: t.spring_id,
         scale: t.scale * span,
         offset: lo + t.offset * span,
-        spring_id2: t.spring_id2,
-        scale2: t.scale2 * span,
+        extra: move extra,
     }
 }
 
-/// Returns `a - b` for two single-spring (or constant) handles, e.g. `right.sub(left)`.
-pub fn Num.sub(a: Num, b: Num) -> Num {
-    if b.spring_id == 0u64 {
-        Num { spring_id: a.spring_id, scale: a.scale, offset: a.offset - b.offset, spring_id2: a.spring_id2, scale2: a.scale2 }
-    } else if a.spring_id == 0u64 {
-        Num { spring_id: b.spring_id, scale: 0.0 - b.scale, offset: a.offset - b.offset }
-    } else if a.spring_id == b.spring_id {
-        Num { spring_id: a.spring_id, scale: a.scale - b.scale, offset: a.offset - b.offset, spring_id2: a.spring_id2, scale2: a.scale2 }
-    } else {
-        Num { spring_id: a.spring_id, scale: a.scale, offset: a.offset - b.offset, spring_id2: b.spring_id, scale2: 0.0 - b.scale }
-    }
+priv fn combine_num(a: Num, b: Num, sign: f32) -> Num {
+    let out = Num.of(a.offset + sign * b.offset)
+    push_num_term(mut out, a.spring_id, a.scale)
+    for i in 0..a.extra.len() { push_num_term(mut out, a.extra[i].spring_id, a.extra[i].scale) }
+    push_num_term(mut out, b.spring_id, sign * b.scale)
+    for i in 0..b.extra.len() { push_num_term(mut out, b.extra[i].spring_id, sign * b.extra[i].scale) }
+    out
 }
 
-@derive(Copy, Eq, Show)
+/// Returns `a + b`, preserving every distinct spring term.
+pub fn Num.add(a: Num, b: Num) -> Num { combine_num(a, b, 1.0) }
+
+/// Returns `a - b`, preserving every distinct spring term (e.g. `right.sub(left)`).
+pub fn Num.sub(a: Num, b: Num) -> Num { combine_num(a, b, -1.0) }
+
+/// Number of active spring terms in `n`.
+pub fn Num.term_count(n: Num) -> u64 {
+    (if n.spring_id == 0u64 { 0u64 } else { 1u64 }) + n.extra.len()
+}
+
+@derive(Eq, Show)
 pub struct Presence {
     pub progress: Num
     pub signed: Num

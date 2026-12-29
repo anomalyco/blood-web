@@ -1,7 +1,9 @@
-/// `web.net`: declarative streaming subscriptions (SSE for Phase 1).
+/// `web.net`: declarative streaming subscriptions (SSE).
 namespace web.net
 
 pub struct StreamOpts {
+    /// Named SSE `event:` frames to subscribe to. Defaults to `["message"]` when empty.
+    pub events: Vec<str> = []
     pub idle: std.time.Duration = std.time.seconds(0)
     pub pause_hidden: bool = false
     pub longest_wait: std.time.Duration = std.time.seconds(30)
@@ -16,11 +18,12 @@ pub enum EventEv {
 }
 
 /// Subscribes to a Server-Sent Events stream while `draw` mentions `key`.
+/// Pass `events: ["delta", "done"]` for custom `event:` names; defaults to `["message"]`.
 pub fn events<M>(
     mut v: web.View<M>,
     key: str,
     url: str,
-    _o: StreamOpts = StreamOpts {},
+    o: StreamOpts = StreamOpts {},
     f: (move EventEv) -> M,
 ) {
     if v.core.is_route() {
@@ -44,6 +47,7 @@ pub fn events<M>(
         return
     }
     if !v.core.is_ssr() {
-        v.core.sse_decls.push(web.SseDecl { key: key.clone(), url: url.clone() })
+        let names: Vec<str> = if o.events.is_empty() { ["message"] } else { o.events.clone() }
+        v.core.sse_decls.push(web.SseDecl { key: key.clone(), url: url.clone(), events: move names })
     }
 }

@@ -33,7 +33,7 @@ priv fn serve_named_asset(name: str) -> http.Response needs { std.sys.Fs, AppCfg
     }
     let no_store = AppCfg.dev_mode()
     if name == "todo.wasm" {
-        return web.http.serve_file(AppCfg.wasm_path(), true)
+        return web.http.serve_file(AppCfg.wasm_path(), no_store)
     }
     if name == "app.css" || name == "inspector.js" {
         return web.http.serve_file("${AppCfg.public_dir()}/${name}", true)
@@ -78,11 +78,13 @@ pub layer TodoExchange: http.Exchange needs {
         }
         if rid == R_EVENTS {
             let out = web.http.sse_subscribe(meta.conn_id, SSE_TOPIC, 15_000u64)
-            let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
-                event: "hello",
-                id: "0",
-                data: "{\"contract\":\"${AppCfg.contract_hash()}\"}",
-            })
+            if out is .Sse { .. } {
+                let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
+                    event: "hello",
+                    id: "0",
+                    data: "{\"contract\":\"${AppCfg.contract_hash()}\"}",
+                })
+            }
             return out
         }
         if rid == R_OPENAPI {

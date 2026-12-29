@@ -1,0 +1,21 @@
+/// Unit tests for `web.http`.
+namespace web.http
+
+test "sse_subscribe returns 503 when SseHub refuses the subscription" {
+    let conn = http.ConnId { slot: 1u32, gen: 1u32 }
+    provide { http.SseHub.None } {
+        let out = sse_subscribe(conn, "todos")
+        match out {
+            .Reply(resp) => assert resp.status == 503u16,
+            _ => assert false,
+        }
+    }
+}
+
+test "sse_subscribe returns Outcome.Sse when SseHub accepts" {
+    let conn = http.ConnId { slot: 1u32, gen: 1u32 }
+    provide { std.sys.Host, http.SseHub.Memory(http.SseHubConfig {}) } {
+        let out = sse_subscribe(conn, "todos")
+        assert out is .Sse { .. }
+    }
+}

@@ -421,29 +421,25 @@ pub fn View.load<T: std.Json + Wire, M>(
 // ── Motion ───────────────────────────────────────────────────────────────────
 
 pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOpts = MoveOpts {}) -> Num {
+    if v.core.is_ssr() || v.core.is_route() { return Num.of(to) }
     let id = v.core.scope_id().child("spring:${key}").raw()
-    if !v.core.is_route() {
-        let delay_s: f32 = if o.delay.ns <= 0i64 { 0.0 } else { (o.delay.ns.to_f64() / 1_000_000_000.0).to_f32() }
-        let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
-        v.core.store.touch_spring(id, to, sp, o.lane, o.from, false, delay_s, false)
-    }
+    let delay_s: f32 = if o.delay.ns <= 0i64 { 0.0 } else { (o.delay.ns.to_f64() / 1_000_000_000.0).to_f32() }
+    let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
+    v.core.store.touch_spring(id, to, sp, o.lane, o.from, false, delay_s, false)
     Num.spring(id)
 }
 
 pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOpts = MoveOpts {}) -> Num {
+    if v.core.is_ssr() || v.core.is_route() { return Num.of(0.0) }
     let id = v.core.scope_id().child("follow:${key}").raw()
-    if !v.core.is_route() {
-        v.core.store.touch_spring(id, 0.0, o.token.enter, o.lane, o.from, true)
-        v.core.store.set_follow_token(id, o.token)
-        if !v.core.is_ssr() {
-            v.core.aims.push(AimReq {
-                spring_id: id,
-                target_key: aim.target.raw(),
-                container_key: aim.container.raw(),
-                edge: aim.edge.code(),
-            })
-        }
-    }
+    v.core.store.touch_spring(id, 0.0, o.token.enter, o.lane, o.from, true)
+    v.core.store.set_follow_token(id, o.token)
+    v.core.aims.push(AimReq {
+        spring_id: id,
+        target_key: aim.target.raw(),
+        container_key: aim.container.raw(),
+        edge: aim.edge.code(),
+    })
     Num.spring(id)
 }
 
@@ -466,23 +462,30 @@ pub fn View.show<M>(
     o: PresenceOpts = PresenceOpts {},
     body: (move Presence, mut View<M>) -> (),
 ) {
+    if v.core.is_ssr() {
+        if !on { return }
+        let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
+        let had_key = v.core.open_el(tag, Attrs { key, class: o.class })
+        body(Presence { progress: Num.of(1.0), signed: Num.of(0.0), leaving: false }, mut v)
+        v.core.close_el(had_key)
+        return
+    }
     let target: f32 = if on { 1.0 } else { 0.0 }
     let sid = v.core.scope_id().child("show:${key}").raw()
     let animate_in = v.core.store.hydrated || o.appear
     if !v.core.is_route() {
-        let start: f32 = if on && animate_in && !v.core.is_ssr() { 0.0 } else { target }
+        let start: f32 = if on && animate_in { 0.0 } else { target }
         let sp = if on { o.token.enter } else { o.token.exit }
         v.core.store.touch_spring(sid, target, sp, .Fade, .Some(start), false, 0.0, true)
     }
     let p = Num.spring(sid)
     let cur = v.core.store.spring_value(p) ?? target
-    if v.core.is_ssr() && !on { return }
     if !on && cur <= 0.002 { return }
     let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
     let had_key = v.core.open_el(tag, Attrs { key, class: o.class, inert: !on })
     if o.fit_height { v.core.add_binding(.Collapse, p) }
     let signed = if on { p.lerp(1.0, 0.0) } else { p.lerp(-1.0, 0.0) }
-    let pres = Presence { progress: p, signed, leaving: !on }
+    let pres = Presence { progress: move p, signed: move signed, leaving: !on }
     body(move pres, mut v)
     v.core.close_el(had_key)
 }
@@ -506,18 +509,18 @@ pub fn View.presence<M, T: Wire + Storable>(
     let stagger_s: f32 = if o.stagger.ns <= 0i64 { 0.0 } else { (o.stagger.ns.to_f64() / 1_000_000_000.0).to_f32() }
 
     if is_ssr || is_route {
+        if is_route && !v.routed.is_empty() { return }
         for i in 0..items.len() {
             let k = key_of(items[i])
-            let sid = v.core.scope_id().child("pres:${key}:${k}").raw()
-            let p = Num.spring(sid)
             let had_key = v.core.open_el(tag, Attrs { key: k, class: o.class })
             let item_bytes = encode_raw<T>(items[i])
             let dec: Result<T, WireError> = try { decode_raw<T>(item_bytes)? }
             match move dec {
-                .Ok(owned) => body(move owned, Presence { progress: p, signed: Num.of(0.0), leaving: false }, mut v),
+                .Ok(owned) => body(move owned, Presence { progress: Num.of(1.0), signed: Num.of(0.0), leaving: false }, mut v),
                 .Err(_) => (),
             }
             v.core.close_el(had_key)
+            if is_route && !v.routed.is_empty() { return }
         }
         return
     }

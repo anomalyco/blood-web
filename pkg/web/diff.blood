@@ -214,10 +214,13 @@ pub fn OpBuf.cmd_abort(mut b: OpBuf, key: str) {
     b.count += 1u32
 }
 
-pub fn OpBuf.cmd_sse_open(mut b: OpBuf, key: str, url: str) {
+pub fn OpBuf.cmd_sse_open(mut b: OpBuf, key: str, url: str, events: [str]) {
     b.body.push_byte(OP_CMD_SSE_OPEN)
     push_str(mut b, key)
     push_str(mut b, url)
+    let n = if events.len() > 65535u64 { 65535u64 } else { events.len() }
+    b.body.push_u16_le(n.to_u16())
+    for i in 0..n { push_str(mut b, events[i]) }
     b.count += 1u32
 }
 
@@ -462,10 +465,16 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, mut next_id: u
             if !handlers_eq(old_t.nodes[oi].handlers, new_t.nodes[ni].handlers) {
                 ops.set_handlers(h, new_t.nodes[ni].handlers)
             }
+            // Bindings: only re-emit unchanged bindings when one of their springs is dirty.
+            if old_t.nodes[oi].bindings == new_t.nodes[ni].bindings {
+                new_t.nodes[ni].bindings_dirty = false
+            }
             // Children
-            let old_ch = old_t.nodes[oi].children.clone()
-            let new_ch = new_t.nodes[ni].children.clone()
-            diff_children(old_t, old_ch, mut new_t, new_ch, h, mut next_id, mut ops)
+            if !old_t.nodes[oi].children.is_empty() || !new_t.nodes[ni].children.is_empty() {
+                let old_ch = old_t.nodes[oi].children.clone()
+                let new_ch = new_t.nodes[ni].children.clone()
+                diff_children(old_t, old_ch, mut new_t, new_ch, h, mut next_id, mut ops)
+            }
         },
     }
 }
@@ -483,22 +492,41 @@ priv fn diff_children(
     let nlen = new_ch.len()
     if olen == 0u64 && nlen == 0u64 { return }
 
-    // Match each new child to an old child (by key_id when keyed, else by position).
+    // Match each new child to an old child: O(1) same-index fast path first,
+    // lazily building a key_id -> old_index map only on a keyed miss (O(N) overall).
     let old_used = Vec.filled<bool>(olen, false)
     let matched = Vec.filled<i64>(nlen, -1i64)
+    let key_map = std.Map.new<u64, u64>()
+    let map_built = false
 
     for ni in 0..nlen {
         let nidx = new_ch[ni].to_u64()
         let nk = new_t.nodes[nidx].key_id
         if nk != 0u64 {
-            for oi in 0..olen {
-                if !old_used[oi] {
-                    let oidx = old_ch[oi].to_u64()
-                    if old_t.nodes[oidx].key_id == nk && same_shape(old_t.nodes[oidx], new_t.nodes[nidx]) {
-                        old_used[oi] = true
-                        matched[ni] = oi.to_i64()
-                        break
+            if ni < olen && !old_used[ni] {
+                let oidx = old_ch[ni].to_u64()
+                if old_t.nodes[oidx].key_id == nk && same_shape(old_t.nodes[oidx], new_t.nodes[nidx]) {
+                    old_used[ni] = true
+                    matched[ni] = ni.to_i64()
+                    continue
+                }
+            }
+            if !map_built {
+                key_map.reserve(olen)
+                for oi in 0..olen {
+                    if !old_used[oi] {
+                        let ok = old_t.nodes[old_ch[oi].to_u64()].key_id
+                        if ok != 0u64 && !key_map.contains(ok) {
+                            let _ = key_map.put(ok, oi)
+                        }
                     }
+                }
+                map_built = true
+            }
+            if key_map.lookup(nk) is .Some(oi) {
+                if !old_used[oi] && same_shape(old_t.nodes[old_ch[oi].to_u64()], new_t.nodes[nidx]) {
+                    old_used[oi] = true
+                    matched[ni] = oi.to_i64()
                 }
             }
         } else if ni < olen && !old_used[ni] {

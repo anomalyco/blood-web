@@ -12,7 +12,8 @@ const ABI = {
 };
 
 const EV_NAMES = {
-  1: "click", 10: "keydown", 12: "input", 13: "change",
+  1: "click", 2: "pointerdown", 3: "pointermove", 4: "pointerup", 5: "pointercancel",
+  10: "keydown", 12: "input", 13: "change",
   14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick",
 };
 
@@ -22,8 +23,14 @@ const TRAP_NAMES = [
   "assertion_failed", "utf8_boundary", "heap_budget_exceeded",
 ];
 
+export function isTracing() {
+  return typeof window !== "undefined" && !!window.__bwTrace;
+}
+
 export function emitTrace(kind, detail) {
-  window.dispatchEvent(new CustomEvent("bw:trace", { detail: { kind, ts: Date.now(), ...detail } }));
+  if (!isTracing()) return;
+  const payload = typeof detail === "function" ? detail() : detail;
+  window.dispatchEvent(new CustomEvent("bw:trace", { detail: { kind, ts: Date.now(), ...payload } }));
 }
 
 export function hexToBytes(hex) {
@@ -65,8 +72,8 @@ class Reader {
   str() { return td.decode(this.bytes()); }
 }
 
-export async function loadWasmInstance(url) {
-  const resp = await fetch(url, { cache: "no-store" });
+export async function loadWasmInstance(url, opts = {}) {
+  const resp = await fetch(url, opts.noStore ? { cache: "no-store" } : undefined);
   if (!resp.ok) throw new Error(`WASM fetch failed: HTTP ${resp.status} (${url})`);
   const bytes = await resp.arrayBuffer();
   const mod = await WebAssembly.compile(bytes);
@@ -162,7 +169,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
   }
 
   function encodeDomPayload(evCode, e, el) {
-    if (evCode === 1 || evCode === 37) {
+    if ((evCode >= 1 && evCode <= 5) || evCode === 37) {
       return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).done();
     }
     if (evCode === 10) {
@@ -384,8 +391,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
         case 15: { // SET_STYLE
           const el = nodes.get(r.u32()), prop = r.str(), val = r.str();
           if (el?.style) {
-            if (val === "") el.style.removeProperty(prop);
-            else el.style.setProperty(prop, val);
+            const cur = el.style.getPropertyValue(prop);
+            if (val === "") {
+              if (cur !== "") el.style.removeProperty(prop);
+            } else if (cur !== val) {
+              el.style.setProperty(prop, val);
+            }
           }
           break;
         }
@@ -403,7 +414,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           break;
         }
         case 19: { const key = r.str(); postCmds.push(() => net.abortFetch(key)); break; }
-        case 20: { const key = r.str(), url = r.str(); postCmds.push(() => net.openSse(key, url, curGen)); break; }
+        case 20: {
+          const key = r.str(), url = r.str(), n = r.u16(), events = [];
+          for (let j = 0; j < n; j++) events.push(r.str());
+          postCmds.push(() => net.openSse(key, url, events, curGen));
+          break;
+        }
         case 21: { const key = r.str(); postCmds.push(() => net.closeSse(key)); break; }
         case 22: { const key = r.str(), ms = r.u32(); postCmds.push(() => net.setTimer(key, ms, curGen)); break; }
         case 23: { const key = r.str(); postCmds.push(() => net.cancelTimer(key)); break; }
@@ -426,13 +442,14 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           const el = nodes.get(r.u32()), p = r.f32();
           if (el?.style) {
             if (p >= 0.999) {
-              el.style.removeProperty("height");
-              el.style.removeProperty("overflow");
+              if (el.style.height !== "") el.style.removeProperty("height");
+              if (el.style.overflow !== "") el.style.removeProperty("overflow");
             } else {
               const inner = el.firstElementChild;
               const full = inner ? inner.offsetHeight : el.scrollHeight;
-              el.style.overflow = "hidden";
-              el.style.height = `${Math.max(0, full * p).toFixed(2)}px`;
+              const nextH = `${Math.max(0, full * p).toFixed(2)}px`;
+              if (el.style.overflow !== "hidden") el.style.overflow = "hidden";
+              if (el.style.height !== nextH) el.style.height = nextH;
             }
           }
           break;
@@ -485,7 +502,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
   // Atomic, rollback-safe WASM HMR swap: SNAPSHOT -> new instance -> RESTORE -> COMMIT.
   async function swap(url, meta = {}) {
     const t0 = performance.now();
-    const nextRt = await loadWasmInstance(url);
+    const nextRt = await loadWasmInstance(url, { noStore: true });
     const instMs = Math.round(performance.now() - t0);
 
     // Capture focus, caret, and scroll before patching.

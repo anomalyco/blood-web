@@ -10,12 +10,16 @@ async function bootAll() {
   for (const root of roots) {
     if (root.getAttribute("data-bw-hydrated") === "1") continue;
     const name = root.getAttribute("data-bw-island");
-    const src = root.getAttribute("data-bw-src") || "/assets/todo.wasm";
+    const src = root.getAttribute("data-bw-src");
+    if (!src) {
+      console.error(`blood-boot: missing data-bw-src on island "${name}"`);
+      continue;
+    }
     const props = hexToBytes(root.getAttribute("data-bw-props") || "");
     try {
       let p = rtCache.get(src);
       if (!p) {
-        p = loadWasmInstance(src);
+        p = loadWasmInstance(src, { noStore: root.hasAttribute("data-bw-dev") });
         rtCache.set(src, p);
       }
       const rt = await p;

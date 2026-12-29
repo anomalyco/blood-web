@@ -325,7 +325,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
     v.on_fetch("update") { move r => .Updated(todo.contract.decode_json<todo.contract.Todo>(r)) }
     v.on_fetch("delete") { move r => .Deleted(todo.contract.decode_json<todo.contract.DeleteResult>(r)) }
     v.on_fetch("clear") { move r => .Cleared(todo.contract.decode_json<todo.contract.ClearResult>(r)) }
-    web.net.events(mut v, "todos", todo.contract.url_events()) { move ev => .Sse(move ev) }
+    web.net.events(mut v, "todos", todo.contract.url_events(), events: ["todo"]) { move ev => .Sse(move ev) }
 
     let meta: web.Loaded<todo.contract.ServerMeta> = v.load("meta", todo.contract.url_meta(), seeded: true)
     let greeting = match meta.value {

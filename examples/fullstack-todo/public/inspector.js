@@ -1,4 +1,5 @@
 // inspector.js — tiny showcase-only listener for `bw:trace` events (Wire, SSE, BWOP, HMR).
+window.__bwTrace = true;
 const MAX_ROWS = 40;
 
 function prependRow(listId, tag, tagCls, summary, meta) {

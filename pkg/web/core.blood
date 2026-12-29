@@ -55,6 +55,7 @@ pub struct Node {
     pub bool_props: Vec<BoolProp>
     pub handlers: Vec<HandlerSpec>
     pub bindings: Vec<BindSpec>
+    pub bindings_dirty: bool
     pub children: Vec<u32>
     pub dom_id: u32
 }
@@ -71,6 +72,7 @@ pub fn Node.elem(tag: str, key_id: u64, key_str: str) -> Node {
         bool_props: [],
         handlers: [],
         bindings: [],
+        bindings_dirty: true,
         children: [],
         dom_id: 0u32,
     }
@@ -88,6 +90,7 @@ pub fn Node.text_node(s: str) -> Node {
         bool_props: [],
         handlers: [],
         bindings: [],
+        bindings_dirty: false,
         children: [],
         dom_id: 0u32,
     }
@@ -105,6 +108,7 @@ pub fn Node.raw_html(s: str) -> Node {
         bool_props: [],
         handlers: [],
         bindings: [],
+        bindings_dirty: false,
         children: [],
         dom_id: 0u32,
     }
@@ -113,344 +117,15 @@ pub fn Node.raw_html(s: str) -> Node {
 pub struct Tree {
     pub nodes: Vec<Node>
     pub roots: Vec<u32>
+    pub bound_nodes: Vec<u32>
 }
 
 pub fn Tree.new() -> Tree {
-    Tree { nodes: [], roots: [] }
+    Tree { nodes: [], roots: [], bound_nodes: [] }
 }
 
 pub fn Tree.is_empty(t: Tree) -> bool { t.roots.is_empty() }
 
-pub struct LocalSlot {
-    pub id: u64
-    pub schema: u64
-    pub bytes: Vec<u8>
-    pub seen: bool
-}
-
-pub struct LoadSlot {
-    pub key: str
-    pub url: str
-    pub schema: u64
-    pub has_value: bool
-    pub json: str
-    pub error: Option<FetchErr>
-    pub loading: bool
-    pub seeded: bool
-    pub fresh: bool
-    pub requested_url: str
-    pub force_refresh: bool
-    pub seen: bool
-}
-
-pub struct SpringSlot {
-    pub id: u64
-    pub val: motion.Value
-    pub spring: motion.Spring
-    pub spring_neg: motion.Spring
-    pub lane: Lane
-    pub delay_s: f32
-    pub is_presence: bool
-    pub initialized: bool
-    pub seen: bool
-}
-
-pub struct PresenceItem {
-    pub key: str
-    pub schema: u64
-    pub bytes: Vec<u8>
-    pub alive: bool
-    pub order: u64
-}
-
-pub struct PresenceList {
-    pub id: u64
-    pub items: Vec<PresenceItem>
-    pub seen: bool
-}
-
-@derive(Copy, Eq, Show)
-pub struct AimReq {
-    pub spring_id: u64
-    pub target_key: u64
-    pub container_key: u64
-    pub edge: u8
-}
-
-@derive(Eq, Show)
-pub struct SseDecl {
-    pub key: str
-    pub url: str
-}
-
-@derive(Eq, Show)
-pub struct TimerDecl {
-    pub key: str
-    pub ms: u32
-}
-
-pub struct HostCmd {
-    pub kind: u8 // 1=fetch, 2=abort, 3=focus, 4=navigate
-    pub key: str
-    pub method: str
-    pub url: str
-    pub content_type: str
-    pub body: Vec<u8>
-    pub id: u64
-    pub flag: bool
-}
-
-/// Persistent per-island state owned by the runtime (no `fn` pointers, `std.Storable`).
-pub struct Store {
-    pub locals: Vec<LocalSlot>
-    pub loads: Vec<LoadSlot>
-    pub springs: Vec<SpringSlot>
-    pub active_sse: Vec<SseDecl>
-    pub active_timers: Vec<TimerDecl>
-    pub active_route: bool
-    pub presences: Vec<PresenceList>
-    pub hydrated: bool
-    pub reduced_motion: bool
-    pub reset_notes: Vec<str>
-}
-
-pub fn Store.new() -> Store {
-    Store {
-        locals: [],
-        loads: [],
-        springs: [],
-        active_sse: [],
-        active_timers: [],
-        active_route: false,
-        presences: [],
-        hydrated: false,
-        reduced_motion: false,
-        reset_notes: [],
-    }
-}
-
-pub fn Store.begin_render(mut s: Store) {
-    for i in 0..s.locals.len() { s.locals[i].seen = false }
-    for i in 0..s.loads.len() { s.loads[i].seen = false }
-    for i in 0..s.springs.len() { s.springs[i].seen = false }
-    for i in 0..s.presences.len() { s.presences[i].seen = false }
-}
-
-pub fn Store.sweep(mut s: Store) {
-    let keep_locals: Vec<LocalSlot> = []
-    let old_locals = std.mem.replace(mut s.locals, [])
-    for item in move old_locals {
-        if item.seen { keep_locals.push(move item) }
-    }
-    s.locals = move keep_locals
-
-    let keep_loads: Vec<LoadSlot> = []
-    let old_loads = std.mem.replace(mut s.loads, [])
-    for item in move old_loads {
-        if item.seen { keep_loads.push(move item) }
-    }
-    s.loads = move keep_loads
-
-    let keep_springs: Vec<SpringSlot> = []
-    let old_springs = std.mem.replace(mut s.springs, [])
-    for item in move old_springs {
-        if item.seen { keep_springs.push(move item) }
-    }
-    s.springs = move keep_springs
-
-    let keep_pres: Vec<PresenceList> = []
-    let old_pres = std.mem.replace(mut s.presences, [])
-    for item in move old_pres {
-        if item.seen { keep_pres.push(move item) }
-    }
-    s.presences = move keep_pres
-}
-
-pub fn Store.get_local_bytes(mut s: Store, id: u64, schema: u64) -> Option<Vec<u8>> {
-    for i in 0..s.locals.len() {
-        if s.locals[i].id == id {
-            s.locals[i].seen = true
-            if s.locals[i].schema == schema {
-                return .Some(s.locals[i].bytes.clone())
-            }
-            return .None
-        }
-    }
-    .None
-}
-
-pub fn Store.set_local_bytes(mut s: Store, id: u64, schema: u64, move bytes: Vec<u8>) {
-    for i in 0..s.locals.len() {
-        if s.locals[i].id == id {
-            s.locals[i].schema = schema
-            s.locals[i].bytes = move bytes
-            s.locals[i].seen = true
-            return
-        }
-    }
-    s.locals.push(LocalSlot { id, schema, bytes: move bytes, seen: true })
-}
-
-pub fn Store.mark_refresh(mut s: Store, key: str) {
-    for i in 0..s.loads.len() {
-        if s.loads[i].key == key {
-            s.loads[i].force_refresh = true
-            s.loads[i].loading = true
-            return
-        }
-    }
-}
-
-pub fn Store.touch_load(mut s: Store, key: str, url: str, schema: u64, seeded: bool, fresh: bool, is_ssr: bool) -> u64 {
-    for i in 0..s.loads.len() {
-        if s.loads[i].key == key {
-            s.loads[i].seen = true
-            if s.loads[i].schema != schema {
-                s.loads[i].schema = schema
-                s.loads[i].has_value = false
-                s.loads[i].json = ""
-                s.loads[i].error = .None
-                s.loads[i].requested_url = ""
-            }
-            if s.loads[i].url != url {
-                s.loads[i].url = url.clone()
-                if !is_ssr {
-                    s.loads[i].loading = true
-                }
-            }
-            s.loads[i].fresh = fresh
-            return i
-        }
-    }
-    let idx = s.loads.len()
-    let req_url = if seeded { url.clone() } else { "" }
-    s.loads.push(LoadSlot {
-        key: key.clone(),
-        url: url.clone(),
-        schema,
-        has_value: false,
-        json: "",
-        error: .None,
-        loading: !seeded && !is_ssr,
-        seeded,
-        fresh,
-        requested_url: req_url,
-        force_refresh: false,
-        seen: true,
-    })
-    idx
-}
-
-pub fn Store.finish_load(mut s: Store, key: str, ok: bool, status: u16, body: str) -> bool {
-    for i in 0..s.loads.len() {
-        if s.loads[i].key == key {
-            s.loads[i].loading = false
-            if ok && status >= 200u16 && status < 300u16 {
-                s.loads[i].has_value = true
-                s.loads[i].json = body.clone()
-                s.loads[i].error = .None
-            } else if ok {
-                s.loads[i].error = .Some(.Status(status, body.clone()))
-            } else {
-                s.loads[i].error = .Some(.Offline)
-            }
-            return true
-        }
-    }
-    false
-}
-
-pub fn Store.touch_spring(mut s: Store, id: u64, to: f32, sp: motion.Spring, lane: Lane, from: Option<f32>, is_follow: bool, delay_s: f32 = 0.0, is_presence: bool = false) {
-    let snap = s.reduced_motion && (lane is .Geometry)
-    for i in 0..s.springs.len() {
-        if s.springs[i].id == id {
-            s.springs[i].seen = true
-            s.springs[i].spring = sp
-            s.springs[i].spring_neg = sp
-            s.springs[i].lane = lane
-            s.springs[i].is_presence = is_presence
-            if !is_follow {
-                if snap {
-                    s.springs[i].val = motion.rest(to)
-                    s.springs[i].delay_s = 0.0
-                } else if s.springs[i].val.to != to {
-                    motion.retarget(mut s.springs[i].val, to)
-                    s.springs[i].delay_s = 0.0
-                }
-                s.springs[i].initialized = true
-            }
-            return
-        }
-    }
-    let start = match from {
-        .Some(f) => f,
-        .None => to,
-    }
-    let val = if is_follow {
-        motion.rest(0.0)
-    } else if snap {
-        motion.rest(to)
-    } else {
-        let m = motion.rest(start)
-        motion.retarget(mut m, to)
-        m
-    }
-    let d = if snap || is_follow || start == to { 0.0 } else { delay_s }
-    s.springs.push(SpringSlot {
-        id,
-        val,
-        spring: sp,
-        spring_neg: sp,
-        lane,
-        delay_s: d,
-        is_presence,
-        initialized: !is_follow,
-        seen: true,
-    })
-}
-
-/// Sets directional springs for a `v.follow` slot (`enter` for `val >= x`, `exit` for `val < x`).
-pub fn Store.set_follow_token(mut s: Store, id: u64, tok: motion.Token) {
-    for i in 0..s.springs.len() {
-        if s.springs[i].id == id {
-            s.springs[i].spring = tok.enter
-            s.springs[i].spring_neg = tok.exit
-            return
-        }
-    }
-}
-
-priv fn lookup_spring_x(s: Store, id: u64) -> Option<f32> {
-    for i in 0..s.springs.len() {
-        if s.springs[i].id == id {
-            if !s.springs[i].initialized { return .None }
-            return .Some(s.springs[i].val.x)
-        }
-    }
-    .None
-}
-
-pub fn Store.spring_value(s: Store, n: Num) -> Option<f32> {
-    let acc = n.offset
-    if n.spring_id != 0u64 {
-        let .Some(x1) = lookup_spring_x(s, n.spring_id) else { return .None }
-        acc += x1 * n.scale
-    }
-    if n.spring_id2 != 0u64 {
-        let .Some(x2) = lookup_spring_x(s, n.spring_id2) else { return .None }
-        acc += x2 * n.scale2
-    }
-    .Some(acc)
-}
-
-pub fn Store.any_moving(s: Store) -> bool {
-    for i in 0..s.springs.len() {
-        if s.springs[i].initialized && (s.springs[i].delay_s > 0.0 || motion.moving(s.springs[i].val)) {
-            return true
-        }
-    }
-    false
-}
 
 @derive(Copy, Eq, Show)
 pub enum PassMode {
@@ -701,6 +376,7 @@ pub fn ViewCore.set_bool_prop(mut c: ViewCore, name: str, val: bool) {
 }
 
 pub fn ViewCore.register_handler(mut c: ViewCore, ev_code: u8, flags: u8) -> bool {
+    if c.is_ssr() { return false }
     let hid = c.next_handler_id(ev_code)
     if c.is_route() {
         match c.target {
@@ -717,9 +393,13 @@ pub fn ViewCore.register_handler(mut c: ViewCore, ev_code: u8, flags: u8) -> boo
 }
 
 pub fn ViewCore.add_binding(mut c: ViewCore, move prop: Prop, num: Num) {
-    if c.is_route() || c.open_stack.is_empty() { return }
-    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
-    c.tree.nodes[idx].bindings.push(BindSpec { prop: move prop, num })
+    if c.is_route() || c.is_ssr() || c.open_stack.is_empty() { return }
+    let idx_u32 = c.open_stack[c.open_stack.len() - 1u64]
+    let idx = idx_u32.to_u64()
+    if c.tree.nodes[idx].bindings.is_empty() {
+        c.tree.bound_nodes.push(idx_u32)
+    }
+    c.tree.nodes[idx].bindings.push(BindSpec { prop: move prop, num: num.clone() })
 }
 
 pub fn ViewCore.matches_fetch(c: ViewCore, key: str) -> bool {
