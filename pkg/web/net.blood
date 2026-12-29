@@ -46,6 +46,7 @@ pub fn events<M>(
         }
         return
     }
+    v.core.feat_mask = v.core.feat_mask | web.FEAT_NET
     if !v.core.is_ssr() {
         let names: Vec<str> = if o.events.is_empty() { ["message"] } else { o.events.clone() }
         v.core.sse_decls.push(web.SseDecl { key: key.clone(), url: url.clone(), events: move names })

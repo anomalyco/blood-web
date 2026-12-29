@@ -1,10 +1,10 @@
-// blood-core.js — BWOP v4 microkernel, zero-create SSR adoption, and atomic HMR swap.
-import { createMotion } from "./blood-motion.js";
-import { createNet } from "./blood-net.js";
+// blood-core.js — BWOP v4 microkernel, zero-create SSR adoption, delegated events,
+// lazy motion/net chunks, and atomic HMR swap.
 
 const MAGIC = 0x504f5742; // "BWOP"
 const td = new TextDecoder("utf-8", { ignoreBOM: true });
 const te = new TextEncoder();
+const EMPTY = new Uint8Array(0);
 
 const ABI = {
   INIT: 0, OPEN: 1, EVENT: 2, COMMIT: 3, FRAME: 4, LAYOUT: 5,
@@ -23,6 +23,32 @@ const TRAP_NAMES = [
   "assertion_failed", "utf8_boundary", "heap_budget_exceeded",
 ];
 
+let motionMod = null;
+let motionModP = null;
+let netMod = null;
+let netModP = null;
+
+function loadMotionMod() {
+  if (motionMod) return Promise.resolve(motionMod);
+  if (!motionModP) motionModP = import("./blood-motion.js").then((m) => (motionMod = m));
+  return motionModP;
+}
+
+function loadNetMod() {
+  if (netMod) return Promise.resolve(netMod);
+  if (!netModP) netModP = import("./blood-net.js").then((m) => (netMod = m));
+  return netModP;
+}
+
+/** Preloads optional runtime chunks named by a comma-separated `data-bw-feat` attribute. */
+export function preloadFeatures(feat) {
+  if (!feat) return Promise.resolve();
+  const ps = [];
+  if (feat.includes("motion")) ps.push(loadMotionMod());
+  if (feat.includes("net")) ps.push(loadNetMod());
+  return ps.length ? Promise.all(ps) : Promise.resolve();
+}
+
 export function isTracing() {
   return typeof window !== "undefined" && !!window.__bwTrace;
 }
@@ -34,7 +60,7 @@ export function emitTrace(kind, detail) {
 }
 
 export function hexToBytes(hex) {
-  if (!hex || hex.length % 2 !== 0) return new Uint8Array(0);
+  if (!hex || hex.length % 2 !== 0) return EMPTY;
   const out = new Uint8Array(hex.length / 2);
   for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   return out;
@@ -54,7 +80,7 @@ class Writer {
   u8(v) { this.grow(1); this.buf[this.p++] = v & 255; return this; }
   u16(v) { this.grow(2); this.dv.setUint16(this.p, v, true); this.p += 2; return this; }
   u32(v) { this.grow(4); this.dv.setUint32(this.p, v >>> 0, true); this.p += 4; return this; }
-  u64(v) { this.grow(8); this.dv.setBigUint64(this.p, BigInt(v), true); this.p += 8; return this; }
+  u64(v) { this.grow(8); this.dv.setBigUint64(this.p, typeof v === "bigint" ? v : BigInt(v), true); this.p += 8; return this; }
   f32(v) { this.grow(4); this.dv.setFloat32(this.p, v, true); this.p += 4; return this; }
   bytes(b) { this.u32(b.byteLength); this.grow(b.byteLength); this.buf.set(b, this.p); this.p += b.byteLength; return this; }
   str(s) { return this.bytes(te.encode(s)); }
@@ -73,10 +99,26 @@ class Reader {
 }
 
 export async function loadWasmInstance(url, opts = {}) {
-  const resp = await fetch(url, opts.noStore ? { cache: "no-store" } : undefined);
+  const init = opts.noStore ? { cache: "no-store" } : undefined;
+  const resp = await fetch(url, init);
   if (!resp.ok) throw new Error(`WASM fetch failed: HTTP ${resp.status} (${url})`);
-  const bytes = await resp.arrayBuffer();
-  const mod = await WebAssembly.compile(bytes);
+  const ct = resp.headers?.get?.("content-type") || "";
+  let wasmBytes = Number(resp.headers?.get?.("content-length")) || 0;
+  let mod;
+  if (typeof WebAssembly.compileStreaming === "function" && ct.includes("application/wasm")) {
+    try {
+      mod = await WebAssembly.compileStreaming(resp);
+    } catch {
+      const retry = await fetch(url, init);
+      const bytes = await retry.arrayBuffer();
+      wasmBytes = bytes.byteLength;
+      mod = await WebAssembly.compile(bytes);
+    }
+  } else {
+    const bytes = await resp.arrayBuffer();
+    wasmBytes = bytes.byteLength;
+    mod = await WebAssembly.compile(bytes);
+  }
   const imports = WebAssembly.Module.imports(mod);
   if (imports.length !== 0) {
     throw new Error(`blood-web: expected 0 WASM imports, got ${imports.length}`);
@@ -85,10 +127,10 @@ export async function loadWasmInstance(url, opts = {}) {
   const ex = inst.exports;
   if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
   if (typeof ex.bw_call !== "function") throw new Error("blood-web: missing bw_call export");
-  return createRuntime(ex, bytes.byteLength);
+  return createRuntime(ex, wasmBytes);
 }
 
-function createRuntime(ex, wasmBytes) {
+export function createRuntime(ex, wasmBytes = 0) {
   let inCap = 1024;
   let inPtr = ex.blood_alloc(inCap, 16) >>> 0;
   let outCap = 16384;
@@ -127,7 +169,7 @@ function createRuntime(ex, wasmBytes) {
 
   const h = guard("INIT", () => ex.bw_call(ABI.INIT, 0n, 0, 0, 0, 0, 0));
 
-  function call(op, arg, input = new Uint8Array(0), label = `op_${op}`) {
+  function call(op, arg, input = EMPTY, label = `op_${op}`, copy = false) {
     ensureIn(input.byteLength);
     if (input.byteLength > 0) new Uint8Array(ex.memory.buffer, inPtr, input.byteLength).set(input);
     let need = Number(guard(label, () => ex.bw_call(op, h, arg, inPtr, input.byteLength, outPtr, outCap)));
@@ -135,61 +177,67 @@ function createRuntime(ex, wasmBytes) {
       ensureOut(need);
       need = Number(guard("READ", () => ex.bw_call(ABI.READ, h, arg, 0, 0, outPtr, outCap)));
     }
-    if (need === 0) return new Uint8Array(0);
-    return new Uint8Array(ex.memory.buffer, outPtr, need).slice();
+    if (need === 0) return EMPTY;
+    const view = new Uint8Array(ex.memory.buffer, outPtr, need);
+    return copy ? view.slice() : view;
   }
 
   return { ex, h, wasmBytes, call };
 }
 
-export function mountIsland(root, runtime, islandId, partName, propBytes) {
+export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY) {
   let rt = runtime;
   let gen = 1;
   let epoch = 1;
-  const nodes = new Map([[0, root]]);
+  let nodes = [root];
+  root.__bh = 0;
   const keys = new Map(); // BigInt -> Node
-  const nodeKeys = new WeakMap(); // Node -> BigInt
-  const nodeHandles = new WeakMap(); // Node -> handle
-  const listeners = new Map(); // handle -> Array<[evName, fn]>
+  const attached = new Map(); // evCode -> [name, fn]
+  let compAttached = false;
+  let onCompStart = null;
+  let onCompEnd = null;
 
   function trackNode(h, node) {
-    nodes.set(h, node);
-    nodeHandles.set(node, h);
+    nodes[h] = node;
+    node.__bh = h;
+  }
+
+  function setKey(node, keyId) {
+    if (keyId && keyId !== 0n) {
+      keys.set(keyId, node);
+      node.__bkey = keyId;
+    }
   }
 
   function dropSubtree(el) {
     if (!el) return;
+    const span = el.__bspan;
+    if (span !== undefined) {
+      const b = el.__bh;
+      if (b !== undefined) {
+        const end = b + span;
+        for (let i = b; i <= end; i++) nodes[i] = undefined;
+        el.__bh = undefined;
+      }
+      const k = el.__bkey;
+      if (k !== undefined && keys.get(k) === el) keys.delete(k);
+      return;
+    }
     let ch = el.firstChild;
     while (ch) {
       dropSubtree(ch);
       ch = ch.nextSibling;
     }
-    const h = nodeHandles.get(el);
+    const h = el.__bh;
     if (h !== undefined) {
-      clearListeners(h);
-      nodes.delete(h);
-      nodeHandles.delete(el);
+      if (nodes[h] === el) nodes[h] = undefined;
+      el.__bh = undefined;
     }
-    const k = nodeKeys.get(el);
-    if (k && keys.get(k) === el) keys.delete(k);
-  }
-  const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ? 1 : 0;
-
-  function setKey(node, keyId) {
-    if (keyId && keyId !== 0n) {
-      keys.set(keyId, node);
-      nodeKeys.set(node, keyId);
-    }
+    const k = el.__bkey;
+    if (k !== undefined && keys.get(k) === el) keys.delete(k);
   }
 
-  function clearListeners(h) {
-    const list = listeners.get(h);
-    const el = nodes.get(h);
-    if (list && el) {
-      for (const [ev, fn] of list) el.removeEventListener(ev, fn);
-    }
-    listeners.delete(h);
-  }
+  const reduced = (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) ? 1 : 0;
 
   function encodeKeyPayload(e) {
     const composing = !!(e.isComposing || e.keyCode === 229);
@@ -202,9 +250,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
     if ((evCode >= 1 && evCode <= 5) || evCode === 37) {
       return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).done();
     }
-    if (evCode === 10 || evCode === 11) {
-      return encodeKeyPayload(e);
-    }
+    if (evCode === 10 || evCode === 11) return encodeKeyPayload(e);
     if (evCode === 12 || evCode === 13) {
       const composing = !!(e.isComposing || el._bwComposing);
       return new Writer(64).str(String(el.value ?? "")).u8(el.checked ? 1 : 0).u8(composing ? 1 : 0).done();
@@ -217,41 +263,80 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
       }
       return te.encode(params.toString());
     }
-    return new Uint8Array(0);
+    return EMPTY;
   }
 
-  function bindHandlers(h, specs) {
-    clearListeners(h);
-    const el = nodes.get(h);
-    if (!el || !specs.length) return;
-    const list = [];
-    for (const { evCode, flags, id } of specs) {
-      const name = EV_NAMES[evCode];
-      if (!name) continue;
-      const dispatch = (e) => {
-        const pl = encodeDomPayload(evCode, e, el);
-        const msg = new Writer(32 + pl.byteLength).u8(1).u32(epoch).u8(evCode).u64(id).bytes(pl).done();
-        const patch = rt.call(ABI.EVENT, islandId, msg, `EVENT:${name}`);
-        if (patch.byteLength) applyPatch(patch, `event:${name}`);
-      };
-      const fn = (e) => {
-        if (flags & 1) e.preventDefault();
-        if (flags & 2) e.stopPropagation();
-        dispatch(e);
-      };
-      el.addEventListener(name, fn);
-      list.push([name, fn]);
-      if (evCode === 12) {
-        // Track IME composition so SET_PROP_STR never clobbers preedit text, and flush
-        // the committed value on compositionend (Safari/Firefox may omit a trailing input).
-        const onStart = () => { el._bwComposing = true; };
-        const onEnd = () => { el._bwComposing = false; dispatch({ isComposing: false }); };
-        el.addEventListener("compositionstart", onStart);
-        el.addEventListener("compositionend", onEnd);
-        list.push(["compositionstart", onStart], ["compositionend", onEnd]);
+  function dispatchDom(evCode, name, e, el, id) {
+    const pl = encodeDomPayload(evCode, e, el);
+    const msg = new Writer(32 + pl.byteLength).u8(1).u32(epoch).u8(evCode).u64(id).bytes(pl).done();
+    const patch = rt.call(ABI.EVENT, islandId, msg, `EVENT:${name}`);
+    if (patch.byteLength) applyPatch(patch, `event:${name}`);
+  }
+
+  function fireOn(cur, evCode, name, e) {
+    let stopped = false;
+    if (cur.__bk === evCode) {
+      const flags = cur.__bf;
+      if (flags & 1) e.preventDefault?.();
+      if (flags & 2) { e.stopPropagation?.(); stopped = true; }
+      dispatchDom(evCode, name, e, cur, cur.__bs);
+    } else {
+      const bl = cur.__bl;
+      if (bl) {
+        for (let i = 0; i < bl.length; i += 3) {
+          if (bl[i] === evCode) {
+            const flags = bl[i + 1];
+            if (flags & 1) e.preventDefault?.();
+            if (flags & 2) { e.stopPropagation?.(); stopped = true; }
+            dispatchDom(evCode, name, e, cur, bl[i + 2]);
+          }
+        }
       }
     }
-    listeners.set(h, list);
+    return stopped;
+  }
+
+  function ensureDelegated(evCode) {
+    if (attached.has(evCode)) return;
+    const name = EV_NAMES[evCode];
+    if (!name) return;
+    const fn = (e) => {
+      let cur = e.target;
+      const stopAt = root.parentNode;
+      while (cur && cur !== stopAt) {
+        const h = cur.__bh;
+        if (h !== undefined && nodes[h] === cur) {
+          if (fireOn(cur, evCode, name, e)) return;
+        }
+        if (cur === root) return;
+        cur = cur.parentNode;
+      }
+    };
+    root.addEventListener(name, fn);
+    attached.set(evCode, [name, fn]);
+    if (evCode === 12 && !compAttached) {
+      compAttached = true;
+      onCompStart = (e) => { if (e.target) e.target._bwComposing = true; };
+      onCompEnd = (e) => {
+        const el = e.target;
+        if (!el) return;
+        el._bwComposing = false;
+        const h = el.__bh;
+        if (h !== undefined && nodes[h] === el) fireOn(el, 12, "input", { isComposing: false });
+      };
+      root.addEventListener("compositionstart", onCompStart);
+      root.addEventListener("compositionend", onCompEnd);
+    }
+  }
+
+  function detachDelegated() {
+    for (const [name, fn] of attached.values()) root.removeEventListener(name, fn);
+    attached.clear();
+    if (compAttached) {
+      root.removeEventListener("compositionstart", onCompStart);
+      root.removeEventListener("compositionend", onCompEnd);
+      compAttached = false;
+    }
   }
 
   const host = {
@@ -306,19 +391,53 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
     },
   };
 
-  const motion = createMotion(host);
-  const net = createNet(host, emitTrace);
+  let motion = motionMod ? motionMod.createMotion(host) : null;
+  let motionQ = [];
+  let motionLoading = false;
+  function withMotion(curGen, fn) {
+    if (motion) { fn(motion); return; }
+    if (motionMod) { motion = motionMod.createMotion(host); fn(motion); return; }
+    motionQ.push([curGen, fn]);
+    if (!motionLoading) {
+      motionLoading = true;
+      loadMotionMod().then((m) => {
+        motion = m.createMotion(host);
+        const q = motionQ;
+        motionQ = [];
+        for (const [g, f] of q) if (g === gen) f(motion);
+      });
+    }
+  }
+
+  let net = netMod ? netMod.createNet(host, emitTrace) : null;
+  let netQ = [];
+  let netLoading = false;
+  function withNet(curGen, fn) {
+    if (net) { fn(net); return; }
+    if (netMod) { net = netMod.createNet(host, emitTrace); fn(net); return; }
+    netQ.push([curGen, fn]);
+    if (!netLoading) {
+      netLoading = true;
+      loadNetMod().then((m) => {
+        net = m.createNet(host, emitTrace);
+        const q = netQ;
+        netQ = [];
+        for (const [g, f] of q) if (g === gen) f(net);
+      });
+    }
+  }
 
   function applyPatch(bytes, reason, quiet = false) {
-    if (bytes.byteLength < 16) return { ok: true, adopted: 0, created: 0, ops: 0 };
+    const byteLen = bytes.byteLength;
+    if (byteLen < 16) return { ok: true, adopted: 0, created: 0, ops: 0 };
     const r = new Reader(bytes);
     const magic = r.u32();
     const ver = r.u32();
     if (magic !== MAGIC || ver !== 4) throw new Error(`bad BWOP header (${magic.toString(16)} v${ver})`);
     epoch = r.u32();
     const count = r.u32();
-    const aims = [];
-    const postCmds = [];
+    let aims = null;
+    let postCmds = null;
     let needFrame = null;
     let needCommit = false;
     let adopted = 0;
@@ -326,6 +445,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
     let mismatch = false;
     let restoreMeta = null;
     const curGen = gen;
+    const pushCmd = (fn) => { (postCmds || (postCmds = [])).push(fn); };
 
     for (let i = 0; i < count; i++) {
       const op = r.u8();
@@ -334,7 +454,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           const h = r.u32(), tag = r.str(), keyId = r.u64();
           const el = document.createElement(tag);
           trackNode(h, el);
-          setKey(el, keyId);
+          if (keyId !== 0n) setKey(el, keyId);
           created++;
           break;
         }
@@ -353,65 +473,79 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           break;
         }
         case 4: { // APPEND
-          const p = nodes.get(r.u32()), c = nodes.get(r.u32());
+          const p = nodes[r.u32()], c = nodes[r.u32()];
           if (p && c) p.appendChild(c);
           break;
         }
         case 5: { // INSERT_BEFORE
-          const p = nodes.get(r.u32()), c = nodes.get(r.u32()), b = nodes.get(r.u32());
+          const p = nodes[r.u32()], c = nodes[r.u32()], b = nodes[r.u32()];
           if (p && c) p.insertBefore(c, b || null);
           break;
         }
         case 6: { // REMOVE
           const h = r.u32();
-          const el = nodes.get(h);
+          const el = nodes[h];
           if (el) {
             el.parentNode?.removeChild(el);
             dropSubtree(el);
-          } else {
-            clearListeners(h);
-            nodes.delete(h);
           }
           break;
         }
         case 7: { // SET_TEXT
-          const el = nodes.get(r.u32()), text = r.str();
+          const el = nodes[r.u32()], text = r.str();
           if (el && el.nodeValue !== text) el.nodeValue = text;
           break;
         }
         case 8: { // SET_ATTR
-          const el = nodes.get(r.u32()), name = r.str(), val = r.str();
-          if (el) el.setAttribute(name, val);
+          const el = nodes[r.u32()], name = r.str(), val = r.str();
+          if (el) {
+            if (name === "class" && typeof el.className === "string") el.className = val;
+            else el.setAttribute(name, val);
+          }
           break;
         }
         case 9: { // DEL_ATTR
-          const el = nodes.get(r.u32()), name = r.str();
+          const el = nodes[r.u32()], name = r.str();
           if (el) el.removeAttribute(name);
           break;
         }
         case 10: { // SET_PROP_STR
-          const el = nodes.get(r.u32()), name = r.str(), val = r.str();
+          const el = nodes[r.u32()], name = r.str(), val = r.str();
           if (el && !(name === "value" && el._bwComposing) && el[name] !== val) el[name] = val;
           break;
         }
         case 11: { // SET_PROP_BOOL
-          const el = nodes.get(r.u32()), name = r.str(), val = r.u8() === 1;
+          const el = nodes[r.u32()], name = r.str(), val = r.u8() === 1;
           if (el && el[name] !== val) el[name] = val;
           break;
         }
         case 12: { // SET_HANDLERS
-          const h = r.u32(), n = r.u16();
-          const specs = [];
-          for (let j = 0; j < n; j++) specs.push({ evCode: r.u8(), flags: r.u8(), id: r.u64() });
-          bindHandlers(h, specs);
+          const el = nodes[r.u32()], n = r.u16();
+          if (n === 0) {
+            if (el) { el.__bk = undefined; el.__bf = 0; el.__bs = undefined; el.__bl = undefined; }
+          } else if (n === 1) {
+            const evCode = r.u8(), flags = r.u8(), id = r.u64();
+            if (el) {
+              el.__bk = evCode; el.__bf = flags; el.__bs = id; el.__bl = undefined;
+              if (!attached.has(evCode)) ensureDelegated(evCode);
+            }
+          } else {
+            const bl = new Array(n * 3);
+            for (let j = 0; j < n; j++) {
+              const evCode = r.u8(), flags = r.u8(), id = r.u64();
+              bl[j * 3] = evCode; bl[j * 3 + 1] = flags; bl[j * 3 + 2] = id;
+              if (el && !attached.has(evCode)) ensureDelegated(evCode);
+            }
+            if (el) { el.__bk = undefined; el.__bf = 0; el.__bs = undefined; el.__bl = bl; }
+          }
           break;
         }
         case 13: { // ADOPT_EL
-          const h = r.u32(), p = nodes.get(r.u32()), ci = r.u32(), tag = r.str(), keyId = r.u64();
+          const h = r.u32(), p = nodes[r.u32()], ci = r.u32(), tag = r.str(), keyId = r.u64();
           const el = p?.childNodes?.[ci];
           if (el && el.nodeType === 1 && el.tagName.toLowerCase() === tag.toLowerCase()) {
             trackNode(h, el);
-            setKey(el, keyId);
+            if (keyId !== 0n) setKey(el, keyId);
             adopted++;
           } else {
             mismatch = true;
@@ -419,10 +553,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           break;
         }
         case 14: { // ADOPT_TEXT
-          const h = r.u32(), p = nodes.get(r.u32()), ci = r.u32(), text = r.str();
+          const h = r.u32(), p = nodes[r.u32()], ci = r.u32(), text = r.str();
           let el = p?.childNodes?.[ci];
           if (!el && text === "" && p) {
-            // Empty text node inside an element (e.g. unchecked checkmark span): create lazily only if missing.
             el = document.createTextNode("");
             p.appendChild(el);
             trackNode(h, el);
@@ -436,7 +569,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           break;
         }
         case 15: { // SET_STYLE
-          const el = nodes.get(r.u32()), prop = r.str(), val = r.str();
+          const el = nodes[r.u32()], prop = r.str(), val = r.str();
           if (el?.style) {
             const cur = el.style.getPropertyValue(prop);
             if (val === "") {
@@ -448,7 +581,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           break;
         }
         case 16: { // MEASURE_AIM
-          aims.push({ springId: r.u64(), targetKey: r.u64(), containerKey: r.u64(), edge: r.u8() });
+          (aims || (aims = [])).push({ springId: r.u64(), targetKey: r.u64(), containerKey: r.u64(), edge: r.u8() });
           break;
         }
         case 17: { // NEED_FRAME
@@ -459,27 +592,27 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           const kind = r.u8(), key = r.str(), method = r.str(), url = r.str(), ct = r.str(), body = r.bytes().slice();
           const nh = r.u16(), hdrs = [];
           for (let j = 0; j < nh; j++) hdrs.push([r.str(), r.str()]);
-          postCmds.push(() => net.runFetch(kind, key, method, url, ct, body, hdrs, curGen));
+          pushCmd(() => withNet(curGen, (n) => n.runFetch(kind, key, method, url, ct, body, hdrs, curGen)));
           break;
         }
-        case 19: { const key = r.str(); postCmds.push(() => net.abortFetch(key)); break; }
+        case 19: { const key = r.str(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.abortFetch(key))); break; }
         case 20: {
           const key = r.str(), url = r.str(), n = r.u16(), events = [];
           for (let j = 0; j < n; j++) events.push(r.str());
-          postCmds.push(() => net.openSse(key, url, events, curGen));
+          pushCmd(() => withNet(curGen, (nm) => nm.openSse(key, url, events, curGen)));
           break;
         }
-        case 21: { const key = r.str(); postCmds.push(() => net.closeSse(key)); break; }
-        case 22: { const key = r.str(), ms = r.u32(); postCmds.push(() => net.setTimer(key, ms, curGen)); break; }
-        case 23: { const key = r.str(); postCmds.push(() => net.cancelTimer(key)); break; }
-        case 24: { const keyId = r.u64(); postCmds.push(() => keys.get(keyId)?.focus?.()); break; }
-        case 25: { const url = r.str(), rep = r.u8() === 1; postCmds.push(() => net.navigate(url, rep)); break; }
-        case 26: { const on = r.u8() === 1; postCmds.push(() => net.setRouteSub(on)); break; }
+        case 21: { const key = r.str(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.closeSse(key))); break; }
+        case 22: { const key = r.str(), ms = r.u32(); pushCmd(() => withNet(curGen, (n) => n.setTimer(key, ms, curGen))); break; }
+        case 23: { const key = r.str(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.cancelTimer(key))); break; }
+        case 24: { const keyId = r.u64(); pushCmd(() => keys.get(keyId)?.focus?.()); break; }
+        case 25: { const url = r.str(), rep = r.u8() === 1; pushCmd(() => withNet(curGen, (n) => n.navigate(url, rep))); break; }
+        case 26: { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setRouteSub(on))); break; }
         case 27: { // CLEAR_ROOT
-          for (const h of [...listeners.keys()]) clearListeners(h);
-          nodes.clear();
+          nodes = [root];
+          root.__bh = 0;
+          root.__bk = undefined; root.__bf = 0; root.__bs = undefined; root.__bl = undefined;
           keys.clear();
-          nodes.set(0, root);
           root.textContent = "";
           break;
         }
@@ -488,7 +621,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
           break;
         }
         case 29: { // SET_COLLAPSE
-          const el = nodes.get(r.u32()), p = r.f32();
+          const el = nodes[r.u32()], p = r.f32();
           if (el?.style) {
             if (p >= 0.999) {
               if (el.style.height !== "") el.style.removeProperty("height");
@@ -510,7 +643,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
         case 31: { // CMD_SHORTCUTS
           const n = r.u16(), list = [];
           for (let j = 0; j < n; j++) list.push({ id: r.str(), key: r.str(), flags: r.u8() });
-          postCmds.push(() => net.setShortcuts(list, curGen));
+          if (n > 0 || net || netLoading) pushCmd(() => withNet(curGen, (nm) => nm.setShortcuts(list, curGen)));
           break;
         }
         default:
@@ -519,16 +652,17 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
     }
 
     if (mismatch) return { ok: false, adopted, created, ops: count, restoreMeta };
-    if (aims.length) motion.measure(aims);
-    else if (!quiet && reason !== "layout" && reason !== "frame") motion.clearAims();
-    if (needFrame !== null) motion.setNeedFrame(needFrame);
-    for (const fn of postCmds) fn();
+    if (aims) withMotion(curGen, (m) => m.measure(aims));
+    else if (motion && !quiet && reason !== "layout" && reason !== "frame") motion.clearAims();
+    if (needFrame === true) withMotion(curGen, (m) => m.setNeedFrame(true));
+    else if (needFrame === false && (motion || motionLoading)) withMotion(curGen, (m) => m.setNeedFrame(false));
+    if (postCmds) for (const fn of postCmds) fn();
     if (needCommit && curGen === gen) {
-      const cp = rt.call(ABI.COMMIT, islandId, new Uint8Array(0), "COMMIT:exit");
+      const cp = rt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:exit");
       if (cp.byteLength) applyPatch(cp, "exit-unmount", true);
     }
     if (!quiet) {
-      emitTrace("bwop", { reason, ops: count, bytes: bytes.byteLength, adopted, created, epoch });
+      emitTrace("bwop", () => ({ reason, ops: count, bytes: byteLen, adopted, created, epoch }));
     }
     return { ok: true, adopted, created, ops: count, restoreMeta };
   }
@@ -539,7 +673,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
   const hasSsr = root.childNodes.length > 0;
   let bootRes;
   if (hasSsr) {
-    const adoptPatch = rt.call(ABI.ADOPT, islandId, new Uint8Array(0), "ADOPT");
+    const adoptPatch = rt.call(ABI.ADOPT, islandId, EMPTY, "ADOPT");
     bootRes = applyPatch(adoptPatch, "adopt");
     if (!bootRes.ok) {
       console.warn("blood-web: SSR mismatch; remounting island", partName);
@@ -547,13 +681,13 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
       bootRes = applyPatch(remount, "remount");
     }
   } else {
-    const mountPatch = rt.call(ABI.COMMIT, islandId, new Uint8Array(0), "COMMIT:mount");
+    const mountPatch = rt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:mount");
     bootRes = applyPatch(mountPatch, "mount");
   }
   root.setAttribute("data-bw-hydrated", "1");
-  emitTrace("hydrated", {
+  emitTrace("hydrated", () => ({
     part: partName, adopted: bootRes.adopted, created: bootRes.created, wasmBytes: rt.wasmBytes,
-  });
+  }));
 
   // Atomic, rollback-safe WASM HMR swap: SNAPSHOT -> new instance -> RESTORE -> COMMIT.
   async function swap(url, meta = {}) {
@@ -561,24 +695,22 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
     const nextRt = await loadWasmInstance(url, { noStore: true });
     const instMs = Math.round(performance.now() - t0);
 
-    // Capture focus, caret, and scroll before patching.
     const active = document.activeElement;
-    const focusKey = active && root.contains(active) ? (nodeKeys.get(active) || 0n) : 0n;
+    const focusKey = active && root.contains(active) ? (active.__bkey || 0n) : 0n;
     const selStart = focusKey && typeof active.selectionStart === "number" ? active.selectionStart : null;
     const selEnd = focusKey && typeof active.selectionEnd === "number" ? active.selectionEnd : null;
     const scrollX = window.scrollX, scrollY = window.scrollY;
 
-    const snap = rt.call(ABI.SNAPSHOT, islandId, new Uint8Array(0), "SNAPSHOT");
+    const snap = rt.call(ABI.SNAPSHOT, islandId, EMPTY, "SNAPSHOT", true);
     const restoreIn = new Writer(32 + propBytes.byteLength + snap.byteLength)
       .str(partName).u8(reduced).bytes(propBytes).bytes(snap).done();
 
     let restoreOut, commitPatch;
     try {
-      restoreOut = nextRt.call(ABI.RESTORE, islandId, restoreIn, "RESTORE");
-      commitPatch = nextRt.call(ABI.COMMIT, islandId, new Uint8Array(0), "COMMIT:hmr");
+      restoreOut = nextRt.call(ABI.RESTORE, islandId, restoreIn, "RESTORE", true);
+      commitPatch = nextRt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:hmr", true);
     } catch (err) {
-      // Rollback: keep old instance alive!
-      try { nextRt.call(ABI.CLOSE, islandId, new Uint8Array(0), "CLOSE"); } catch {}
+      try { nextRt.call(ABI.CLOSE, islandId, EMPTY, "CLOSE"); } catch {}
       throw err;
     }
 
@@ -586,13 +718,14 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
     const status = restoreOut.byteLength ? rr.u8() : 2;
     const note = restoreOut.byteLength > 1 ? rr.str() : "restored";
 
-    // Commit swap: bump generation, stop old effects, close old instance, apply in-place diff.
     const oldRt = rt;
     gen += 1;
-    motion.stop();
-    net.stopAll();
+    motionQ = [];
+    netQ = [];
+    motion?.stop();
+    net?.stopAll();
     rt = nextRt;
-    try { oldRt.call(ABI.CLOSE, islandId, new Uint8Array(0), "CLOSE"); } catch {}
+    try { oldRt.call(ABI.CLOSE, islandId, EMPTY, "CLOSE"); } catch {}
 
     const res = applyPatch(commitPatch, "hmr-swap");
     if (focusKey) {
@@ -620,12 +753,14 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
 
   function unmount() {
     gen += 1;
-    motion.stop();
-    net.stopAll();
-    for (const h of [...listeners.keys()]) clearListeners(h);
-    nodes.clear();
+    motionQ = [];
+    netQ = [];
+    motion?.stop();
+    net?.stopAll();
+    detachDelegated();
+    nodes = [];
     keys.clear();
-    try { rt.call(ABI.CLOSE, islandId, new Uint8Array(0), "CLOSE"); } catch {}
+    try { rt.call(ABI.CLOSE, islandId, EMPTY, "CLOSE"); } catch {}
     root.removeAttribute("data-bw-hydrated");
   }
 

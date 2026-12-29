@@ -148,6 +148,14 @@ pub fn View.island<M, S: Wire, C, P: Wire + Default + Storable>(
         let draw_fn = part.draw
         draw_fn(state, mut inner)
         inner.core.ssr.flush_open()
+        let fm = inner.core.feat_mask
+        if fm == (FEAT_MOTION | FEAT_NET) {
+            v.core.set_attr("data-bw-feat", "motion,net")
+        } else if fm == FEAT_MOTION {
+            v.core.set_attr("data-bw-feat", "motion")
+        } else if fm == FEAT_NET {
+            v.core.set_attr("data-bw-feat", "net")
+        }
         v.core.push_raw_bytes(inner.core.ssr.out.view_of())
     }
     v.core.close_el(had_key)

@@ -5,6 +5,8 @@ namespace web
 pub const TREE_WIRE_VERSION: u32 = 1u32
 pub const SNAP_MAGIC: u32 = 0x4e53_5742u32 // "BWSN" LE
 pub const SNAP_VERSION: u32 = 1u32
+pub const FEAT_MOTION: u8 = 1u8
+pub const FEAT_NET: u8 = 2u8
 
 @derive(Copy, Eq, Show)
 pub enum NodeKind {
@@ -170,6 +172,7 @@ pub struct ViewCore {
     pub pending_cmds: Vec<HostCmd>
     pub has_island: bool
     pub has_tap: bool
+    pub feat_mask: u8
 }
 
 pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
@@ -193,6 +196,7 @@ pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
         pending_cmds: [],
         has_island: false,
         has_tap: false,
+        feat_mask: 0u8,
     }
 }
 
@@ -216,6 +220,7 @@ pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
         pending_cmds: [],
         has_island: false,
         has_tap: false,
+        feat_mask: 0u8,
     }
 }
 
@@ -253,6 +258,7 @@ pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payl
         pending_cmds: [],
         has_island: false,
         has_tap: false,
+        feat_mask: 0u8,
     }
 }
 

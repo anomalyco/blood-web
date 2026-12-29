@@ -380,6 +380,7 @@ pub fn View.on_shortcut<M>(
         }
         return
     }
+    v.core.feat_mask = v.core.feat_mask | FEAT_NET
     if !v.core.is_ssr() {
         v.core.shortcut_decls.push(ShortcutDecl { id: id.clone(), key: key.clone(), flags: o.flags() })
     }
@@ -392,6 +393,8 @@ pub fn View.after<M>(mut v: View<M>, key: str, wait: std.time.Duration, move msg
         }
         return
     }
+    v.core.feat_mask = v.core.feat_mask | FEAT_NET
+    if v.core.is_ssr() { return }
     let ms: u32 = if wait.ns <= 0i64 { 0u32 } else { (wait.ns / 1_000_000i64).to_u32() }
     v.core.timer_decls.push(TimerDecl { key: key.clone(), ms })
 }
@@ -411,6 +414,7 @@ pub fn View.on_route<R: Route + Storable, M>(mut v: View<M>, _o: NavOptions = Na
         }
         return
     }
+    v.core.feat_mask = v.core.feat_mask | FEAT_NET
     v.core.wants_route = true
 }
 
@@ -435,6 +439,7 @@ pub fn decode_fetch_payload(payload: [u8]) -> Result<Reply, FetchErr> {
 }
 
 pub fn View.on_fetch<M>(mut v: View<M>, key: str, f: (move Result<Reply, FetchErr>) -> M) {
+    if v.core.is_ssr() { v.core.feat_mask = v.core.feat_mask | FEAT_NET; return }
     if v.core.matches_fetch(key) {
         let res = decode_fetch_payload(v.core.payload)
         v.routed.push(f(move res))
@@ -449,6 +454,7 @@ pub fn View.load<T: std.Json + Wire, M>(
 ) -> Loaded<T> {
     let schema = Wire.schema<T>()
     let is_ssr = v.core.is_ssr()
+    if is_ssr { v.core.feat_mask = v.core.feat_mask | FEAT_NET }
     let idx = v.core.store.touch_load(key, url, schema, o.seeded, o.fresh, is_ssr)
     let has_val = v.core.store.loads[idx].has_value
     let loading = v.core.store.loads[idx].loading
@@ -467,7 +473,8 @@ pub fn View.load<T: std.Json + Wire, M>(
 // ── Motion ───────────────────────────────────────────────────────────────────
 
 pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOptions = MoveOptions {}) -> Num {
-    if v.core.is_ssr() || v.core.is_route() { return Num.of(to) }
+    if v.core.is_ssr() { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION; return Num.of(to) }
+    if v.core.is_route() { return Num.of(to) }
     let id = v.core.scope_id().child("spring:${key}").raw()
     let delay_s: f32 = if o.delay.ns <= 0i64 { 0.0 } else { (o.delay.ns.to_f64() / 1_000_000_000.0).to_f32() }
     let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
@@ -476,7 +483,8 @@ pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOptions = MoveOp
 }
 
 pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveOptions {}) -> Num {
-    if v.core.is_ssr() || v.core.is_route() { return Num.of(0.0) }
+    if v.core.is_ssr() { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION; return Num.of(0.0) }
+    if v.core.is_route() { return Num.of(0.0) }
     let id = v.core.scope_id().child("follow:${key}").raw()
     v.core.store.touch_spring(id, 0.0, o.token.enter, o.lane, o.from, true)
     v.core.store.set_follow_token(id, o.token)
@@ -510,6 +518,7 @@ pub fn View.show<M>(
 ) {
     if v.route_done() { return }
     if v.core.is_ssr() {
+        v.core.feat_mask = v.core.feat_mask | FEAT_MOTION
         if !on { return }
         let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
         let had_key = v.core.open_el(tag, Attrs { key, class: o.class })
@@ -547,6 +556,7 @@ pub fn View.presence<M, T: Wire + Storable>(
     o: PresenceOptions = PresenceOptions {},
     body: (move T, move Presence, mut View<M>) -> (),
 ) {
+    if v.core.is_ssr() { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION }
     let list_id = v.core.scope_id().child("pres:${key}").raw()
     let schema = Wire.schema<T>()
     let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }

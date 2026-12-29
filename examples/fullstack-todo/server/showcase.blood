@@ -170,8 +170,8 @@ pub fn collect_bundle_sizes_cached(
     if measure_cached("blood-tap.js", "js · tier 1", "${js}/blood-tap.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     if measure_cached("blood-boot.js", "js · tier 2", "${js}/blood-boot.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     if measure_cached("blood-core.js", "js · tier 2", "${js}/blood-core.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
-    if measure_cached("blood-motion.js", "js · tier 2", "${js}/blood-motion.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
-    if measure_cached("blood-net.js", "js · tier 2", "${js}/blood-net.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if measure_cached("blood-motion.js", "js · lazy", "${js}/blood-motion.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if measure_cached("blood-net.js", "js · lazy", "${js}/blood-net.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     if dev_mode {
         if measure_cached("blood-dev.js", "js · dev-only", "${js}/blood-dev.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     }
@@ -270,9 +270,9 @@ pub fn render_showcase(
 
     let more: Vec<web.Tag> = []
     if !nojs {
-        more.push(web.Tag.script("/assets/blood-tap.js", true))
+        more.push(web.Tag.script(if dev_mode { "/assets/blood-tap.js" } else { "/assets/blood-tap.min.js" }, true))
         more.push(web.Tag.script("/assets/inspector.js", true))
-        more.push(web.Tag.script("/assets/blood-boot.js", true))
+        more.push(web.Tag.script(if dev_mode { "/assets/blood-boot.js" } else { "/assets/blood-boot.min.js" }, true))
         if dev_mode {
             more.push(web.Tag.script("/__bw_dev/blood-dev.js", true))
         }

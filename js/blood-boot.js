@@ -1,5 +1,5 @@
 // blood-boot.js — discovers `[data-bw-island]` roots and hydrates zero-import WASM islands.
-import { loadWasmInstance, mountIsland, hexToBytes } from "./blood-core.js";
+import { loadWasmInstance, mountIsland, hexToBytes, preloadFeatures } from "./blood-core.js";
 
 const registry = (window.__bwIslands = window.__bwIslands || []);
 const rtCache = new Map();
@@ -16,13 +16,14 @@ async function bootAll() {
       continue;
     }
     const props = hexToBytes(root.getAttribute("data-bw-props") || "");
+    const feat = root.getAttribute("data-bw-feat") || "";
     try {
       let p = rtCache.get(src);
       if (!p) {
         p = loadWasmInstance(src, { noStore: root.hasAttribute("data-bw-dev") });
         rtCache.set(src, p);
       }
-      const rt = await p;
+      const [rt] = await Promise.all([p, preloadFeatures(feat)]);
       const handle = mountIsland(root, rt, nextId++, name, props);
       registry.push(handle);
     } catch (err) {
