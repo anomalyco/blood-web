@@ -24,6 +24,7 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 | Browser graphics and audio | Canvas 2D, WebGL2, Web Audio, and `AudioWorklet` command buffers |
 | Edge handler | Cloudflare Worker adapter (`web.WorkerReq` / `WorkerAction`) |
 | Pure SPA | `bw_mount` with a keyed reconciler |
+| 3D with WebGL2 | `GpuBuf.depth` (`GpuDepth.Test`, `TestWrite`, `Off`), `stencil`, `clear_all` (colour, depth and stencil), `bind_attrib_typed` (floats or bytes, per vertex or per instance) and `uniform_3fv`. A canvas asks for a depth or stencil buffer, antialiasing or straight alpha with `data-bw-gl="depth stencil antialias straight"` |
 
 **Early or partial.** These are helpers with unit tests. You bring the server:
 
@@ -35,13 +36,13 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 
 ## Measured sizes
 
-JS measured Dec 28, 2026:
+JS measured Dec 29, 2026:
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
 | `blood-dom.min.js` | Tier 1 and up | 41,106 B | 14,555 B | **13,058 B** |
 | `blood-canvas2d.min.js` | Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
-| `blood-gpu.min.js` | WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
+| `blood-gpu.min.js` | WebGL2 | 10,156 B | 3,366 B | **2,999 B** |
 | `blood-audio.min.js` | Web Audio | 11,966 B | 4,342 B | **3,966 B** |
 | `blood-worklet.min.js` | `AudioWorklet` | 4,685 B | 1,492 B | **1,327 B** |
 | `blood-worker.min.js` | Cloudflare Worker, never sent to browsers | 14,623 B | 5,287 B | **4,788 B** |
