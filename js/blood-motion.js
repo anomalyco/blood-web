@@ -1,8 +1,13 @@
-// blood-motion.js — pre-paint layout measurement (`v.follow`) and `rAF` spring stepping.
+// blood-motion.js — pre-paint layout measurement (`v.follow`), resize re-measure, and `rAF` spring stepping.
 export function createMotion(host) {
   let rafId = 0;
+  let resizeRafId = 0;
   let lastTs = 0;
   let active = false;
+  let lastAims = [];
+  let listeningResize = false;
+  let observed = new Set();
+  const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => scheduleRemeasure()) : null;
 
   function readEdge(el, container, edge) {
     const r = el.getBoundingClientRect();
@@ -22,7 +27,7 @@ export function createMotion(host) {
     }
   }
 
-  function measure(aims) {
+  function measureNow(aims) {
     if (!aims.length) return;
     const rows = [];
     for (const a of aims) {
@@ -40,6 +45,64 @@ export function createMotion(host) {
       dv.setFloat32(4 + i * 12 + 8, rows[i][1], true);
     }
     host.sendLayout(new Uint8Array(buf));
+  }
+
+  function scheduleRemeasure() {
+    if (!lastAims.length || resizeRafId || typeof requestAnimationFrame !== "function") return;
+    resizeRafId = requestAnimationFrame(() => {
+      resizeRafId = 0;
+      if (lastAims.length) measureNow(lastAims);
+    });
+  }
+
+  function syncObservers(aims) {
+    if (ro) {
+      const next = new Set();
+      for (const a of aims) {
+        const t = host.nodeByKey(a.targetKey);
+        if (t && t.nodeType === 1) next.add(t);
+        if (a.containerKey !== 0n) {
+          const c = host.nodeByKey(a.containerKey);
+          if (c && c.nodeType === 1) next.add(c);
+        }
+      }
+      for (const el of observed) {
+        if (!next.has(el)) ro.unobserve(el);
+      }
+      for (const el of next) {
+        if (!observed.has(el)) ro.observe(el);
+      }
+      observed = next;
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      if (aims.length && !listeningResize) {
+        window.addEventListener("resize", scheduleRemeasure, { passive: true });
+        listeningResize = true;
+      } else if (!aims.length && listeningResize) {
+        window.removeEventListener("resize", scheduleRemeasure);
+        listeningResize = false;
+      }
+    }
+  }
+
+  function measure(aims) {
+    lastAims = aims.slice();
+    syncObservers(lastAims);
+    measureNow(lastAims);
+  }
+
+  function clearAims() {
+    if (!lastAims.length && !listeningResize && observed.size === 0) return;
+    lastAims = [];
+    if (resizeRafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(resizeRafId);
+      resizeRafId = 0;
+    }
+    if (ro) { ro.disconnect(); observed.clear(); }
+    if (listeningResize && typeof window !== "undefined") {
+      window.removeEventListener("resize", scheduleRemeasure);
+      listeningResize = false;
+    }
   }
 
   function tick(ts) {
@@ -69,7 +132,8 @@ export function createMotion(host) {
 
   function stop() {
     setNeedFrame(false);
+    clearAims();
   }
 
-  return { measure, setNeedFrame, stop };
+  return { measure, clearAims, setNeedFrame, stop };
 }

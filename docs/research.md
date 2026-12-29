@@ -15,7 +15,6 @@
 > | A BIR→JS backend if WASM exceeds 20–25 KB gzip | The counter is about 29 KB gzip. No JS backend was built |
 
 - **Date:** December 25, 2026
-- **Model:** `opencode/deepseek-v4.1-flash#high` (DeepSeek V4.1 Flash 1214)
 - **Result:** 20/20 tracks completed (694s wall time), all read-only. The raw reports are not in this repository.
 
 ## Executive Verdict

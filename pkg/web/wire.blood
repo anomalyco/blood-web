@@ -131,12 +131,10 @@ pub fn WireIn.u64(mut src: WireIn) -> u64 fails { WireError } {
     lo | (hi << 32u64)
 }
 
-@overflow(wrap)
 pub fn WireIn.i32(mut src: WireIn) -> i32 fails { WireError } {
     src.u32()?.to_i32()
 }
 
-@overflow(wrap)
 pub fn WireIn.i64(mut src: WireIn) -> i64 fails { WireError } {
     src.u64()?.to_i64()
 }

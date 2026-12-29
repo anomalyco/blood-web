@@ -79,6 +79,7 @@ pub struct HostCmd {
     pub url: str
     pub content_type: str
     pub body: Vec<u8>
+    pub headers: Vec<(str, str)> = []
     pub id: u64
     pub flag: bool
 }

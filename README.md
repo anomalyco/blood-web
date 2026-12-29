@@ -3,6 +3,9 @@
 > [!WARNING]
 > This is experimental and very early — do not rely on it. It may change entirely or be removed without notice.
 
+> [!NOTE]
+> **`v4` branch (Blood `0.0.26`).** The active workspace (`workspace.blood`) builds the minimal `v4` core (`pkg/web`, `pkg/web/http`, `pkg/web/dev`) and the full-stack To-Do showcase (`examples/fullstack-todo`: `todo`, `todo.ui`, `todo.wasm`, `todo.server`, `todo.dev`) backed by the `BWOP` v4 runtime (`js/blood-tap.js` for Tier 1; 4-file Tier 2 runtime `js/blood-boot.js` + `js/blood-core.js`, which statically imports `js/blood-motion.js` and `js/blood-net.js`; plus dev-only `js/blood-dev.js`). It includes zero-comment-marker SSR adoption, `@derive(web.Wire)`, dirty-spring motion (`View.spring`, `View.follow`, `View.show`, `View.presence`, exact `Num`), generic SSE event subscriptions (`web.net.events` with `StreamOptions.events`), `*Options` structs, gzip SSR responses, and state-preserving WASM/CSS/server hot reload. Unmigrated v1 packages (`pkg/web_build`, `examples/{counter,todo,crud,landing,blood-lang}`) remain on disk outside `workspace.blood` and are described by the legacy tables below.
+
 A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and islands in one language; each page ships only the runtime it uses, from **0 B of JS and WASM** up to a full client-side app.
 
 - **No user-written JS or TS.** Apps are Blood only. The framework itself ships about 3,300 lines of dependency-free JS (six files in `js/`): a DOM patcher plus optional canvas, WebGL2, audio, and Worker adapters.

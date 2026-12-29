@@ -148,7 +148,8 @@ pub fn emit_effects(
             store.loads[i].requested_url = store.loads[i].url.clone()
             store.loads[i].loading = true
             let empty: [u8; 0] = []
-            ops.cmd_fetch(1u8, store.loads[i].key, "GET", store.loads[i].url, "", empty)
+            let no_hdrs: [(str, str); 0] = []
+            ops.cmd_fetch(1u8, store.loads[i].key, "GET", store.loads[i].url, "", empty, no_hdrs)
         }
     }
 
@@ -200,7 +201,7 @@ pub fn emit_effects(
     for i in 0..cmds.len() {
         let c = cmds[i]
         if c.kind == 1u8 {
-            ops.cmd_fetch(0u8, c.key, c.method, c.url, c.content_type, c.body)
+            ops.cmd_fetch(0u8, c.key, c.method, c.url, c.content_type, c.body, c.headers)
         } else if c.kind == 2u8 {
             ops.cmd_abort(c.key)
         } else if c.kind == 3u8 {
@@ -246,6 +247,7 @@ pub fn apply_layout_measures(mut store: Store, tree: Tree, epoch: u32, input: [u
     ops.clear(epoch)
     emit_bindings(tree, mut store, mut ops, false)
     if store.any_moving() { ops.need_frame(true) }
+    if ops.count == 0u32 { return [] }
     ops.encode()
 }
 

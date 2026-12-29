@@ -35,8 +35,6 @@ pub struct Part<S, M, P = Empty> {
     pub migrate_fn: Option<fn(u32, move Vec<u8>) -> Option<S>>
 }
 
-priv fn default_state<S: Default>() -> S { Default.default<S>() }
-
 pub fn Part.new<S: Default, M>(
     name: str,
     draw: fn(S, mut View<M>) -> (),

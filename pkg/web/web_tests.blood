@@ -477,3 +477,43 @@ test "pointer event descriptors route PointerEv coordinates" {
     assert POINTER_UP.code == EV_POINTER_UP
     assert POINTER_CANCEL.code == EV_POINTER_CANCEL
 }
+
+test "Cmds.fetch forwards FetchOptions.headers and View.button supports stop: true" {
+    let c = Cmds.new<Empty>()
+    c.fetch("ping", "/api/ping", FetchOptions {
+        method: .Post,
+        body: .None,
+        headers: [("Content-Type", "application/json"), ("X-Req", "1")],
+    })
+    assert c.host.len() == 1u64
+    assert c.host[0u64].headers.len() == 2u64
+
+    let ops = OpBuf.new()
+    ops.clear(1u32)
+    let st = Store.new()
+    let no_aims: [AimReq; 0] = []
+    let no_sse: [SseDecl; 0] = []
+    let no_tm: [TimerDecl; 0] = []
+    emit_effects(mut st, no_aims, no_sse, no_tm, false, c.host, mut ops)
+    let raw = ops.encode()
+    let r = WireIn.new(raw)
+    let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?
+    assert r.u8()? == OP_CMD_FETCH
+    assert r.u8()? == 0u8
+    assert r.str()? == "ping"
+    assert r.str()? == "POST"
+    assert r.str()? == "/api/ping"
+    assert r.str()? == ""
+    assert r.bytes()?.is_empty()
+    assert r.u16()? == 2u16
+    assert r.str()? == "Content-Type"
+    assert r.str()? == "application/json"
+    assert r.str()? == "X-Req"
+    assert r.str()? == "1"
+
+    let v = View.from_core<Empty>(ViewCore.new_render(Store.new(), false))
+    v.button("b1", "Normal", Empty {})
+    v.button("b2", "Stop", Empty {}, stop: true)
+    assert v.core.tree.nodes[0u64].handlers[0u64].flags == 0u8
+    assert v.core.tree.nodes[2u64].handlers[0u64].flags == 2u8
+}

@@ -661,10 +661,30 @@
     color: var(--fg-2);
   }
 
+  button:focus-visible, a:focus-visible {
+    outline: 1.5px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .todo-check:disabled, .todo-del:disabled {
+    cursor: default;
+    pointer-events: none;
+  }
+
   @media (max-width: 900px) {
     .shell { padding: 14px 14px 28px; gap: 16px; }
     .split { grid-template-columns: 1fr; gap: 16px; }
     .code-pre { min-height: 280px; max-height: 380px; }
+  }
+
+  @media (max-width: 520px) {
+    .shell { padding: 12px 10px 24px; gap: 12px; }
+    .todo-card { padding: 16px 14px; gap: 14px; }
+    .todo-sub { flex-wrap: wrap; }
+    .demo-btns { display: grid; grid-template-columns: 1fr 1fr; }
+    .btn-demo { text-align: center; }
+    .code-meta { padding: 6px 10px; gap: 6px; }
+    .code-lines { display: none; }
+    .btn-copy { margin-left: auto; }
   }
 
   @media (prefers-reduced-motion: reduce) {

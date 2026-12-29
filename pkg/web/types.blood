@@ -96,6 +96,7 @@ pub struct ButtonOptions {
     pub label: view str = ""
     pub title: view str = ""
     pub disabled: bool = false
+    pub stop: bool = false
 }
 
 @derive(Copy, Eq, Show)

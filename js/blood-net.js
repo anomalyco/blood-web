@@ -42,7 +42,7 @@ export function createNet(host, emitTrace) {
     }
   }
 
-  async function runFetch(kind, key, method, url, contentType, bodyBytes, gen) {
+  async function runFetch(kind, key, method, url, contentType, bodyBytes, extraHeaders, gen) {
     const mapKey = `${kind}:${key}`;
     // Reads (v.load and GET/HEAD) are latest-wins; concurrent mutations (POST/PATCH/DELETE)
     // must not cancel an earlier in-flight write sharing the same handler key.
@@ -62,6 +62,9 @@ export function createNet(host, emitTrace) {
     const t0 = performance.now();
     const headers = {};
     if (contentType) headers["Content-Type"] = contentType;
+    if (Array.isArray(extraHeaders)) {
+      for (const [k, v] of extraHeaders) headers[k] = v;
+    }
     const init = { method, headers, signal: ac.signal, cache: "no-store" };
     if (bodyBytes && bodyBytes.byteLength > 0 && method !== "GET" && method !== "HEAD") {
       init.body = bodyBytes;

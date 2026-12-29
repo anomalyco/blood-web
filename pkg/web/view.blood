@@ -51,6 +51,7 @@ pub fn Cmds.fetch<M>(mut c: Cmds<M>, key: str, url: str, move o: FetchOptions = 
         url: url.clone(),
         content_type: ct,
         body: move bytes,
+        headers: move o.headers,
         id: 0u64,
         flag: false,
     })
@@ -150,7 +151,8 @@ pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: Butto
         disabled: o.disabled,
     })
     v.core.set_attr("type", "button")
-    if v.core.register_handler(EV_CLICK, 0u8) {
+    let flags: u8 = if o.stop { 2u8 } else { 0u8 }
+    if v.core.register_handler(EV_CLICK, flags) {
         v.routed.push(move msg)
     }
     v.core.push_text(text)

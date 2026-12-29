@@ -197,7 +197,7 @@ pub fn OpBuf.need_frame(mut b: OpBuf, active: bool) {
     b.count += 1u32
 }
 
-pub fn OpBuf.cmd_fetch(mut b: OpBuf, kind: u8, key: str, method: str, url: str, ct: str, body: [u8]) {
+pub fn OpBuf.cmd_fetch(mut b: OpBuf, kind: u8, key: str, method: str, url: str, ct: str, body: [u8], headers: [(str, str)]) {
     b.body.push_byte(OP_CMD_FETCH)
     b.body.push_byte(kind)
     push_str(mut b, key)
@@ -205,6 +205,12 @@ pub fn OpBuf.cmd_fetch(mut b: OpBuf, kind: u8, key: str, method: str, url: str, 
     push_str(mut b, url)
     push_str(mut b, ct)
     push_bytes(mut b, body)
+    let nh = if headers.len() > 65535u64 { 65535u64 } else { headers.len() }
+    b.body.push_u16_le(nh.to_u16())
+    for i in 0..nh {
+        push_str(mut b, headers[i].0)
+        push_str(mut b, headers[i].1)
+    }
     b.count += 1u32
 }
 
@@ -416,49 +422,39 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, mut next_id: u
             // Removed attrs
             for i in 0..old_t.nodes[oi].attrs.len() {
                 let oname = old_t.nodes[oi].attrs[i].name
-                let found = false
-                for j in 0..new_t.nodes[ni].attrs.len() {
-                    if new_t.nodes[ni].attrs[j].name == oname {
-                        found = true
-                        break
-                    }
-                }
+                let found = for j in 0..new_t.nodes[ni].attrs.len() {
+                    if new_t.nodes[ni].attrs[j].name == oname { break true }
+                } else { false }
                 if !found { ops.del_attr(h, oname) }
             }
             // Added/changed attrs
             for j in 0..new_t.nodes[ni].attrs.len() {
                 let na = new_t.nodes[ni].attrs[j]
-                let same = false
-                for i in 0..old_t.nodes[oi].attrs.len() {
+                let same = for i in 0..old_t.nodes[oi].attrs.len() {
                     if old_t.nodes[oi].attrs[i].name == na.name {
-                        if old_t.nodes[oi].attrs[i].val == na.val { same = true }
-                        break
+                        break old_t.nodes[oi].attrs[i].val == na.val
                     }
-                }
+                } else { false }
                 if !same { ops.set_attr(h, na.name, na.val) }
             }
             // Controlled string props (always emit when changed; JS skips if el[k] === val)
             for j in 0..new_t.nodes[ni].str_props.len() {
                 let np = new_t.nodes[ni].str_props[j]
-                let same = false
-                for i in 0..old_t.nodes[oi].str_props.len() {
+                let same = for i in 0..old_t.nodes[oi].str_props.len() {
                     if old_t.nodes[oi].str_props[i].name == np.name && old_t.nodes[oi].str_props[i].val == np.val {
-                        same = true
-                        break
+                        break true
                     }
-                }
+                } else { false }
                 if !same { ops.set_prop_str(h, np.name, np.val) }
             }
             // Controlled bool props
             for j in 0..new_t.nodes[ni].bool_props.len() {
                 let np = new_t.nodes[ni].bool_props[j]
-                let same = false
-                for i in 0..old_t.nodes[oi].bool_props.len() {
+                let same = for i in 0..old_t.nodes[oi].bool_props.len() {
                     if old_t.nodes[oi].bool_props[i].name == np.name && old_t.nodes[oi].bool_props[i].val == np.val {
-                        same = true
-                        break
+                        break true
                     }
-                }
+                } else { false }
                 if !same { ops.set_prop_bool(h, np.name, np.val) }
             }
             // Handlers

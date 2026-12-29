@@ -170,15 +170,15 @@ pub fn collect_bundle_sizes_cached(
     if measure_cached("blood-tap.js", "js · tier 1", "${js}/blood-tap.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     if measure_cached("blood-boot.js", "js · tier 2", "${js}/blood-boot.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     if measure_cached("blood-core.js", "js · tier 2", "${js}/blood-core.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
-    if measure_cached("blood-motion.js", "js · opt-in", "${js}/blood-motion.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
-    if measure_cached("blood-net.js", "js · opt-in", "${js}/blood-net.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if measure_cached("blood-motion.js", "js · tier 2", "${js}/blood-motion.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if measure_cached("blood-net.js", "js · tier 2", "${js}/blood-net.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     if dev_mode {
         if measure_cached("blood-dev.js", "js · dev-only", "${js}/blood-dev.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     }
     if measure_cached("inspector.js", "js · showcase", "${pub_dir}/inspector.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     if measure_cached("app.css", "css", "${pub_dir}/app.css", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     if dirty {
-        std.sys.write_text(cache_path, std.json.encode(next)) catch { _ => return out }
+        std.sys.write_text(cache_path, std.json.encode(next)) catch { std.sys.IoError { .. } => return out }
     }
     out
 }

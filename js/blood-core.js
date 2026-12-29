@@ -410,7 +410,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
         }
         case 18: { // CMD_FETCH
           const kind = r.u8(), key = r.str(), method = r.str(), url = r.str(), ct = r.str(), body = r.bytes().slice();
-          postCmds.push(() => net.runFetch(kind, key, method, url, ct, body, curGen));
+          const nh = r.u16(), hdrs = [];
+          for (let j = 0; j < nh; j++) hdrs.push([r.str(), r.str()]);
+          postCmds.push(() => net.runFetch(kind, key, method, url, ct, body, hdrs, curGen));
           break;
         }
         case 19: { const key = r.str(); postCmds.push(() => net.abortFetch(key)); break; }
@@ -465,6 +467,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes) {
 
     if (mismatch) return { ok: false, adopted, created, ops: count, restoreMeta };
     if (aims.length) motion.measure(aims);
+    else if (!quiet && reason !== "layout" && reason !== "frame") motion.clearAims();
     if (needFrame !== null) motion.setNeedFrame(needFrame);
     for (const fn of postCmds) fn();
     if (needCommit && curGen === gen) {
