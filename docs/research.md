@@ -74,7 +74,6 @@ And **three library-call hosts** (plus headless test host):
 
 ### The one genuine disagreement across the 20 tracks: WASM-only vs BIR→JS for Tier 2
 - **2026 size anchors (Track 04, 09, 17):**
-  - MoonBit JS-compiled counter: **2.73 KiB gzip**
   - Qwik 1.20 counter: **1.96 KiB initial / 22.32 KiB first interaction**
   - Datastar 1.0.5: **12.52 KiB br** | HTMX 4.0.2: **~11.76 KiB br** | Lustre server-component client: **~10 KB min**
   - SolidStart 1.2 counter: **16.75 KiB** | SvelteKit 2.57: **27.71 KiB** | React 19 Vite SPA: **57.99 KiB**
@@ -83,7 +82,7 @@ And **three library-call hosts** (plus headless test host):
   - Blood freestanding `wasm32` (6 full workloads: CSV, regex, JSON, BLAKE3, SHA-256, zero imports): **52,093 B gzip** (`--opt z` + `wasm-opt -Oz`, 25–27% smaller than Rust). **A minimal Blood UI counter has never been measured.**
 - **Case for BIR→JS default + WASM opt-in (Track 17, partially 01/09):** Hits <5 KB for tiny local-state islands and works under CSPs that forbid `wasm-unsafe-eval`, while keeping WASM for `bsqlite`, SIMD, 64-bit/byte-heavy code, and `ui_surface`.
 - **Case for WASM-only in v1 (Tracks 01, 07, 19, 20):** BIR has **125 ops** (including 23 `Gap` ops). A JS backend is a 4th compiler backend with real semantic-drift risk (`u64`/`i64` → `BigInt`, UTF-8 `str` byte semantics, overflow traps, deterministic `defer`/drops). Meanwhile, Tier 0 + Tier 1 already give 0–5 KB for content, marketing, and server-driven pages.
-- **Unanimously rejected:** A general BIR-in-JS VM (QuickJS/Lua/BIR-interp class: bigger, 5–25× slower, and still a separate semantics implementation), WasmGC (no benefit for a no-GC language; MoonBit's WasmGC+JS-string scan was ~7× slower than linear memory), and Memory64 by default (10% to >2× slowdown in SpiderMonkey).
+- **Unanimously rejected:** A general BIR-in-JS VM (QuickJS/Lua/BIR-interp class: bigger, 5–25× slower, and still a separate semantics implementation), WasmGC (no benefit for a no-GC language; WasmGC+JS-string scans were ~7× slower than linear memory), and Memory64 by default (10% to >2× slowdown in SpiderMonkey).
 - **Resolution:** Ship v1 on **Tier 0 + Tier 1 + freestanding linear-memory `wasm32`**, and run **Spike #1** immediately to measure a minimal Blood WASM counter and Todo island. Because both targets sit behind the exact same `web.Op` ABI, a strict client-safe **BIR→JS** subset backend (auto-escalating unsupported ops to WASM) can be added later with **zero changes to user code** if WASM's floor is too high (e.g. >20–25 KB gzip for a tiny island).
 
 ---
