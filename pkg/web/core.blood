@@ -1,133 +1,11 @@
-/// Non-generic `ViewCore`, persistent keyed `Store`, SSR HTML serializer,
-/// and `SNAPSHOT` / `RESTORE` codec. Keeps `Msg` strictly at the edge.
+/// Non-generic `ViewCore` builder/router backing `View<M>`. Keeps `Msg` strictly at the edge.
 namespace web
 
-pub const TREE_WIRE_VERSION: u32 = 1u32
+pub const TREE_WIRE_VERSION: u32 = 2u32
 pub const SNAP_MAGIC: u32 = 0x4e53_5742u32 // "BWSN" LE
 pub const SNAP_VERSION: u32 = 1u32
 pub const FEAT_MOTION: u8 = 1u8
 pub const FEAT_NET: u8 = 2u8
-
-@derive(Copy, Eq, Show)
-pub enum NodeKind {
-    Elem
-    Text
-    RawHtml
-}
-
-@derive(Eq, Show)
-pub struct Attr {
-    pub name: str
-    pub val: str
-}
-
-@derive(Eq, Show)
-pub struct StrProp {
-    pub name: str
-    pub val: str
-}
-
-@derive(Eq, Show)
-pub struct BoolProp {
-    pub name: str
-    pub val: bool
-}
-
-@derive(Copy, Eq, Show)
-pub struct HandlerSpec {
-    pub ev_code: u8
-    pub flags: u8
-    pub id: u64
-}
-
-@derive(Eq, Show)
-pub struct BindSpec {
-    pub prop: Prop
-    pub num: Num
-}
-
-pub struct Node {
-    pub kind: NodeKind
-    pub tag: str
-    pub key_id: u64
-    pub key_str: str
-    pub text: str
-    pub attrs: Vec<Attr>
-    pub str_props: Vec<StrProp>
-    pub bool_props: Vec<BoolProp>
-    pub handlers: Vec<HandlerSpec>
-    pub bindings: Vec<BindSpec>
-    pub bindings_dirty: bool
-    pub children: Vec<u32>
-    pub dom_id: u32
-}
-
-pub fn Node.elem(tag: str, key_id: u64, key_str: str) -> Node {
-    Node {
-        kind: .Elem,
-        tag: tag.clone(),
-        key_id,
-        key_str: key_str.clone(),
-        text: "",
-        attrs: [],
-        str_props: [],
-        bool_props: [],
-        handlers: [],
-        bindings: [],
-        bindings_dirty: true,
-        children: [],
-        dom_id: 0u32,
-    }
-}
-
-pub fn Node.text_node(s: str) -> Node {
-    Node {
-        kind: .Text,
-        tag: "",
-        key_id: 0u64,
-        key_str: "",
-        text: s.clone(),
-        attrs: [],
-        str_props: [],
-        bool_props: [],
-        handlers: [],
-        bindings: [],
-        bindings_dirty: false,
-        children: [],
-        dom_id: 0u32,
-    }
-}
-
-pub fn Node.raw_html(s: str) -> Node {
-    Node {
-        kind: .RawHtml,
-        tag: "",
-        key_id: 0u64,
-        key_str: "",
-        text: s.clone(),
-        attrs: [],
-        str_props: [],
-        bool_props: [],
-        handlers: [],
-        bindings: [],
-        bindings_dirty: false,
-        children: [],
-        dom_id: 0u32,
-    }
-}
-
-pub struct Tree {
-    pub nodes: Vec<Node>
-    pub roots: Vec<u32>
-    pub bound_nodes: Vec<u32>
-}
-
-pub fn Tree.new() -> Tree {
-    Tree { nodes: [], roots: [], bound_nodes: [] }
-}
-
-pub fn Tree.is_empty(t: Tree) -> bool { t.roots.is_empty() }
-
 
 @derive(Copy, Eq, Show)
 pub enum PassMode {
@@ -160,6 +38,10 @@ pub struct ViewCore {
     pub open_stack: Vec<u32>
     pub scope_stack: Vec<ScopeFrame>
     pub store: Store
+    pub memos: MemoStore
+    pub memo_subs: Vec<Option<MemoSub>>
+    pub memo_enabled: bool
+    pub route_memo_owner: u64
     pub aims: Vec<AimReq>
     pub sse_decls: Vec<SseDecl>
     pub timer_decls: Vec<TimerDecl>
@@ -175,15 +57,19 @@ pub struct ViewCore {
     pub feat_mask: u8
 }
 
-pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
-    if !is_ssr { store.begin_render() }
+pub fn ViewCore.new_render_with(move store: Store, move tree: Tree, move memos: MemoStore, memo_enabled: bool) -> ViewCore {
+    store.begin_render()
     ViewCore {
-        mode: if is_ssr { .Ssr } else { .Render },
-        tree: Tree.new(),
-        ssr: if is_ssr { SsrSink.with_capacity(1024u64) } else { SsrSink.empty() },
+        mode: .Render,
+        tree: move tree,
+        ssr: SsrSink.empty(),
         open_stack: [],
         scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
         store: move store,
+        memos: move memos,
+        memo_subs: [],
+        memo_enabled,
+        route_memo_owner: 0u64,
         aims: [],
         sse_decls: [],
         timer_decls: [],
@@ -200,6 +86,37 @@ pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
     }
 }
 
+pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
+    if is_ssr {
+        return ViewCore {
+            mode: .Ssr,
+            tree: Tree.new(),
+            ssr: SsrSink.with_capacity(1024u64),
+            open_stack: [],
+            scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
+            store: move store,
+            memos: MemoStore.new(),
+            memo_subs: [],
+            memo_enabled: false,
+            route_memo_owner: 0u64,
+            aims: [],
+            sse_decls: [],
+            timer_decls: [],
+            shortcut_decls: [],
+            wants_route: false,
+            faults: [],
+            target: .None,
+            payload: [],
+            local_dirty: false,
+            pending_cmds: [],
+            has_island: false,
+            has_tap: false,
+            feat_mask: 0u8,
+        }
+    }
+    ViewCore.new_render_with(move store, Tree.new(), MemoStore.new(), false)
+}
+
 pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
     ViewCore {
         mode: .Ssr,
@@ -208,6 +125,10 @@ pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
         open_stack: [],
         scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
         store: Store.new(),
+        memos: MemoStore.new(),
+        memo_subs: [],
+        memo_enabled: false,
+        route_memo_owner: 0u64,
         aims: [],
         sse_decls: [],
         timer_decls: [],
@@ -238,7 +159,11 @@ pub fn ViewCore.into_ssr_html(move c: ViewCore) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payload: Vec<u8>) -> ViewCore {
+pub fn ViewCore.new_route_with(move store: Store, move memos: MemoStore, move target: RouteTarget, move payload: Vec<u8>) -> ViewCore {
+    let owner: u64 = match target {
+        .Dom { handler_id, .. } => memos.owner_of(handler_id),
+        _ => 0u64,
+    }
     ViewCore {
         mode: .Route,
         tree: Tree.new(),
@@ -246,6 +171,10 @@ pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payl
         open_stack: [],
         scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
         store: move store,
+        memos: move memos,
+        memo_subs: [],
+        memo_enabled: false,
+        route_memo_owner: owner,
         aims: [],
         sse_decls: [],
         timer_decls: [],
@@ -260,6 +189,10 @@ pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payl
         has_tap: false,
         feat_mask: 0u8,
     }
+}
+
+pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payload: Vec<u8>) -> ViewCore {
+    ViewCore.new_route_with(move store, MemoStore.new(), move target, move payload)
 }
 
 pub fn ViewCore.is_route(c: ViewCore) -> bool { c.mode is .Route }
@@ -283,8 +216,7 @@ pub fn ViewCore.pop_scope(mut c: ViewCore) {
 }
 
 pub fn ViewCore.next_handler_id(mut c: ViewCore, ev_code: u8) -> u64 {
-    let n = c.scope_stack.len()
-    let top = n - 1u64
+    let top = c.scope_stack.len() - 1u64
     let ord = c.scope_stack[top].ordinal
     c.scope_stack[top].ordinal = ord + 1u64
     let base = c.scope_stack[top].id.raw()
@@ -299,39 +231,35 @@ pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
         return has_key
     }
     if c.is_route() { return has_key }
-    let idx = c.tree.nodes.len().to_u32()
-    let node = Node.elem(tag, key_id, a.key.to_owned())
-    c.tree.nodes.push(move node)
-    let depth = c.open_stack.len()
-    if depth == 0u64 {
-        c.tree.roots.push(idx)
-    } else {
-        let p = c.open_stack[depth - 1u64].to_u64()
-        c.tree.nodes[p].children.push(idx)
-    }
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let tsp = c.tree.intern(tag)
+    let ao = c.tree.attrs.len().to_u32()
+    let ho = c.tree.handlers.len().to_u32()
+    let idx = c.tree.push_node(parent, Node.make(.Elem, tsp, key_id, ao, ho))
     c.open_stack.push(idx)
-    if !a.id.is_empty() { c.set_attr("id", a.id.to_owned()) }
-    if !a.class.is_empty() { c.set_attr("class", a.class.to_owned()) }
-    if !a.role.is_empty() { c.set_attr("role", a.role.to_owned()) }
-    if !a.label.is_empty() { c.set_attr("aria-label", a.label.to_owned()) }
-    if !a.title.is_empty() { c.set_attr("title", a.title.to_owned()) }
+    let iu = idx.to_u64()
+    if !a.id.is_empty() { c.tree.push_attr_unchecked(iu, "id", a.id) }
+    if !a.class.is_empty() { c.tree.push_attr_unchecked(iu, "class", a.class) }
+    if !a.role.is_empty() { c.tree.push_attr_unchecked(iu, "role", a.role) }
+    if !a.label.is_empty() { c.tree.push_attr_unchecked(iu, "aria-label", a.label) }
+    if !a.title.is_empty() { c.tree.push_attr_unchecked(iu, "title", a.title) }
     match a.tab {
         .Natural => (),
-        .Yes => c.set_attr("tabindex", "0"),
-        .Skip => c.set_attr("tabindex", "-1"),
+        .Yes => c.tree.push_attr_unchecked(iu, "tabindex", "0"),
+        .Skip => c.tree.push_attr_unchecked(iu, "tabindex", "-1"),
     }
-    if a.decorative { c.set_attr("aria-hidden", "true") }
-    if a.hidden { c.set_attr("hidden", "") }
-    if a.inert { c.set_attr("inert", "") }
-    if a.disabled { c.set_attr("disabled", "") }
-    if a.autofocus { c.set_attr("autofocus", "") }
+    if a.decorative { c.tree.push_attr_unchecked(iu, "aria-hidden", "true") }
+    if a.hidden { c.tree.push_attr_unchecked(iu, "hidden", "") }
+    if a.inert { c.tree.push_attr_unchecked(iu, "inert", "") }
+    if a.disabled { c.tree.push_attr_unchecked(iu, "disabled", "") }
+    if a.autofocus { c.tree.push_attr_unchecked(iu, "autofocus", "") }
     match a.dir {
         .Inherit => (),
-        .Auto => c.set_attr("dir", "auto"),
-        .Ltr => c.set_attr("dir", "ltr"),
-        .Rtl => c.set_attr("dir", "rtl"),
+        .Auto => c.tree.push_attr_unchecked(iu, "dir", "auto"),
+        .Ltr => c.tree.push_attr_unchecked(iu, "dir", "ltr"),
+        .Rtl => c.tree.push_attr_unchecked(iu, "dir", "rtl"),
     }
-    if !a.lang.is_empty() { c.set_attr("lang", a.lang.to_owned()) }
+    if !a.lang.is_empty() { c.tree.push_attr_unchecked(iu, "lang", a.lang) }
     has_key
 }
 
@@ -347,35 +275,25 @@ pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
 pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
     if c.is_ssr() { c.ssr.push_text(s); return }
     if c.is_route() { return }
-    let idx = c.tree.nodes.len().to_u32()
-    c.tree.nodes.push(Node.text_node(s))
-    let depth = c.open_stack.len()
-    if depth == 0u64 {
-        c.tree.roots.push(idx)
-    } else {
-        let p = c.open_stack[depth - 1u64].to_u64()
-        c.tree.nodes[p].children.push(idx)
-    }
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let sp = c.tree.intern(s)
+    let _ = c.tree.push_node(parent, Node.make(.Text, sp, 0u64, 0u32, 0u32))
 }
 
 pub fn ViewCore.push_raw_html(mut c: ViewCore, s: str) {
     if c.is_ssr() { c.ssr.push_raw_str(s); return }
     if c.is_route() { return }
-    let idx = c.tree.nodes.len().to_u32()
-    c.tree.nodes.push(Node.raw_html(s))
-    let depth = c.open_stack.len()
-    if depth == 0u64 {
-        c.tree.roots.push(idx)
-    } else {
-        let p = c.open_stack[depth - 1u64].to_u64()
-        c.tree.nodes[p].children.push(idx)
-    }
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let sp = c.tree.intern(s)
+    let _ = c.tree.push_node(parent, Node.make(.RawHtml, sp, 0u64, 0u32, 0u32))
 }
 
 pub fn ViewCore.push_raw_bytes(mut c: ViewCore, html: [u8]) {
     if c.is_ssr() { c.ssr.push_raw_bytes(html); return }
     if c.is_route() { return }
-    c.push_raw_html(std.text.from_utf8_lossy(html))
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let sp = c.tree.intern_bytes(html)
+    let _ = c.tree.push_node(parent, Node.make(.RawHtml, sp, 0u64, 0u32, 0u32))
 }
 
 pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
@@ -391,57 +309,28 @@ pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
     }
     if c.is_ssr() { c.ssr.set_attr(name, val); return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
-    for i in 0..c.tree.nodes[idx].attrs.len() {
-        if c.tree.nodes[idx].attrs[i].name == name {
-            c.tree.nodes[idx].attrs[i].val = val.clone()
-            return
-        }
-    }
-    c.tree.nodes[idx].attrs.push(Attr { name: name.clone(), val: val.clone() })
+    c.tree.set_attr(idx, name, val)
 }
 
 pub fn ViewCore.add_class(mut c: ViewCore, cls: str) {
     if c.is_ssr() { c.ssr.add_class(cls); return }
     if c.is_route() || c.open_stack.is_empty() || cls.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
-    for i in 0..c.tree.nodes[idx].attrs.len() {
-        if c.tree.nodes[idx].attrs[i].name == "class" {
-            let cur = c.tree.nodes[idx].attrs[i].val.clone()
-            if cur.is_empty() {
-                c.tree.nodes[idx].attrs[i].val = cls.clone()
-            } else {
-                c.tree.nodes[idx].attrs[i].val = "${cur} ${cls}"
-            }
-            return
-        }
-    }
-    c.tree.nodes[idx].attrs.push(Attr { name: "class", val: cls.clone() })
+    c.tree.add_class(idx, cls)
 }
 
 pub fn ViewCore.set_str_prop(mut c: ViewCore, name: str, val: str) {
     if c.is_ssr() { c.ssr.set_str_prop(name, val); return }
     if c.is_route() || c.open_stack.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
-    for i in 0..c.tree.nodes[idx].str_props.len() {
-        if c.tree.nodes[idx].str_props[i].name == name {
-            c.tree.nodes[idx].str_props[i].val = val.clone()
-            return
-        }
-    }
-    c.tree.nodes[idx].str_props.push(StrProp { name: name.clone(), val: val.clone() })
+    c.tree.set_str_prop(idx, name, val)
 }
 
 pub fn ViewCore.set_bool_prop(mut c: ViewCore, name: str, val: bool) {
     if c.is_ssr() { c.ssr.set_bool_prop(name, val); return }
     if c.is_route() || c.open_stack.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
-    for i in 0..c.tree.nodes[idx].bool_props.len() {
-        if c.tree.nodes[idx].bool_props[i].name == name {
-            c.tree.nodes[idx].bool_props[i].val = val
-            return
-        }
-    }
-    c.tree.nodes[idx].bool_props.push(BoolProp { name: name.clone(), val })
+    c.tree.set_bool_prop(idx, name, val)
 }
 
 pub fn ViewCore.register_handler(mut c: ViewCore, ev_code: u8, flags: u8) -> bool {
@@ -455,7 +344,7 @@ pub fn ViewCore.register_handler(mut c: ViewCore, ev_code: u8, flags: u8) -> boo
     } else {
         if !c.open_stack.is_empty() {
             let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
-            c.tree.nodes[idx].handlers.push(HandlerSpec { ev_code, flags, id: hid })
+            c.tree.push_handler(idx, HandlerSpec { ev_code, flags, id: hid })
         }
         false
     }
@@ -464,43 +353,27 @@ pub fn ViewCore.register_handler(mut c: ViewCore, ev_code: u8, flags: u8) -> boo
 pub fn ViewCore.add_binding(mut c: ViewCore, move prop: Prop, num: Num) {
     if c.is_route() || c.is_ssr() || c.open_stack.is_empty() { return }
     let idx_u32 = c.open_stack[c.open_stack.len() - 1u64]
-    let idx = idx_u32.to_u64()
-    if c.tree.nodes[idx].bindings.is_empty() {
-        c.tree.bound_nodes.push(idx_u32)
-    }
-    c.tree.nodes[idx].bindings.push(BindSpec { prop: move prop, num: num.clone() })
+    c.tree.add_binding(idx_u32, move prop, num)
 }
 
 pub fn ViewCore.matches_fetch(c: ViewCore, key: str) -> bool {
     if !c.is_route() { return false }
-    match c.target {
-        .Fetch { key: k } => k == key,
-        _ => false,
-    }
+    match c.target { .Fetch { key: k } => k == key, _ => false }
 }
 
 pub fn ViewCore.matches_sse(c: ViewCore, key: str) -> bool {
     if !c.is_route() { return false }
-    match c.target {
-        .Sse { key: k } => k == key,
-        _ => false,
-    }
+    match c.target { .Sse { key: k } => k == key, _ => false }
 }
 
 pub fn ViewCore.matches_timer(c: ViewCore, key: str) -> bool {
     if !c.is_route() { return false }
-    match c.target {
-        .Timer { key: k } => k == key,
-        _ => false,
-    }
+    match c.target { .Timer { key: k } => k == key, _ => false }
 }
 
 pub fn ViewCore.matches_shortcut(c: ViewCore, id: str) -> bool {
     if !c.is_route() { return false }
-    match c.target {
-        .Shortcut { id: k } => k == id,
-        _ => false,
-    }
+    match c.target { .Shortcut { id: k } => k == id, _ => false }
 }
 
 pub fn ViewCore.matches_route(c: ViewCore) -> bool {

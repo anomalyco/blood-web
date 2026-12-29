@@ -87,15 +87,41 @@ class Writer {
   done() { return this.buf.subarray(0, this.p); }
 }
 
+const FORM_VAL_RE = /^(INPUT|TEXTAREA|SELECT|OPTION)$/i;
+const CAP_NAMES = ["", "canvas2d", "gpu", "audio"];
+
 class Reader {
-  constructor(u8) { this.u8a = u8; this.dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength); this.p = 0; }
+  constructor(u8, strs = null, bins = null) {
+    this.u8a = u8;
+    this.dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    this.p = 0;
+    this.strs = strs;
+    this.bins = bins;
+  }
   u8() { return this.u8a[this.p++]; }
   u16() { const v = this.dv.getUint16(this.p, true); this.p += 2; return v; }
   u32() { const v = this.dv.getUint32(this.p, true); this.p += 4; return v; }
   u64() { const v = this.dv.getBigUint64(this.p, true); this.p += 8; return v; }
   f32() { const v = this.dv.getFloat32(this.p, true); this.p += 4; return v; }
-  bytes() { const n = this.u32(); const s = this.u8a.subarray(this.p, this.p + n); this.p += n; return s; }
-  str() { return td.decode(this.bytes()); }
+  v32() {
+    let v = 0, sh = 0, b;
+    do { b = this.u8a[this.p++]; v |= (b & 127) << sh; sh += 7; } while (b >= 128);
+    return v >>> 0;
+  }
+  bytes() {
+    if (this.bins !== null) {
+      const off = this.v32(), n = this.v32();
+      return n === 0 ? EMPTY : this.bins.subarray(off, off + n);
+    }
+    const n = this.u32(); const s = this.u8a.subarray(this.p, this.p + n); this.p += n; return s;
+  }
+  str() {
+    if (this.strs !== null) {
+      const off = this.v32(), n = this.v32();
+      return n === 0 ? "" : this.strs.slice(off, off + n);
+    }
+    return td.decode(this.bytes());
+  }
 }
 
 export async function loadWasmInstance(url, opts = {}) {
@@ -192,7 +218,34 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   let nodes = [root];
   root.__bh = 0;
   const keys = new Map(); // BigInt -> Node
+  const templates = new Map(); // tplId -> { proto, steps, refs, leaf }
   const attached = new Map(); // evCode -> [name, fn]
+
+  function assignSeq(node, did) {
+    nodes[did] = node;
+    node.__bh = did++;
+    let ch = node.firstChild;
+    while (ch) {
+      did = assignSeq(ch, did);
+      ch = ch.nextSibling;
+    }
+    return did;
+  }
+
+  function bindOne(el, evCode, flags, id) {
+    const bl = el.__bl;
+    if (bl) {
+      for (let i = 0; i < bl.length; i += 3) {
+        if (bl[i] === evCode) { bl[i + 1] = flags; bl[i + 2] = id; return; }
+      }
+      bl.push(evCode, flags, id);
+    } else if (el.__bk === undefined || el.__bk === evCode) {
+      el.__bk = evCode; el.__bf = flags; el.__bs = id;
+    } else {
+      el.__bl = [el.__bk, el.__bf, el.__bs, evCode, flags, id];
+      el.__bk = undefined; el.__bf = 0; el.__bs = undefined;
+    }
+  }
   let compAttached = false;
   let onCompStart = null;
   let onCompEnd = null;
@@ -429,13 +482,24 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
   function applyPatch(bytes, reason, quiet = false) {
     const byteLen = bytes.byteLength;
-    if (byteLen < 16) return { ok: true, adopted: 0, created: 0, ops: 0 };
-    const r = new Reader(bytes);
-    const magic = r.u32();
-    const ver = r.u32();
-    if (magic !== MAGIC || ver !== 4) throw new Error(`bad BWOP header (${magic.toString(16)} v${ver})`);
-    epoch = r.u32();
-    const count = r.u32();
+    if (byteLen < 24) return { ok: true, adopted: 0, created: 0, ops: 0 };
+    const hdv = new DataView(bytes.buffer, bytes.byteOffset, 24);
+    const magic = hdv.getUint32(0, true);
+    const ver = hdv.getUint16(4, true);
+    const flags = hdv.getUint16(6, true);
+    if (magic !== MAGIC || ver !== 4 || (flags & 1) === 0) {
+      throw new Error(`bad BWOP header (${magic.toString(16)} v${ver} f${flags})`);
+    }
+    epoch = hdv.getUint32(8, true);
+    const count = hdv.getUint32(12, true);
+    const opsLen = hdv.getUint32(16, true);
+    const strLen = hdv.getUint32(20, true);
+    const opsEnd = 24 + opsLen;
+    const strEnd = opsEnd + strLen;
+    if (strEnd > byteLen) throw new Error("truncated BWOP frame");
+    const decodedAll = strLen > 0 ? td.decode(bytes.subarray(opsEnd, strEnd)) : "";
+    const binBytes = strEnd < byteLen ? bytes.subarray(strEnd, byteLen) : EMPTY;
+    const r = new Reader(bytes.subarray(24, opsEnd), decodedAll, binBytes);
     let aims = null;
     let postCmds = null;
     let needFrame = null;
@@ -444,11 +508,21 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     let created = 0;
     let mismatch = false;
     let restoreMeta = null;
+    let lastTplId = -1;
+    let lastTpl = null;
+    let frag = null;
+    let fragPar = null;
+    let fragParId = -1;
+    const flushFrag = () => {
+      if (frag && fragPar) fragPar.appendChild(frag);
+      frag = null; fragPar = null; fragParId = -1;
+    };
     const curGen = gen;
     const pushCmd = (fn) => { (postCmds || (postCmds = [])).push(fn); };
 
     for (let i = 0; i < count; i++) {
       const op = r.u8();
+      if (frag && op !== 36 && op !== 7 && op !== 8 && op !== 9 && op !== 12 && op !== 37) flushFrag();
       switch (op) {
         case 1: { // CREATE_EL
           const h = r.u32(), tag = r.str(), keyId = r.u64();
@@ -510,8 +584,15 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           break;
         }
         case 10: { // SET_PROP_STR
-          const el = nodes[r.u32()], name = r.str(), val = r.str();
-          if (el && !(name === "value" && el._bwComposing) && el[name] !== val) el[name] = val;
+          const el = nodes[r.u32()], name = r.str();
+          let val = r.str();
+          if (el && !(name === "value" && el._bwComposing) && el[name] !== val) {
+            // Detach V8 SlicedString so non-form JS properties do not pin the frame arena.
+            if (val.length >= 13 && strLen > 1024 && !(name === "value" && FORM_VAL_RE.test(el.tagName || ""))) {
+              val = td.decode(te.encode(val));
+            }
+            el[name] = val;
+          }
           break;
         }
         case 11: { // SET_PROP_BOOL
@@ -646,9 +727,167 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           if (n > 0 || net || netLoading) pushCmd(() => withNet(curGen, (nm) => nm.setShortcuts(list, curGen)));
           break;
         }
+        case 32: { // CLEAR_CHILDREN
+          const el = nodes[r.u32()];
+          if (!el) break;
+          if (el === root) {
+            nodes = [root];
+            root.__bh = 0;
+            root.__bk = undefined; root.__bf = 0; root.__bs = undefined; root.__bl = undefined;
+            keys.clear();
+            root.textContent = "";
+          } else {
+            let ch = el.firstChild;
+            while (ch) { dropSubtree(ch); ch = ch.nextSibling; }
+            el.textContent = "";
+          }
+          break;
+        }
+        case 33: { // DEF_TEMPLATE
+          const id = r.u32(), html = r.str();
+          const t = document.createElement("template");
+          t.innerHTML = html;
+          templates.set(id, { proto: t.content ? t.content.firstChild : t.firstChild, steps: null, refs: null, leaf: false });
+          lastTplId = -1;
+          break;
+        }
+        case 34: { // CLONE_SEQ
+          const id = r.u32(), base = r.u32(), keyId = r.u64();
+          const entry = id === lastTplId ? lastTpl : (lastTplId = id, lastTpl = templates.get(id));
+          const clone = entry?.proto ? entry.proto.cloneNode(true) : null;
+          if (clone) {
+            assignSeq(clone, base);
+            if (keyId !== 0n) setKey(clone, keyId);
+            created++;
+          }
+          break;
+        }
+        case 35: { // DEF_SLOTS
+          const id = r.u32(), sflags = r.u8(), n = r.u32();
+          const paths = new Array(n);
+          for (let j = 0; j < n; j++) {
+            const d = r.u8(), path = new Uint32Array(d);
+            for (let k = 0; k < d; k++) path[k] = r.v32();
+            paths[j] = path;
+          }
+          const entry = templates.get(id);
+          if (entry) {
+            const steps = new Array(n);
+            for (let j = 0; j < n; j++) {
+              const pj = paths[j];
+              let bestFrom = 0, bestLen = 0;
+              for (let q = 0; q < j; q++) {
+                const pq = paths[q];
+                if (pq.length >= pj.length || pq.length <= bestLen) continue;
+                let ok = true;
+                for (let m = 0; m < pq.length; m++) if (pq[m] !== pj[m]) { ok = false; break; }
+                if (ok) { bestFrom = q + 1; bestLen = pq.length; }
+              }
+              steps[j] = { from: bestFrom, rel: bestLen ? pj.subarray(bestLen) : pj };
+            }
+            entry.steps = steps;
+            entry.refs = new Array(n + 1).fill(null);
+            entry.leaf = (sflags & 1) !== 0;
+          }
+          lastTplId = -1;
+          break;
+        }
+        case 36: { // SPAWN_SLOTS
+          const id = r.u32(), attach = r.u32(), base = r.u32();
+          const entry = id === lastTplId ? lastTpl : (lastTplId = id, lastTpl = templates.get(id));
+          const clone = entry?.proto ? entry.proto.cloneNode(true) : null;
+          if (!clone) {
+            const nt = r.u8(); for (let j = 0; j < nt; j++) { r.u8(); r.v32(); r.v32(); }
+            const nb = r.u8(); for (let j = 0; j < nb; j++) { r.u8(); r.u8(); r.u32(); }
+            break;
+          }
+          const steps = entry.steps;
+          const refs = entry.refs || (entry.refs = [null]);
+          refs[0] = clone;
+          clone.__bh = base;
+          nodes[base] = clone;
+          if (steps) {
+            const sc = steps.length;
+            for (let j = 0; j < sc; j++) {
+              const st = steps[j];
+              let cur = refs[st.from];
+              const rel = st.rel;
+              for (let k = 0; k < rel.length && cur; k++) {
+                let idx = rel[k];
+                cur = cur.firstChild;
+                while (idx-- > 0 && cur) cur = cur.nextSibling;
+              }
+              refs[j + 1] = cur;
+              if (cur) { const did = base + 1 + j; cur.__bh = did; nodes[did] = cur; }
+            }
+            if (entry.leaf) clone.__bspan = sc;
+          } else if (entry.leaf) {
+            clone.__bspan = 0;
+          }
+          const nt = r.u8();
+          for (let j = 0; j < nt; j++) {
+            const off = r.u8(), v = r.str(), tn = refs[off];
+            if (tn) tn.nodeValue = v;
+          }
+          const nb = r.u8();
+          for (let j = 0; j < nb; j++) {
+            const off = r.u8(), ev = r.u8(), sl = r.u32(), el = refs[off];
+            if (el) {
+              bindOne(el, ev, ev === 36 ? 1 : 0, sl);
+              if (!attached.has(ev)) ensureDelegated(ev);
+            }
+          }
+          if (attach !== 0) {
+            const pid = attach - 1;
+            if (pid !== fragParId) {
+              flushFrag();
+              const par = nodes[pid];
+              if (par) {
+                if (typeof document.createDocumentFragment === "function") {
+                  frag = document.createDocumentFragment();
+                  fragPar = par;
+                  fragParId = pid;
+                  frag.appendChild(clone);
+                } else {
+                  par.appendChild(clone);
+                }
+              }
+            } else {
+              frag.appendChild(clone);
+            }
+          }
+          created++;
+          break;
+        }
+        case 37: { // BIND_EVENT (slots single-binding, u32 slot)
+          const el = nodes[r.u32()], ev = r.u8(), fl = r.u8(), sl = r.u32();
+          if (el) {
+            bindOne(el, ev, fl, sl);
+            if (!attached.has(ev)) ensureDelegated(ev);
+          }
+          break;
+        }
+        case 38: { // CMD_CAP (opt-in canvas2d / gpu / audio)
+          const kind = r.u8(), sel = r.str(), data = r.bytes().slice();
+          pushCmd(() => {
+            const name = CAP_NAMES[kind];
+            const fn = typeof window !== "undefined" && window.__bw_caps?.[name];
+            if (!fn) return;
+            if (kind === 3) fn(data);
+            else {
+              const el = sel ? (root.querySelector?.(sel) || document.querySelector?.(sel)) : null;
+              if (el) fn(el, data);
+            }
+          });
+          break;
+        }
         default:
           throw new Error(`unknown BWOP opcode ${op}`);
       }
+    }
+    flushFrag();
+    if (lastTpl !== null) {
+      for (const e of templates.values()) if (e.refs) e.refs.fill(null);
     }
 
     if (mismatch) return { ok: false, adopted, created, ops: count, restoreMeta };
@@ -724,6 +963,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     netQ = [];
     motion?.stop();
     net?.stopAll();
+    templates.clear();
     rt = nextRt;
     try { oldRt.call(ABI.CLOSE, islandId, EMPTY, "CLOSE"); } catch {}
 
@@ -760,6 +1000,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     detachDelegated();
     nodes = [];
     keys.clear();
+    templates.clear();
     try { rt.call(ABI.CLOSE, islandId, EMPTY, "CLOSE"); } catch {}
     root.removeAttribute("data-bw-hydrated");
   }

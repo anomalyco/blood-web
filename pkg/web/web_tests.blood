@@ -105,28 +105,41 @@ priv fn islands_v2_mig(mut b: Bundle) {
     b.add(Part.new("counter", c_draw_v2, c_on_v2).migrate(2u32, c_migrate))
 }
 
+priv fn skip_var(mut r: WireIn) {
+    while (r.u8() ?? 0u8) >= 128u8 {}
+}
+
+priv fn skip_sref(mut r: WireIn) {
+    skip_var(mut r)
+    skip_var(mut r)
+}
+
 priv fn count_op(patch: [u8], want: u8) -> u32 {
-    if patch.len() < 16u64 { return 0u32 }
+    if patch.len() < BWOP_HEADER_LEN { return 0u32 }
     let r = WireIn.new(patch)
     let _magic = r.u32() ?? 0u32
-    let _ver = r.u32() ?? 0u32
+    let _ver = r.u16() ?? 0u16
+    let _flags = r.u16() ?? 0u16
     let _epoch = r.u32() ?? 0u32
     let total = r.u32() ?? 0u32
+    let _ops_len = r.u32() ?? 0u32
+    let _str_len = r.u32() ?? 0u32
     let hits: u32 = 0u32
     for _i in 0..total.to_u64() {
         let op = r.u8() ?? 255u8
         if op == want { hits += 1u32 }
-        if op == OP_CREATE_EL { let _ = r.u32() ?? 0u32; let _ = r.str() ?? ""; let _ = r.u64() ?? 0u64 }
-        else if op == OP_CREATE_TEXT || op == OP_CREATE_HTML || op == OP_SET_TEXT || op == OP_DEL_ATTR {
-            let _ = r.u32() ?? 0u32; let _ = r.str() ?? ""
+        if op == OP_CREATE_EL { let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u64() ?? 0u64 }
+        else if op == OP_CREATE_TEXT || op == OP_CREATE_HTML || op == OP_SET_TEXT || op == OP_DEL_ATTR || op == OP_DEF_TEMPLATE {
+            let _ = r.u32() ?? 0u32; skip_sref(mut r)
         }
+        else if op == OP_CLONE_SEQ { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u64() ?? 0u64 }
         else if op == OP_APPEND { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32 }
         else if op == OP_INSERT_BEFORE { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32 }
-        else if op == OP_REMOVE { let _ = r.u32() ?? 0u32 }
+        else if op == OP_REMOVE || op == OP_CLEAR_CHILDREN { let _ = r.u32() ?? 0u32 }
         else if op == OP_SET_ATTR || op == OP_SET_PROP_STR || op == OP_SET_STYLE {
-            let _ = r.u32() ?? 0u32; let _ = r.str() ?? ""; let _ = r.str() ?? ""
+            let _ = r.u32() ?? 0u32; skip_sref(mut r); skip_sref(mut r)
         }
-        else if op == OP_SET_PROP_BOOL { let _ = r.u32() ?? 0u32; let _ = r.str() ?? ""; let _ = r.u8() ?? 0u8 }
+        else if op == OP_SET_PROP_BOOL { let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u8() ?? 0u8 }
         else if op == OP_SET_HANDLERS {
             let _ = r.u32() ?? 0u32
             let n = (r.u16() ?? 0u16).to_u64()
@@ -134,10 +147,10 @@ priv fn count_op(patch: [u8], want: u8) -> u32 {
         }
         else if op == OP_ADOPT_EL {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
-            let _ = r.str() ?? ""; let _ = r.u64() ?? 0u64
+            skip_sref(mut r); let _ = r.u64() ?? 0u64
         }
         else if op == OP_ADOPT_TEXT {
-            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.str() ?? ""
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; skip_sref(mut r)
         }
         else if op == OP_MEASURE_AIM {
             let _ = r.u64() ?? 0u64; let _ = r.u64() ?? 0u64; let _ = r.u64() ?? 0u64; let _ = r.u8() ?? 0u8
@@ -145,7 +158,7 @@ priv fn count_op(patch: [u8], want: u8) -> u32 {
         else if op == OP_NEED_FRAME || op == OP_CMD_ROUTE_SUB { let _ = r.u8() ?? 0u8 }
         else if op == OP_CLEAR_ROOT || op == OP_NEED_COMMIT {}
         else if op == OP_SET_COLLAPSE { let _ = r.u32() ?? 0u32; let _ = r.f32() ?? 0.0 }
-        else if op == OP_META_RESTORE { let _ = r.u8() ?? 0u8; let _ = r.str() ?? "" }
+        else if op == OP_META_RESTORE { let _ = r.u8() ?? 0u8; skip_sref(mut r) }
         else { break }
     }
     hits
@@ -446,14 +459,11 @@ test "web.net.events encodes default and custom SSE event names" {
     ops.clear(1u32)
     ops.cmd_sse_open("custom", "/e2", ["delta", "done"])
     let raw = ops.encode()
-    let r = WireIn.new(raw)
-    let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?
-    assert r.u8()? == OP_CMD_SSE_OPEN
-    assert r.str()? == "custom"
-    assert r.str()? == "/e2"
-    assert r.u16()? == 2u16
-    assert r.str()? == "delta"
-    assert r.str()? == "done"
+    assert raw.len() > BWOP_HEADER_LEN
+    assert (ops.flags & FLAG_UTF16_OFFSETS) != 0u16
+    assert ops.body.byte(0u64) == OP_CMD_SSE_OPEN
+    assert std.text.from_utf8_lossy(ops.strs.view_of()) == "custom/e2deltadone"
+    assert ops.count == 1u32
 }
 
 test "pointer event descriptors route PointerEv coordinates" {
@@ -497,26 +507,20 @@ test "Cmds.fetch forwards FetchOptions.headers and View.button supports stop: tr
     let no_sc: [ShortcutDecl; 0] = []
     emit_effects(mut st, no_aims, no_sse, no_tm, no_sc, false, c.host, mut ops)
     let raw = ops.encode()
-    let r = WireIn.new(raw)
-    let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?
-    assert r.u8()? == OP_CMD_FETCH
-    assert r.u8()? == 0u8
-    assert r.str()? == "ping"
-    assert r.str()? == "POST"
-    assert r.str()? == "/api/ping"
-    assert r.str()? == ""
-    assert r.bytes()?.is_empty()
-    assert r.u16()? == 2u16
-    assert r.str()? == "Content-Type"
-    assert r.str()? == "application/json"
-    assert r.str()? == "X-Req"
-    assert r.str()? == "1"
+    assert raw.len() > BWOP_HEADER_LEN
+    assert ops.body.byte(0u64) == OP_CMD_FETCH
+    assert ops.body.byte(1u64) == 0u8
+    assert ops.bins.is_empty()
+    let arena = std.text.from_utf8_lossy(ops.strs.view_of())
+    assert arena == "pingPOST/api/pingContent-Typeapplication/jsonX-Req1"
 
     let v = View.from_core<Empty>(ViewCore.new_render(Store.new(), false))
     v.button("b1", "Normal", Empty {})
     v.button("b2", "Stop", Empty {}, stop: true)
-    assert v.core.tree.nodes[0u64].handlers[0u64].flags == 0u8
-    assert v.core.tree.nodes[2u64].handlers[0u64].flags == 2u8
+    let h0 = v.core.tree.nodes[0u64].handler_off.to_u64()
+    let h2 = v.core.tree.nodes[2u64].handler_off.to_u64()
+    assert v.core.tree.handlers[h0].flags == 0u8
+    assert v.core.tree.handlers[h2].flags == 2u8
 }
 
 test "global shortcuts encode, diff, skip SSR, and route KeyEv" {

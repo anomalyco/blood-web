@@ -8,12 +8,12 @@ priv fn is_transform_prop(p: Prop) -> bool {
     }
 }
 
-priv fn emit_node_bindings(n: Node, store: Store, force_all: bool, mut ops: OpBuf) {
+priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_all: bool, mut ops: OpBuf) {
     let reduced = store.reduced_motion
     let tf_dirty = force_all
     if !tf_dirty {
-        for j in 0..n.bindings.len() {
-            let b = n.bindings[j]
+        for j in 0..bindings.len() {
+            let b = bindings[j]
             if is_transform_prop(b.prop) && store.num_is_dirty(b.num) {
                 tf_dirty = true
                 break
@@ -23,8 +23,8 @@ priv fn emit_node_bindings(n: Node, store: Store, force_all: bool, mut ops: OpBu
     let touches_tf = false
     let has_tf = false
     let tf = std.bytes.Bytes.new()
-    for j in 0..n.bindings.len() {
-        let b = n.bindings[j]
+    for j in 0..bindings.len() {
+        let b = bindings[j]
         let is_tf = is_transform_prop(b.prop)
         if is_tf {
             if !tf_dirty { continue }
@@ -116,16 +116,18 @@ pub fn emit_bindings(tree: Tree, mut store: Store, mut ops: OpBuf, include_new_n
     for bi in 0..tree.bound_nodes.len() {
         let idx = tree.bound_nodes[bi].to_u64()
         let n = tree.nodes[idx]
-        if n.dom_id == 0u32 || n.bindings.is_empty() { continue }
+        if n.dom_id == 0u32 || n.extra_idx == NO_NODE { continue }
+        let bindings = tree.extras[n.extra_idx.to_u64()].bindings
+        if bindings.is_empty() { continue }
         let force_all = include_new_nodes && n.bindings_dirty
         if !force_all && !has_dirty { continue }
         if !force_all {
-            let hit = for j in 0..n.bindings.len() {
-                if store.num_is_dirty(n.bindings[j].num) { break true }
+            let hit = for j in 0..bindings.len() {
+                if store.num_is_dirty(bindings[j].num) { break true }
             } else { false }
             if !hit { continue }
         }
-        emit_node_bindings(n, store, force_all, mut ops)
+        emit_node_bindings(n, bindings, store, force_all, mut ops)
     }
     store.clear_dirty_springs()
 }

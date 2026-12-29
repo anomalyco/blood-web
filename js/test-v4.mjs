@@ -224,22 +224,30 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
     createElement: (t) => new FakeEl(t, 1),
     createTextNode: (s) => { const n = new FakeEl("#text", 3); n.nodeValue = s; return n; },
   };
-  function mkPatch(epoch, count, body) {
-    const out = new Uint8Array(16 + body.length);
+  function mkPatch(epoch, count, body, strArena = "", bins = new Uint8Array(0)) {
+    const sb = te.encode(strArena);
+    const out = new Uint8Array(24 + body.length + sb.length + bins.length);
     const dv = new DataView(out.buffer);
     dv.setUint32(0, 0x504f5742, true);
-    dv.setUint32(4, 4, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true); // FLAG_UTF16_OFFSETS
     dv.setUint32(8, epoch, true);
     dv.setUint32(12, count, true);
-    out.set(body, 16);
+    dv.setUint32(16, body.length, true);
+    dv.setUint32(20, sb.length, true);
+    out.set(body, 24);
+    out.set(sb, 24 + body.length);
+    out.set(bins, 24 + body.length + sb.length);
     return out;
   }
   const bytes = [];
+  let arena = "";
   const u8 = (v) => bytes.push(v & 255);
   const u16 = (v) => { u8(v); u8(v >> 8); };
   const u32 = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
   const u64 = (v) => { u32(v); u32(0); };
-  const str = (s) => { const b = te.encode(s); u32(b.length); for (const x of b) u8(x); };
+  const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+  const str = (s) => { const off = arena.length; arena += s; v32(off); v32(s.length); };
   // 1: div (h=1, click id=10), 2: button (h=2, click id=20, flags=3 prevent|stop), 3: input (h=3, input id=30)
   u8(1); u32(1); str("div"); u64(101);
   u8(8); u32(1); str("class"); str("box");
@@ -251,7 +259,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   u8(12); u32(3); u16(1); u8(12); u8(0); u64(30);
   u8(4); u32(1); u32(3);
   u8(4); u32(0); u32(1);
-  const mountPatch = mkPatch(1, 10, new Uint8Array(bytes));
+  const mountPatch = mkPatch(1, 10, new Uint8Array(bytes), arena);
   const rmPatch = mkPatch(2, 1, new Uint8Array([6, 1, 0, 0, 0]));
 
   const events = [];
@@ -314,4 +322,170 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   }
 }
 
-console.log("ok: test-v4.mjs (6/6 groups passed)");
+// 7. blood-core: UTF-16 arena (BMP + surrogate pair), OP_CLEAR_CHILDREN, OP_DEF_SLOTS/OP_SPAWN_SLOTS,
+//    SET_PROP_STR detach, and OP_CMD_CAP.
+{
+  const te = new TextEncoder();
+  class FakeNode {
+    constructor(tag, type = 1, val = "") {
+      this.tagName = tag.toUpperCase();
+      this.nodeType = type;
+      this.className = "";
+      this.nodeValue = val;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.attrs = new Map();
+      this.listeners = new Map();
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] || null) : null;
+    }
+    appendChild(c) {
+      if (c.nodeType === 11) {
+        const kids = c.childNodes.slice();
+        c.childNodes = [];
+        for (const k of kids) this.appendChild(k);
+        return c;
+      }
+      c.parentNode = this;
+      this.childNodes.push(c);
+      return c;
+    }
+    removeChild(c) {
+      const i = this.childNodes.indexOf(c);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      c.parentNode = null;
+    }
+    cloneNode(deep) {
+      const n = new FakeNode(this.tagName, this.nodeType, this.nodeValue);
+      n.className = this.className;
+      if (deep) for (const k of this.childNodes) n.appendChild(k.cloneNode(true));
+      return n;
+    }
+    set innerHTML(html) {
+      // Minimal stub for `<tr><td> </td><td><a> </a></td></tr>`
+      if (html.startsWith("<tr>")) {
+        const tr = new FakeNode("tr");
+        const td1 = new FakeNode("td"); td1.appendChild(new FakeNode("#text", 3, " "));
+        const td2 = new FakeNode("td"); const a = new FakeNode("a"); a.appendChild(new FakeNode("#text", 3, " ")); td2.appendChild(a);
+        tr.appendChild(td1); tr.appendChild(td2);
+        this.content = { firstChild: tr };
+      }
+    }
+    setAttribute(k, v) { this.attrs.set(k, v); }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(n, fn) { this.listeners.set(n, fn); }
+    removeEventListener(n, fn) { if (this.listeners.get(n) === fn) this.listeners.delete(n); }
+    set textContent(v) { this.childNodes = []; this.nodeValue = v; }
+  }
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (t) => new FakeNode(t, 1),
+    createTextNode: (s) => new FakeNode("#text", 3, s),
+    createDocumentFragment: () => new FakeNode("#frag", 11),
+  };
+  function makeEnc() {
+    const ops = []; let arena = ""; const bins = []; let count = 0;
+    const u8 = (v) => ops.push(v & 255);
+    const u32 = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+    const u64 = (v) => { u32(v); u32(0); };
+    const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+    const str = (s) => { const off = arena.length; arena += s; v32(off); v32(s.length); };
+    const bin = (arr) => { const off = bins.length; for (const b of arr) bins.push(b); v32(off); v32(arr.length); };
+    return {
+      u8, u32, u64, v32, str, bin, op(c) { count++; u8(c); },
+      done(epoch = 1) {
+        const sb = te.encode(arena);
+        const out = new Uint8Array(24 + ops.length + sb.length + bins.length);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, 0x504f5742, true);
+        dv.setUint16(4, 4, true);
+        dv.setUint16(6, 1, true);
+        dv.setUint32(8, epoch, true);
+        dv.setUint32(12, count, true);
+        dv.setUint32(16, ops.length, true);
+        dv.setUint32(20, sb.length, true);
+        out.set(ops, 24);
+        out.set(sb, 24 + ops.length);
+        out.set(bins, 24 + ops.length + sb.length);
+        return out;
+      },
+    };
+  }
+  const e = makeEnc();
+  // tbody (h=1)
+  e.op(1); e.u32(1); e.str("tbody"); e.u64(0);
+  e.op(4); e.u32(0); e.u32(1);
+  // DEF_TEMPLATE 7
+  e.op(33); e.u32(7); e.str("<tr><td> </td><td><a> </a></td></tr>");
+  // DEF_SLOTS 7 leaf=1, 3 paths: [0,0] (id text), [1,0] (a), [1,0,0] (lbl text, prefix of [1,0]!)
+  e.op(35); e.u32(7); e.u8(1); e.u32(3);
+  e.u8(2); e.v32(0); e.v32(0);
+  e.u8(2); e.v32(1); e.v32(0);
+  e.u8(3); e.v32(1); e.v32(0); e.v32(0);
+  // SPAWN_SLOTS x2 attached to tbody (attach=2) with BMP + emoji surrogate pair!
+  e.op(36); e.u32(7); e.u32(2); e.u32(10);
+  e.u8(2); e.u8(1); e.str("1"); e.u8(3); e.str("a—b");
+  e.u8(1); e.u8(2); e.u8(1); e.u32(77);
+  e.op(36); e.u32(7); e.u32(2); e.u32(20);
+  e.u8(2); e.u8(1); e.str("2"); e.u8(3); e.str("😀ok");
+  e.u8(1); e.u8(2); e.u8(1); e.u32(88);
+  // Large arena (>1 KiB) + SET_PROP_STR >= 13 chars on non-form element
+  const pad = "x".repeat(1100);
+  e.op(10); e.u32(1); e.str("customProp"); e.str("detached-value-12345");
+  e.op(10); e.u32(1); e.str("padProp"); e.str(pad);
+  // CMD_CAP audio with trailing binary payload
+  e.op(38); e.u8(3); e.str(""); e.bin([0xde, 0xad, 0xbe, 0xef]);
+  const mountP = e.done(1);
+
+  const clr = makeEnc();
+  clr.op(32); clr.u32(1);
+  const clrP = clr.done(2);
+
+  const audioSeen = [];
+  globalThis.window.__bw_caps = { audio: (d) => audioSeen.push([...d]) };
+  const clicks = [];
+  let reply = new Uint8Array(0);
+  const rt = {
+    wasmBytes: 0,
+    call(op, _id, input) {
+      if (op === 3) return mountP;
+      if (op === 2) {
+        const dv = new DataView(input.buffer, input.byteOffset, input.byteLength);
+        clicks.push(Number(dv.getBigUint64(6, true)));
+        const r = reply; reply = new Uint8Array(0); return r;
+      }
+      return new Uint8Array(0);
+    },
+  };
+  try {
+    const root = new FakeNode("div");
+    const inst = mountIsland(root, rt, 1, "s");
+    const tbody = root.childNodes[0];
+    assert.equal(tbody.childNodes.length, 2);
+    const r1 = tbody.childNodes[0], r2 = tbody.childNodes[1];
+    assert.equal(r1.childNodes[1].childNodes[0].childNodes[0].nodeValue, "a—b");
+    assert.equal(r2.childNodes[1].childNodes[0].childNodes[0].nodeValue, "😀ok");
+    assert.equal(r1.__bspan, 3);
+    assert.equal(tbody.customProp, "detached-value-12345");
+    assert.deepEqual(audioSeen, [[0xde, 0xad, 0xbe, 0xef]]);
+
+    const a2 = r2.childNodes[1].childNodes[0];
+    reply = clrP;
+    root.listeners.get("click")({ target: a2 });
+    assert.deepEqual(clicks, [88]);
+    assert.equal(tbody.childNodes.length, 0);
+    // Span-drop cleared nodes[20..23], so clicking detached a2 is ignored!
+    root.listeners.get("click")({ target: a2 });
+    assert.deepEqual(clicks, [88]);
+    inst.unmount();
+  } finally {
+    delete globalThis.window.__bw_caps;
+    globalThis.document = origDoc;
+  }
+}
+
+console.log("ok: test-v4.mjs (7/7 groups passed)");

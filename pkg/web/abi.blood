@@ -17,21 +17,12 @@ pub fn serve(
 
     if op == web.ABI_READ {
         let n = web.copy_last_out(table.last_out, mut out)
+        if n <= out.len() { table.last_out = [] }
         let _ = std.hot.try_box_put<web.InstanceTable>(h, move table)
         return n
     }
 
-    if op == web.ABI_CLOSE {
-        let keep: Vec<web.IslandEntry> = []
-        let old = std.mem.replace(mut table.islands, [])
-        for item in move old {
-            if item.id != arg { keep.push(move item) }
-        }
-        table.islands = move keep
-        table.last_out = []
-        let _ = std.hot.try_box_put<web.InstanceTable>(h, move table)
-        return 0u64
-    }
+
 
     if op == web.ABI_FRAME || op == web.ABI_LAYOUT {
         let found: Option<u64> = .None
@@ -87,6 +78,7 @@ pub fn serve(
     islands(mut b)
     let web.Bundle { table: done_table, .. } = b
     let n = web.copy_last_out(done_table.last_out, mut out)
+    if n <= out.len() { done_table.last_out = [] }
     let _ = std.hot.try_box_put<web.InstanceTable>(h, move done_table)
     n
 }

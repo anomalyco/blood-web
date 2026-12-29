@@ -165,9 +165,10 @@ pub fn View.island<M, S: Wire, C, P: Wire + Default + Storable>(
 pub struct IslandEntry {
     pub id: u32
     pub part_name: str
-    pub state_bytes: Vec<u8>
+    pub state_box: u64
     pub store: Store
     pub rec: Reconciler
+    pub ops: OpBuf
     pub pending_cmds: Vec<HostCmd>
     pub dirty: bool
     pub restore_status: Option<(u8, str)>
@@ -207,19 +208,24 @@ priv fn run_commit_with_state<S, M, P>(
     adopt: bool,
 ) -> Vec<u8> {
     let store = std.mem.replace(mut entry.store, Store.new())
-    let v = View.from_core<M>(ViewCore.new_render(move store, false))
+    let spare = entry.rec.take_spare()
+    let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
+    let memo_ok = !adopt && entry.rec.mounted && !entry.rec.force_clear
+    let v = View.from_core<M>(ViewCore.new_render_with(move store, move spare, move memos, memo_ok))
     let draw_fn = part.draw
     draw_fn(state, mut v)
     let View { core, routed: _ } = v
     let ViewCore {
-        tree, store: next_store, aims, sse_decls, timer_decls, shortcut_decls, wants_route, ..
+        tree, store: next_store, memos: next_memos, memo_subs,
+        aims, sse_decls, timer_decls, shortcut_decls, wants_route, ..
     } = core
+    entry.rec.memos = move next_memos
     next_store.sweep()
-    let ops = OpBuf.new()
+    let ops = std.mem.replace(mut entry.ops, OpBuf.new())
     if adopt {
-        entry.rec.adopt(move tree, mut ops)
+        entry.rec.adopt_with_memos(move tree, move memo_subs, mut ops)
     } else {
-        entry.rec.commit(move tree, mut ops)
+        entry.rec.commit_with_memos(move tree, move memo_subs, mut ops)
     }
     if std.mem.replace(mut entry.restore_status, .None) is .Some((st, note)) {
         ops.meta_restore(st, note)
@@ -230,16 +236,20 @@ priv fn run_commit_with_state<S, M, P>(
     next_store.hydrated = true
     entry.store = move next_store
     entry.dirty = false
-    ops.encode()
+    let encoded = ops.encode()
+    entry.ops = move ops
+    encoded
 }
 
-priv fn run_commit<S: Wire, M, P>(
+priv fn run_commit<S: Storable, M, P>(
     mut entry: IslandEntry,
     part: Part<S, M, P>,
     adopt: bool,
 ) -> Vec<u8> {
-    let .Ok(state) = try { decode_raw<S>(entry.state_bytes)? } else { return [] }
-    run_commit_with_state(mut entry, part, state, adopt)
+    let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return [] }
+    let out = run_commit_with_state(mut entry, part, state, adopt)
+    let _ = std.hot.try_box_put<S>(entry.state_box, move state)
+    out
 }
 
 priv fn run_event<S: Wire + Storable, M: Storable, P>(
@@ -297,20 +307,22 @@ priv fn run_event<S: Wire + Storable, M: Storable, P>(
         return []
     }
 
-    let .Ok(state) = try { decode_raw<S>(entry.state_bytes)? } else { return [] }
+    let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return [] }
     let store = std.mem.replace(mut entry.store, Store.new())
-    let v = View.from_core<M>(ViewCore.new_route(move store, move target, move payload))
+    let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
+    let v = View.from_core<M>(ViewCore.new_route_with(move store, move memos, move target, move payload))
     let draw_fn = part.draw
     draw_fn(state, mut v)
     let View { core, routed } = v
-    let local_dirty = core.local_dirty
-    entry.store = core.store
+    let ViewCore { store: r_store, memos: r_memos, local_dirty, .. } = core
+    entry.store = move r_store
+    entry.rec.memos = move r_memos
 
     if routed.is_empty() && !local_dirty {
+        let _ = std.hot.try_box_put<S>(entry.state_box, move state)
         return []
     }
 
-    let had_msgs = !routed.is_empty()
     let queue = move routed
     let on_fn = part.on
     let all_skip = !local_dirty
@@ -335,14 +347,14 @@ priv fn run_event<S: Wire + Storable, M: Storable, P>(
             }
         }
     }
-    if had_msgs {
-        entry.state_bytes = encode_raw<S>(state)
-    }
     if all_skip && entry.pending_cmds.is_empty() {
+        let _ = std.hot.try_box_put<S>(entry.state_box, move state)
         return []
     }
     entry.dirty = true
-    run_commit_with_state(mut entry, part, state, false)
+    let out = run_commit_with_state(mut entry, part, state, false)
+    let _ = std.hot.try_box_put<S>(entry.state_box, move state)
+    out
 }
 
 pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>(
@@ -376,9 +388,10 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
         let entry = IslandEntry {
             id: b.arg,
             part_name: part.name.clone(),
-            state_bytes: encode_raw<S>(state),
+            state_box: std.hot.box_new(move state),
             store: move store,
             rec: Reconciler.new(),
+            ops: OpBuf.new(),
             pending_cmds: move pending,
             dirty: true,
             restore_status: .None,
@@ -460,9 +473,10 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
         let entry = IslandEntry {
             id: b.arg,
             part_name: part.name.clone(),
-            state_bytes: encode_raw<S>(state),
+            state_box: std.hot.box_new(move state),
             store: move store,
             rec: move rec,
+            ops: OpBuf.new(),
             pending_cmds: [],
             dirty: true,
             restore_status: .Some((status, note.clone())),
@@ -485,14 +499,28 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
         b.table.last_out = run_commit(mut b.table.islands[idx], part, false)
     } else if b.op == ABI_EVENT {
         b.table.last_out = run_event(mut b.table.islands[idx], part, b.input)
+    } else if b.op == ABI_CLOSE {
+        let sbox = b.table.islands[idx].state_box
+        let _ = std.hot.try_box_drop<S>(sbox)
+        let _ = try { b.table.islands.remove(idx)? }
+        b.table.last_out = []
     } else if b.op == ABI_SNAPSHOT {
+        let sbox = b.table.islands[idx].state_box
+        let sbytes: Vec<u8> = match std.hot.try_box_take<S>(sbox) {
+            .Some(st) => {
+                let enc = encode_raw<S>(st)
+                let _ = std.hot.try_box_put<S>(sbox, move st)
+                enc
+            },
+            .None => [],
+        }
         let out = WireOut.with_capacity(1024u64)
         out.u32(SNAP_MAGIC)
         out.u32(SNAP_VERSION)
         out.str(part.name)
         out.u32(part.version)
         out.u64(Wire.schema<S>())
-        out.bytes(b.table.islands[idx].state_bytes)
+        out.bytes(sbytes)
         write_store_snap(b.table.islands[idx].store, mut out)
         write_tree_snap(b.table.islands[idx].rec.current, b.table.islands[idx].rec.next_dom_id, mut out)
         b.table.last_out = out.into_vec()
@@ -501,8 +529,8 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
 
 pub fn copy_last_out(data: [u8], mut out: [u8]) -> u64 {
     let n = data.len()
-    if n <= out.len() {
-        for i in 0..n { out[i] = data[i] }
+    if n <= out.len() && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], data)
     }
     n
 }

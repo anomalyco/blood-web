@@ -1,323 +1,13 @@
-/// Non-generic `BWOP` v4 binary opcode buffer, keyed DOM reconciler,
-/// zero-create SSR adopter, and spring layout/frame emitter.
+/// Non-generic keyed DOM reconciler over the flat-arena `Tree`:
+/// zero-alloc prefix scan, suffix scan, `OP_CLEAR_CHILDREN` bulk clear/replace,
+/// `O(M log M)` LIS reordering, `OP_CLONE_SEQ` template cloning, and `View.memo`.
 namespace web
 
-pub const BWOP_MAGIC: u32 = 0x504f_5742u32 // "BWOP" LE
-pub const BWOP_VERSION: u32 = 4u32
-
-pub const OP_CREATE_EL: u8 = 1u8
-pub const OP_CREATE_TEXT: u8 = 2u8
-pub const OP_CREATE_HTML: u8 = 3u8
-pub const OP_APPEND: u8 = 4u8
-pub const OP_INSERT_BEFORE: u8 = 5u8
-pub const OP_REMOVE: u8 = 6u8
-pub const OP_SET_TEXT: u8 = 7u8
-pub const OP_SET_ATTR: u8 = 8u8
-pub const OP_DEL_ATTR: u8 = 9u8
-pub const OP_SET_PROP_STR: u8 = 10u8
-pub const OP_SET_PROP_BOOL: u8 = 11u8
-pub const OP_SET_HANDLERS: u8 = 12u8
-pub const OP_ADOPT_EL: u8 = 13u8
-pub const OP_ADOPT_TEXT: u8 = 14u8
-pub const OP_SET_STYLE: u8 = 15u8
-pub const OP_MEASURE_AIM: u8 = 16u8
-pub const OP_NEED_FRAME: u8 = 17u8
-pub const OP_CMD_FETCH: u8 = 18u8
-pub const OP_CMD_ABORT: u8 = 19u8
-pub const OP_CMD_SSE_OPEN: u8 = 20u8
-pub const OP_CMD_SSE_CLOSE: u8 = 21u8
-pub const OP_CMD_TIMER: u8 = 22u8
-pub const OP_CMD_TIMER_CANCEL: u8 = 23u8
-pub const OP_CMD_FOCUS: u8 = 24u8
-pub const OP_CMD_NAVIGATE: u8 = 25u8
-pub const OP_CMD_ROUTE_SUB: u8 = 26u8
-pub const OP_CLEAR_ROOT: u8 = 27u8
-pub const OP_META_RESTORE: u8 = 28u8
-pub const OP_SET_COLLAPSE: u8 = 29u8
-pub const OP_NEED_COMMIT: u8 = 30u8
-pub const OP_CMD_SHORTCUTS: u8 = 31u8
-
-pub struct OpBuf {
-    pub body: std.bytes.Bytes
-    pub count: u32
-    pub epoch: u32
-}
-
-pub fn OpBuf.new() -> OpBuf {
-    OpBuf { body: std.bytes.Bytes.new(), count: 0u32, epoch: 1u32 }
-}
-
-pub fn OpBuf.clear(mut b: OpBuf, epoch: u32) {
-    b.body.clear()
-    b.count = 0u32
-    b.epoch = epoch
-}
-
-priv fn push_str(mut b: OpBuf, s: str) {
-    b.body.push_u32_le(s.len().to_u32())
-    b.body.push_str(s)
-}
-
-priv fn push_bytes(mut b: OpBuf, data: [u8]) {
-    b.body.push_u32_le(data.len().to_u32())
-    b.body.push_bytes(data)
-}
-
-pub fn OpBuf.create_el(mut b: OpBuf, h: u32, tag: str, key_id: u64) {
-    b.body.push_byte(OP_CREATE_EL)
-    b.body.push_u32_le(h)
-    push_str(mut b, tag)
-    b.body.push_u64_le(key_id)
-    b.count += 1u32
-}
-
-pub fn OpBuf.create_text(mut b: OpBuf, h: u32, text: str) {
-    b.body.push_byte(OP_CREATE_TEXT)
-    b.body.push_u32_le(h)
-    push_str(mut b, text)
-    b.count += 1u32
-}
-
-pub fn OpBuf.create_html(mut b: OpBuf, h: u32, html: str) {
-    b.body.push_byte(OP_CREATE_HTML)
-    b.body.push_u32_le(h)
-    push_str(mut b, html)
-    b.count += 1u32
-}
-
-pub fn OpBuf.append(mut b: OpBuf, parent: u32, child: u32) {
-    b.body.push_byte(OP_APPEND)
-    b.body.push_u32_le(parent)
-    b.body.push_u32_le(child)
-    b.count += 1u32
-}
-
-pub fn OpBuf.insert_before(mut b: OpBuf, parent: u32, child: u32, before: u32) {
-    b.body.push_byte(OP_INSERT_BEFORE)
-    b.body.push_u32_le(parent)
-    b.body.push_u32_le(child)
-    b.body.push_u32_le(before)
-    b.count += 1u32
-}
-
-pub fn OpBuf.remove(mut b: OpBuf, h: u32) {
-    b.body.push_byte(OP_REMOVE)
-    b.body.push_u32_le(h)
-    b.count += 1u32
-}
-
-pub fn OpBuf.set_text(mut b: OpBuf, h: u32, text: str) {
-    b.body.push_byte(OP_SET_TEXT)
-    b.body.push_u32_le(h)
-    push_str(mut b, text)
-    b.count += 1u32
-}
-
-pub fn OpBuf.set_attr(mut b: OpBuf, h: u32, name: str, val: str) {
-    b.body.push_byte(OP_SET_ATTR)
-    b.body.push_u32_le(h)
-    push_str(mut b, name)
-    push_str(mut b, val)
-    b.count += 1u32
-}
-
-pub fn OpBuf.del_attr(mut b: OpBuf, h: u32, name: str) {
-    b.body.push_byte(OP_DEL_ATTR)
-    b.body.push_u32_le(h)
-    push_str(mut b, name)
-    b.count += 1u32
-}
-
-pub fn OpBuf.set_prop_str(mut b: OpBuf, h: u32, name: str, val: str) {
-    b.body.push_byte(OP_SET_PROP_STR)
-    b.body.push_u32_le(h)
-    push_str(mut b, name)
-    push_str(mut b, val)
-    b.count += 1u32
-}
-
-pub fn OpBuf.set_prop_bool(mut b: OpBuf, h: u32, name: str, val: bool) {
-    b.body.push_byte(OP_SET_PROP_BOOL)
-    b.body.push_u32_le(h)
-    push_str(mut b, name)
-    b.body.push_byte(if val { 1u8 } else { 0u8 })
-    b.count += 1u32
-}
-
-pub fn OpBuf.set_handlers(mut b: OpBuf, h: u32, hs: [HandlerSpec]) {
-    b.body.push_byte(OP_SET_HANDLERS)
-    b.body.push_u32_le(h)
-    b.body.push_u16_le(hs.len().to_u16())
-    for i in 0..hs.len() {
-        b.body.push_byte(hs[i].ev_code)
-        b.body.push_byte(hs[i].flags)
-        b.body.push_u64_le(hs[i].id)
-    }
-    b.count += 1u32
-}
-
-pub fn OpBuf.adopt_el(mut b: OpBuf, h: u32, parent: u32, child_idx: u32, tag: str, key_id: u64) {
-    b.body.push_byte(OP_ADOPT_EL)
-    b.body.push_u32_le(h)
-    b.body.push_u32_le(parent)
-    b.body.push_u32_le(child_idx)
-    push_str(mut b, tag)
-    b.body.push_u64_le(key_id)
-    b.count += 1u32
-}
-
-pub fn OpBuf.adopt_text(mut b: OpBuf, h: u32, parent: u32, child_idx: u32, text: str) {
-    b.body.push_byte(OP_ADOPT_TEXT)
-    b.body.push_u32_le(h)
-    b.body.push_u32_le(parent)
-    b.body.push_u32_le(child_idx)
-    push_str(mut b, text)
-    b.count += 1u32
-}
-
-pub fn OpBuf.set_style(mut b: OpBuf, h: u32, prop: str, val: str) {
-    b.body.push_byte(OP_SET_STYLE)
-    b.body.push_u32_le(h)
-    push_str(mut b, prop)
-    push_str(mut b, val)
-    b.count += 1u32
-}
-
-pub fn OpBuf.measure_aim(mut b: OpBuf, a: AimReq) {
-    b.body.push_byte(OP_MEASURE_AIM)
-    b.body.push_u64_le(a.spring_id)
-    b.body.push_u64_le(a.target_key)
-    b.body.push_u64_le(a.container_key)
-    b.body.push_byte(a.edge)
-    b.count += 1u32
-}
-
-pub fn OpBuf.need_frame(mut b: OpBuf, active: bool) {
-    b.body.push_byte(OP_NEED_FRAME)
-    b.body.push_byte(if active { 1u8 } else { 0u8 })
-    b.count += 1u32
-}
-
-pub fn OpBuf.cmd_fetch(mut b: OpBuf, kind: u8, key: str, method: str, url: str, ct: str, body: [u8], headers: [(str, str)]) {
-    b.body.push_byte(OP_CMD_FETCH)
-    b.body.push_byte(kind)
-    push_str(mut b, key)
-    push_str(mut b, method)
-    push_str(mut b, url)
-    push_str(mut b, ct)
-    push_bytes(mut b, body)
-    let nh = if headers.len() > 65535u64 { 65535u64 } else { headers.len() }
-    b.body.push_u16_le(nh.to_u16())
-    for i in 0..nh {
-        push_str(mut b, headers[i].0)
-        push_str(mut b, headers[i].1)
-    }
-    b.count += 1u32
-}
-
-pub fn OpBuf.cmd_abort(mut b: OpBuf, key: str) {
-    b.body.push_byte(OP_CMD_ABORT)
-    push_str(mut b, key)
-    b.count += 1u32
-}
-
-pub fn OpBuf.cmd_sse_open(mut b: OpBuf, key: str, url: str, events: [str]) {
-    b.body.push_byte(OP_CMD_SSE_OPEN)
-    push_str(mut b, key)
-    push_str(mut b, url)
-    let n = if events.len() > 65535u64 { 65535u64 } else { events.len() }
-    b.body.push_u16_le(n.to_u16())
-    for i in 0..n { push_str(mut b, events[i]) }
-    b.count += 1u32
-}
-
-pub fn OpBuf.cmd_sse_close(mut b: OpBuf, key: str) {
-    b.body.push_byte(OP_CMD_SSE_CLOSE)
-    push_str(mut b, key)
-    b.count += 1u32
-}
-
-pub fn OpBuf.cmd_timer(mut b: OpBuf, key: str, ms: u32) {
-    b.body.push_byte(OP_CMD_TIMER)
-    push_str(mut b, key)
-    b.body.push_u32_le(ms)
-    b.count += 1u32
-}
-
-pub fn OpBuf.cmd_timer_cancel(mut b: OpBuf, key: str) {
-    b.body.push_byte(OP_CMD_TIMER_CANCEL)
-    push_str(mut b, key)
-    b.count += 1u32
-}
-
-pub fn OpBuf.cmd_focus(mut b: OpBuf, key_id: u64) {
-    b.body.push_byte(OP_CMD_FOCUS)
-    b.body.push_u64_le(key_id)
-    b.count += 1u32
-}
-
-pub fn OpBuf.cmd_navigate(mut b: OpBuf, url: str, replace: bool) {
-    b.body.push_byte(OP_CMD_NAVIGATE)
-    push_str(mut b, url)
-    b.body.push_byte(if replace { 1u8 } else { 0u8 })
-    b.count += 1u32
-}
-
-pub fn OpBuf.cmd_route_sub(mut b: OpBuf, active: bool) {
-    b.body.push_byte(OP_CMD_ROUTE_SUB)
-    b.body.push_byte(if active { 1u8 } else { 0u8 })
-    b.count += 1u32
-}
-
-pub fn OpBuf.clear_root(mut b: OpBuf) {
-    b.body.push_byte(OP_CLEAR_ROOT)
-    b.count += 1u32
-}
-
-pub fn OpBuf.meta_restore(mut b: OpBuf, status: u8, note: str) {
-    b.body.push_byte(OP_META_RESTORE)
-    b.body.push_byte(status)
-    push_str(mut b, note)
-    b.count += 1u32
-}
-
-pub fn OpBuf.set_collapse(mut b: OpBuf, h: u32, progress: f32) {
-    b.body.push_byte(OP_SET_COLLAPSE)
-    b.body.push_u32_le(h)
-    b.body.push_u32_le(std.f32.to_bits(progress))
-    b.count += 1u32
-}
-
-pub fn OpBuf.need_commit(mut b: OpBuf) {
-    b.body.push_byte(OP_NEED_COMMIT)
-    b.count += 1u32
-}
-
-pub fn OpBuf.cmd_shortcuts(mut b: OpBuf, list: [ShortcutDecl]) {
-    b.body.push_byte(OP_CMD_SHORTCUTS)
-    let n = if list.len() > 65535u64 { 65535u64 } else { list.len() }
-    b.body.push_u16_le(n.to_u16())
-    for i in 0..n {
-        push_str(mut b, list[i].id)
-        push_str(mut b, list[i].key)
-        b.body.push_byte(list[i].flags)
-    }
-    b.count += 1u32
-}
-
-pub fn OpBuf.encode(b: OpBuf) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(16u64 + b.body.len())
-    out.push_u32_le(BWOP_MAGIC)
-    out.push_u32_le(BWOP_VERSION)
-    out.push_u32_le(b.epoch)
-    out.push_u32_le(b.count)
-    out.push_bytes(b.body.view_of())
-    std.bytes.Bytes.into_vec(move out)
-}
-
-/// Non-generic reconciler tracking the live `Tree` and DOM handle allocator.
 pub struct Reconciler {
     pub current: Tree
+    pub spare: Tree
+    pub tpls: TplCache
+    pub memos: MemoStore
     pub next_dom_id: u32
     pub epoch: u32
     pub mounted: bool
@@ -327,6 +17,9 @@ pub struct Reconciler {
 pub fn Reconciler.new() -> Reconciler {
     Reconciler {
         current: Tree.new(),
+        spare: Tree.new(),
+        tpls: TplCache.new(true),
+        memos: MemoStore.new(),
         next_dom_id: 1u32,
         epoch: 1u32,
         mounted: false,
@@ -334,304 +27,692 @@ pub fn Reconciler.new() -> Reconciler {
     }
 }
 
-priv fn alloc_id(mut next_id: u32) -> u32 {
-    let id = next_id
-    next_id += 1u32
+/// Takes the cleared spare `Tree` so the next `draw` reuses its arena capacity.
+pub fn Reconciler.take_spare(mut r: Reconciler) -> Tree {
+    let t = std.mem.replace(mut r.spare, Tree.new())
+    t.clear()
+    let nn = r.current.nodes.len()
+    if nn > 0u64 { t.nodes.reserve(nn) }
+    let na = r.current.attrs.len()
+    if na > 0u64 { t.attrs.reserve(na) }
+    let nh = r.current.handlers.len()
+    if nh > 0u64 { t.handlers.reserve(nh) }
+    t
+}
+
+priv struct DiffCtx {
+    next_id: u32
+    tpls: TplCache
+    memos: MemoStore
+    subs: Vec<Option<MemoSub>>
+}
+
+priv fn alloc_id(mut ctx: DiffCtx) -> u32 {
+    let id = ctx.next_id
+    ctx.next_id += 1u32
     id
 }
 
-priv fn emit_create(mut tree: Tree, idx: u64, parent_dom: u32, before_dom: u32, mut next_id: u32, mut ops: OpBuf) -> u32 {
-    let h = alloc_id(mut next_id)
+priv fn memo_free_subtree(t: Tree, ni: u64, mut memos: MemoStore) {
+    if memos.is_empty() { return }
+    let n = t.nodes[ni]
+    if n.kind is .Memo {
+        memos.remove(n.key_id, n.dom_id)
+        return
+    }
+    let ch = n.first_child
+    while ch != NO_NODE {
+        let ci = ch.to_u64()
+        memo_free_subtree(t, ci, mut memos)
+        ch = t.nodes[ci].next_sib
+    }
+}
+
+priv fn memo_free_siblings(t: Tree, first: u32, mut memos: MemoStore) {
+    if memos.is_empty() { return }
+    let ch = first
+    while ch != NO_NODE {
+        let ci = ch.to_u64()
+        memo_free_subtree(t, ci, mut memos)
+        ch = t.nodes[ci].next_sib
+    }
+}
+
+priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffCtx, mut ops: OpBuf) -> u32 {
+    let n = tree.nodes[idx]
+    if n.kind is .Memo {
+        return memo_create_detached(mut tree, idx, use_tpl, mut ctx, mut ops)
+    }
+    if use_tpl && (n.kind is .Elem) {
+        if tpl_lookup_or_define(mut ctx.tpls, tree, idx, mut ops) is .Some(hit) {
+            let base = ctx.next_id
+            ctx.next_id += hit.node_count
+            ops.clone_seq(hit.id, base, n.key_id)
+            let cur = base
+            tpl_bind_dfs(mut tree, idx, mut cur, mut ops)
+            return base
+        }
+    }
+    let h = alloc_id(mut ctx)
     tree.nodes[idx].dom_id = h
-    let kind = tree.nodes[idx].kind
-    match kind {
-        .Text => {
-            ops.create_text(h, tree.nodes[idx].text)
-        },
-        .RawHtml => {
-            ops.create_html(h, tree.nodes[idx].text)
-        },
+    let tlo = n.text.off.to_u64()
+    let thi = tlo + n.text.len.to_u64()
+    match n.kind {
+        .Text => ops.create_text_b(h, tree.strs.view_of()[tlo..thi]),
+        .RawHtml => ops.create_html_b(h, tree.strs.view_of()[tlo..thi]),
         .Elem => {
-            ops.create_el(h, tree.nodes[idx].tag, tree.nodes[idx].key_id)
-            for i in 0..tree.nodes[idx].attrs.len() {
-                ops.set_attr(h, tree.nodes[idx].attrs[i].name, tree.nodes[idx].attrs[i].val)
+            ops.create_el_b(h, tree.strs.view_of()[tlo..thi], n.key_id)
+            let ao = n.attr_off.to_u64()
+            let al = n.attr_len.to_u64()
+            for i in 0..al {
+                let a = tree.attrs[ao + i]
+                let nlo = a.name.off.to_u64()
+                let vlo = a.val.off.to_u64()
+                let sv = tree.strs.view_of()
+                ops.set_attr_b(h, sv[nlo..(nlo + a.name.len.to_u64())], sv[vlo..(vlo + a.val.len.to_u64())])
             }
-            if !tree.nodes[idx].handlers.is_empty() {
-                ops.set_handlers(h, tree.nodes[idx].handlers)
+            if n.handler_len > 0u16 {
+                let ho = n.handler_off.to_u64()
+                let hl = n.handler_len.to_u64()
+                ops.set_handlers(h, tree.handlers.view_of()[ho..(ho + hl)])
             }
-            let children = tree.nodes[idx].children.clone()
-            for i in 0..children.len() {
-                let _ = emit_create(mut tree, children[i].to_u64(), h, 0u32, mut next_id, mut ops)
+            if n.first_child != NO_NODE {
+                let child_tpl = n.child_count >= 4u32
+                let ch = n.first_child
+                while ch != NO_NODE {
+                    let ci = ch.to_u64()
+                    let next = tree.nodes[ci].next_sib
+                    let cd = emit_create_detached(mut tree, ci, child_tpl, mut ctx, mut ops)
+                    ops.append(h, cd)
+                    ch = next
+                }
             }
             // Apply controlled props after children so `<select>.value` matches appended `<option>`s.
-            for i in 0..tree.nodes[idx].str_props.len() {
-                ops.set_prop_str(h, tree.nodes[idx].str_props[i].name, tree.nodes[idx].str_props[i].val)
-            }
-            for i in 0..tree.nodes[idx].bool_props.len() {
-                ops.set_prop_bool(h, tree.nodes[idx].bool_props[i].name, tree.nodes[idx].bool_props[i].val)
+            if n.extra_idx != NO_NODE {
+                let ei = n.extra_idx.to_u64()
+                let nsp = tree.extras[ei].str_props.len()
+                for i in 0..nsp {
+                    let p = tree.extras[ei].str_props[i]
+                    let nlo = p.name.off.to_u64()
+                    let vlo = p.val.off.to_u64()
+                    let sv = tree.strs.view_of()
+                    ops.set_prop_str_b(h, sv[nlo..(nlo + p.name.len.to_u64())], sv[vlo..(vlo + p.val.len.to_u64())])
+                }
+                let nbp = tree.extras[ei].bool_props.len()
+                for i in 0..nbp {
+                    let p = tree.extras[ei].bool_props[i]
+                    let nlo = p.name.off.to_u64()
+                    let sv = tree.strs.view_of()
+                    ops.set_prop_bool_b(h, sv[nlo..(nlo + p.name.len.to_u64())], p.val)
+                }
             }
         },
-    }
-    if before_dom == 0u32 {
-        ops.append(parent_dom, h)
-    } else {
-        ops.insert_before(parent_dom, h, before_dom)
+        .Memo => (),
     }
     h
 }
 
-priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mut next_id: u32, mut ops: OpBuf) {
-    let h = alloc_id(mut next_id)
+priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffCtx, mut ops: OpBuf) -> u32 {
+    let n = tree.nodes[idx]
+    let sub_i = n.attr_off
+    if sub_i != MEMO_RETAINED && sub_i.to_u64() < ctx.subs.len() {
+        if std.mem.replace(mut ctx.subs[sub_i.to_u64()], .None) is .Some(sub) {
+            let MemoSub { key, rev, tree: st, has_subs } = sub
+            let root_i = st.first_root.to_u64()
+            let did = emit_create_detached(mut st, root_i, use_tpl, mut ctx, mut ops)
+            ctx.memos.put(key, rev, move st, did, has_subs)
+            tree.nodes[idx].dom_id = did
+            return did
+        }
+    }
+    // Retained memo moved to a brand-new parent: rebuild from cached tree if present.
+    if ctx.memos.by_key.lookup(n.key_id) is .Some(si) {
+        if std.mem.replace(mut ctx.memos.entries[si], .None) is .Some(old) {
+            let MemoEntry { key, rev, tree: st, has_subs, .. } = old
+            let root_i = st.first_root.to_u64()
+            let did = emit_create_detached(mut st, root_i, use_tpl, mut ctx, mut ops)
+            ctx.memos.entries[si] = .Some(MemoEntry { key, rev, tree: move st, root_did: did, has_subs })
+            tree.nodes[idx].dom_id = did
+            return did
+        }
+    }
+    let h = alloc_id(mut ctx)
+    ops.create_el(h, "span", 0u64)
     tree.nodes[idx].dom_id = h
-    let kind = tree.nodes[idx].kind
-    match kind {
-        .Text => {
-            ops.adopt_text(h, parent_dom, child_idx, tree.nodes[idx].text)
-        },
+    h
+}
+
+priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffCtx, mut ops: OpBuf) {
+    let prev_did = old_t.nodes[oi].dom_id
+    let nn = new_t.nodes[ni]
+    if nn.attr_off == MEMO_RETAINED {
+        new_t.nodes[ni].dom_id = prev_did
+        return
+    }
+    let sub_i = nn.attr_off.to_u64()
+    if sub_i >= ctx.subs.len() {
+        new_t.nodes[ni].dom_id = prev_did
+        return
+    }
+    let .Some(sub) = std.mem.replace(mut ctx.subs[sub_i], .None) else {
+        new_t.nodes[ni].dom_id = prev_did
+        return
+    }
+    let MemoSub { key, rev, tree: next_st, has_subs } = sub
+    let nroot = next_st.first_root.to_u64()
+    if ctx.memos.by_key.lookup(key) is .Some(si) {
+        if std.mem.replace(mut ctx.memos.entries[si], .None) is .Some(old_e) {
+            let oroot = old_e.tree.first_root.to_u64()
+            let did = if same_shape(old_e.tree, oroot, next_st, nroot) {
+                diff_node(old_e.tree, oroot, mut next_st, nroot, parent_dom, mut ctx, mut ops)
+                old_e.root_did
+            } else {
+                let nd = emit_create_detached(mut next_st, nroot, false, mut ctx, mut ops)
+                ops.insert_before(parent_dom, nd, old_e.root_did)
+                ops.remove(old_e.root_did)
+                nd
+            }
+            // Restore old entry briefly so MemoStore.put unindexes old handlers cleanly.
+            ctx.memos.entries[si] = .Some(move old_e)
+            ctx.memos.put(key, rev, move next_st, did, has_subs)
+            new_t.nodes[ni].dom_id = did
+            return
+        }
+    }
+    let did = emit_create_detached(mut next_st, nroot, false, mut ctx, mut ops)
+    ops.insert_before(parent_dom, did, prev_did)
+    ops.remove(prev_did)
+    ctx.memos.put(key, rev, move next_st, did, has_subs)
+    new_t.nodes[ni].dom_id = did
+}
+
+priv fn emit_create_chain(mut tree: Tree, first: u32, count: u32, parent_dom: u32, before_dom: u32, mut ctx: DiffCtx, mut ops: OpBuf) {
+    let use_tpl = ctx.tpls.enabled && count >= 4u32
+    let ch = first
+    while ch != NO_NODE {
+        let ci = ch.to_u64()
+        let next = tree.nodes[ci].next_sib
+        let h = emit_create_detached(mut tree, ci, use_tpl, mut ctx, mut ops)
+        if before_dom == 0u32 {
+            ops.append(parent_dom, h)
+        } else {
+            ops.insert_before(parent_dom, h, before_dom)
+        }
+        ch = next
+    }
+}
+
+priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mut ctx: DiffCtx, mut ops: OpBuf) {
+    let n = tree.nodes[idx]
+    if n.kind is .Memo {
+        let sub_i = n.attr_off.to_u64()
+        if sub_i < ctx.subs.len() {
+            if std.mem.replace(mut ctx.subs[sub_i], .None) is .Some(sub) {
+                let MemoSub { key, rev, tree: st, has_subs } = sub
+                let ri = st.first_root.to_u64()
+                emit_adopt(mut st, ri, parent_dom, child_idx, mut ctx, mut ops)
+                let did = st.nodes[ri].dom_id
+                ctx.memos.put(key, rev, move st, did, has_subs)
+                tree.nodes[idx].dom_id = did
+            }
+        }
+        return
+    }
+    let h = alloc_id(mut ctx)
+    tree.nodes[idx].dom_id = h
+    let tlo = n.text.off.to_u64()
+    let thi = tlo + n.text.len.to_u64()
+    match n.kind {
+        .Text => ops.adopt_text_b(h, parent_dom, child_idx, tree.strs.view_of()[tlo..thi]),
         .RawHtml => {
-            ops.adopt_text(h, parent_dom, child_idx, "")
+            let empty: [u8; 0] = []
+            ops.adopt_text_b(h, parent_dom, child_idx, empty)
         },
         .Elem => {
-            ops.adopt_el(h, parent_dom, child_idx, tree.nodes[idx].tag, tree.nodes[idx].key_id)
-            if !tree.nodes[idx].handlers.is_empty() {
-                ops.set_handlers(h, tree.nodes[idx].handlers)
+            ops.adopt_el_b(h, parent_dom, child_idx, tree.strs.view_of()[tlo..thi], n.key_id)
+            if n.handler_len > 0u16 {
+                let ho = n.handler_off.to_u64()
+                let hl = n.handler_len.to_u64()
+                ops.set_handlers(h, tree.handlers.view_of()[ho..(ho + hl)])
             }
-            let children = tree.nodes[idx].children.clone()
-            for i in 0..children.len() {
-                emit_adopt(mut tree, children[i].to_u64(), h, i.to_u32(), mut next_id, mut ops)
+            let ch = n.first_child
+            let ci_ord: u32 = 0u32
+            while ch != NO_NODE {
+                let ci = ch.to_u64()
+                let next = tree.nodes[ci].next_sib
+                emit_adopt(mut tree, ci, h, ci_ord, mut ctx, mut ops)
+                ci_ord += 1u32
+                ch = next
             }
         },
+        .Memo => (),
     }
 }
 
-priv fn same_shape(a: Node, b: Node) -> bool {
-    if a.kind != b.kind { return false }
-    if a.key_id != b.key_id { return false }
+priv fn same_shape(ot: Tree, oi: u64, nt: Tree, ni: u64) -> bool {
+    let a = ot.nodes[oi]
+    let b = nt.nodes[ni]
+    if a.kind != b.kind || a.key_id != b.key_id { return false }
     match a.kind {
-        .Elem => a.tag == b.tag,
-        .Text => true,
-        .RawHtml => a.text == b.text,
+        .Elem | .RawHtml => tree_span_eq(ot, a.text, nt, b.text),
+        .Text | .Memo => true,
     }
 }
 
-priv fn handlers_eq(a: [HandlerSpec], b: [HandlerSpec]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if a[i] != b[i] { return false }
+priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffCtx, mut ops: OpBuf) {
+    let on = old_t.nodes[oi]
+    let nn = new_t.nodes[ni]
+    if nn.kind is .Memo {
+        memo_patch(old_t, oi, mut new_t, ni, parent_dom, mut ctx, mut ops)
+        return
     }
-    true
-}
-
-priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, mut next_id: u32, mut ops: OpBuf) {
-    let h = old_t.nodes[oi].dom_id
+    let h = on.dom_id
     new_t.nodes[ni].dom_id = h
-    match new_t.nodes[ni].kind {
+    match nn.kind {
         .Text => {
-            if old_t.nodes[oi].text != new_t.nodes[ni].text {
-                ops.set_text(h, new_t.nodes[ni].text)
+            if !tree_span_eq(old_t, on.text, new_t, nn.text) {
+                let lo = nn.text.off.to_u64()
+                ops.set_text_b(h, new_t.strs.view_of()[lo..(lo + nn.text.len.to_u64())])
             }
         },
-        .RawHtml => (),
+        .RawHtml | .Memo => (),
         .Elem => {
-            // Removed attrs
-            for i in 0..old_t.nodes[oi].attrs.len() {
-                let oname = old_t.nodes[oi].attrs[i].name
-                let found = for j in 0..new_t.nodes[ni].attrs.len() {
-                    if new_t.nodes[ni].attrs[j].name == oname { break true }
-                } else { false }
-                if !found { ops.del_attr(h, oname) }
-            }
-            // Added/changed attrs
-            for j in 0..new_t.nodes[ni].attrs.len() {
-                let na = new_t.nodes[ni].attrs[j]
-                let same = for i in 0..old_t.nodes[oi].attrs.len() {
-                    if old_t.nodes[oi].attrs[i].name == na.name {
-                        break old_t.nodes[oi].attrs[i].val == na.val
+            let oao = on.attr_off.to_u64()
+            let oal = on.attr_len.to_u64()
+            let nao = nn.attr_off.to_u64()
+            let nal = nn.attr_len.to_u64()
+            if oal == 1u64 && nal == 1u64 {
+                // Ultra-common 1-attr fast path (e.g. `class="col-md-1"`).
+                let oa = old_t.attrs[oao]
+                let na = new_t.attrs[nao]
+                if tree_span_eq(old_t, oa.name, new_t, na.name) {
+                    if !tree_span_eq(old_t, oa.val, new_t, na.val) {
+                        let nlo = na.name.off.to_u64()
+                        let vlo = na.val.off.to_u64()
+                        let sv = new_t.strs.view_of()
+                        ops.set_attr_b(h, sv[nlo..(nlo + na.name.len.to_u64())], sv[vlo..(vlo + na.val.len.to_u64())])
                     }
-                } else { false }
-                if !same { ops.set_attr(h, na.name, na.val) }
-            }
-            // Controlled string props (always emit when changed; JS skips if el[k] === val)
-            for j in 0..new_t.nodes[ni].str_props.len() {
-                let np = new_t.nodes[ni].str_props[j]
-                let same = for i in 0..old_t.nodes[oi].str_props.len() {
-                    if old_t.nodes[oi].str_props[i].name == np.name && old_t.nodes[oi].str_props[i].val == np.val {
-                        break true
+                } else {
+                    let olo = oa.name.off.to_u64()
+                    ops.del_attr_b(h, old_t.strs.view_of()[olo..(olo + oa.name.len.to_u64())])
+                    let nlo = na.name.off.to_u64()
+                    let vlo = na.val.off.to_u64()
+                    let sv = new_t.strs.view_of()
+                    ops.set_attr_b(h, sv[nlo..(nlo + na.name.len.to_u64())], sv[vlo..(vlo + na.val.len.to_u64())])
+                }
+            } else if oal > 0u64 || nal > 0u64 {
+                for i in 0..oal {
+                    let oa = old_t.attrs[oao + i]
+                    let found = for j in 0..nal {
+                        if tree_span_eq(old_t, oa.name, new_t, new_t.attrs[nao + j].name) { break true }
+                    } else { false }
+                    if !found {
+                        let olo = oa.name.off.to_u64()
+                        ops.del_attr_b(h, old_t.strs.view_of()[olo..(olo + oa.name.len.to_u64())])
                     }
-                } else { false }
-                if !same { ops.set_prop_str(h, np.name, np.val) }
-            }
-            // Controlled bool props
-            for j in 0..new_t.nodes[ni].bool_props.len() {
-                let np = new_t.nodes[ni].bool_props[j]
-                let same = for i in 0..old_t.nodes[oi].bool_props.len() {
-                    if old_t.nodes[oi].bool_props[i].name == np.name && old_t.nodes[oi].bool_props[i].val == np.val {
-                        break true
+                }
+                for j in 0..nal {
+                    let na = new_t.attrs[nao + j]
+                    let same = for i in 0..oal {
+                        let oa = old_t.attrs[oao + i]
+                        if tree_span_eq(old_t, oa.name, new_t, na.name) {
+                            break tree_span_eq(old_t, oa.val, new_t, na.val)
+                        }
+                    } else { false }
+                    if !same {
+                        let nlo = na.name.off.to_u64()
+                        let vlo = na.val.off.to_u64()
+                        let sv = new_t.strs.view_of()
+                        ops.set_attr_b(h, sv[nlo..(nlo + na.name.len.to_u64())], sv[vlo..(vlo + na.val.len.to_u64())])
                     }
-                } else { false }
-                if !same { ops.set_prop_bool(h, np.name, np.val) }
+                }
             }
+
             // Handlers
-            if !handlers_eq(old_t.nodes[oi].handlers, new_t.nodes[ni].handlers) {
-                ops.set_handlers(h, new_t.nodes[ni].handlers)
+            let ohl = on.handler_len.to_u64()
+            let nhl = nn.handler_len.to_u64()
+            if ohl != nhl {
+                let nho = nn.handler_off.to_u64()
+                ops.set_handlers(h, new_t.handlers.view_of()[nho..(nho + nhl)])
+            } else if nhl > 0u64 {
+                let oho = on.handler_off.to_u64()
+                let nho = nn.handler_off.to_u64()
+                let eq = for i in 0..nhl {
+                    if old_t.handlers[oho + i] != new_t.handlers[nho + i] { break false }
+                } else { true }
+                if !eq {
+                    ops.set_handlers(h, new_t.handlers.view_of()[nho..(nho + nhl)])
+                }
             }
-            // Bindings: only re-emit unchanged bindings when one of their springs is dirty.
-            if old_t.nodes[oi].bindings == new_t.nodes[ni].bindings {
+
+            // Cold side-table: controlled props + spring bindings
+            if on.extra_idx != NO_NODE || nn.extra_idx != NO_NODE {
+                diff_extras(old_t, on.extra_idx, mut new_t, ni, nn.extra_idx, h, mut ops)
+            } else {
                 new_t.nodes[ni].bindings_dirty = false
             }
-            // Children
-            if !old_t.nodes[oi].children.is_empty() || !new_t.nodes[ni].children.is_empty() {
-                let old_ch = old_t.nodes[oi].children.clone()
-                let new_ch = new_t.nodes[ni].children.clone()
-                diff_children(old_t, old_ch, mut new_t, new_ch, h, mut next_id, mut ops)
+
+            // Children (zero-alloc intrusive walk!)
+            if on.child_count > 0u32 || nn.child_count > 0u32 {
+                diff_children(old_t, on.first_child, on.child_count, mut new_t, nn.first_child, nn.child_count, h, mut ctx, mut ops)
             }
         },
     }
+}
+
+priv fn diff_extras(old_t: Tree, oei_u: u32, mut new_t: Tree, ni: u64, nei_u: u32, h: u32, mut ops: OpBuf) {
+    if nei_u == NO_NODE {
+        new_t.nodes[ni].bindings_dirty = false
+        return
+    }
+    let nei = nei_u.to_u64()
+    let has_old = oei_u != NO_NODE
+    let oei = if has_old { oei_u.to_u64() } else { 0u64 }
+    let nsp = new_t.extras[nei].str_props.len()
+    for j in 0..nsp {
+        let np = new_t.extras[nei].str_props[j]
+        let same = has_old && (for i in 0..old_t.extras[oei].str_props.len() {
+            let op = old_t.extras[oei].str_props[i]
+            if tree_span_eq(old_t, op.name, new_t, np.name) && tree_span_eq(old_t, op.val, new_t, np.val) {
+                break true
+            }
+        } else { false })
+        if !same {
+            let nlo = np.name.off.to_u64()
+            let vlo = np.val.off.to_u64()
+            let sv = new_t.strs.view_of()
+            ops.set_prop_str_b(h, sv[nlo..(nlo + np.name.len.to_u64())], sv[vlo..(vlo + np.val.len.to_u64())])
+        }
+    }
+    let nbp = new_t.extras[nei].bool_props.len()
+    for j in 0..nbp {
+        let np = new_t.extras[nei].bool_props[j]
+        let same = has_old && (for i in 0..old_t.extras[oei].bool_props.len() {
+            let op = old_t.extras[oei].bool_props[i]
+            if tree_span_eq(old_t, op.name, new_t, np.name) && op.val == np.val {
+                break true
+            }
+        } else { false })
+        if !same {
+            let nlo = np.name.off.to_u64()
+            let sv = new_t.strs.view_of()
+            ops.set_prop_bool_b(h, sv[nlo..(nlo + np.name.len.to_u64())], np.val)
+        }
+    }
+    let b_same = if has_old {
+        old_t.extras[oei].bindings == new_t.extras[nei].bindings
+    } else {
+        new_t.extras[nei].bindings.is_empty()
+    }
+    if b_same { new_t.nodes[ni].bindings_dirty = false }
 }
 
 priv fn diff_children(
     old_t: Tree,
-    old_ch: [u32],
+    old_first: u32,
+    olen: u32,
     mut new_t: Tree,
-    new_ch: [u32],
+    new_first: u32,
+    nlen: u32,
     parent_dom: u32,
-    mut next_id: u32,
+    mut ctx: DiffCtx,
     mut ops: OpBuf,
 ) {
-    let olen = old_ch.len()
-    let nlen = new_ch.len()
-    if olen == 0u64 && nlen == 0u64 { return }
+    if olen == 0u32 {
+        if nlen > 0u32 {
+            emit_create_chain(mut new_t, new_first, nlen, parent_dom, 0u32, mut ctx, mut ops)
+        }
+        return
+    }
+    if nlen == 0u32 {
+        memo_free_siblings(old_t, old_first, mut ctx.memos)
+        if olen >= 2u32 {
+            ops.clear_children(parent_dom)
+        } else {
+            ops.remove(old_t.nodes[old_first.to_u64()].dom_id)
+        }
+        return
+    }
 
-    // Match each new child to an old child: O(1) same-index fast path first,
-    // lazily building a key_id -> old_index map only on a keyed miss (O(N) overall).
-    let old_used = Vec.filled<bool>(olen, false)
-    let matched = Vec.filled<i64>(nlen, -1i64)
+    // 1. Zero-allocation prefix scan.
+    let oc = old_first
+    let nc = new_first
+    let pref: u32 = 0u32
+    while oc != NO_NODE && nc != NO_NODE {
+        let oi = oc.to_u64()
+        let ni = nc.to_u64()
+        if !same_shape(old_t, oi, new_t, ni) { break }
+        let onext = old_t.nodes[oi].next_sib
+        let nnext = new_t.nodes[ni].next_sib
+        diff_node(old_t, oi, mut new_t, ni, parent_dom, mut ctx, mut ops)
+        oc = onext
+        nc = nnext
+        pref += 1u32
+    }
+    if oc == NO_NODE && nc == NO_NODE { return }
+    if oc == NO_NODE {
+        // Pure append tail.
+        emit_create_chain(mut new_t, nc, nlen - pref, parent_dom, 0u32, mut ctx, mut ops)
+        return
+    }
+    if nc == NO_NODE {
+        // Pure trailing removal.
+        while oc != NO_NODE {
+            let oi = oc.to_u64()
+            memo_free_subtree(old_t, oi, mut ctx.memos)
+            ops.remove(old_t.nodes[oi].dom_id)
+            oc = old_t.nodes[oi].next_sib
+        }
+        return
+    }
+
+    // 2. Collect remaining siblings for suffix scan + LIS middle reconciliation.
+    let orem = Vec.with_capacity<u32>((olen - pref).to_u64())
+    while oc != NO_NODE { orem.push(oc); oc = old_t.nodes[oc.to_u64()].next_sib }
+    let nrem = Vec.with_capacity<u32>((nlen - pref).to_u64())
+    while nc != NO_NODE { nrem.push(nc); nc = new_t.nodes[nc.to_u64()].next_sib }
+
+    let pe = orem.len()
+    let ne = nrem.len()
+    let anchor_dom: u32 = 0u32
+    while pe > 0u64 && ne > 0u64 {
+        let oi = orem[pe - 1u64].to_u64()
+        let ni = nrem[ne - 1u64].to_u64()
+        let ok = old_t.nodes[oi].key_id
+        let is_memo = old_t.nodes[oi].kind is .Memo
+        if (ok == 0u64 && !is_memo) || !same_shape(old_t, oi, new_t, ni) { break }
+        diff_node(old_t, oi, mut new_t, ni, parent_dom, mut ctx, mut ops)
+        anchor_dom = new_t.nodes[ni].dom_id
+        pe -= 1u64
+        ne -= 1u64
+    }
+
+    if pe == 0u64 {
+        let use_tpl = ctx.tpls.enabled && ne >= 4u64
+        for j in 0..ne {
+            let h = emit_create_detached(mut new_t, nrem[j].to_u64(), use_tpl, mut ctx, mut ops)
+            if anchor_dom == 0u32 { ops.append(parent_dom, h) } else { ops.insert_before(parent_dom, h, anchor_dom) }
+        }
+        return
+    }
+    if ne == 0u64 {
+        for i in 0..pe {
+            let oi = orem[i].to_u64()
+            memo_free_subtree(old_t, oi, mut ctx.memos)
+            ops.remove(old_t.nodes[oi].dom_id)
+        }
+        return
+    }
+
+    // 3. Match middle orem[0..pe) vs nrem[0..ne).
+    let old_used = Vec.filled<bool>(pe, false)
+    let matched = Vec.filled<u64>(ne, pe)
+    let matched_count: u64 = 0u64
+    let use_map = pe > 8u64
     let key_map = std.Map.new<u64, u64>()
-    let map_built = false
-
-    for ni in 0..nlen {
-        let nidx = new_ch[ni].to_u64()
-        let nk = new_t.nodes[nidx].key_id
-        if nk != 0u64 {
-            if ni < olen && !old_used[ni] {
-                let oidx = old_ch[ni].to_u64()
-                if old_t.nodes[oidx].key_id == nk && same_shape(old_t.nodes[oidx], new_t.nodes[nidx]) {
-                    old_used[ni] = true
-                    matched[ni] = ni.to_i64()
-                    continue
-                }
+    if use_map {
+        key_map.reserve(pe)
+        for i in 0..pe {
+            let k = old_t.nodes[orem[i].to_u64()].key_id
+            if k != 0u64 && !key_map.contains(k) {
+                let _ = key_map.put(k, i)
             }
-            if !map_built {
-                key_map.reserve(olen)
-                for oi in 0..olen {
-                    if !old_used[oi] {
-                        let ok = old_t.nodes[old_ch[oi].to_u64()].key_id
-                        if ok != 0u64 && !key_map.contains(ok) {
-                            let _ = key_map.put(ok, oi)
-                        }
+        }
+    }
+    let unkeyed_cur: u64 = 0u64
+    for j in 0..ne {
+        let ni = nrem[j].to_u64()
+        let nk = new_t.nodes[ni].key_id
+        if nk != 0u64 {
+            if use_map {
+                if key_map.lookup(nk) is .Some(i) {
+                    if !old_used[i] && same_shape(old_t, orem[i].to_u64(), new_t, ni) {
+                        old_used[i] = true
+                        matched[j] = i
+                        matched_count += 1u64
                     }
                 }
-                map_built = true
-            }
-            if key_map.lookup(nk) is .Some(oi) {
-                if !old_used[oi] && same_shape(old_t.nodes[old_ch[oi].to_u64()], new_t.nodes[nidx]) {
-                    old_used[oi] = true
-                    matched[ni] = oi.to_i64()
+            } else {
+                for i in 0..pe {
+                    if !old_used[i] && old_t.nodes[orem[i].to_u64()].key_id == nk && same_shape(old_t, orem[i].to_u64(), new_t, ni) {
+                        old_used[i] = true
+                        matched[j] = i
+                        matched_count += 1u64
+                        break
+                    }
                 }
             }
-        } else if ni < olen && !old_used[ni] {
-            let oidx = old_ch[ni].to_u64()
-            if old_t.nodes[oidx].key_id == 0u64 && same_shape(old_t.nodes[oidx], new_t.nodes[nidx]) {
-                old_used[ni] = true
-                matched[ni] = ni.to_i64()
+        } else {
+            while unkeyed_cur < pe {
+                let i = unkeyed_cur
+                unkeyed_cur += 1u64
+                if !old_used[i] && old_t.nodes[orem[i].to_u64()].key_id == 0u64 && same_shape(old_t, orem[i].to_u64(), new_t, ni) {
+                    old_used[i] = true
+                    matched[j] = i
+                    matched_count += 1u64
+                    break
+                }
             }
         }
     }
 
-    // Remove unmatched old nodes first.
-    for oi in 0..olen {
-        if !old_used[oi] {
-            let oidx = old_ch[oi].to_u64()
-            ops.remove(old_t.nodes[oidx].dom_id)
+    // Full disjoint replacement: single OP_CLEAR_CHILDREN + batched template create!
+    if pref == 0u32 && pe == orem.len() && matched_count == 0u64 && olen >= 2u32 {
+        memo_free_siblings(old_t, old_first, mut ctx.memos)
+        ops.clear_children(parent_dom)
+        emit_create_chain(mut new_t, new_first, nlen, parent_dom, 0u32, mut ctx, mut ops)
+        return
+    }
+
+    for i in 0..pe {
+        if !old_used[i] {
+            let oi = orem[i].to_u64()
+            memo_free_subtree(old_t, oi, mut ctx.memos)
+            ops.remove(old_t.nodes[oi].dom_id)
         }
     }
 
-    // Diff matched nodes in place.
-    for ni in 0..nlen {
-        let m = matched[ni]
-        if m >= 0i64 {
-            let oidx = old_ch[m.to_u64()].to_u64()
-            let nidx = new_ch[ni].to_u64()
-            diff_node(old_t, oidx, mut new_t, nidx, mut next_id, mut ops)
+    let use_tpl = ctx.tpls.enabled && (ne - matched_count) >= 4u64
+    for j in 0..ne {
+        let ni = nrem[j].to_u64()
+        let m = matched[j]
+        if m < pe {
+            diff_node(old_t, orem[m].to_u64(), mut new_t, ni, parent_dom, mut ctx, mut ops)
+        } else {
+            let _ = emit_create_detached(mut new_t, ni, use_tpl, mut ctx, mut ops)
         }
     }
 
-    // Check if matched old indices are strictly increasing; create/move from right to left.
-    let in_order = true
-    let prev_m: i64 = -1i64
-    for ni in 0..nlen {
-        let m = matched[ni]
-        if m >= 0i64 {
-            if m < prev_m { in_order = false }
-            prev_m = m
-        }
-    }
-
-    let next_sibling_dom: u32 = 0u32
-    let k: u64 = nlen
+    let in_lis = diff_compute_lis(matched, pe)
+    let anchor = anchor_dom
+    let k = ne
     while k > 0u64 {
         k -= 1u64
-        let nidx = new_ch[k].to_u64()
-        let m = matched[k]
-        if m < 0i64 {
-            let h = emit_create(mut new_t, nidx, parent_dom, next_sibling_dom, mut next_id, mut ops)
-            next_sibling_dom = h
-        } else {
-            let h = new_t.nodes[nidx].dom_id
-            if !in_order {
-                if next_sibling_dom == 0u32 {
-                    ops.append(parent_dom, h)
-                } else {
-                    ops.insert_before(parent_dom, h, next_sibling_dom)
-                }
-            }
-            next_sibling_dom = h
+        let did = new_t.nodes[nrem[k].to_u64()].dom_id
+        if matched[k] >= pe || !in_lis[k] {
+            if anchor == 0u32 { ops.append(parent_dom, did) } else { ops.insert_before(parent_dom, did, anchor) }
         }
+        anchor = did
     }
 }
 
 pub fn Reconciler.adopt(mut r: Reconciler, move next: Tree, mut ops: OpBuf) {
+    let subs: Vec<Option<MemoSub>> = []
+    r.adopt_with_memos(move next, move subs, mut ops)
+}
+
+pub fn Reconciler.adopt_with_memos(mut r: Reconciler, move next: Tree, move subs: Vec<Option<MemoSub>>, mut ops: OpBuf) {
     r.next_dom_id = 1u32
     r.epoch += 1u32
     ops.clear(r.epoch)
-    let roots = next.roots.clone()
-    for i in 0..roots.len() {
-        emit_adopt(mut next, roots[i].to_u64(), 0u32, i.to_u32(), mut r.next_dom_id, mut ops)
+    let ctx = DiffCtx {
+        next_id: 1u32,
+        tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
+        memos: MemoStore.new(),
+        subs: move subs,
     }
-    r.current = move next
+    let ch = next.first_root
+    let ord: u32 = 0u32
+    while ch != NO_NODE {
+        let ci = ch.to_u64()
+        let nxt = next.nodes[ci].next_sib
+        emit_adopt(mut next, ci, 0u32, ord, mut ctx, mut ops)
+        ord += 1u32
+        ch = nxt
+    }
+    let DiffCtx { next_id, tpls, memos, .. } = ctx
+    r.next_dom_id = next_id
+    r.tpls = move tpls
+    r.memos = move memos
+    r.spare = std.mem.replace(mut r.current, move next)
     r.mounted = true
     r.force_clear = false
 }
 
 pub fn Reconciler.commit(mut r: Reconciler, move next: Tree, mut ops: OpBuf) {
+    let subs: Vec<Option<MemoSub>> = []
+    r.commit_with_memos(move next, move subs, mut ops)
+}
+
+pub fn Reconciler.commit_with_memos(mut r: Reconciler, move next: Tree, move subs: Vec<Option<MemoSub>>, mut ops: OpBuf) {
     r.epoch += 1u32
     ops.clear(r.epoch)
     if !r.mounted || r.force_clear {
         if r.force_clear {
             ops.clear_root()
             r.next_dom_id = 1u32
+            r.memos.clear()
         }
-        let roots = next.roots.clone()
-        for i in 0..roots.len() {
-            let _ = emit_create(mut next, roots[i].to_u64(), 0u32, 0u32, mut r.next_dom_id, mut ops)
+        let ctx = DiffCtx {
+            next_id: r.next_dom_id,
+            tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
+            memos: std.mem.replace(mut r.memos, MemoStore.new()),
+            subs: move subs,
         }
-        r.current = move next
+        emit_create_chain(mut next, next.first_root, next.root_count, 0u32, 0u32, mut ctx, mut ops)
+        let DiffCtx { next_id, tpls, memos, .. } = ctx
+        r.next_dom_id = next_id
+        r.tpls = move tpls
+        r.memos = move memos
+        r.spare = std.mem.replace(mut r.current, move next)
         r.mounted = true
         r.force_clear = false
         return
     }
-    let old_roots = r.current.roots.clone()
-    let new_roots = next.roots.clone()
-    diff_children(r.current, old_roots, mut next, new_roots, 0u32, mut r.next_dom_id, mut ops)
-    r.current = move next
+    let ctx = DiffCtx {
+        next_id: r.next_dom_id,
+        tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
+        memos: std.mem.replace(mut r.memos, MemoStore.new()),
+        subs: move subs,
+    }
+    diff_children(
+        r.current, r.current.first_root, r.current.root_count,
+        mut next, next.first_root, next.root_count,
+        0u32, mut ctx, mut ops,
+    )
+    let DiffCtx { next_id, tpls, memos, .. } = ctx
+    r.next_dom_id = next_id
+    r.tpls = move tpls
+    r.memos = move memos
+    r.spare = std.mem.replace(mut r.current, move next)
 }
