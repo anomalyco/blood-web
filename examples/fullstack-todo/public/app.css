@@ -291,6 +291,14 @@
     font-weight: 500;
     transition: transform 120ms cubic-bezier(0.2, 0, 0, 1);
   }
+  /* Extend hit target across the rail's 3px padding and 2px gap without changing pill bounds. */
+  .filter-tab::before {
+    content: "";
+    position: absolute;
+    inset: -4px -1px;
+  }
+  .filter-tab:first-of-type::before { left: -4px; }
+  .filter-tab:last-of-type::before { right: -4px; }
   .filter-tab:hover { color: var(--fg); }
   .filter-tab:active { transform: scale(0.97); }
   .filter-tab.is-active { color: var(--fg); }
@@ -324,12 +332,14 @@
     align-items: center;
     gap: 10px;
     padding: 9px 4px;
-    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
     min-height: 42px;
     transform-origin: 50% 50%;
   }
-  .todo-slot:first-child > .todo-row { border-top: 0; }
-  .todo-row.is-pending { opacity: 0.6; }
+  /* Soften children rather than .todo-row so pending state never fights inline presence opacity. */
+  .todo-row.is-pending .todo-label,
+  .todo-row.is-pending .todo-check,
+  .todo-row.is-pending .todo-del { opacity: 0.65; }
 
   .todo-inline-form { display: inline-flex; margin: 0; }
 
@@ -346,7 +356,7 @@
     font-size: 12px;
     line-height: 1;
     color: #fff;
-    transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), border-color 160ms cubic-bezier(0.2, 0, 0, 1);
+    transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), border-color 160ms cubic-bezier(0.2, 0, 0, 1), opacity 160ms cubic-bezier(0.2, 0, 0, 1);
   }
   .todo-check:hover { border-color: var(--accent); transition: none; }
   .todo-row.is-done .todo-check { background: var(--accent); border-color: var(--accent); }
@@ -369,7 +379,7 @@
     cursor: text;
     text-decoration: line-through;
     text-decoration-color: transparent;
-    transition: color 180ms cubic-bezier(0.2, 0, 0, 1), text-decoration-color 180ms cubic-bezier(0.2, 0, 0, 1);
+    transition: color 180ms cubic-bezier(0.2, 0, 0, 1), text-decoration-color 180ms cubic-bezier(0.2, 0, 0, 1), opacity 160ms cubic-bezier(0.2, 0, 0, 1);
   }
   .todo-row.is-done .todo-label {
     color: var(--fg-3);
@@ -400,6 +410,7 @@
     text-align: center;
     color: var(--fg-3);
     font-size: 13px;
+    border-bottom: 1px solid var(--line);
   }
 
   .todo-foot {
@@ -408,7 +419,6 @@
     justify-content: space-between;
     min-height: 36px;
     padding-top: 12px;
-    border-top: 1px solid var(--line);
     font-size: 12px;
     color: var(--fg-2);
     font-variant-numeric: tabular-nums;

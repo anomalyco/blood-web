@@ -2,7 +2,7 @@
 const te = new TextEncoder();
 
 export function createNet(host, emitTrace) {
-  const fetches = new Map(); // `${kind}:${key}` -> AbortController
+  const fetches = new Map(); // `${kind}:${key}` -> Set<AbortController>
   const streams = new Map(); // key -> EventSource
   const timers = new Map();  // key -> timeoutId
   let routeOn = false;
@@ -44,10 +44,21 @@ export function createNet(host, emitTrace) {
 
   async function runFetch(kind, key, method, url, contentType, bodyBytes, gen) {
     const mapKey = `${kind}:${key}`;
-    const prev = fetches.get(mapKey);
-    if (prev) prev.abort();
+    // Reads (v.load and GET/HEAD) are latest-wins; concurrent mutations (POST/PATCH/DELETE)
+    // must not cancel an earlier in-flight write sharing the same handler key.
+    const isRead = kind === 1 || method === "GET" || method === "HEAD";
+    let set = fetches.get(mapKey);
+    if (isRead && set) {
+      for (const prev of set) prev.abort();
+      set.clear();
+    }
+    if (!set) { set = new Set(); fetches.set(mapKey, set); }
     const ac = new AbortController();
-    fetches.set(mapKey, ac);
+    set.add(ac);
+    const release = () => {
+      set.delete(ac);
+      if (set.size === 0 && fetches.get(mapKey) === set) fetches.delete(mapKey);
+    };
     const t0 = performance.now();
     const headers = {};
     if (contentType) headers["Content-Type"] = contentType;
@@ -59,7 +70,7 @@ export function createNet(host, emitTrace) {
       const resp = await fetch(url, init);
       const buf = new Uint8Array(await resp.arrayBuffer());
       const ms = Math.round(performance.now() - t0);
-      if (fetches.get(mapKey) === ac) fetches.delete(mapKey);
+      release();
       if (!host.isCurrentGen(gen)) return;
       emitTrace("http", {
         method, url, status: resp.status, bytes: buf.byteLength, ms,
@@ -69,7 +80,7 @@ export function createNet(host, emitTrace) {
       if (kind === 1) host.sendLoad(key, 1, resp.status, buf);
       else host.sendFetch(key, 1, resp.status, buf);
     } catch (err) {
-      if (fetches.get(mapKey) === ac) fetches.delete(mapKey);
+      release();
       if (!host.isCurrentGen(gen)) return;
       const aborted = err?.name === "AbortError";
       if (aborted) return;
@@ -82,8 +93,11 @@ export function createNet(host, emitTrace) {
 
   function abortFetch(key) {
     for (const prefix of ["0:", "1:"]) {
-      const ac = fetches.get(prefix + key);
-      if (ac) { ac.abort(); fetches.delete(prefix + key); }
+      const set = fetches.get(prefix + key);
+      if (set) {
+        for (const ac of set) ac.abort();
+        fetches.delete(prefix + key);
+      }
     }
   }
 
@@ -144,7 +158,9 @@ export function createNet(host, emitTrace) {
   }
 
   function stopAll() {
-    for (const ac of fetches.values()) ac.abort();
+    for (const set of fetches.values()) {
+      for (const ac of set) ac.abort();
+    }
     fetches.clear();
     for (const es of streams.values()) es.close();
     streams.clear();

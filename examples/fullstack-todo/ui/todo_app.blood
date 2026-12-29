@@ -26,9 +26,22 @@ priv const CHECK_MOTION: motion.Token = motion.Token {
     exit: motion.Spring { duration: 0.13, bounce: 0.0 },
 }
 
+/// Pairs a task with a stable presence key so an optimistic row keeps its DOM slot
+/// and running enter spring when the server assigns its persisted ID.
+@derive(Eq, Show, web.Wire)
+pub struct Row {
+    pub key: str
+    pub todo: todo.contract.Todo
+}
+
+priv fn Row.of(move todo: todo.contract.Todo) -> Row {
+    let key = todo.id.key()
+    Row { key, todo: move todo }
+}
+
 @derive(Eq, Show, web.Wire)
 pub struct State {
-    pub todos: Vec<todo.contract.Todo>
+    pub rows: Vec<Row>
     pub filter: todo.contract.Filter
     pub draft: str
     pub editing: Option<todo.contract.TodoId>
@@ -37,7 +50,7 @@ pub struct State {
     pub sse_live: bool
     pub error: str
     pub nojs: bool
-    pub rollback: Vec<todo.contract.Todo>
+    pub rollback: Option<Vec<Row>>
 }
 
 pub enum Msg {
@@ -59,8 +72,10 @@ pub enum Msg {
 }
 
 pub fn init(move p: todo.contract.InitialProps) -> State {
+    let rows: Vec<Row> = []
+    for t in move p.todos { rows.push(Row.of(move t)) }
     State {
-        todos: move p.todos,
+        rows: move rows,
         filter: p.filter,
         draft: "",
         editing: .None,
@@ -69,46 +84,50 @@ pub fn init(move p: todo.contract.InitialProps) -> State {
         sse_live: false,
         error: "",
         nojs: p.nojs,
-        rollback: [],
+        rollback: .None,
     }
 }
 
-priv fn upsert_todo(mut list: Vec<todo.contract.Todo>, move item: todo.contract.Todo) {
-    for i in 0..list.len() {
-        if list[i].id == item.id {
-            list[i] = move item
+/// Inserts or updates `item`, preserving the existing `Row.key` when promoting
+/// an optimistic pending row (whether `Created` or SSE arrives first).
+priv fn upsert_todo(mut rows: Vec<Row>, move item: todo.contract.Todo) {
+    for i in 0..rows.len() {
+        if rows[i].todo.id == item.id {
+            rows[i].todo = move item
             return
         }
     }
-    for i in 0..list.len() {
-        if list[i].id.is_pending() && list[i].title == item.title {
-            list[i] = move item
+    for i in 0..rows.len() {
+        if rows[i].todo.id.is_pending() && rows[i].todo.title == item.title {
+            rows[i].todo = move item
             return
         }
     }
-    list.push(move item)
+    rows.push(Row.of(move item))
 }
 
-priv fn remove_todo(mut list: Vec<todo.contract.Todo>, id: todo.contract.TodoId) {
-    let keep: Vec<todo.contract.Todo> = []
-    let old = std.mem.replace(mut list, [])
-    for t in move old {
-        if t.id != id { keep.push(move t) }
+priv fn remove_todo(mut rows: Vec<Row>, id: todo.contract.TodoId) {
+    let keep: Vec<Row> = []
+    let old = std.mem.replace(mut rows, [])
+    for r in move old {
+        if r.todo.id != id { keep.push(move r) }
     }
-    list = move keep
+    rows = move keep
 }
 
-priv fn remove_done(mut list: Vec<todo.contract.Todo>) {
-    let keep: Vec<todo.contract.Todo> = []
-    let old = std.mem.replace(mut list, [])
-    for t in move old {
-        if !t.done { keep.push(move t) }
+priv fn remove_done(mut rows: Vec<Row>) {
+    let keep: Vec<Row> = []
+    let old = std.mem.replace(mut rows, [])
+    for r in move old {
+        if !r.todo.done { keep.push(move r) }
     }
-    list = move keep
+    rows = move keep
 }
 
 priv fn restore_rollback(mut s: State, msg: str) {
-    if !s.rollback.is_empty() { s.todos = std.mem.replace(mut s.rollback, []) }
+    if std.mem.replace(mut s.rollback, .None) is .Some(prev) {
+        s.rows = move prev
+    }
     s.error = msg.clone()
 }
 
@@ -119,11 +138,11 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
             let raw = if !s.draft.trim().is_empty() { s.draft.clone() } else { form.get("title") ?? "" }
             let title = raw.trim()
             if title.is_empty() { return }
-            s.rollback = s.todos.clone()
+            s.rollback = .Some(s.rows.clone())
             s.error = ""
             let temp_id = todo.contract.TodoId.pending(s.next_pending)
             s.next_pending += 1u64
-            s.todos.push(todo.contract.Todo { id: temp_id, title: title.clone(), done: false, created_at: 0i64 })
+            s.rows.push(Row.of(todo.contract.Todo { id: temp_id, title: title.clone(), done: false, created_at: 0i64 }))
             s.draft = ""
             c.fetch("create", todo.contract.url_list(), todo.contract.req_create(todo.contract.NewTodo { title }))
         },
@@ -131,29 +150,30 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
             if id.is_pending() { return }
             let next_done = false
             let found = false
-            s.rollback = s.todos.clone()
-            for i in 0..s.todos.len() {
-                if s.todos[i].id == id {
-                    next_done = !s.todos[i].done
-                    s.todos[i].done = next_done
+            let snap = s.rows.clone()
+            for i in 0..s.rows.len() {
+                if s.rows[i].todo.id == id {
+                    next_done = !s.rows[i].todo.done
+                    s.rows[i].todo.done = next_done
                     found = true
                     break
                 }
             }
             if !found { return }
+            s.rollback = .Some(move snap)
             s.error = ""
             c.fetch("update", todo.contract.url_item(id), todo.contract.req_patch(todo.contract.PatchTodo { done: .Some(next_done) }))
         },
         .Delete(id) => {
             if id.is_pending() { return }
-            s.rollback = s.todos.clone()
-            remove_todo(mut s.todos, id)
+            s.rollback = .Some(s.rows.clone())
+            remove_todo(mut s.rows, id)
             s.error = ""
             c.fetch("delete", todo.contract.url_item(id), todo.contract.req_delete())
         },
         .ClearDone => {
-            s.rollback = s.todos.clone()
-            remove_done(mut s.todos)
+            s.rollback = .Some(s.rows.clone())
+            remove_done(mut s.rows)
             s.error = ""
             c.fetch("clear", todo.contract.url_clear_done(), todo.contract.req_clear_done())
         },
@@ -163,32 +183,36 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
             s.editing = .None
             let title = raw.trim()
             if title.is_empty() { return }
-            s.rollback = s.todos.clone()
-            for i in 0..s.todos.len() {
-                if s.todos[i].id == id {
-                    if s.todos[i].title == title { return }
-                    s.todos[i].title = title.clone()
+            let snap = s.rows.clone()
+            let changed = false
+            for i in 0..s.rows.len() {
+                if s.rows[i].todo.id == id {
+                    if s.rows[i].todo.title == title { return }
+                    s.rows[i].todo.title = title.clone()
+                    changed = true
                     break
                 }
             }
+            if !changed { return }
+            s.rollback = .Some(move snap)
             s.error = ""
             c.fetch("update", todo.contract.url_item(id), todo.contract.req_patch(todo.contract.PatchTodo { title: .Some(title) }))
         },
         .SetFilter(f) => { s.filter = f },
         .Created(res) => match move res {
-            .Ok(todo) => { upsert_todo(mut s.todos, move todo); s.rollback = []; c.refresh("meta") },
+            .Ok(todo) => { upsert_todo(mut s.rows, move todo); s.rollback = .None; c.refresh("meta") },
             .Err(msg) => restore_rollback(mut s, "Could not add task (${msg})"),
         },
         .Updated(res) => match move res {
-            .Ok(todo) => { upsert_todo(mut s.todos, move todo); s.rollback = [] },
+            .Ok(todo) => { upsert_todo(mut s.rows, move todo); s.rollback = .None },
             .Err(msg) => restore_rollback(mut s, "Could not update task (${msg})"),
         },
         .Deleted(res) => match move res {
-            .Ok(d) => { remove_todo(mut s.todos, d.id); s.rollback = []; c.refresh("meta") },
+            .Ok(d) => { remove_todo(mut s.rows, d.id); s.rollback = .None; c.refresh("meta") },
             .Err(msg) => restore_rollback(mut s, "Could not delete task (${msg})"),
         },
         .Cleared(res) => match move res {
-            .Ok(_) => { remove_done(mut s.todos); s.rollback = []; c.refresh("meta") },
+            .Ok(_) => { remove_done(mut s.rows); s.rollback = .None; c.refresh("meta") },
             .Err(msg) => restore_rollback(mut s, "Could not clear completed (${msg})"),
         },
         .Sse(ev) => match move ev {
@@ -199,13 +223,13 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
                 if dec is .Ok(te) {
                     if te.kind == "created" || te.kind == "updated" {
                         match move te.todo {
-                            .Some(todo) => upsert_todo(mut s.todos, move todo),
+                            .Some(todo) => upsert_todo(mut s.rows, move todo),
                             .None => (),
                         }
                     } else if te.kind == "deleted" {
-                        if te.id is .Some(id) { remove_todo(mut s.todos, id) }
+                        if te.id is .Some(id) { remove_todo(mut s.rows, id) }
                     } else if te.kind == "cleared" {
-                        remove_done(mut s.todos)
+                        remove_done(mut s.rows)
                     }
                     c.refresh("meta")
                 }
@@ -311,10 +335,11 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
 
     let active_count: u64 = 0u64
     let done_count: u64 = 0u64
-    let visible: Vec<todo.contract.Todo> = []
-    for i in 0..s.todos.len() {
-        if s.todos[i].done { done_count += 1u64 } else { active_count += 1u64 }
-        if matches_filter(s.todos[i], s.filter) { visible.push(s.todos[i].clone()) }
+    let visible: Vec<Row> = []
+    for i in 0..s.rows.len() {
+        let t = s.rows[i].todo
+        if t.done { done_count += 1u64 } else { active_count += 1u64 }
+        if matches_filter(t, s.filter) { visible.push(s.rows[i].clone()) }
     }
     let suffix = form_suffix(s.filter, s.nojs)
 
@@ -379,18 +404,19 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
             }
         }
 
-        // Animated task list: leaving rows stay mounted (inert), collapse height, blur, and fade.
+        // Animated task list + footer grouped with zero flex gap so the last row
+        // sits flush against its divider above the footer.
         v.div(class: "todo-body") { v =>
             v.ul(class: "todo-list") { v =>
-                v.presence("rows", visible, { t => t.id.key() },
+                v.presence("rows", visible, { r => r.key.clone() },
                     token: ROW_MOTION,
                     tag: "li",
                     class: "todo-slot",
                     fit_height: true,
                     stagger: std.time.millis(18i64),
-                ) { move t, move p, v =>
-                    let is_ed = !p.leaving && (s.editing == .Some(t.id))
-                    draw_row(t, p, is_ed, suffix, mut v)
+                ) { move r, move p, v =>
+                    let is_ed = !p.leaving && (s.editing == .Some(r.todo.id))
+                    draw_row(r.todo, p, is_ed, suffix, mut v)
                 }
             }
 
@@ -405,32 +431,32 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                     v.text(msg)
                 }
             }
-        }
 
-        // Footer: cross-fading remaining count + animated `Clear done` button.
-        v.div(class: "todo-foot") { v =>
-            let count_items: [u64; 1] = [active_count]
-            v.span(class: "count-stack") { v =>
-                v.presence("count", count_items, { n => "c-${n}" },
-                    token: motion.SWIFT,
-                    tag: "span",
-                    class: "count-item",
-                ) { move n, move p, v =>
+            // Footer: cross-fading remaining count + animated `Clear done` button.
+            v.div(class: "todo-foot") { v =>
+                let count_items: [u64; 1] = [active_count]
+                v.span(class: "count-stack") { v =>
+                    v.presence("count", count_items, { n => "c-${n}" },
+                        token: motion.SWIFT,
+                        tag: "span",
+                        class: "count-item",
+                    ) { move n, move p, v =>
+                        v.bind(.Opacity, p.progress)
+                        v.bind(.Blur, p.progress.lerp(2.5, 0.0))
+                        v.bind(.Y(.Px), p.signed.lerp(0.0, 3.0))
+                        let u = if n == 1u64 { "item left" } else { "items left" }
+                        v.text("${n} ${u}")
+                    }
+                }
+                v.show("clear-btn", done_count > 0u64, token: motion.SWIFT, tag: "span", class: "clear-slot") { move p, v =>
                     v.bind(.Opacity, p.progress)
                     v.bind(.Blur, p.progress.lerp(2.5, 0.0))
-                    v.bind(.Y(.Px), p.signed.lerp(0.0, 3.0))
-                    let u = if n == 1u64 { "item left" } else { "items left" }
-                    v.text("${n} ${u}")
-                }
-            }
-            v.show("clear-btn", done_count > 0u64, token: motion.SWIFT, tag: "span", class: "clear-slot") { move p, v =>
-                v.bind(.Opacity, p.progress)
-                v.bind(.Blur, p.progress.lerp(2.5, 0.0))
-                v.bind(.Scale, p.progress.lerp(0.95, 1.0))
-                v.form("clear-form", "/todos/clear-done${suffix}", { move _f => .ClearDone }) { v =>
-                    v.class("todo-inline-form")
-                    let label = if done_count > 0u64 { "Clear done (${done_count})" } else { "Clear done" }
-                    v.submit(label, class: "btn-ghost")
+                    v.bind(.Scale, p.progress.lerp(0.95, 1.0))
+                    v.form("clear-form", "/todos/clear-done${suffix}", { move _f => .ClearDone }) { v =>
+                        v.class("todo-inline-form")
+                        let label = if done_count > 0u64 { "Clear done (${done_count})" } else { "Clear done" }
+                        v.submit(label, class: "btn-ghost")
+                    }
                 }
             }
         }
