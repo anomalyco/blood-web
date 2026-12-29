@@ -19,3 +19,13 @@ test "sse_subscribe returns Outcome.Sse when SseHub accepts" {
         assert out is .Sse { .. }
     }
 }
+
+test "accepts_encoding respects tokens and q=0" {
+    assert accepts_encoding("gzip, deflate, br", "br")
+    assert accepts_encoding("gzip, deflate, br", "gzip")
+    assert !accepts_encoding("gzip, br;q=0", "br")
+    assert !accepts_encoding("gzip, br; q=0.000", "br")
+    assert accepts_encoding("br;q=0.8, gzip;q=1.0", "br")
+    assert !accepts_encoding("x-gzip", "gzip")
+    assert !accepts_encoding("", "br")
+}

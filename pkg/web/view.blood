@@ -120,7 +120,7 @@ pub fn View.code<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> 
 pub fn View.label<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("label", a, body) }
 
 pub fn View.text<M>(mut v: View<M>, s: str) { v.core.push_text(s) }
-pub fn View.html<M>(mut v: View<M>, h: Html) { v.core.push_raw_html(h.as_str().to_owned()) }
+pub fn View.html<M>(mut v: View<M>, h: Html) { v.core.push_raw_html(h.text) }
 pub fn View.class<M>(mut v: View<M>, name: str) { v.core.add_class(name) }
 pub fn View.attr<M>(mut v: View<M>, name: str, value: str) { v.core.set_attr(name, value) }
 pub fn View.value<M>(mut v: View<M>, val: str) { v.core.set_str_prop("value", val) }
@@ -701,80 +701,4 @@ pub fn View.presence<M, T: Wire + Storable>(
     } else {
         v.core.store.presences.push(PresenceList { id: list_id, items: move kept, seen: true })
     }
-}
-
-// ── Full-document SSR ────────────────────────────────────────────────────────
-
-pub fn page(head: Head, body: (mut View<Empty>) -> ()) -> str {
-    let v = View.from_core<Empty>(ViewCore.new_render(Store.new(), true))
-    body(mut v)
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("<!doctype html><html lang=\"")
-    push_escaped(mut out, if head.lang.is_empty() { "en" } else { head.lang.to_owned() })
-    out.push_byte('"')
-    match head.dir {
-        .Rtl => out.push_str(" dir=\"rtl\""),
-        .Auto => out.push_str(" dir=\"auto\""),
-        _ => (),
-    }
-    out.push_str("><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
-    if !head.title.is_empty() {
-        out.push_str("<title>")
-        push_escaped(mut out, head.title.to_owned())
-        out.push_str("</title>")
-    }
-    if !head.description.is_empty() {
-        out.push_str("<meta name=\"description\" content=\"")
-        push_escaped(mut out, head.description.to_owned())
-        out.push_str("\">")
-    }
-    if !head.theme_color.is_empty() {
-        out.push_str("<meta name=\"theme-color\" content=\"")
-        push_escaped(mut out, head.theme_color.to_owned())
-        out.push_str("\">")
-    }
-    if head.noindex {
-        out.push_str("<meta name=\"robots\" content=\"noindex\">")
-    }
-    if !head.icon.is_empty() && is_safe_url(head.icon.to_owned()) {
-        out.push_str("<link rel=\"icon\" href=\"")
-        push_escaped(mut out, head.icon.to_owned())
-        out.push_str("\">")
-    }
-    if !head.styles.is_empty() && is_safe_url(head.styles.to_owned()) {
-        out.push_str("<link rel=\"stylesheet\" href=\"")
-        push_escaped(mut out, head.styles.to_owned())
-        out.push_str("\">")
-    }
-    if !head.preload.is_empty() && is_safe_url(head.preload.to_owned()) {
-        out.push_str("<link rel=\"preload\" href=\"")
-        push_escaped(mut out, head.preload.to_owned())
-        out.push_str("\" as=\"fetch\" crossorigin>")
-    }
-    for i in 0..head.more.len() {
-        let t = head.more[i]
-        out.push_byte('<')
-        out.push_str(t.kind)
-        for j in 0..t.attrs.len() {
-            let (k, val) = t.attrs[j]
-            if is_safe_attr_name(k) && (!is_url_attr(k) || is_safe_url(val)) {
-                out.push_byte(' ')
-                out.push_str(k)
-                out.push_str("=\"")
-                push_escaped(mut out, val)
-                out.push_byte('"')
-            }
-        }
-        out.push_byte('>')
-        if !is_void_tag(t.kind) {
-            out.push_str(t.body)
-            out.push_str("</")
-            out.push_str(t.kind)
-            out.push_byte('>')
-        }
-    }
-    out.push_str("</head><body>")
-    render_tree_html(v.core.tree, mut out)
-    out.push_str("</body></html>")
-    std.text.from_utf8_lossy(out.view_of())
 }

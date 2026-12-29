@@ -154,6 +154,7 @@ pub struct ScopeFrame {
 pub struct ViewCore {
     pub mode: PassMode
     pub tree: Tree
+    pub ssr: SsrSink
     pub open_stack: Vec<u32>
     pub scope_stack: Vec<ScopeFrame>
     pub store: Store
@@ -172,10 +173,11 @@ pub struct ViewCore {
 }
 
 pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
-    store.begin_render()
+    if !is_ssr { store.begin_render() }
     ViewCore {
         mode: if is_ssr { .Ssr } else { .Render },
         tree: Tree.new(),
+        ssr: if is_ssr { SsrSink.with_capacity(1024u64) } else { SsrSink.empty() },
         open_stack: [],
         scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
         store: move store,
@@ -194,10 +196,48 @@ pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
     }
 }
 
+pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
+    ViewCore {
+        mode: .Ssr,
+        tree: Tree.new(),
+        ssr: SsrSink.with_capacity(cap),
+        open_stack: [],
+        scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
+        store: Store.new(),
+        aims: [],
+        sse_decls: [],
+        timer_decls: [],
+        shortcut_decls: [],
+        wants_route: false,
+        faults: [],
+        target: .None,
+        payload: [],
+        local_dirty: false,
+        pending_cmds: [],
+        has_island: false,
+        has_tap: false,
+    }
+}
+
+pub fn ViewCore.into_ssr_bytes(move c: ViewCore) -> Vec<u8> {
+    c.ssr.flush_open()
+    let ViewCore { ssr, .. } = c
+    let SsrSink { out, .. } = ssr
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ViewCore.into_ssr_html(move c: ViewCore) -> str {
+    c.ssr.flush_open()
+    let ViewCore { ssr, .. } = c
+    let SsrSink { out, .. } = ssr
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payload: Vec<u8>) -> ViewCore {
     ViewCore {
         mode: .Route,
         tree: Tree.new(),
+        ssr: SsrSink.empty(),
         open_stack: [],
         scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
         store: move store,
@@ -247,7 +287,11 @@ pub fn ViewCore.next_handler_id(mut c: ViewCore, ev_code: u8) -> u64 {
 
 pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
     let has_key = !a.key.is_empty()
-    let key_id: u64 = if has_key { c.push_scope(a.key.to_owned()).raw() } else { 0u64 }
+    let key_id: u64 = if has_key { c.push_scope(a.key).raw() } else { 0u64 }
+    if c.is_ssr() {
+        c.ssr.open_el(tag, a)
+        return has_key
+    }
     if c.is_route() { return has_key }
     let idx = c.tree.nodes.len().to_u32()
     let node = Node.elem(tag, key_id, a.key.to_owned())
@@ -286,13 +330,16 @@ pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
 }
 
 pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
-    if !c.is_route() && !c.open_stack.is_empty() {
+    if c.is_ssr() {
+        c.ssr.close_el()
+    } else if !c.is_route() && !c.open_stack.is_empty() {
         let _ = c.open_stack.pop() ?? 0u32
     }
     if had_key { c.pop_scope() }
 }
 
 pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
+    if c.is_ssr() { c.ssr.push_text(s); return }
     if c.is_route() { return }
     let idx = c.tree.nodes.len().to_u32()
     c.tree.nodes.push(Node.text_node(s))
@@ -306,6 +353,7 @@ pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
 }
 
 pub fn ViewCore.push_raw_html(mut c: ViewCore, s: str) {
+    if c.is_ssr() { c.ssr.push_raw_str(s); return }
     if c.is_route() { return }
     let idx = c.tree.nodes.len().to_u32()
     c.tree.nodes.push(Node.raw_html(s))
@@ -318,8 +366,15 @@ pub fn ViewCore.push_raw_html(mut c: ViewCore, s: str) {
     }
 }
 
+pub fn ViewCore.push_raw_bytes(mut c: ViewCore, html: [u8]) {
+    if c.is_ssr() { c.ssr.push_raw_bytes(html); return }
+    if c.is_route() { return }
+    c.push_raw_html(std.text.from_utf8_lossy(html))
+}
+
 pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
-    if c.is_route() || c.open_stack.is_empty() { return }
+    if c.is_route() { return }
+    if !c.is_ssr() && c.open_stack.is_empty() { return }
     if !is_safe_attr_name(name) {
         c.faults.push(Fault { what: "unsafe attr: ${name}", path: "", part: "" })
         return
@@ -328,6 +383,7 @@ pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
         c.faults.push(Fault { what: "unsafe url in ${name}", path: "", part: "" })
         return
     }
+    if c.is_ssr() { c.ssr.set_attr(name, val); return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     for i in 0..c.tree.nodes[idx].attrs.len() {
         if c.tree.nodes[idx].attrs[i].name == name {
@@ -339,6 +395,7 @@ pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
 }
 
 pub fn ViewCore.add_class(mut c: ViewCore, cls: str) {
+    if c.is_ssr() { c.ssr.add_class(cls); return }
     if c.is_route() || c.open_stack.is_empty() || cls.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     for i in 0..c.tree.nodes[idx].attrs.len() {
@@ -356,6 +413,7 @@ pub fn ViewCore.add_class(mut c: ViewCore, cls: str) {
 }
 
 pub fn ViewCore.set_str_prop(mut c: ViewCore, name: str, val: str) {
+    if c.is_ssr() { c.ssr.set_str_prop(name, val); return }
     if c.is_route() || c.open_stack.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     for i in 0..c.tree.nodes[idx].str_props.len() {
@@ -368,6 +426,7 @@ pub fn ViewCore.set_str_prop(mut c: ViewCore, name: str, val: str) {
 }
 
 pub fn ViewCore.set_bool_prop(mut c: ViewCore, name: str, val: bool) {
+    if c.is_ssr() { c.ssr.set_bool_prop(name, val); return }
     if c.is_route() || c.open_stack.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     for i in 0..c.tree.nodes[idx].bool_props.len() {

@@ -608,9 +608,9 @@ test "SSR renders textarea (including FieldKind.Area and leading LF) and select/
         v.value("Gamma")
         v.el("option") { v => v.text("Gamma") }
     }
-    let out = std.bytes.Bytes.new()
-    render_tree_html(v.core.tree, mut out)
-    let html = std.text.from_utf8_lossy(out.view_of())
+    assert v.core.tree.nodes.is_empty()
+    let View { core, routed: _ } = v
+    let html = core.into_ssr_html()
     assert html.contains("<textarea ")
     assert !html.contains("type=\"text\"")
     assert !html.contains("<textarea value=")
@@ -619,4 +619,55 @@ test "SSR renders textarea (including FieldKind.Area and leading LF) and select/
     assert html.contains("<option value=\"a\">Alpha</option>")
     assert html.contains("<option value=\"b\" selected>Beta</option>")
     assert html.contains("<option selected>Gamma</option>")
+}
+
+test "direct SSR matches render_tree_html for add_class, attr overwrite, void tags, and escaping" {
+    let ssr_html = render_html { v =>
+        v.div(id: "a", class: "tab", role: "tab") { v =>
+            v.class("is-active")
+            v.attr("data-x", "1")
+            v.attr("id", "b")
+            v.class("wide")
+            v.leaf("br")
+            v.el("input") { v =>
+                v.attr("type", "checkbox")
+                v.core.set_bool_prop("checked", true)
+                v.core.set_bool_prop("disabled", false)
+            }
+            v.text("a & <b> \"c\" 'd' — 日本")
+            v.el("textarea") { v =>
+                v.value("override")
+                v.text("ignored child")
+            }
+        }
+    }
+    assert ssr_html.contains("class=\"tab is-active wide\"")
+    assert ssr_html.contains("id=\"b\"")
+    assert !ssr_html.contains("id=\"a\"")
+    assert ssr_html.contains("<br>")
+    assert !ssr_html.contains("</br>")
+    assert ssr_html.contains("<input type=\"checkbox\" checked>")
+    assert ssr_html.contains("a &amp; &lt;b&gt; &quot;c&quot; &#39;d&#39; — 日本")
+    assert ssr_html.contains("<textarea>override</textarea>")
+    assert !ssr_html.contains("ignored child")
+
+    // Exact parity with render_tree_html when attributes are not overwritten out-of-order.
+    let draw_exact: fn(mut View<Empty>) -> () = { v =>
+        v.div(class: "card", role: "region") { v =>
+            v.class("open")
+            v.attr("data-k", "v&1")
+            v.el("select") { v =>
+                v.value("Two")
+                v.el("option") { v => v.attr("value", "1"); v.text("One") }
+                v.el("option") { v => v.text("Two") }
+            }
+            v.el("textarea") { v => v.value("\nline") }
+        }
+    }
+    let direct = render_html { v => draw_exact(mut v) }
+    let tv = View.from_core<Empty>(ViewCore.new_render(Store.new(), false))
+    draw_exact(mut tv)
+    let tb = std.bytes.Bytes.new()
+    render_tree_html(tv.core.tree, mut tb)
+    assert direct == std.text.from_utf8_lossy(tb.view_of())
 }

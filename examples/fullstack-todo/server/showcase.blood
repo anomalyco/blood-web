@@ -193,11 +193,7 @@ pub fn fmt_bytes(n: u64) -> str {
 
 /// Renders just the highlighted source panels HTML (used on SSR and after HMR refresh).
 pub fn render_source_panels_html(tabs: [SourceTab], active_id: str) -> str {
-    let v = web.View.from_core<web.Empty>(web.ViewCore.new_render(web.Store.new(), true))
-    draw_source_panels(mut v, tabs, active_id)
-    let out = std.bytes.Bytes.new()
-    web.render_tree_html(v.core.tree, mut out)
-    std.text.from_utf8_lossy(out.view_of())
+    web.render_html { v => draw_source_panels(mut v, tabs, active_id) }
 }
 
 priv fn draw_source_panels(mut v: web.View<web.Empty>, tabs: [SourceTab], active_id: str) {
@@ -262,16 +258,14 @@ pub fn render_showcase(
     }
 
     // Also capture the exact SSR island HTML snippet for the "SSR HTML" inspector tab.
-    let ssr_preview_v = web.View.from_core<web.Empty>(web.ViewCore.new_render(web.Store.new(), true))
-    ssr_preview_v.island(
-        todo.ui.part().with(props.clone()),
-        src: "/assets/todo.wasm",
-        build_id: contract_hash,
-        class: "island-host",
-    )
-    let ssr_buf = std.bytes.Bytes.new()
-    web.render_tree_html(ssr_preview_v.core.tree, mut ssr_buf)
-    let ssr_snippet = std.text.from_utf8_lossy(ssr_buf.view_of())
+    let ssr_snippet = web.render_html { v =>
+        v.island(
+            todo.ui.part().with(props.clone()),
+            src: "/assets/todo.wasm",
+            build_id: contract_hash,
+            class: "island-host",
+        )
+    }
     let ssr_bytes = ssr_snippet.len()
 
     let more: Vec<web.Tag> = []

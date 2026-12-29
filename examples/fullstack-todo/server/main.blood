@@ -49,16 +49,16 @@ priv fn next_target(req: http.Request) -> str {
     if nojs && !base.contains("nojs=1") { "${base}?nojs=1" } else { base }
 }
 
-priv fn serve_named_asset(name: str) -> http.Response needs { std.sys.Fs, AppCfg } {
+priv fn serve_named_asset(req: http.Request, name: str) -> http.Response needs { std.sys.Fs, AppCfg } {
     if !web.http.is_safe_asset_name(name) {
         return http.Response.status(400u16)
     }
     let no_store = AppCfg.dev_mode()
     match name {
-        "todo.wasm" => web.http.serve_file(AppCfg.wasm_path(), no_store),
-        "app.css" | "inspector.js" => web.http.serve_file("${AppCfg.public_dir()}/${name}", no_store),
+        "todo.wasm" => web.http.serve_file_req(req, AppCfg.wasm_path(), no_store),
+        "app.css" | "inspector.js" => web.http.serve_file_req(req, "${AppCfg.public_dir()}/${name}", no_store),
         "blood-tap.js" | "blood-boot.js" | "blood-core.js" | "blood-motion.js" | "blood-net.js" =>
-            web.http.serve_file("${AppCfg.js_dir()}/${name}", no_store),
+            web.http.serve_file_req(req, "${AppCfg.js_dir()}/${name}", no_store),
         _ => http.Response.status(404u16),
     }
 }
@@ -132,7 +132,7 @@ pub layer TodoExchange: http.Exchange needs {
         }
         if rid == R_ASSET {
             let name = req.param(0u64) ?? ""
-            return .Reply(serve_named_asset(name))
+            return .Reply(serve_named_asset(req, name))
         }
         if rid == R_HOME || rid == R_ACTIVE || rid == R_DONE {
             let filter: todo.Filter = if rid == R_ACTIVE { .Active } else if rid == R_DONE { .Done } else { .All }

@@ -9,7 +9,7 @@ pub fn render_tree_html(tree: Tree, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn is_bool_attr(name: str) -> bool {
+pub fn is_bool_attr(name: str) -> bool {
     match name {
         "hidden" | "disabled" | "required" | "readonly" | "autofocus" | "inert"
         | "checked" | "selected" | "multiple" | "open" | "novalidate" => true,
