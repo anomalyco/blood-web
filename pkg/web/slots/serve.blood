@@ -27,7 +27,7 @@ pub fn serve<S: std.Storable, M: std.Storable + std.Clone>(
     let written: u64 = 0u64
     if op == web.ABI_OPEN {
         let r = web.WireIn.new(input)
-        let _name = r.str() ?? ""
+        let _name = r.bytes() ?? []
         let _reduced = r.u8() ?? 0u8
         let props = r.bytes() ?? []
         let state = init(props.view_of())

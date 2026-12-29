@@ -160,7 +160,7 @@ pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: Butto
         title: o.title,
         disabled: o.disabled,
     })
-    v.core.set_attr("type", "button")
+    v.core.set_attr_known("type", "button")
     let flags: u8 = if o.stop { 2u8 } else { 0u8 }
     if v.core.register_handler(EV_CLICK, flags) {
         v.routed.push(move msg)
@@ -198,14 +198,14 @@ pub fn View.field<M>(
                 .Url => "url",
                 .Date => "date",
             }
-            v.core.set_attr("type", ty)
+            v.core.set_attr_known("type", ty)
         }
-        v.core.set_attr("name", name)
+        v.core.set_attr_known("name", name)
         if !o.placeholder.is_empty() { v.core.set_attr("placeholder", o.placeholder.to_owned()) }
         if !o.autocomplete.is_empty() { v.core.set_attr("autocomplete", o.autocomplete.to_owned()) }
-        if o.required { v.core.set_attr("required", "") }
-        if o.readonly { v.core.set_attr("readonly", "") }
-        if !o.error.is_empty() { v.core.set_attr("aria-invalid", "true") }
+        if o.required { v.core.set_attr_known("required", "") }
+        if o.readonly { v.core.set_attr_known("readonly", "") }
+        if !o.error.is_empty() { v.core.set_attr_known("aria-invalid", "true") }
         v.core.set_str_prop("value", value)
     }
     if v.core.register_handler(EV_INPUT, 0u8) {
@@ -239,7 +239,7 @@ pub fn View.form<M>(
 ) {
     if v.route_done() { return }
     let had_key = v.core.open_el("form", Attrs { key })
-    v.core.set_attr("method", "post")
+    v.core.set_attr_known("method", "post")
     v.core.set_attr("action", action)
     if v.core.register_handler(EV_SUBMIT, 1u8) {
         let raw = std.text.from_utf8_lossy(v.core.payload)
@@ -255,7 +255,7 @@ pub fn View.form<M>(
 pub fn View.submit<M>(mut v: View<M>, label: str, a: Attrs = Attrs {}) {
     if v.core.is_route() { return }
     let had_key = v.core.open_el("button", a)
-    v.core.set_attr("type", "submit")
+    v.core.set_attr_known("type", "submit")
     v.core.push_text(label)
     v.core.close_el(had_key)
 }

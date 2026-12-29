@@ -1,6 +1,7 @@
 // Reproducible bundle-size report (raw / gzip -9 / brotli -11) for blood-web.
 // Usage: bun scripts/sizes.mjs [--wasm-opt] [extra-files...]
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 
@@ -65,14 +66,19 @@ if (checkWasmOpt) {
   } else {
     const wasmFiles = files.filter((f) => f.endsWith(".wasm") && measured.has(f));
     if (wasmFiles.length > 0) {
-      const tmpDir = "/tmp/opencode";
+      const tmpDir = join(tmpdir(), "blood-web-sizes");
       mkdirSync(tmpDir, { recursive: true });
       console.log("\n| File (`wasm-opt -Oz`) | Raw | Saved | gzip -9 | brotli -11 |");
       console.log("| :--- | ---: | ---: | ---: | ---: |");
       for (const file of wasmFiles) {
         const tmp = join(tmpDir, `bw-sizes-${process.pid}-${basename(file)}`);
         try {
-          const proc = Bun.spawnSync([wasmOpt, "-Oz", file, "-o", tmp], {
+          const proc = Bun.spawnSync([
+            wasmOpt, "-Oz", "--strip-debug", "--strip-producers",
+            "--enable-simd", "--enable-bulk-memory", "--enable-nontrapping-float-to-int",
+            "--enable-sign-ext", "--enable-mutable-globals", "--enable-multivalue",
+            file, "-o", tmp,
+          ], {
             stdout: "pipe",
             stderr: "pipe",
           });

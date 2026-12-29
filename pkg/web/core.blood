@@ -223,6 +223,7 @@ pub fn ViewCore.next_handler_id(mut c: ViewCore, ev_code: u8) -> u64 {
     wire_mix(wire_mix(base, ord), ev_code.to_u64())
 }
 
+@inline(never)
 pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
     let has_key = !a.key.is_empty()
     let key_id: u64 = if has_key { c.push_scope(a.key).raw() } else { 0u64 }
@@ -263,6 +264,7 @@ pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
     has_key
 }
 
+@inline(never)
 pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
     if c.is_ssr() {
         c.ssr.close_el()
@@ -272,6 +274,7 @@ pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
     if had_key { c.pop_scope() }
 }
 
+@inline(never)
 pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
     if c.is_ssr() { c.ssr.push_text(s); return }
     if c.is_route() { return }
@@ -296,6 +299,17 @@ pub fn ViewCore.push_raw_bytes(mut c: ViewCore, html: [u8]) {
     let _ = c.tree.push_node(parent, Node.make(.RawHtml, sp, 0u64, 0u32, 0u32))
 }
 
+/// Sets a compile-time-known safe non-URL attribute (skips name/URL validation).
+@inline(never)
+pub fn ViewCore.set_attr_known(mut c: ViewCore, name: str, val: str) {
+    if c.is_route() { return }
+    if c.is_ssr() { c.ssr.set_attr(name, val); return }
+    if c.open_stack.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    c.tree.set_attr(idx, name, val)
+}
+
+@inline(never)
 pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
     if c.is_route() { return }
     if !c.is_ssr() && c.open_stack.is_empty() { return }

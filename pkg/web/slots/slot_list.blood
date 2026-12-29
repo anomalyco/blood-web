@@ -332,7 +332,7 @@ priv fn slot_list_sync_with<Item: std.Storable, Src, Ctx: std.Storable, Msg: std
     let nm = ne - s
     let p_used = Vec.filled<bool>(pm, false)
 
-    let key_map = std.Map.new<u64, u64>()
+    let key_map = web.U64Map.new()
     let use_map: bool = false
     if pm > 8u64 {
         use_map = true

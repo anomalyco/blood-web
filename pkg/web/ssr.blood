@@ -163,6 +163,7 @@ priv fn ssr_parent_sel(s: SsrSink) -> (u32, u32) {
     (p.sel_off, p.sel_len)
 }
 
+@inline(never)
 pub fn SsrSink.flush_open(mut s: SsrSink) {
     if !s.tag_open { return }
     s.tag_open = false
@@ -236,6 +237,7 @@ pub fn SsrSink.flush_open(mut s: SsrSink) {
     }
 }
 
+@inline(never)
 pub fn SsrSink.open_el(mut s: SsrSink, tag: str, a: Attrs) {
     if s.suppress_depth > 0u32 {
         s.suppress_depth += 1u32
@@ -328,6 +330,7 @@ pub fn SsrSink.open_el(mut s: SsrSink, tag: str, a: Attrs) {
     }
 }
 
+@inline(never)
 pub fn SsrSink.close_el(mut s: SsrSink) {
     if s.suppress_depth > 0u32 {
         let sn = s.stack.len()
@@ -372,6 +375,7 @@ pub fn SsrSink.close_el(mut s: SsrSink) {
     s.tag_buf.truncate(toff)
 }
 
+@inline(never)
 pub fn SsrSink.push_text(mut s: SsrSink, text: str) {
     if s.suppress_depth > 0u32 { return }
     if s.tag_open { s.flush_open() }
@@ -409,6 +413,7 @@ pub fn SsrSink.push_raw_bytes(mut s: SsrSink, html: [u8]) {
     s.out.push_bytes(html)
 }
 
+@inline(never)
 pub fn SsrSink.set_attr(mut s: SsrSink, name: str, val: str) {
     if !s.tag_open || s.suppress_depth > 0u32 { return }
     let top = s.stack.len() - 1u64
@@ -450,6 +455,7 @@ pub fn SsrSink.set_attr(mut s: SsrSink, name: str, val: str) {
     }
 }
 
+@inline(never)
 pub fn SsrSink.add_class(mut s: SsrSink, cls: str) {
     if !s.tag_open || s.suppress_depth > 0u32 || cls.is_empty() { return }
     if s.class_end == 0u64 {

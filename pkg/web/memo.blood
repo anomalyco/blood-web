@@ -22,9 +22,9 @@ pub struct MemoEntry {
 pub struct MemoStore {
     pub entries: Vec<Option<MemoEntry>>
     pub free: Vec<u32>
-    pub by_key: std.Map<u64, u64>
-    pub revs: std.Map<u64, u64>
-    pub handler_owner: std.Map<u64, u64>
+    pub by_key: U64Map
+    pub revs: U64Map
+    pub handler_owner: U64Map
     pub live: u64
 }
 
@@ -32,9 +32,9 @@ pub fn MemoStore.new() -> MemoStore {
     MemoStore {
         entries: [],
         free: [],
-        by_key: std.Map.new<u64, u64>(),
-        revs: std.Map.new<u64, u64>(),
-        handler_owner: std.Map.new<u64, u64>(),
+        by_key: U64Map.new(),
+        revs: U64Map.new(),
+        handler_owner: U64Map.new(),
         live: 0u64,
     }
 }

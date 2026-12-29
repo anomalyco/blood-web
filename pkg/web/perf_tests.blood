@@ -140,3 +140,30 @@ test "View.memo skips unchanged subtrees on render, patches changed rev, routes 
     assert rec.memos.live == 1u64
     assert ops.count == 2u32 // REMOVE(10) + SET_TEXT(20)
 }
+
+test "U64Map supports key 0, overwrite, rehash, and backward-shift remove" {
+    let m = U64Map.new()
+    assert m.is_empty()
+    for i in 0..200u64 {
+        assert m.put(i, i * 3u64 + 1u64) is .None
+    }
+    assert m.len() == 200u64
+    assert m.put(0u64, 999u64) == .Some(1u64)
+    assert m.lookup(0u64) == .Some(999u64)
+    // Remove every even key and verify every odd key remains reachable.
+    for i in 0..200u64 {
+        if (i & 1u64) == 0u64 {
+            assert m.remove(i) is .Some(_)
+            assert m.lookup(i) is .None
+        }
+    }
+    assert m.len() == 100u64
+    for i in 0..200u64 {
+        if (i & 1u64) == 1u64 {
+            assert m.lookup(i) == .Some(i * 3u64 + 1u64)
+        }
+    }
+    m.clear()
+    assert m.is_empty()
+    assert m.lookup(1u64) is .None
+}

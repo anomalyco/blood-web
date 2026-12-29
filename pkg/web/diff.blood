@@ -549,7 +549,7 @@ priv fn diff_children(
     let matched = Vec.filled<u64>(ne, pe)
     let matched_count: u64 = 0u64
     let use_map = pe > 8u64
-    let key_map = std.Map.new<u64, u64>()
+    let key_map = U64Map.new()
     if use_map {
         key_map.reserve(pe)
         for i in 0..pe {

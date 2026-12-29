@@ -110,6 +110,7 @@ priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_al
 /// Emits bound spring CSS styles only for dirty springs (and, when `include_new_nodes` is true,
 /// nodes whose binding list is newly mounted or changed since the last commit).
 /// Clears `store`'s dirty-spring set after emitting.
+@inline(never)
 pub fn emit_bindings(tree: Tree, mut store: Store, mut ops: OpBuf, include_new_nodes: bool = true) {
     let has_dirty = !store.dirty_ids.is_empty()
     if !has_dirty && !include_new_nodes { return }
@@ -133,6 +134,7 @@ pub fn emit_bindings(tree: Tree, mut store: Store, mut ops: OpBuf, include_new_n
 }
 
 /// Diffs declared SSE/timer/route/load subscriptions and emits host commands.
+@inline(never)
 pub fn emit_effects(
     mut store: Store,
     aims: [AimReq],
