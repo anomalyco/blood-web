@@ -1,46 +1,150 @@
-namespace todo_tests
+/// Tests for `todo_mini`: service load, SSR, no-JS form POST, reducer, keyed diff, and `bw_call`.
+namespace todo_mini
 
-test "one todo app: service load, SSG, no-JS form POST, streaming Cell, and Live SSE" {
-    // 1. Load via `service Todos` + `provide { todo.TodosSeed }`.
-    let state = provide { todo.TodosSeed } { todo.State.load() }
+priv fn skip_var(mut r: web.WireIn) {
+    while (r.u8() ?? 0u8) >= 128u8 {}
+}
+
+priv fn skip_sref(mut r: web.WireIn) {
+    skip_var(mut r)
+    skip_var(mut r)
+}
+
+priv fn count_op(patch: [u8], want: u8) -> u32 {
+    if patch.len() < web.BWOP_HEADER_LEN { return 0u32 }
+    let r = web.WireIn.new(patch)
+    let _magic = r.u32() ?? 0u32
+    let _ver = r.u16() ?? 0u16
+    let _flags = r.u16() ?? 0u16
+    let _epoch = r.u32() ?? 0u32
+    let total = r.u32() ?? 0u32
+    let _ops_len = r.u32() ?? 0u32
+    let _str_len = r.u32() ?? 0u32
+    let hits: u32 = 0u32
+    for _i in 0..total.to_u64() {
+        let op = r.u8() ?? 255u8
+        if op == want { hits += 1u32 }
+        if op == web.OP_CREATE_EL {
+            let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u64() ?? 0u64
+        } else if op == web.OP_CREATE_TEXT || op == web.OP_CREATE_HTML || op == web.OP_SET_TEXT || op == web.OP_DEL_ATTR || op == web.OP_DEF_TEMPLATE {
+            let _ = r.u32() ?? 0u32; skip_sref(mut r)
+        } else if op == web.OP_CLONE_SEQ {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u64() ?? 0u64
+        } else if op == web.OP_APPEND {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
+        } else if op == web.OP_INSERT_BEFORE {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
+        } else if op == web.OP_REMOVE || op == web.OP_CLEAR_CHILDREN {
+            let _ = r.u32() ?? 0u32
+        } else if op == web.OP_SET_ATTR || op == web.OP_SET_PROP_STR || op == web.OP_SET_STYLE {
+            let _ = r.u32() ?? 0u32; skip_sref(mut r); skip_sref(mut r)
+        } else if op == web.OP_SET_PROP_BOOL {
+            let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u8() ?? 0u8
+        } else if op == web.OP_SET_HANDLERS {
+            let _ = r.u32() ?? 0u32
+            let n = (r.u16() ?? 0u16).to_u64()
+            for _j in 0..n { let _ = r.u8() ?? 0u8; let _ = r.u8() ?? 0u8; let _ = r.u64() ?? 0u64 }
+        } else if op == web.OP_ADOPT_EL {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
+            skip_sref(mut r); let _ = r.u64() ?? 0u64
+        } else if op == web.OP_ADOPT_TEXT {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; skip_sref(mut r)
+        } else if op == web.OP_CLEAR_ROOT || op == web.OP_NEED_COMMIT {
+        } else {
+            break
+        }
+    }
+    hits
+}
+
+priv fn render_tree(s: State) -> web.Tree {
+    let v = web.View.from_core<Msg>(web.ViewCore.new_render(web.Store.new(), false))
+    draw(s, mut v)
+    let web.View { core, routed: _ } = v
+    core.tree
+}
+
+test "service load, SSR page, and no-JS form POST" {
+    let state = provide { TodosSeed } { State.load() }
     assert state.items.len() == 3u64
+    assert state.next_id == 4u64
 
-    // 2. SSG / static HTML (zero data-b markers, zero script tags).
-    let v = web.View.new<todo.Msg>()
-    todo.draw(state, mut v)
-    let doc_html = web.Document.from_view(web.Head.new("Todos"), v).render()
+    let doc_html = web.page(web.Head { title: "Todos" }) { v =>
+        v.island(part(), src: "/assets/todo_mini.wasm")
+    }
+    assert doc_html.contains("data-bw-island=\"todo-mini\"")
     assert doc_html.contains("Port a landing page")
     assert doc_html.contains("1 left")
+    assert !doc_html.contains("<!--")
     assert !doc_html.contains("data-b=")
 
-    // 3. No-JS form POST uses the exact same `on` reducer.
-    let after_post = todo.handle_form_post(mut state, "title=Write+migration+guide")
+    let after_post = handle_form_post(mut state, "title=Write+migration+guide")
     assert after_post.contains("Write migration guide")
     assert after_post.contains("2 left")
+    assert state.items.len() == 4u64
+}
 
-    // 4. Streaming Cell fills a pending hole out of order.
-    let shell = web.View.new<todo.Msg>()
-    let pending: web.Cell<u64, str> = .Pending
-    shell.cell("todos", pending, { v => v.text("Loading...") }, { _n, _v => () }, { _e, _v => () })
-    assert shell.has_holes
-    let fill = web.View.new<todo.Msg>()
-    todo.draw(state, mut fill)
-    let chunk = web.stream_chunk("todos", fill)
-    assert chunk.contains("data-bw-fill=\"todos\"")
-    assert chunk.contains("Write migration guide")
+test "reducer handles draft, toggle, filter, clear done, and wire round-trip" {
+    let s = init(web.Empty {})
+    let c = web.Cmds.new<Msg>()
 
-    // 5. Live SSE session: removing middle item emits 1 OP_REMOVE and 0 OP_CREATE_EL.
-    let sess = web.LiveSession.new<todo.State, todo.Msg>(move state)
-    let lv0 = web.View.new<todo.Msg>()
-    todo.draw(sess.state, mut lv0)
-    let init_html = sess.init_view(move lv0)
-    assert init_html.contains("data-b=\"1\"")
-    let cmds = web.Cmds.new<todo.Msg>()
-    todo.on(mut sess.state, .Remove(2u64), web.Event.empty(), mut cmds)
-    let lv1 = web.View.new<todo.Msg>()
-    todo.draw(sess.state, mut lv1)
-    let frame = sess.commit(move lv1)
-    assert frame.starts_with("id: 1\nevent: bw-op\ndata: QldPUA")
-    assert sess.ops.count_opcode(web.OP_REMOVE) == 1u32
-    assert sess.ops.count_opcode(web.OP_CREATE_EL) == 0u32
+    on(mut s, .Draft("  Ship v4  "), mut c)
+    on(mut s, .Add(web.Form.new()), mut c)
+    assert s.items.len() == 4u64
+    assert s.items[3u64].title == "Ship v4"
+    assert s.draft.is_empty()
+
+    on(mut s, .Toggle(3u64), mut c)
+    assert s.items[2u64].done
+
+    on(mut s, .SetFilter(.Active), mut c)
+    let active_html = render_state(s)
+    assert active_html.contains("Ship v4")
+    assert !active_html.contains("Port a landing page")
+
+    on(mut s, .ClearDone, mut c)
+    assert s.items.len() == 1u64
+    assert s.items[0u64].title == "Ship v4"
+
+    let bytes = web.encode(s)
+    let round = web.decode<State>(bytes)?
+    assert round == s
+}
+
+test "keyed diff removes middle item with 1 OP_REMOVE and 0 OP_CREATE_EL" {
+    let s = State.seeded()
+    let rec = web.Reconciler.new()
+    let o0 = web.OpBuf.new()
+    rec.commit(render_tree(s), mut o0)
+
+    let c = web.Cmds.new<Msg>()
+    on(mut s, .Remove(2u64), mut c)
+    let o1 = web.OpBuf.new()
+    rec.commit(render_tree(s), mut o1)
+    let patch = o1.encode()
+    assert count_op(patch, web.OP_REMOVE) == 1u32
+    assert count_op(patch, web.OP_CREATE_EL) == 0u32
+    assert count_op(patch, web.OP_CLONE_SEQ) == 0u32
+}
+
+test "bw_call serve_lite adopts SSR DOM without creating elements" {
+    let empty: [u8; 0] = []
+    let scratch: [u8; 8192] = [0u8; 8192]
+    let h = bw_call(web.ABI_INIT, 0u64, 0u32, empty, mut scratch)
+
+    let ow = web.WireOut.new()
+    ow.str("todo-mini")
+    ow.u8(0u8)
+    ow.bytes(empty)
+    let _ = bw_call(web.ABI_OPEN, h, 1u32, ow.into_vec(), mut scratch)
+
+    let n = bw_call(web.ABI_ADOPT, h, 1u32, empty, mut scratch)
+    assert n <= scratch.len()
+    let adopt = Vec.with_capacity<u8>(n)
+    for i in 0..n { adopt.push(scratch[i]) }
+    assert count_op(adopt, web.OP_CREATE_EL) == 0u32
+    assert count_op(adopt, web.OP_CREATE_TEXT) == 0u32
+    assert count_op(adopt, web.OP_ADOPT_EL) > 0u32
+
+    let _ = bw_call(web.ABI_CLOSE, h, 1u32, empty, mut scratch)
 }

@@ -21,8 +21,12 @@ priv fn compute_contract_hash(root_dir: str) -> str needs { std.sys.Fs } {
 
 priv fn make_build_env(cfg: DevConfig, x64: bool) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
-    let keep: [str; 6] = ["PATH", "HOME", "USER", "TMPDIR", "BLOOD_CC", "BLOOD_PKG_CACHE"]
-    for i in 0..6u64 {
+    let keep: [str; 13] = [
+        "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP",
+        "SystemRoot", "USERPROFILE", "PATHEXT",
+        "BLOOD_CC", "BLOOD_WASM_LD", "BLOOD_CACHE_DIR", "BLOOD_PKG_CACHE",
+    ]
+    for i in 0..13u64 {
         let k = keep[i]
         if std.sys.Env.var(k) is .Some(v) {
             out.push("${k}=${v}")
@@ -74,7 +78,7 @@ priv fn build_wasm(cfg: DevConfig) -> Result<u64, str> needs { std.sys.Process, 
     .Ok(ms)
 }
 
-priv fn build_server(cfg: DevConfig, seq: u64) -> Result<(str, u64), str> needs { std.sys.Process, std.sys.Env } {
+priv fn build_server(cfg: DevConfig, seq: u64) -> Result<(str, u64), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     // Keep a single stable output path for `dev_x64` in-place patching, then copy to versioned bin
     // so Linux never hits ETXTBSY while the previous child is running.
     let stage = "${cfg.server_out_dir}/todo-server.dev"
@@ -103,12 +107,8 @@ priv fn build_server(cfg: DevConfig, seq: u64) -> Result<(str, u64), str> needs 
         let msg = if !out.stderr.trim().is_empty() { out.stderr.clone() } else { out.stdout.clone() }
         return .Err(msg)
     }
-    // Copy stage -> versioned bin preserving executable mode via `cp`.
-    let cp = std.sys.command("/bin/cp")
-    std.sys.arg(mut cp, "-f")
-    std.sys.arg(mut cp, stage)
-    std.sys.arg(mut cp, bin)
-    let _ = std.sys.Process.run_status(cp) catch {
+    // Copy stage -> versioned bin preserving executable mode (Replace + Preserve).
+    let _ = std.sys.Fs.copy_file(stage, bin) catch {
         _ => return .Err("failed to stage server binary"),
     }
     .Ok((bin, ms))

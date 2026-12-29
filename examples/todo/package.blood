@@ -1,10 +1,12 @@
-/// Spike #2: One Todo app running across SSG, SSR + no-JS form POST, streaming Cell,
-/// Live SSE, and freestanding zero-import `wasm32-unknown-unknown` SPA/island.
+/// Minimal Todo island built on `pkg/web` v4: SSR, no-JS form POST, keyed diffing,
+/// and freestanding zero-import `wasm32-unknown-unknown` hydration.
 Package {
-    name: "todo"
+    name: "todo_mini"
     src: "."
-    deps: [Dep { name: "web", caps: [] }]
     caps: []
     test_caps: []
-    ffi: Ffi { symbols: ["bw_*"] }
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+    ]
 }

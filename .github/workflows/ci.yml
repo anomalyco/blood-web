@@ -21,8 +21,9 @@ jobs:
     permissions:
       contents: read
     env:
-      BLOOD_VERSION: "0.0.23"
-      BLOOD_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+      BLOOD_VERSION: "0.0.26"
+      BLOOD_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+      BLOOD_TOOLCHAIN: "local"
       SOURCE_DATE_EPOCH: "1700000000"
     steps:
       - name: Configure Git LF line endings
@@ -84,10 +85,10 @@ jobs:
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/blood-web-dl/blood-0.0.23-linux-x86_64.tar.gz
-          key: blood-0.0.23-linux-x86_64-22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          path: ${{ runner.temp }}/blood-web-dl/blood-0.0.26-linux-x86_64.tar.gz
+          key: blood-0.0.26-linux-x86_64-48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
 
-      - name: Install and verify Blood 0.0.23
+      - name: Install and verify Blood 0.0.26
         shell: bash
         run: |
           set -euo pipefail
@@ -137,11 +138,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target
-          "$BLOOD_BIN" --db "$BLOOD_DB" build counter.root -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
-          "$BLOOD_BIN" --db "$BLOOD_DB" build todo.root -o target/todo.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
-          "$BLOOD_BIN" --db "$BLOOD_DB" build crud.root -o target/crud.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
+          "$BLOOD_BIN" --db "$BLOOD_DB" build counter.bw_call -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+          "$BLOOD_BIN" --db "$BLOOD_DB" build todo_mini.bw_call -o target/todo-mini.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+          "$BLOOD_BIN" --db "$BLOOD_DB" build crud.bw_call -o target/crud.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+          "$BLOOD_BIN" --db "$BLOOD_DB" build todo.wasm.bw_call -o target/todo.release.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
           "$BLOOD_BIN" --db "$BLOOD_DB" build landing.main -o target/landing-build
           ./target/landing-build
+          bun js/test-v4.mjs
+          bun js/test-worker.mjs
           bun js/test.mjs
 
       - name: Cross-target IR check (aarch64-apple-darwin)
@@ -183,8 +187,8 @@ jobs:
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/blood-web-tc/downloads/blood-0.0.23-windows-x86_64.zip
-          key: blood-0.0.23-windows-x86_64-5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+          path: ${{ runner.temp }}/blood-web-tc/downloads/blood-0.0.26-windows-x86_64.zip
+          key: blood-0.0.26-windows-x86_64-99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
 
       - name: Verify LLVM, Bun, and PowerShell script hygiene
         shell: pwsh
@@ -250,7 +254,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $bloodExe = Join-Path $env:RUNNER_TEMP 'blood-web-tc\blood-0.0.23\bin\blood.exe'
+          $bloodExe = Join-Path $env:RUNNER_TEMP 'blood-web-tc\blood-0.0.26\bin\blood.exe'
+          $env:BLOOD_TOOLCHAIN = 'local'
           $env:BLOOD_CC = 'C:\Program Files\LLVM\bin\clang.exe'
           $env:PATH = "C:\Program Files\LLVM\bin;$($env:PATH)"
           $env:BLOOD_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'blood-web-cache'

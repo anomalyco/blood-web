@@ -1,45 +1,40 @@
-/// One Todo app, four boots (SSG, SSR + no-JS form POST, Live SSE, WASM SPA/island).
-/// Demonstrates keyed list diffing, `on_input`/`on_submit` payloads, `View.scope` child
-/// component composition (`FilterBar`), and `service Todos` / `layer` swapping.
-namespace todo
+/// Minimal Todo island: SSR, no-JS form POST, keyed list diffing, and a
+/// freestanding zero-import `wasm32-unknown-unknown` entry via `web.abi.serve_lite`.
+namespace todo_mini
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, Default, web.Wire)
 pub enum Filter {
+    @std.Default(default)
     All
     Active
     Done
 }
 
-@derive(Copy, Eq, Show)
-pub enum FilterMsg {
-    Set(Filter)
-}
-
-@derive(Eq, Show)
+@derive(Eq, Show, web.Wire)
 pub struct Item {
     pub id: u64
     pub title: str
     pub done: bool
 }
 
+@derive(Eq, Show, Default, web.Wire)
 pub struct State {
-    pub items: Vec<Item>
-    pub draft: str
-    pub filter: Filter
-    pub next_id: u64
+    pub items: Vec<Item> = []
+    pub draft: str = ""
+    pub filter: Filter = .All
+    pub next_id: u64 = 1u64
 }
 
-@derive(Copy, Eq, Show)
 pub enum Msg {
-    Draft
-    Add
+    Draft(str)
+    Add(web.Form)
     Toggle(u64)
     Remove(u64)
     ClearDone
-    Filter(FilterMsg)
+    SetFilter(Filter)
 }
 
-/// Service boundary: server provides a DB layer, tests provide `TodosSeed`, client runs locally or over RPC.
+/// Service boundary: a server provides a DB layer, tests provide `TodosSeed`.
 pub service Todos {
     fn list() -> Vec<Item>
 }
@@ -76,23 +71,27 @@ pub fn State.load() -> State needs { Todos } {
     State { items: move items, draft: "", filter: .All, next_id: max_id + 1u64 }
 }
 
-pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut _cmds: web.Cmds<Msg>) {
-    match msg {
-        .Draft => s.draft = ev.value.clone(),
-        .Add => {
-            let title = if !s.draft.trim().is_empty() {
-                s.draft.trim()
+pub fn init(move _p: web.Empty) -> State {
+    State.seeded()
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _cmds: web.Cmds<Msg>) {
+    match move msg {
+        .Draft(text) => { s.draft = move text },
+        .Add(form) => {
+            let raw = if !s.draft.trim().is_empty() {
+                s.draft.clone()
             } else {
-                let fd = web.form_parse(ev.value)
-                (fd.get("title") ?? "").trim()
+                form.get("title") ?? ""
             }
+            let title = raw.trim()
             if !title.is_empty() {
                 let id = s.next_id
                 s.next_id += 1u64
                 s.items.push(Item { id, title, done: false })
                 s.draft = ""
             }
-        }
+        },
         .Toggle(id) => {
             for i in 0..s.items.len() {
                 if s.items[i].id == id {
@@ -100,77 +99,52 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut _cmds: web.Cmds<Msg>) 
                     break
                 }
             }
-        }
+        },
         .Remove(id) => {
-            let kept: Vec<Item> = []
             for i in 0..s.items.len() {
-                let it = s.items[i]
-                if it.id != id {
-                    kept.push(Item { id: it.id, title: it.title.clone(), done: it.done })
+                if s.items[i].id == id {
+                    let _ = try { s.items.remove(i)? }
+                    break
                 }
             }
-            s.items = move kept
-        }
+        },
         .ClearDone => {
+            let old = std.mem.replace(mut s.items, [])
             let kept: Vec<Item> = []
-            for i in 0..s.items.len() {
-                let it = s.items[i]
-                if !it.done {
-                    kept.push(Item { id: it.id, title: it.title.clone(), done: false })
-                }
+            for it in move old {
+                if !it.done { kept.push(move it) }
             }
             s.items = move kept
-        }
-        .Filter(fm) => {
-            match fm { .Set(f) => s.filter = f }
-        }
+        },
+        .SetFilter(f) => { s.filter = f },
     }
 }
 
-/// Reusable child component with its own `FilterMsg`, composed via `View.scope`.
-pub fn draw_filter_bar(active: Filter, mut v: web.View<FilterMsg>) {
-    v.div { v =>
-        v.class("todo__filters")
-        filter_btn(active, .All, "All", mut v)
-        filter_btn(active, .Active, "Active", mut v)
-        filter_btn(active, .Done, "Done", mut v)
-    }
+priv fn filter_btn(active: Filter, target: Filter, key: str, label: str, mut v: web.View<Msg>) {
+    let cls = if active == target { "todo__filter is-active" } else { "todo__filter" }
+    v.button(key, label, .SetFilter(target), class: cls)
 }
 
-priv fn filter_btn(active: Filter, target: Filter, label: str, mut v: web.View<FilterMsg>) {
-    v.button { v =>
-        v.type_attr("button")
-        v.class(if active == target { "todo__filter is-active" } else { "todo__filter" })
-        v.on_click(.Set(target))
-        v.text(label)
+pub fn draw_filter_bar(active: Filter, mut v: web.View<Msg>) {
+    v.div(class: "todo__filters") { v =>
+        filter_btn(active, .All, "f-all", "All", mut v)
+        filter_btn(active, .Active, "f-active", "Active", mut v)
+        filter_btn(active, .Done, "f-done", "Done", mut v)
     }
 }
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
-    v.div { v =>
-        v.class("todo")
-        v.form { v =>
+    v.div(class: "todo") { v =>
+        v.form("add", "/todos", { move f => .Add(move f) }) { v =>
             v.class("todo__form")
-            v.attr("method", "post")
-            v.attr("action", "/todos")
-            v.on_submit(.Add)
-            v.input { v =>
-                v.type_attr("text")
-                v.name_attr("title")
-                v.class("todo__input")
-                v.placeholder("Add a task...")
-                v.aria_label("New task")
-                v.value_prop(s.draft)
-                v.on_input(.Draft)
-            }
-            v.button { v =>
-                v.type_attr("submit")
-                v.class("todo__add")
-                v.text("Add")
-            }
+            v.field("title", "New task", s.draft,
+                name: "title",
+                class: "todo__input",
+                placeholder: "Add a task...",
+            ) { move val => .Draft(move val) }
+            v.submit("Add", class: "todo__add")
         }
-        v.ul { v =>
-            v.class("todo__list")
+        v.ul(class: "todo__list") { v =>
             for i in 0..s.items.len() {
                 let it = s.items[i]
                 let show = match s.filter {
@@ -179,122 +153,51 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                     .Done => it.done,
                 }
                 if !show { continue }
-                v.li { v =>
-                    v.key("t-${it.id}")
-                    v.class(if it.done { "todo__item is-done" } else { "todo__item" })
-                    v.label { v =>
-                        v.class("todo__label")
-                        v.input { v =>
-                            v.type_attr("checkbox")
-                            v.checked_prop(it.done)
-                            v.on_change(.Toggle(it.id))
-                        }
+                let id = it.id
+                let row_key = "t-${id}"
+                let row_cls = if it.done { "todo__item is-done" } else { "todo__item" }
+                v.li(key: row_key, class: row_cls) { v =>
+                    v.label(class: "todo__label") { v =>
+                        v.checkbox("chk", it.title, it.done) { _checked => .Toggle(id) }
                         v.span { v => v.text(it.title) }
                     }
-                    v.button { v =>
-                        v.type_attr("button")
-                        v.class("todo__del")
-                        v.aria_label("Remove task")
-                        v.on_click(.Remove(it.id))
-                        v.text("×")
-                    }
+                    v.button("del", "×", .Remove(id), class: "todo__del", label: "Remove task")
                 }
             }
         }
-        v.div { v =>
-            v.class("todo__foot")
+        v.div(class: "todo__foot") { v =>
             let left: u64 = 0u64
             for i in 0..s.items.len() {
                 if !s.items[i].done { left += 1u64 }
             }
-            v.span { v =>
-                v.class("todo__count")
-                v.text("$left left")
+            v.span(class: "todo__count") { v =>
+                v.text("${left} left")
             }
-            v.scope<Msg, FilterMsg>({ move fm => Msg.Filter(fm) }) { fv =>
-                draw_filter_bar(s.filter, mut fv)
-            }
+            draw_filter_bar(s.filter, mut v)
         }
     }
 }
 
-/// Handles a no-JS `POST /todos` (`application/x-www-form-urlencoded`) using the exact same `on` reducer.
+/// Renders the current state directly to SSR HTML with zero comment markers.
+pub fn render_state(s: State) -> str {
+    let v = web.View.from_core<Msg>(web.ViewCore.new_ssr(1024u64))
+    draw(s, mut v)
+    let web.View { core, routed: _ } = v
+    core.into_ssr_html()
+}
+
+/// Handles a no-JS `POST /todos` (`application/x-www-form-urlencoded`) using the same `on` reducer.
 pub fn handle_form_post(mut s: State, body: str) -> str {
     let cmds = web.Cmds.new<Msg>()
-    on(mut s, .Add, web.Event.text(web.EVENT_SUBMIT, body), mut cmds)
-    let v = web.View.new<Msg>()
-    draw(s, mut v)
-    v.render_html(.Static)
+    on(mut s, .Add(web.Form.from_urlencoded(body)), mut cmds)
+    render_state(s)
 }
 
-// ── Zero-import WASM island / SPA exports ────────────────────────────────────
-
-@export("bw_open")
-pub fn bw_open(_init: [u8]) -> u64 {
-    std.hot.box_new(web.IslandHost.new<State, Msg>(State.seeded()))
+pub fn part() -> web.Part<State, Msg, web.Empty> {
+    web.Part.from("todo-mini", init, draw, on)
 }
 
-@export("bw_close")
-pub fn bw_close(handle: u64) -> u32 {
-    if std.hot.try_box_drop<web.IslandHost<State, Msg>>(handle) { 1u32 } else { 0u32 }
-}
-
-@export("bw_mount")
-pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
-    let v = web.View.new<Msg>()
-    draw(h.state, mut v)
-    let n = h.mount(move v, mut out)
-    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
-    n
-}
-
-@export("bw_resume")
-pub fn bw_resume(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
-    let v = web.View.new<Msg>()
-    draw(h.state, mut v)
-    let n = h.resume(move v, mut out)
-    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
-    n
-}
-
-@export("bw_event")
-pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
-    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
-    let .Some((msg, kind)) = h.binding_at(slot) else {
-        let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
-        return 0u32
-    }
-    let val = std.text.from_utf8_lossy(payload)
-    h.cmds.clear()
-    on(mut h.state, move msg, web.Event.text(kind, val), mut h.cmds)
-    let next = web.View.new<Msg>()
-    draw(h.state, mut next)
-    let n = h.commit(move next, mut out)
-    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
-    n
-}
-
-@export("bw_flush")
-pub fn bw_flush(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
-    let n = h.flush(mut out)
-    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
-    n
-}
-
-@export("bw_root")
-pub fn root(flag: u32) -> u32 {
-    if flag == 0x4257_4f50u32 {
-        let empty: [u8; 1] = [0u8]
-        let scratch: [u8; 64] = [0u8; 64]
-        let h = bw_open(empty)
-        let _ = bw_mount(h, mut scratch)
-        let _ = bw_resume(h, mut scratch)
-        let _ = bw_event(h, 0u32, empty, mut scratch)
-        let _ = bw_flush(h, mut scratch)
-        let _ = bw_close(h)
-    }
-    0x4257_4f50u32
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.abi.serve_lite(part(), op, h, arg, input, mut out)
 }

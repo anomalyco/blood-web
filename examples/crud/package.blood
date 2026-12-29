@@ -3,9 +3,10 @@
 Package {
     name: "crud"
     src: "."
-    entry: "crud.root"
-    deps: [Dep { name: "web", caps: [] }]
     caps: []
     test_caps: []
-    ffi: Ffi { symbols: ["bw_*"] }
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+    ]
 }

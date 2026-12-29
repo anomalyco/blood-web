@@ -226,6 +226,8 @@ pub fn emit_effects(
             ops.cmd_focus(c.id)
         } else if c.kind == 4u8 {
             ops.cmd_navigate(c.url, c.flag)
+        } else if c.kind == 5u8 {
+            ops.cmd_cap(c.id.to_u8(), c.key, c.body)
         }
     }
 

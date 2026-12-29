@@ -31,7 +31,7 @@ const minJs = jsEntries
 const srcJs = jsEntries
   .filter((f) => /^blood-.*\.js$/.test(f) && !f.endsWith(".min.js"))
   .map((f) => join("js", f));
-const defaultWasm = ["counter", "todo", "crud"]
+const defaultWasm = ["counter", "todo-mini", "crud", "todo.release"]
   .map((name) => join("target", `${name}.wasm`))
   .filter((p) => existsSync(p));
 
