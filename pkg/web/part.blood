@@ -118,7 +118,7 @@ priv fn make_initial<S, M, P: Default>(
 pub fn View.island<M, S: Wire, C, P: Wire + Default + Storable>(
     mut v: View<M>,
     move part: Part<S, C, P>,
-    o: IslandOpts = IslandOpts {},
+    o: IslandOptions = IslandOptions {},
 ) {
     v.core.has_island = true
     let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }

@@ -6,6 +6,6 @@ Package {
     deps: [
         Dep { name: "web" }
         Dep { name: "motion", source: .Blood }
-        Dep { name: "todo.contract" }
+        Dep { name: "todo" }
     ]
 }

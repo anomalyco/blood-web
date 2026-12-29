@@ -1,65 +1,56 @@
 /// Server tests: temporary API bridge parity with `Todos.Http.contract()`,
-/// SQLite WAL migrations + CRUD, `TodoId` JSON transparency, and `pkg/syntax` highlighting.
+/// SQLite WAL migrations + CRUD, `TodoId`/`Event` JSON encoding, overflow-safe
+/// formatting, and `pkg/syntax` highlighting.
 namespace todo.server
 
 test "temporary contract/api.blood bridge matches @derive(http.Api) Todos.Http.contract()" {
     let c = Todos.Http.contract()
     let list = c.find("list")
     assert list is .Some(_)
-    if list is .Some(ep) {
-        assert ep.method is .Get
-        assert ep.path == todo.contract.API_LIST_PATH
-    }
+    if list is .Some(ep) { assert ep.method is .Get; assert ep.path == todo.API_LIST_PATH }
     let create = c.find("create")
     assert create is .Some(_)
-    if create is .Some(ep) {
-        assert ep.method is .Post
-        assert ep.path == todo.contract.API_LIST_PATH
-    }
+    if create is .Some(ep) { assert ep.method is .Post; assert ep.path == todo.API_LIST_PATH }
     let update = c.find("update")
     assert update is .Some(_)
-    if update is .Some(ep) {
-        assert ep.method is .Patch
-        assert ep.path == todo.contract.API_ITEM_PATTERN
-    }
+    if update is .Some(ep) { assert ep.method is .Patch; assert ep.path == todo.API_ITEM_PATTERN }
     let remove = c.find("remove")
     assert remove is .Some(_)
-    if remove is .Some(ep) {
-        assert ep.method is .Delete
-        assert ep.path == todo.contract.API_ITEM_PATTERN
-    }
+    if remove is .Some(ep) { assert ep.method is .Delete; assert ep.path == todo.API_ITEM_PATTERN }
     let clear = c.find("clear_done")
     assert clear is .Some(_)
-    if clear is .Some(ep) {
-        assert ep.method is .Post
-        assert ep.path == todo.contract.API_CLEAR_PATH
-    }
+    if clear is .Some(ep) { assert ep.method is .Post; assert ep.path == todo.API_CLEAR_PATH }
     let meta = c.find("meta")
     assert meta is .Some(_)
-    if meta is .Some(ep) {
-        assert ep.method is .Get
-        assert ep.path == todo.contract.API_META_PATH
-    }
-    let spec = c.openapi()
-    assert spec.contains("/api/todos")
+    if meta is .Some(ep) { assert ep.method is .Get; assert ep.path == todo.API_META_PATH }
+    assert c.openapi().contains("/api/todos")
 }
 
-test "TodoId encodes transparently as a JSON integer" {
-    let id = todo.contract.TodoId.from_raw(7i64)
-    let enc = std.json.encode(id)
-    assert enc == "7"
-    let dec = std.json.decode<todo.contract.TodoId>("7")?
-    assert dec == id
-    assert todo.contract.TodoId.from_db(0i64) is .None
-    assert todo.contract.TodoId.pending(1u64).is_pending()
+test "TodoId and Event JSON round-trip and overflow-safe helpers" {
+    let id = todo.TodoId.from_raw(7i64)
+    assert std.json.encode(id) == "7"
+    assert std.json.decode<todo.TodoId>("7")? == id
+    assert todo.TodoId.from_db(0i64) is .None
+    assert todo.TodoId.pending(1u64).is_pending()
+    assert todo.TodoId.pending(0xffff_ffff_ffff_ffffu64).is_pending()
+
+    let item = todo.Todo { id, title: "Hi", done: false, created_at: 1i64 }
+    let ev: todo.Event = .Created(item)
+    let got = std.json.decode<todo.Event>(std.json.encode(ev))?
+    assert got == .Created(.{ id, title: "Hi", done: false, created_at: 1i64 })
+    assert std.json.decode<todo.Event>(std.json.encode(todo.Event.Cleared))? == .Cleared
+    assert std.json.decode<todo.Event>(std.json.encode(todo.Event.Deleted(id)))? == .Deleted(id)
+
+    // fmt_bytes must never overflow even at u64 max.
+    assert fmt_bytes(512u64) == "512 B"
+    assert fmt_bytes(1536u64) == "1.5 KB"
+    assert !fmt_bytes(0xffff_ffff_ffff_ffffu64).is_empty()
 }
 
 test "sqlite migrations, seed, and CRUD round-trip" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         init_db(true)?
-        let seeded = db_list()?
-        assert seeded.len() == 4u64
-        // Re-running init_db is idempotent.
+        assert db_list()?.len() == 4u64
         init_db(true)?
         assert db_count() == 4i64
 
@@ -70,13 +61,11 @@ test "sqlite migrations, seed, and CRUD round-trip" {
         let toggled = db_toggle(created.id)?
         assert toggled.done
 
-        let patched = db_patch(created.id, todo.contract.PatchTodo { title: .Some("Shipped"), done: .Some(false) })?
+        let patched = db_patch(created.id, .{ title: .Some("Shipped"), done: .Some(false) })?
         assert patched.title == "Shipped"
         assert !patched.done
 
-        let removed = db_clear_done()?
-        assert removed == 1i64
-
+        assert db_clear_done()? == 1i64
         assert db_delete(created.id)?
         assert !db_delete(created.id)?
         assert db_count() == 3i64

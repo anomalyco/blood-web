@@ -7,7 +7,7 @@ Package {
     deps: [
         Dep { name: "web" }
         Dep { name: "web.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "todo.contract" }
+        Dep { name: "todo" }
         Dep { name: "todo.ui" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

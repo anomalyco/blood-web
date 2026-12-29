@@ -34,7 +34,7 @@ priv fn tone_class(t: syntax.Tone) -> str {
 pub fn highlight_source(lang: str, src: str) -> (str, u64) {
     let lexer = syntax.start(lang)
     let spans: Vec<syntax.Span> = []
-    let out = std.bytes.Bytes.with_capacity(src.len() * 2u64)
+    let out = std.bytes.Bytes.with_capacity(src.len().saturating_mul(2u64))
     let lines = src.lines()
     let count = lines.len()
     for i in 0..count {
@@ -178,17 +178,17 @@ pub fn collect_bundle_sizes_cached(
     if measure_cached("inspector.js", "js · showcase", "${pub_dir}/inspector.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     if measure_cached("app.css", "css", "${pub_dir}/app.css", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
     if dirty {
-        let _ = try { std.sys.write_text(cache_path, std.json.encode(next))? }
+        std.sys.write_text(cache_path, std.json.encode(next)) catch { _ => return out }
     }
     out
 }
 
 pub fn fmt_bytes(n: u64) -> str {
     if n < 1024u64 { return "${n} B" }
-    let tenths = (n * 10u64 + 512u64) / 1024u64
-    let whole = tenths / 10u64
-    let frac = tenths % 10u64
-    "${whole}.${frac} KB"
+    let whole = n / 1024u64
+    let rem = n % 1024u64
+    let frac = (rem * 10u64 + 512u64) / 1024u64
+    if frac >= 10u64 { "${whole.saturating_add(1u64)}.0 KB" } else { "${whole}.${frac} KB" }
 }
 
 /// Renders just the highlighted source panels HTML (used on SSR and after HMR refresh).
@@ -226,13 +226,20 @@ priv fn draw_source_panels(mut v: web.View<web.Empty>, tabs: [SourceTab], active
 }
 
 /// Renders the full showcase document (or pure 0-JS HTML when `nojs` is true).
+pub struct ShowcaseOptions {
+    pub nojs: bool = false
+    pub active_src: str = "ui"
+    pub gzip: bool = false
+}
+
 pub fn render_showcase(
-    todos: Vec<todo.contract.Todo>,
-    filter: todo.contract.Filter,
-    nojs: bool,
-    active_src: str,
-    gzip: bool = false,
+    todos: Vec<todo.Todo>,
+    filter: todo.Filter,
+    options: ShowcaseOptions = .{},
 ) -> http.Response needs { std.sys.Fs, AppCfg } {
+    let nojs = options.nojs
+    let active_src = options.active_src
+    let gzip = options.gzip
     let root_dir = AppCfg.root_dir()
     let dev_mode = AppCfg.dev_mode()
     let demo_edits = AppCfg.demo_edits()
@@ -247,7 +254,7 @@ pub fn render_showcase(
         dev_mode,
     )
 
-    let props = todo.contract.InitialProps {
+    let props = todo.InitialProps {
         todos: todos.clone(),
         filter,
         greeting: SERVER_GREETING,

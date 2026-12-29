@@ -36,7 +36,7 @@ pub fn Cmds.focus<M>(mut c: Cmds<M>, id: Id) {
     })
 }
 
-pub fn Cmds.fetch<M>(mut c: Cmds<M>, key: str, url: str, move o: FetchOpts = FetchOpts {}) {
+pub fn Cmds.fetch<M>(mut c: Cmds<M>, key: str, url: str, move o: FetchOptions = FetchOptions {}) {
     let (ct, bytes): (str, Vec<u8>) = match move o.body {
         .None => ("", []),
         .Text(s) => ("text/plain; charset=utf-8", std.bytes.of_str(s)),
@@ -66,7 +66,7 @@ pub fn Cmds.refresh<M>(mut c: Cmds<M>, key: str) {
     c.refreshes.push(key.clone())
 }
 
-pub fn Cmds.navigate<M>(mut c: Cmds<M>, url: str, o: NavOpts = NavOpts {}) {
+pub fn Cmds.navigate<M>(mut c: Cmds<M>, url: str, o: NavOptions = NavOptions {}) {
     c.host.push(HostCmd {
         kind: 4u8, key: "", method: "", url: url.clone(), content_type: "", body: [], id: 0u64, flag: o.replace,
     })
@@ -141,7 +141,7 @@ pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut V
     v.core.close_el(had_key)
 }
 
-pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: ButtonOpts = ButtonOpts {}) {
+pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: ButtonOptions = ButtonOptions {}) {
     let had_key = v.core.open_el("button", Attrs {
         key,
         class: o.class,
@@ -162,7 +162,7 @@ pub fn View.field<M>(
     key: str,
     label: str,
     value: str,
-    o: FieldOpts = FieldOpts {},
+    o: FieldOptions = FieldOptions {},
     send: (move str) -> M,
 ) {
     let name = if o.name.is_empty() { key.clone() } else { o.name.to_owned() }
@@ -350,7 +350,7 @@ pub fn View.after<M>(mut v: View<M>, key: str, wait: std.time.Duration, move msg
     v.core.timer_decls.push(TimerDecl { key: key.clone(), ms })
 }
 
-pub fn View.on_route<R: Route + Storable, M>(mut v: View<M>, _o: NavOpts = NavOpts {}, f: (move R) -> M) {
+pub fn View.on_route<R: Route + Storable, M>(mut v: View<M>, _o: NavOptions = NavOptions {}, f: (move R) -> M) {
     if v.core.is_route() {
         if v.core.matches_route() {
             let path = std.text.from_utf8_lossy(v.core.payload)
@@ -399,7 +399,7 @@ pub fn View.load<T: std.Json + Wire, M>(
     mut v: View<M>,
     key: str,
     url: str,
-    o: ReadOpts = ReadOpts {},
+    o: ReadOptions = ReadOptions {},
 ) -> Loaded<T> {
     let schema = Wire.schema<T>()
     let is_ssr = v.core.is_ssr()
@@ -420,7 +420,7 @@ pub fn View.load<T: std.Json + Wire, M>(
 
 // ── Motion ───────────────────────────────────────────────────────────────────
 
-pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOpts = MoveOpts {}) -> Num {
+pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOptions = MoveOptions {}) -> Num {
     if v.core.is_ssr() || v.core.is_route() { return Num.of(to) }
     let id = v.core.scope_id().child("spring:${key}").raw()
     let delay_s: f32 = if o.delay.ns <= 0i64 { 0.0 } else { (o.delay.ns.to_f64() / 1_000_000_000.0).to_f32() }
@@ -429,7 +429,7 @@ pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOpts = MoveOpts 
     Num.spring(id)
 }
 
-pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOpts = MoveOpts {}) -> Num {
+pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveOptions {}) -> Num {
     if v.core.is_ssr() || v.core.is_route() { return Num.of(0.0) }
     let id = v.core.scope_id().child("follow:${key}").raw()
     v.core.store.touch_spring(id, 0.0, o.token.enter, o.lane, o.from, true)
@@ -447,9 +447,9 @@ pub fn View.bind<M>(mut v: View<M>, move prop: Prop, n: Num) {
     v.core.add_binding(move prop, n)
 }
 
-pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOpts = AnimateOpts {}) {
+pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptions = AnimateOptions {}) {
     if !(o.when is .Always) { return }
-    let n = v.spring("anim", to, MoveOpts { token: o.token, lane: o.lane, from: o.from })
+    let n = v.spring("anim", to, MoveOptions { token: o.token, lane: o.lane, from: o.from })
     v.bind(move prop, n)
 }
 
@@ -459,7 +459,7 @@ pub fn View.show<M>(
     mut v: View<M>,
     key: str,
     on: bool,
-    o: PresenceOpts = PresenceOpts {},
+    o: PresenceOptions = PresenceOptions {},
     body: (move Presence, mut View<M>) -> (),
 ) {
     if v.core.is_ssr() {
@@ -497,7 +497,7 @@ pub fn View.presence<M, T: Wire + Storable>(
     key: str,
     items: [T],
     key_of: T -> str,
-    o: PresenceOpts = PresenceOpts {},
+    o: PresenceOptions = PresenceOptions {},
     body: (move T, move Presence, mut View<M>) -> (),
 ) {
     let list_id = v.core.scope_id().child("pres:${key}").raw()

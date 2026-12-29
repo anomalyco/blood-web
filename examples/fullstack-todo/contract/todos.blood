@@ -1,6 +1,6 @@
 /// Shared `caps: []` domain types for the full-stack To-Do showcase.
 /// Compiled identically into the native server and the zero-import `wasm32` island.
-namespace todo.contract
+namespace todo
 
 /// Opaque task identifier (no arithmetic). Encodes as a plain JSON integer (`{"id": 1}`).
 /// Positive values are persisted SQLite row IDs; negative values mark optimistic client rows.
@@ -10,17 +10,18 @@ pub struct TodoId {
     priv raw: i64
 }
 
-pub fn TodoId.from_raw(raw: i64) -> TodoId { TodoId { raw } }
+pub fn TodoId.from_raw(raw: i64) -> TodoId { .{ raw } }
 
 /// Validates a persisted SQLite row ID (`> 0`).
 pub fn TodoId.from_db(raw: i64) -> Option<TodoId> {
-    if raw > 0i64 { .Some(TodoId { raw }) } else { .None }
+    if raw > 0i64 { .Some(.{ raw }) } else { .None }
 }
 
-/// Allocates a client-only optimistic identifier for an in-flight create.
+/// Allocates a client-only optimistic identifier for an in-flight create (overflow-safe).
 pub fn TodoId.pending(seq: u64) -> TodoId {
-    let n = if seq == 0u64 { 1i64 } else { seq.to_i64() }
-    TodoId { raw: 0i64 - n }
+    let max_seq: u64 = 9_000_000_000_000_000_000u64
+    let clamped = if seq == 0u64 { 1u64 } else if seq > max_seq { max_seq } else { seq }
+    .{ raw: 0i64 - clamped.to_i64() }
 }
 
 pub fn TodoId.raw(id: TodoId) -> i64 { id.raw }
@@ -52,17 +53,21 @@ pub fn Filter.label(f: Filter) -> str {
 }
 
 pub fn Filter.from_str(s: str) -> Filter {
-    if s == "active" { .Active }
-    else if s == "done" { .Done }
-    else { .All }
+    match s {
+        "active" => .Active,
+        "done" => .Done,
+        _ => .All,
+    }
 }
 
 impl web.Route for Filter {
     fn parse(path: str) -> Option<Self> {
-        if path == "/" || path == "" { .Some(.All) }
-        else if path == "/active" { .Some(.Active) }
-        else if path == "/done" { .Some(.Done) }
-        else { .None }
+        match path {
+            "/" | "" => .Some(.All),
+            "/active" => .Some(.Active),
+            "/done" => .Some(.Done),
+            _ => .None,
+        }
     }
     fn href(r: Self) -> str {
         match r {
@@ -105,10 +110,11 @@ pub struct DeleteResult {
 
 /// Real-time event broadcast over `GET /api/events` (SSE).
 @derive(Eq, Show, std.Json)
-pub struct TodoEvent {
-    pub kind: str // "created" | "updated" | "deleted" | "cleared"
-    pub todo: Option<Todo> = .None
-    pub id: Option<TodoId> = .None
+pub enum Event {
+    Created(Todo)
+    Updated(Todo)
+    Deleted(TodoId)
+    Cleared
 }
 
 /// Lightweight server metadata returned by `GET /api/meta` (read via `v.load`).

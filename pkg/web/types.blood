@@ -90,7 +90,8 @@ pub struct Attrs {
     pub lang: view str = ""
 }
 
-pub struct ButtonOpts {
+@derive(Copy)
+pub struct ButtonOptions {
     pub class: view str = ""
     pub label: view str = ""
     pub title: view str = ""
@@ -100,7 +101,7 @@ pub struct ButtonOpts {
 @derive(Copy, Eq, Show)
 pub enum FieldKind { Text, Area, Email, Number, Search, Tel, Url, Date }
 
-pub struct FieldOpts {
+pub struct FieldOptions {
     pub kind: FieldKind = .Text
     pub name: view str = ""
     pub class: view str = ""
@@ -147,7 +148,7 @@ pub enum Tap {
 @derive(Copy, Eq, Show)
 pub enum Boot { Eager, Visible, Idle, Interact, Manual }
 
-pub struct IslandOpts {
+pub struct IslandOptions {
     pub key: view str = ""
     pub boot: Boot = .Eager
     pub replay: bool = true
@@ -300,7 +301,8 @@ pub trait Route {
     fn href(r: Self) -> str
 }
 
-pub struct NavOpts {
+@derive(Copy)
+pub struct NavOptions {
     pub replace: bool = false
     pub keep_scroll: bool = false
 }
@@ -328,12 +330,13 @@ pub enum Body {
     Form(Form)
 }
 
-pub struct ReadOpts {
+@derive(Copy)
+pub struct ReadOptions {
     pub fresh: bool = false
     pub seeded: bool = false
 }
 
-pub struct FetchOpts {
+pub struct FetchOptions {
     pub method: Method = .Get
     pub body: Body = .None
     pub headers: Vec<(str, str)> = []
@@ -379,6 +382,7 @@ pub struct On<E> {
     pub code: u8
 }
 
+@derive(Copy)
 pub struct Listen {
     pub prevent: bool = false
     pub stop: bool = false
@@ -537,21 +541,24 @@ pub enum Lane { Geometry, Fade, Essential }
 @derive(Copy, Eq, Show)
 pub enum When { Always, Hover, Press, Focus }
 
-pub struct MoveOpts {
+@derive(Copy)
+pub struct MoveOptions {
     pub token: motion.Token = motion.SETTLE
     pub lane: Lane = .Geometry
     pub from: Option<f32> = .None
     pub delay: std.time.Duration = std.time.millis(0)
 }
 
-pub struct AnimateOpts {
+@derive(Copy)
+pub struct AnimateOptions {
     pub when: When = .Always
     pub token: motion.Token = motion.SETTLE
     pub lane: Lane = .Geometry
     pub from: Option<f32> = .None
 }
 
-pub struct PresenceOpts {
+@derive(Copy)
+pub struct PresenceOptions {
     pub token: motion.Token = motion.SETTLE
     pub tag: view str = "div"
     pub class: view str = ""

@@ -1,6 +1,6 @@
 /// Shared `caps: []` domain types and temporary API bridge for the full-stack To-Do showcase.
 Package {
-    name: "todo.contract"
+    name: "todo"
     src: "."
     caps: []
     deps: [

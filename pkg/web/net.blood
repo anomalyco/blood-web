@@ -1,7 +1,7 @@
 /// `web.net`: declarative streaming subscriptions (SSE).
 namespace web.net
 
-pub struct StreamOpts {
+pub struct StreamOptions {
     /// Named SSE `event:` frames to subscribe to. Defaults to `["message"]` when empty.
     pub events: Vec<str> = []
     pub idle: std.time.Duration = std.time.seconds(0)
@@ -23,7 +23,7 @@ pub fn events<M>(
     mut v: web.View<M>,
     key: str,
     url: str,
-    o: StreamOpts = StreamOpts {},
+    o: StreamOptions = StreamOptions {},
     f: (move EventEv) -> M,
 ) {
     if v.core.is_route() {
