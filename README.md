@@ -24,6 +24,7 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 | Browser graphics and audio | Canvas 2D, WebGL2, Web Audio, and `AudioWorklet` command buffers |
 | Edge handler | Cloudflare Worker adapter (`web.WorkerReq` / `WorkerAction`) |
 | Pure SPA | `bw_mount` with a keyed reconciler |
+| Web Workers | `Cmds.worker_start(id, url)` starts one; `worker_post` sends it a JSON object with bytes as an `ArrayBuffer` in one field; its messages arrive as `HostEvent.Worker` (from `decode_raw`), their `ArrayBuffer`s as places in the bytes that follow and their `Blob`s as object URLs, for links and then `Cmds.revoke_url`. The island closing stops it |
 | Binary fetches | `Cmds.fetch_bytes(req_id, url)` GETs a file and answers its bytes untouched, as `HostEvent.FetchBytes(req_id, status, bytes)` from `HostEvent.decode_raw`, which a `bw_notify` that takes binary answers decodes with |
 
 **Early or partial.** These are helpers with unit tests. You bring the server:
@@ -40,7 +41,7 @@ JS measured Dec 29, 2026:
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` | Tier 1 and up | 41,604 B | 14,746 B | **13,223 B** |
+| `blood-dom.min.js` | Tier 1 and up | 43,301 B | 15,327 B | **13,728 B** |
 | `blood-canvas2d.min.js` | Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
 | `blood-gpu.min.js` | WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
 | `blood-audio.min.js` | Web Audio | 11,966 B | 4,342 B | **3,966 B** |
@@ -74,6 +75,7 @@ About 39 KiB of Brotli is the floor for a `View` island (allocator, view builder
   - `fetch_bytes.blood` — `Cmds.fetch_bytes` and `HostEvent.decode_raw`, binary fetches
   - `safe.blood`, `route.blood` — `SafeHtml`, `SafeUrl`, URL and attribute checks, `Router`, forms, and `check_csrf`
   - `doc.blood`, `stream.blood`, `worker.blood` — documents and SEO, streaming and SSE helpers, Worker protocol
+  - `webworker.blood` — Web Workers for islands: `Cmds.worker_start`, `worker_post`, `WorkerMessage`
   - `canvas2d.blood`, `gpu.blood`, `audio.blood` — command buffers for the matching `js/` files
 - `pkg/web_build/` — static site builder, plus `rewrite_css_urls` for bundled stylesheets
 - `js/` — the runtime, its tests, and `serve.mjs` for local previews
