@@ -409,3 +409,8 @@ test "Cmds.set_attr_sel refuses unsafe attributes and URLs" {
     assert std.text.from_utf8_lossy(cmds.host[0].payload) == "#a\nhref\nhttps://example.com/docs"
     assert std.text.from_utf8_lossy(cmds.host[1].payload) == "#a\ndata-state\nopen"
 }
+
+test "safe URLs: a blob: URL that this page made is one; javascript: and data: aren't" {
+    assert web.is_safe_url("blob:https://a.example/0b4e1c") && web.is_safe_url("/m/1") && web.is_safe_url("https://a.example")
+    assert !web.is_safe_url("javascript:alert(1)") && !web.is_safe_url("data:text/html,x") && !web.is_safe_url("vbscript:x")
+}
