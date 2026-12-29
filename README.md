@@ -31,7 +31,7 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 - `LiveSession` for server-driven UI over SSE
 - `Router` for matching URLs. There is no route derive, and apps handle history themselves (see `examples/crud`)
 
-**Not built:** `web.serve` or any other HTTP host, a dev server, and hot reload. Hydration is not resumability: every island runs `init` and builds its view once on load.
+**Not built:** `web.serve` or any other HTTP host (a server of your own can serve the runtime from `pkg/web_js`), a dev server, and hot reload. Hydration is not resumability: every island runs `init` and builds its view once on load.
 
 ## Measured sizes
 
@@ -74,6 +74,7 @@ About 39 KiB of Brotli is the floor for a `View` island (allocator, view builder
   - `doc.blood`, `stream.blood`, `worker.blood` — documents and SEO, streaming and SSE helpers, Worker protocol
   - `canvas2d.blood`, `gpu.blood`, `audio.blood` — command buffers for the matching `js/` files
 - `pkg/web_build/` — static site builder, plus `rewrite_css_urls` for bundled stylesheets
+- `pkg/web_js/` — the minified runtime (`js/*.min.js`) as Blood strings (`web_js.DOM`, `GPU`, `CANVAS2D`, `AUDIO`), for a server that serves it from its own binary; `scripts/embed-js.sh` writes it after the `.min.js` files change, and its test fails when they differ
 - `js/` — the runtime, its tests, and `serve.mjs` for local previews
 - `examples/`
   - `counter/`, `todo/` — small islands; `todo` runs one app as static HTML, a no-JS form post, Live SSE frames, and WASM
