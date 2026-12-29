@@ -1333,6 +1333,25 @@ if (existsSync(dist)) {
     WebAssembly.instantiate = origInst;
   }
 
+  // A command this file doesn't know goes to the page, if the page took its number.
+  {
+    const win = doc.defaultView, seen = [];
+    const send = (kind) => app.host.apply(makeFrame([[27, { u8: kind }, 7, "hello"]]));
+    send(200);
+    win.__bw_caps = { commands: { 200: (el, reqId, payload, notify, onClose) => {
+      seen.push([el === root, reqId, new TextDecoder().decode(payload), typeof notify, typeof onClose]);
+    } } };
+    send(200);
+    send(201);
+    // Injected HTML can put an element where a function should be: <form id="__bw_caps"><input name="commands">.
+    win.__bw_caps = { commands: new FakeNode("input") };
+    send(200);
+    win.__bw_caps = { commands: { 200: new FakeNode("input") } };
+    send(200);
+    delete win.__bw_caps;
+    assert(JSON.stringify(seen) === '[[true,7,"hello","function","function"]]', `page command got ${JSON.stringify(seen)}`);
+  }
+
   // CMD_CLOCK (31)
   app.host.apply(makeFrame([[27, { u8: 31 }, 1, ""]]));
   const clk = notifications.pop();
