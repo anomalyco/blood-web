@@ -409,3 +409,26 @@ test "Cmds.set_attr_sel refuses unsafe attributes and URLs" {
     assert std.text.from_utf8_lossy(cmds.host[0].payload) == "#a\nhref\nhttps://example.com/docs"
     assert std.text.from_utf8_lossy(cmds.host[1].payload) == "#a\ndata-state\nopen"
 }
+
+test "Cmds.set_attr_sel and remove_attr_sel skip line breaks and invalid names" {
+    let cmds = web.Cmds.new<M>()
+    cmds.set_attr_sel("", "data-state", "open")
+    cmds.set_attr_sel("#a\n#b", "data-state", "open")
+    cmds.set_attr_sel("#a\r#b", "data-state", "open")
+    cmds.remove_attr_sel("", "data-state")
+    cmds.remove_attr_sel("#a\ndata-x", "data-state")
+    cmds.remove_attr_sel("#a\rdata-x", "data-state")
+    cmds.remove_attr_sel("#a", "data-state\nopen")
+    cmds.remove_attr_sel("#a", "data-state\ropen")
+    cmds.remove_attr_sel("#a", "onclick")
+    cmds.remove_attr_sel("#a", "srcdoc")
+    cmds.remove_attr_sel("#a", "innerHTML")
+    cmds.remove_attr_sel("#a", "outerHTML")
+    cmds.remove_attr_sel("#a", "")
+    assert cmds.host.is_empty()
+
+    cmds.remove_attr_sel("#a", "data-state")
+    assert cmds.host.len() == 1u64
+    assert cmds.host[0].kind == web.CMD_SET_ATTR_SEL
+    assert std.text.from_utf8_lossy(cmds.host[0].payload) == "#a\ndata-state"
+}

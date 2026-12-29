@@ -195,11 +195,12 @@ pub fn Cmds.set_style_sel<Msg>(mut c: Cmds<Msg>, selector: str, prop: str, val: 
 }
 
 pub fn Cmds.set_attr_sel<Msg>(mut c: Cmds<Msg>, selector: str, name: str, value: str) {
-    if !view_is_safe_field(name, value) { return }
+    if selector.is_empty() || selector.contains("\n") || selector.contains("\r") || !view_is_safe_field(name, value) { return }
     c.push_host_str(CMD_SET_ATTR_SEL, 0u32, "$selector\n$name\n$value")
 }
 
 pub fn Cmds.remove_attr_sel<Msg>(mut c: Cmds<Msg>, selector: str, name: str) {
+    if selector.is_empty() || selector.contains("\n") || selector.contains("\r") || !view_is_safe_field(name, "") { return }
     c.push_host_str(CMD_SET_ATTR_SEL, 0u32, "$selector\n$name")
 }
 
