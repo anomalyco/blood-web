@@ -38,6 +38,7 @@ const HOST_CLOCK = 21;
 const HOST_MEASURE_ALL = 22;
 const HOST_WINDOW_INTERACT = 23;
 const HOST_TEXT_WORDS = 24;
+const HOST_AGENT = 29;
 
 const TRAP_NAMES = [
   "", "integer_overflow", "division_by_zero", "shift_out_of_bounds", "bounds_check",
@@ -1637,6 +1638,15 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       }
       case 35: { // CMD_TEXT_WORDS
         runTextWords(reqId, td.decode(payload));
+        return;
+      }
+      case 44: { // CMD_GO
+        try { win?.location?.assign?.(td.decode(payload)); } catch {}
+        return;
+      }
+      case 45: { // CMD_AGENT
+        const n = win?.navigator;
+        notify(HOST_AGENT, reqId, `${num(n?.maxTouchPoints)}\t${n?.userAgent || ""}`);
         return;
       }
       default:
