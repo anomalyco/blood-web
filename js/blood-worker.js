@@ -28,9 +28,18 @@ class WasmAllocError extends Error {
   }
 }
 
+const MAX_TIMEOUT_MS = 0x7fffffff;
+
 function positiveLimit(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+function nonNegativeLimit(value, fallback) {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === "string" && value.trim() === "") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 }
 
 function checkContentLength(msg, maxBytes) {
@@ -208,15 +217,12 @@ function pairsToHeaders(pairs, target = new Headers(), append = true) {
   return target;
 }
 
-function hashHex(str) {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < str.length; i++) {
-    const c = str.charCodeAt(i);
-    h1 = Math.imul(h1 ^ c, 0x01000193);
-    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
-  }
-  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+async function sha256Hex(str) {
+  const buf = await crypto.subtle.digest("SHA-256", te.encode(str));
+  const bytes = new Uint8Array(buf);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+  return out;
 }
 
 function canonicalHeaders(headers) {
@@ -229,9 +235,9 @@ function canonicalHeaders(headers) {
   return parts.join("\n");
 }
 
-function makeCacheUrl(url, canon) {
+async function makeCacheUrl(url, canon) {
   if (!canon) return url;
-  const digest = hashHex(canon);
+  const digest = await sha256Hex(canon);
   try {
     const u = new URL(url);
     u.searchParams.append("__bw_h", digest);
@@ -320,7 +326,7 @@ async function runFetchAction(action, env, ctx, bodyText, runtime) {
     const parsed = Number(authTtlRaw);
     if (Number.isFinite(parsed) && parsed >= 0) ttl = Math.floor(parsed);
   }
-  const timeoutMs = positiveLimit(timeoutRaw, DEFAULT_FETCH_TIMEOUT_MS);
+  const timeoutMs = Math.min(positiveLimit(timeoutRaw, DEFAULT_FETCH_TIMEOUT_MS), MAX_TIMEOUT_MS);
   const makeSignal = () => (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
     ? AbortSignal.timeout(timeoutMs)
     : undefined);
@@ -355,11 +361,12 @@ async function runFetchAction(action, env, ctx, bodyText, runtime) {
   const cacheState = runtime.cacheState;
   const canon = canonicalHeaders(h);
   const cacheKey = canon ? `${action.url}\n${canon}` : action.url;
-  const allowSharedCache = !h.has("authorization") || cachePublic;
+  const hasScopedHeader = h.has("authorization") || h.has("cookie") || h.has("proxy-authorization") || h.has("x-api-key");
+  const allowSharedCache = !hasScopedHeader || cachePublic;
   const cache = allowSharedCache && typeof caches !== "undefined" && caches && caches.default && typeof caches.default.match === "function"
     ? caches.default
     : null;
-  const reqKey = cache ? new Request(makeCacheUrl(action.url, canon), { method: "GET" }) : null;
+  const reqKey = cache ? new Request(await makeCacheUrl(action.url, canon), { method: "GET" }) : null;
   const now = Date.now();
   const ttlMs = ttl * 1000;
 
@@ -453,11 +460,12 @@ async function runFetchAction(action, env, ctx, bodyText, runtime) {
         setRetryAt(cacheState, cacheKey, errNow + RETRY_BACKOFF_MS, errNow);
         if (e instanceof BodyTooLargeError) return { ok: false, status: 502, body: "upstream response too large" };
         return { ok: false, status: 0, body: String((e && e.message) || e) };
-      } finally {
-        if (cacheState.inflight.get(cacheKey) === p) cacheState.inflight.delete(cacheKey);
       }
     })();
     cacheState.inflight.set(cacheKey, p);
+    p.finally(() => {
+      if (cacheState.inflight.get(cacheKey) === p) cacheState.inflight.delete(cacheKey);
+    }).catch(() => {});
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p.catch(() => {}));
     return p;
   };
@@ -717,8 +725,11 @@ async function loadModule(src) {
 export function createWorker(wasmModuleOrBytes, options = {}) {
   let ex = null;
   let booting = null;
-  const optMaxReq = options && options.maxRequestBytes !== undefined
-    ? positiveLimit(options.maxRequestBytes, DEFAULT_MAX_REQUEST_BYTES)
+  const rawOptMaxReq = options ? options.maxRequestBytes : undefined;
+  const hasOptMaxReq = rawOptMaxReq !== undefined && rawOptMaxReq !== null
+    && !(typeof rawOptMaxReq === "string" && rawOptMaxReq.trim() === "");
+  const optMaxReq = hasOptMaxReq
+    ? nonNegativeLimit(rawOptMaxReq, DEFAULT_MAX_REQUEST_BYTES)
     : null;
   const maxFetchBytes = positiveLimit(options && options.maxFetchBytes, DEFAULT_MAX_FETCH_BYTES);
   const cacheState = { lastGood: new Map(), lastGoodBytes: 0, inflight: new Map(), retryAt: new Map() };
@@ -744,7 +755,7 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
       const e = await ready();
       const maxReqBytes = optMaxReq !== null
         ? optMaxReq
-        : positiveLimit(env && env.MAX_REQUEST_BYTES, DEFAULT_MAX_REQUEST_BYTES);
+        : nonNegativeLimit(env && env.MAX_REQUEST_BYTES, DEFAULT_MAX_REQUEST_BYTES);
       let bodyText = "";
       if (request.method !== "GET" && request.method !== "HEAD") {
         try {
