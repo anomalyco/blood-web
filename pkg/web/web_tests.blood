@@ -157,9 +157,7 @@ priv fn scan_ops(patch: [u8], want: u8, mut removed: Vec<u32>) -> u32 {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
             skip_sref(mut r); let _ = r.u64() ?? 0u64
         }
-        else if op == web.internal.OP_ADOPT_TEXT {
-            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; skip_sref(mut r)
-        }
+        else if op == web.internal.OP_ADOPT_TEXT { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; skip_sref(mut r) }
         else if op == web.internal.OP_MEASURE_AIM {
             let _ = r.u64() ?? 0u64; let _ = r.u64() ?? 0u64; let _ = r.u64() ?? 0u64; let _ = r.u8() ?? 0u8
         }

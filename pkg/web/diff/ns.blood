@@ -1,0 +1,21 @@
+/// DOM namespace tracking helpers for `Reconciler` (HTML, SVG, MathML, and `<foreignObject>`).
+namespace web
+
+priv fn elem_ns(parent_ns: u8, t: Tree, tag: StrSpan) -> u8 {
+    if Tree.span_eq_str(t, tag, "svg") { web.internal.NS_SVG }
+    else if Tree.span_eq_str(t, tag, "math") { web.internal.NS_MATH }
+    else { parent_ns }
+}
+
+priv fn child_ns(ns: u8, t: Tree, tag: StrSpan) -> u8 {
+    if ns == web.internal.NS_SVG && Tree.span_eq_str(t, tag, "foreignObject") { web.internal.NS_HTML } else { ns }
+}
+
+priv fn emit_el_in_ns(mut ops: OpBuffer, h: u32, parent_ns: u8, t: Tree, tag: StrSpan, key_id: u64) -> u8 {
+    let ns = elem_ns(parent_ns, t, tag)
+    let lo = tag.off.to_u64()
+    let hi = lo + tag.len.to_u64()
+    if ns == web.internal.NS_HTML { ops.create_el_b(h, t.strs.view_of()[lo..hi], key_id) }
+    else { ops.create_el_ns_b(h, ns, t.strs.view_of()[lo..hi], key_id) }
+    ns
+}
