@@ -3,6 +3,7 @@
 /// handler, and executes the decoded `Response` (reply, redirect, proxy, asset, fetch).
 namespace web.worker
 
+@derive(Eq, Show)
 pub struct Header {
     pub name: str
     pub value: str
