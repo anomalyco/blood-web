@@ -20,7 +20,7 @@ pub enum Msg {
     SetStatus(u64, Status)
     Delete(u64)
     Retry
-    Loaded(web.RequestId, Result<web.Response, web.NetError>)
+    Loaded(web.Query.Reply)
 }
 
 pub fn init(move p: Props) -> State {
@@ -31,14 +31,12 @@ pub fn on_mount(mut s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
     if s.route == Route.Login {
         c.navigate(route_path(s.route), replace: true)
     }
-    if s.load.state() is .Initial { .. } {
-        s.load.load(web.Request.get("/api/items"), mut c)
-    }
+    s.load.load(web.Request.get("/api/items"), mut c)
 }
 
-pub fn listen(_s: State, mut sub: web.Subs<Msg>) {
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     sub.route<Route, Msg> { move r => .Routed(r) }
-    sub.responses { id, move res => .Loaded(id, move res) }
+    s.load.listen(mut sub) { move r => .Loaded(move r) }
 }
 
 priv fn decode_items(res: Result<web.Response, web.NetError>) -> Result<Vec<Item>, str> {
@@ -243,9 +241,9 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .Retry => {
             s.load.load(web.Request.get("/api/items"), mut c)
         },
-        .Loaded(req, res) => {
+        .Loaded(reply) => {
             let loaded_items: Option<Vec<Item>> = .None
-            let handled = s.load.receive_with(req, res) { r =>
+            let handled = s.load.receive_with(reply) { r =>
                 match decode_items(r) {
                     .Ok(items) => {
                         let count = items.len()

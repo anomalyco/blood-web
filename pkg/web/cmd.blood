@@ -77,32 +77,47 @@ pub fn Cmds.focus<M>(mut c: Cmds<M>, id: Id) {
     })
 }
 
-/// Enqueues an HTTP request and returns its unique `RequestId`.
-/// Receive the reply via `Subs.responses` inside `App.listen`.
-pub fn Cmds.fetch<M>(mut c: Cmds<M>, move req: Request) -> RequestId {
-    let raw = if c.next_req == 0u64 { 1u64 } else { c.next_req }
-    let nxt = raw.wrapping_add(1u64)
-    c.next_req = if nxt == 0u64 { 1u64 } else { nxt }
-    let Request { method, url, body, headers } = req
-    let (ct, bytes): (str, Vec<u8>) = match move body {
+priv fn encode_request_body(move body: Body) -> (str, Vec<u8>) {
+    match move body {
         .None => ("", []),
         .Text(s) => ("text/plain; charset=utf-8", std.bytes.of_str(s)),
         .Bytes(b) => ("application/octet-stream", move b),
         .Json(s) => ("application/json", std.bytes.of_str(s)),
         .Form(f) => ("application/x-www-form-urlencoded", std.bytes.of_str(f.to_urlencoded())),
     }
+}
+
+priv fn cmds_fetch_raw<M>(
+    mut c: Cmds<M>,
+    move method: str,
+    move url: str,
+    move content_type: str,
+    move body: Vec<u8>,
+    move headers: Vec<(str, str)>,
+) -> RequestId {
+    let raw = if c.next_req == 0u64 { 1u64 } else { c.next_req }
+    let nxt = raw.wrapping_add(1u64)
+    c.next_req = if nxt == 0u64 { 1u64 } else { nxt }
     c.host.push(HostCmd {
         kind: 1u8,
         key: "",
-        method: method.as_str(),
+        method: move method,
         url: move url,
-        content_type: ct,
-        body: move bytes,
+        content_type: move content_type,
+        body: move body,
         headers: move headers,
         id: raw,
         flag: false,
     })
     RequestId { raw }
+}
+
+/// Enqueues an HTTP request and returns its unique `RequestId`.
+/// Receive the reply via `Subs.response` or `Subs.responses` inside `App.listen`.
+pub fn Cmds.fetch<M>(mut c: Cmds<M>, move req: Request) -> RequestId {
+    let Request { method, url, body, headers } = req
+    let (ct, bytes) = encode_request_body(move body)
+    cmds_fetch_raw(mut c, method.as_str(), move url, move ct, move bytes, move headers)
 }
 
 /// Cancels an in-flight HTTP request previously started with `Cmds.fetch`.

@@ -225,12 +225,12 @@ pub fn TestApp.emit_event<S: Storable, M: Storable>(mut t: TestApp<S, M>, key: s
         .Retrying(n) => { w.u8(2u8); w.u32(n) },
         .Stopped(code) => { w.u8(3u8); w.u16(code) },
     }
-    test_app_route(mut t, .Sse { key: key.clone() }, w.into_vec())
+    test_app_route(mut t, .Sse { key: scoped_key("", key) }, w.into_vec())
 }
 
 /// Fires timer subscription `key` (`Subs.after` or `Subs.every`) through `App.listen`.
 pub fn TestApp.tick<S: Storable, M: Storable>(mut t: TestApp<S, M>, key: str) {
-    test_app_route(mut t, .Timer { key: key.clone() }, [])
+    test_app_route(mut t, .Timer { key: scoped_key("", key) }, [])
 }
 
 /// Fires a global keyboard shortcut through `App.listen`.
@@ -264,6 +264,34 @@ pub fn TestApp.restore<S: Storable, M: Storable>(mut t: TestApp<S, M>, live_ids:
     for i in 0..missing.len() {
         let abort_pl: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
         test_app_route(mut t, .Fetch { id: RequestId { raw: missing[i] } }, move abort_pl)
+    }
+}
+
+/// Simulates an HMR `HOST_RESTORE` schema-changing reset: clears in-flight requests,
+/// keeps `RequestId` monotonic, re-initializes state from `props`, and re-runs `on_mount`.
+pub fn TestApp.reset<S: Storable, M: Storable, P: Default>(
+    mut t: TestApp<S, M>,
+    app: App<S, M, P>,
+    move props: P,
+    env: Env = Env {},
+) fails { NotFound } {
+    let state = make_initial(app, move props).get()?
+    t.store.in_flight.clear()
+    t.state = move state
+    t.draw_fn = app.draw
+    t.on_fn = app.on
+    t.listen_fn = app.listen_fn
+    if app.mount_fn is .Some(mf) {
+        let cmds = cmds_with_next_req<M>(t.store.next_req)
+        mf(mut t.state, env, mut cmds)
+        let Cmds { queued, host, next_req, skip: _ } = cmds
+        t.store.next_req = next_req
+        let pending: Vec<HostCmd> = []
+        record_host_cmds(mut t.store, mut pending, move host)
+        test_app_record(mut t, move pending)
+        if !queued.is_empty() {
+            test_app_drain(mut t, move queued)
+        }
     }
 }
 

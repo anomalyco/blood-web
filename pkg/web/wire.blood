@@ -334,3 +334,50 @@ impl<A: Wire, B: Wire> Wire for (A, B) {
         (move a, move b)
     }
 }
+
+/// Binary codec for `std.OrderedMap<K, V>` preserving insertion order.
+/// Note: `std.OrderedMap` uses a deterministic unseeded hash; do not feed untrusted
+/// internet keys into it (use `std.SecureMap` instead).
+impl<K: Wire + Eq + Hash, V: Wire> Wire for std.OrderedMap<K, V> {
+    fn schema() -> u64 {
+        wire_mix(wire_mix(wire_hash(FNV_OFFSET, "OrderedMap"), Wire.schema<K>()), Wire.schema<V>())
+    }
+    fn put(x: Self, mut out: WireOut) {
+        out.u32(x.len().to_u32())
+        x.for_each { k, v =>
+            Wire.put<K>(k, mut out)
+            Wire.put<V>(v, mut out)
+        }
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        let n = src.u32()?.to_u64()
+        let out = std.OrderedMap.with_capacity<K, V>(if n > 4096u64 { 4096u64 } else { n })
+        for _i in 0..n {
+            let k = Wire.take<K>(mut src)?
+            let v = Wire.take<V>(mut src)?
+            out.insert(move k, move v)
+        }
+        out
+    }
+}
+
+impl<T: Wire> Wire for std.FieldPatch<T> {
+    fn schema() -> u64 { wire_mix(wire_hash(FNV_OFFSET, "FieldPatch"), T.schema()) }
+    fn put(x: Self, mut out: WireOut) {
+        match x {
+            .Unchanged => out.u8(0u8),
+            .Clear => out.u8(1u8),
+            .Set { value } => {
+                out.u8(2u8)
+                T.put(value, mut out)
+            },
+        }
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        let tag = src.u8()?
+        if tag == 0u8 { .Unchanged }
+        else if tag == 1u8 { .Clear }
+        else if tag == 2u8 { .Set { value: T.take(mut src)? } }
+        else { fail .BadTag }
+    }
+}

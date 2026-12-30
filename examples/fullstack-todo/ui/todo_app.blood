@@ -96,6 +96,7 @@ pub enum Msg {
     Updated(u64, Result<todo.Todo, str>)
     Deleted(u64, Result<todo.DeleteResult, str>)
     Cleared(u64, Result<todo.ClearResult, str>)
+    Meta(web.Query.Reply)
     Http(web.RequestId, Result<web.Response, web.NetError>)
     Sse(web.StreamEvent)
     FocusNew
@@ -113,7 +114,7 @@ pub fn init(move p: todo.InitialProps) -> State {
         next_op: 1u64,
         meta: web.Query.seeded<todo.ServerMeta, web.NetError>(
             todo.ServerMeta { greeting: move p.greeting },
-            .Some(todo.req_meta()),
+            todo.req_meta(),
         ),
         sse: .Connecting,
         error: "",
@@ -344,8 +345,10 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
             refresh_meta(mut s, mut c)
         },
         .Cleared(op, .Err(msg)) => rollback_op(mut s, op, "Could not clear completed (${msg})"),
+        .Meta(reply) => {
+            if !s.meta.receive(reply) { c.skip_draw() }
+        },
         .Http(req, res) => {
-            if s.meta.receive(req, res) { return }
             let found: Option<(u64, u8)> = for i in 0..s.pending.len() {
                 if s.pending[i].req == req {
                     let tag: u8 = match s.pending[i].undo {
@@ -470,6 +473,7 @@ priv fn draw_row(t: todo.Todo, p: web.Presence, editing: bool, suffix: str, mut 
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    s.meta.listen(mut sub) { move r => .Meta(move r) }
     sub.responses { id, move r => .Http(id, move r) }
     sub.events("todos", todo.url_events(), events: ["todo"]) { move ev => .Sse(move ev) }
     sub.route<todo.Filter, Msg> { move f => .SetFilter(f) }

@@ -166,7 +166,7 @@ pub fn State.from_props(move p: Props) -> State {
     let route = gate(wanted, !p.user.is_empty())
     let seed = p.seed
     let load: web.Query<u64, str> = if seed > 0u64 {
-        web.Query.seeded<u64, str>(seed, .Some(web.Request.get("/api/items")))
+        web.Query.seeded<u64, str>(seed, web.Request.get("/api/items"))
     } else {
         web.Query.idle<u64, str>()
     }
