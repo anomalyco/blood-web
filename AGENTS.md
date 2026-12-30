@@ -1,6 +1,6 @@
 # blood-web
 
-Web framework for Blood (`v4`, Blood `0.0.26`). The active workspace (`workspace.blood`) contains `pkg/web`, `pkg/web/slots`, `pkg/web/http`, `pkg/web/dev`, `pkg/web/build`, the four small examples (`examples/counter`, `examples/todo` as package `todo_mini`, `examples/crud`, `examples/landing`), and the full-stack To-Do showcase (`examples/fullstack-todo`: `todo`, `todo.ui`, `todo.wasm`, `todo.server`, `todo.dev`). The legacy `examples/blood-lang` snapshot remains on disk outside `workspace.blood` (the live site lives in `anomalyco/blood/site/`). `docs/research.md` is the original historical design note, not a description of the code.
+Web framework for Blood (`v4`, Blood `0.0.26`). The active workspace (`workspace.blood`) contains `pkg/sync`, `pkg/web`, `pkg/web/slots`, `pkg/web/sync`, `pkg/web/http`, `pkg/web/dev`, `pkg/web/build`, the four small examples (`examples/counter`, `examples/todo` as package `todo_mini`, `examples/crud`, `examples/landing`), and the full-stack To-Do showcase (`examples/fullstack-todo`: `todo`, `todo.ui`, `todo.wasm`, `todo.server`, `todo.dev`). The legacy `examples/blood-lang` snapshot remains on disk outside `workspace.blood` (the live site lives in `anomalyco/blood/site/`). `docs/research.md` is the original historical design note, not a description of the code.
 
 ## Invariants
 

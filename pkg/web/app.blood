@@ -286,6 +286,7 @@ priv fn run_commit_with_state<S, M, P>(
     let cmds = std.mem.replace(mut entry.pending_cmds, [])
     emit_bindings(entry.rec.current, mut next_store, mut ops, true)
     emit_effects(mut next_store, aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
+    emit_extra_effects(mut next_store, sc.wants_visible, sc.wants_online, cmds, mut ops)
     next_store.hydrated = true
     entry.store = move next_store
     entry.dirty = false
@@ -364,6 +365,12 @@ priv fn run_event<S: Wire + Storable, M: Storable, P>(
         let id = r.str() ?? ""
         let pl = r.bytes() ?? []
         routed = route_subs(app, state, .Shortcut { id }, move pl)
+    } else if kind == web.internal.IN_VISIBLE {
+        let on = (r.u8() ?? 0u8) == 1u8
+        routed = route_subs(app, state, .Visible { on }, [])
+    } else if kind == web.internal.IN_ONLINE {
+        let on = (r.u8() ?? 0u8) == 1u8
+        routed = route_subs(app, state, .Online { on }, [])
     } else {
         let _ = std.hot.try_box_put<S>(entry.state_box, move state)
         return []
@@ -387,6 +394,7 @@ priv fn run_event<S: Wire + Storable, M: Storable, P>(
         ops.clear(entry.rec.epoch)
         let no_aims: [AimReq; 0] = []
         emit_effects(mut entry.store, no_aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
+        emit_extra_effects(mut entry.store, sc.wants_visible, sc.wants_online, cmds, mut ops)
         let encoded = if ops.is_empty() { [] } else { ops.encode() }
         entry.ops = move ops
         let _ = std.hot.try_box_put<S>(entry.state_box, move state)
@@ -432,16 +440,62 @@ priv fn reconcile_in_flight<S: Storable, M: Storable, P>(
     }
 }
 
+/// Emits visibility/online subscription diffs and per-fetch timeout commands without
+/// altering `emit_effects` or `OP_CMD_FETCH` framing.
+priv fn emit_extra_effects(
+    mut store: Store,
+    wants_visible: bool,
+    wants_online: bool,
+    cmds: [HostCmd],
+    mut ops: OpBuffer,
+) {
+    if wants_visible != store.active_visible {
+        store.active_visible = wants_visible
+        ops.cmd_visible_sub(wants_visible)
+    }
+    if wants_online != store.active_online {
+        store.active_online = wants_online
+        ops.cmd_online_sub(wants_online)
+    }
+    for i in 0..cmds.len() {
+        if cmds[i].kind == 1u8 && cmds[i].timeout_ms > 0u32 {
+            ops.cmd_fetch_timeout(cmds[i].id, cmds[i].timeout_ms)
+        }
+    }
+}
+
+/// Decodes the optional trailing host-facts block on `HOST_OPEN` / `HOST_RESTORE`.
+/// Falls back to defaults when absent or truncated; never traps on malformed input.
+priv fn decode_env(mut r: WireIn, reduced: bool) -> Env {
+    let motion: MotionPref = if reduced { .Reduced } else { .Full }
+    if r.remaining() < 9u64 { return Env { motion } }
+    let now_ms = r.i64() ?? 0i64
+    let dark = (r.u8() ?? 1u8) == 1u8
+    let path = r.str() ?? "/"
+    let query = r.str() ?? ""
+    let hash = r.str() ?? ""
+    let seed_hi = r.u64() ?? 0u64
+    let seed_lo = r.u64() ?? 0u64
+    Env {
+        now_ms,
+        motion,
+        dark,
+        path: if path.is_empty() { "/" } else { path },
+        query,
+        hash,
+        seed: (seed_hi, seed_lo),
+    }
+}
+
 priv fn run_on_mount<S: Storable, M: Storable, P>(
     app: App<S, M, P>,
     mut state: S,
     mut store: Store,
     mut pending: Vec<HostCmd>,
-    reduced: bool,
+    env: Env,
 ) {
     if app.mount_fn is .Some(mf) {
         let cmds = cmds_with_next_req<M>(store.next_req)
-        let env = Env { motion: if reduced { .Reduced } else { .Full } }
         mf(mut state, env, mut cmds)
         let Cmds { queued, host, next_req, skip: _ } = cmds
         store.next_req = next_req
@@ -474,7 +528,10 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
         let store = Store.new()
         store.reduced_motion = reduced
         let pending: Vec<HostCmd> = []
-        run_on_mount(app, mut state, mut store, mut pending, reduced)
+        if app.mount_fn is .Some(_) {
+            let env = decode_env(mut r, reduced)
+            run_on_mount(app, mut state, mut store, mut pending, env)
+        }
         let entry = MountEntry {
             id: b.arg,
             part_name: app.name.clone(),
@@ -571,7 +628,10 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
                 store.in_flight.clear()
                 let props: P = if fallback_props.is_empty() { Default.default<P>() } else { decode<P>(fallback_props) ?? Default.default<P>() }
                 let .Some(s) = make_initial(app, move props) else { return }
-                run_on_mount(app, mut s, mut store, mut pending, reduced)
+                if app.mount_fn is .Some(_) {
+                    let env = decode_env(mut r, reduced)
+                    run_on_mount(app, mut s, mut store, mut pending, env)
+                }
                 s
             },
         }

@@ -1176,4 +1176,244 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   }
 }
 
-console.log("ok: test-v4.mjs (11/11 groups passed)");
+// 12. blood-core: HOST_OPEN encodes real Env host facts and a fresh 128-bit random seed per mount.
+{
+  const origWin = globalThis.window;
+  const origLoc = globalThis.location;
+  globalThis.window = {
+    __bwTrace: false,
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: (q) => ({ matches: q.includes("dark") ? false : false }),
+  };
+  globalThis.location = { origin: "https://example.test", pathname: "/docs", search: "?v=4", hash: "#env" };
+  const td = new TextDecoder();
+  const parseOpen = (buf) => {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let p = 0;
+    const rStr = () => { const n = dv.getUint32(p, true); p += 4; const s = td.decode(buf.subarray(p, p + n)); p += n; return s; };
+    const name = rStr();
+    const reduced = buf[p++];
+    const pLen = dv.getUint32(p, true); p += 4 + pLen;
+    const nowMs = dv.getBigUint64(p, true); p += 8;
+    const dark = buf[p++];
+    const path = rStr(), query = rStr(), hash = rStr();
+    const seedHi = dv.getBigUint64(p, true); p += 8;
+    const seedLo = dv.getBigUint64(p, true); p += 8;
+    return { name, reduced, nowMs, dark, path, query, hash, seedHi, seedLo };
+  };
+  try {
+    const opens = [];
+    const mkRoot = () => ({ childNodes: [], setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {} });
+    const rt = {
+      wasmBytes: 0,
+      call(op, _id, input) { if (op === 1) opens.push(input.slice()); return new Uint8Array(0); },
+    };
+    const t0 = BigInt(Date.now());
+    const i1 = mountIsland(mkRoot(), rt, 1, "a");
+    const i2 = mountIsland(mkRoot(), rt, 2, "a");
+    const o1 = parseOpen(opens[0]);
+    const o2 = parseOpen(opens[1]);
+    assert.equal(o1.dark, 0);
+    assert.equal(o1.path, "/docs");
+    assert.equal(o1.query, "?v=4");
+    assert.equal(o1.hash, "#env");
+    assert.ok(o1.nowMs >= t0);
+    assert.ok(o1.seedHi !== 0n || o1.seedLo !== 0n);
+    assert.ok(o1.seedHi !== o2.seedHi || o1.seedLo !== o2.seedLo, "each mount gets a fresh 128-bit seed");
+    i1.unmount();
+    i2.unmount();
+  } finally {
+    globalThis.window = origWin;
+    globalThis.location = origLoc;
+  }
+}
+
+// 12. blood-net: Response.headers (lowercased + bounded) and Request timeout -> ok=3 (NetError.Timeout).
+{
+  const origFetch = globalThis.fetch;
+  const origSet = globalThis.setTimeout;
+  const origClr = globalThis.clearTimeout;
+  let nextTid = 1;
+  const timers = new Map();
+  globalThis.setTimeout = (fn, ms) => { const id = nextTid++; timers.set(id, { fn, ms }); return id; };
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
+  try {
+    const replies = [];
+    const net = createNet({
+      isMounted: () => true,
+      isCurrentGen: () => true,
+      sendFetch: (id, ok, status, _body, headers) => replies.push({ id, ok, status, headers }),
+    }, () => {});
+
+    // 12a. Headers lowercased & capped at 64 entries / 16 KiB.
+    const many = new Map();
+    many.set("ETag", '"abc"');
+    many.set("X-Huge", "z".repeat(20000)); // skipped (> 16 KiB)
+    for (let i = 0; i < 80; i++) many.set(`X-H-${i}`, "1");
+    globalThis.fetch = async () => ({
+      status: 200,
+      headers: { forEach(cb) { for (const [k, v] of many) cb(v, k); } },
+      arrayBuffer: async () => new ArrayBuffer(0),
+    });
+    await net.runFetch(1n, "GET", "/h", "", new Uint8Array(0), [], 5000);
+    assert.equal(timers.size, 0, "timeout timer cleared after resolve");
+    assert.equal(replies[0].ok, 1);
+    assert.equal(replies[0].headers.length, 64);
+    assert.deepEqual(replies[0].headers[0], ["etag", '"abc"']);
+    assert.equal(replies[0].headers.some(([k]) => k === "x-huge"), false);
+
+    // 12b. Timeout via setFetchTimeout (OP_CMD_FETCH_TIMEOUT path) emits ok=3 (not silent abort).
+    let rejectPending;
+    globalThis.fetch = (_url, init) => new Promise((_res, rej) => {
+      rejectPending = rej;
+      init.signal.addEventListener("abort", () => {
+        const err = new Error("aborted"); err.name = "AbortError"; rej(err);
+      });
+    });
+    const pSlow = net.runFetch(2n, "GET", "/slow", "", new Uint8Array(0), []);
+    net.setFetchTimeout(2n, 1500);
+    assert.equal(timers.size, 1);
+    const [[tid, job]] = [...timers.entries()];
+    assert.equal(job.ms, 1500);
+    timers.delete(tid);
+    job.fn();
+    await pSlow;
+    assert.deepEqual(replies[1], { id: 2n, ok: 3, status: 0, headers: undefined });
+    assert.equal(timers.size, 0);
+
+    // 12c. Explicit abortFetch clears timeout timer and does NOT emit ok=3.
+    const pAbort = net.runFetch(3n, "GET", "/abort", "", new Uint8Array(0), [], 2000);
+    assert.equal(timers.size, 1);
+    net.abortFetch(3n);
+    assert.equal(timers.size, 0);
+    await pAbort;
+    assert.equal(replies.length, 2);
+    void rejectPending;
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.setTimeout = origSet;
+    globalThis.clearTimeout = origClr;
+  }
+}
+
+// 13. blood-net: setVisibleSub and setOnlineSub deliver state and clean up on stopSubs.
+{
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const winL = new Map();
+  const docL = new Map();
+  const doc = {
+    visibilityState: "visible",
+    addEventListener(n, fn) { docL.set(n, fn); },
+    removeEventListener(n, fn) { if (docL.get(n) === fn) docL.delete(n); },
+  };
+  const nav = { onLine: true };
+  globalThis.window = {
+    __bwTrace: false, dispatchEvent() {},
+    addEventListener(n, fn) { winL.set(n, fn); },
+    removeEventListener(n, fn) { if (winL.get(n) === fn) winL.delete(n); },
+  };
+  globalThis.document = doc;
+  Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true });
+  try {
+    const vis = [], onl = [];
+    const net = createNet({
+      isCurrentGen: () => true,
+      sendVisible: (v) => vis.push(v),
+      sendOnline: (v) => onl.push(v),
+    }, () => {});
+    net.setVisibleSub(true);
+    net.setOnlineSub(true);
+    assert.equal(docL.has("visibilitychange"), true);
+    assert.equal(winL.has("online") && winL.has("offline"), true);
+
+    doc.visibilityState = "hidden"; docL.get("visibilitychange")();
+    doc.visibilityState = "visible"; docL.get("visibilitychange")();
+    nav.onLine = false; winL.get("offline")();
+    nav.onLine = true; winL.get("online")();
+    assert.deepEqual(vis, [false, true]);
+    assert.deepEqual(onl, [false, true]);
+
+    net.stopSubs();
+    assert.equal(docL.size, 0);
+    assert.equal(winL.size, 0);
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+    else delete globalThis.navigator;
+  }
+}
+
+// 14. blood-boot: honors eager (parallel), idle, visible, interact, and manual boot modes.
+{
+  const { bootAll } = await import("./blood-boot.js");
+  const origRIC = globalThis.requestIdleCallback;
+  const origIO = globalThis.IntersectionObserver;
+  const idleCbs = [];
+  const ioList = [];
+  globalThis.requestIdleCallback = (fn) => idleCbs.push(fn);
+  globalThis.IntersectionObserver = class {
+    constructor(cb) { this.cb = cb; this.disconnected = false; ioList.push(this); }
+    observe(el) { this.el = el; }
+    disconnect() { this.disconnected = true; }
+  };
+  const mk = (id, mode) => {
+    const listeners = new Map();
+    return {
+      id,
+      listeners,
+      getAttribute(k) { return k === "data-bw-boot" ? mode : (k === "data-bw-island" ? id : null); },
+      addEventListener(n, fn) { listeners.set(n, fn); },
+      removeEventListener(n, fn) { if (listeners.get(n) === fn) listeners.delete(n); },
+    };
+  };
+  try {
+    const e1 = mk("e1", "eager"), e2 = mk("e2", "eager");
+    const rIdle = mk("idle", "idle"), rVis = mk("vis", "visible");
+    const rInt = mk("int", "interact"), rMan = mk("man", "manual");
+    const started = [];
+    const resolvers = {};
+    const start = (root) => {
+      started.push(root.id);
+      return new Promise((res) => { resolvers[root.id] = res; });
+    };
+    const allP = bootAll({ querySelectorAll: () => [e1, e2, rIdle, rVis, rInt, rMan] }, start);
+    // Both eager islands started in parallel before either resolved!
+    assert.deepEqual(started, ["e1", "e2"]);
+    resolvers.e1(); resolvers.e2();
+    await allP;
+
+    // Idle fires on requestIdleCallback.
+    assert.equal(idleCbs.length, 1);
+    idleCbs[0]();
+    assert.deepEqual(started, ["e1", "e2", "idle"]);
+
+    // Visible waits for isIntersecting, then disconnects.
+    assert.equal(ioList.length, 1);
+    ioList[0].cb([{ isIntersecting: false }]);
+    assert.equal(started.length, 3);
+    ioList[0].cb([{ isIntersecting: true }]);
+    assert.equal(ioList[0].disconnected, true);
+    assert.deepEqual(started, ["e1", "e2", "idle", "vis"]);
+
+    // Interact fires once and removes all 3 listeners.
+    assert.equal(rInt.listeners.size, 3);
+    rInt.listeners.get("focusin")();
+    assert.equal(rInt.listeners.size, 0);
+    assert.deepEqual(started, ["e1", "e2", "idle", "vis", "int"]);
+
+    // Manual never auto-starts.
+    assert.equal(started.includes("man"), false);
+  } finally {
+    if (origRIC === undefined) delete globalThis.requestIdleCallback;
+    else globalThis.requestIdleCallback = origRIC;
+    if (origIO === undefined) delete globalThis.IntersectionObserver;
+    else globalThis.IntersectionObserver = origIO;
+  }
+}
+
+console.log("ok: test-v4.mjs (15/15 groups passed)");
