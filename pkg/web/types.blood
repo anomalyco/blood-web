@@ -156,6 +156,7 @@ pub struct MountOptions {
     pub class: view str = ""
     pub src: view str = ""
     pub build_id: view str = "1"
+    pub client_only: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -234,6 +235,7 @@ pub struct Head {
     pub social: Social = Social {}
     pub hold: Option<PaintHold> = .None
     pub noindex: bool = false
+    pub body_style: view str = ""
     pub more: Vec<Head.Tag> = []
 }
 

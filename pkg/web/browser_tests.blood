@@ -318,3 +318,236 @@ test "PointerEvent v3, CloseEvent, ToggleEvent, and ScrollEvent Wire round-trips
     let se = ScrollEvent { top: 12.5, left: 4.0, scroll_h: 900.0, client_h: 300.0 }
     assert decode<ScrollEvent>(encode(se))? == se
 }
+
+// ── v4.2b Slice 2 tests ──────────────────────────────────────────────────────
+
+@derive(Eq, Show, Default, Wire)
+priv struct S2State {
+    pub run_raf: bool = true
+    pub log: Vec<str> = []
+    pub last_now: f64 = 0.0
+}
+
+priv enum S2Msg {
+    Raf(FrameEvent)
+    Once(FrameEvent)
+    Topic(str)
+    Any(BroadcastMsg)
+    Audio(str)
+    Gpu(GpuContextEvent)
+    Words(Vec<WordRect>)
+    Key(WindowKeyEvent)
+}
+
+priv fn s2_on(mut s: S2State, move m: S2Msg, mut c: Cmds<S2Msg>) {
+    match move m {
+        .Raf(e) => {
+            s.last_now = e.now_ms
+            s.log.push("raf:${e.dt_ms.to_i32()}:${e.vw.to_i32()}x${e.vh.to_i32()}@${e.dpr.to_i32()}:${e.scroll_y.to_i32()}")
+        },
+        .Once(e) => s.log.push("once:${e.now_ms.to_i64()}:${e.dt_ms.to_i32()}"),
+        .Topic(d) => s.log.push("bc:${d}"),
+        .Any(bm) => s.log.push("bca:${bm.topic}=${bm.data}"),
+        .Audio(msg) => s.log.push("au:${msg}"),
+        .Gpu(ev) => s.log.push("gpu:${ev.selector}:${if ev.lost { "1" } else { "0" }}"),
+        .Words(ws) => {
+            let first = if ws.is_empty() { "" } else { "${ws[0u64].index}:${ws[0u64].rect.left.to_i32()}:${ws[0u64].text}" }
+            s.log.push("tw:${ws.len()}:${first}")
+        },
+        .Key(e) => {
+            if e.key.key == "k" {
+                c.prevent_default()
+                c.stop_propagation()
+                c.skip_draw()
+            }
+        },
+    }
+}
+
+priv fn s2_listen(s: S2State, mut sub: Subs<S2Msg>) {
+    if s.run_raf {
+        sub.animation_frame { e => .Raf(e) }
+    }
+    sub.frame("f1") { e => .Once(e) }
+    sub.broadcast("theme") { move d => .Topic(move d) }
+    sub.broadcasts { move bm => .Any(move bm) }
+    sub.audio_msg { move msg => .Audio(move msg) }
+    sub.gpu_context { move ev => .Gpu(move ev) }
+    sub.text_words("hero") { move ws => .Words(move ws) }
+    sub.window_key("k") { move e => .Key(move e) }
+}
+
+priv fn s2_draw(s: S2State, mut v: View<S2Msg>) {
+    v.span { v => v.text(std.text.join(s.log, "|")) }
+}
+
+priv fn s2_never_draw(_s: S2State, mut _v: View<S2Msg>) {
+    assert false
+}
+
+priv fn s2_tick(mut _s: S2State, _dt: f32, mut _f: Frame) -> bool { false }
+
+priv fn s2_app() -> App<S2State, S2Msg> {
+    App.new("s2", s2_draw, s2_on).listen(s2_listen)
+}
+
+priv fn s2_send(h: u64, kind: u8, key: str, payload: [u8]) -> Vec<u8> {
+    let w = WireOut.new()
+    w.u8(web.internal.IN_HOST); w.u8(kind); w.str(key); w.bytes(payload)
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let n = web.host.dispatch(s2_app(), web.internal.HOST_EVENT, h, 1u32, w.into_vec(), mut out)
+    out.view_of()[0u64..n].to_vec()
+}
+
+test "Slice 2 Cmds encode OP_CMD_HOST, validate attrs/URLs, and support host_count/clear" {
+    let c = Cmds.new<u32>()
+    assert c.host_count() == 0u64
+    let r1 = c.fetch(Request.get("/a"))
+    c.send(7u32)
+    c.skip_draw()
+    assert c.host_count() == 1u64
+    assert c.is_skip_draw()
+    c.clear()
+    assert c.host_count() == 0u64
+    assert c.queued.is_empty()
+    assert !c.is_skip_draw()
+    let r2 = c.fetch(Request.get("/b"))
+    assert r2.raw() > r1.raw()
+    c.clear()
+
+    // Valid commands (12 total)
+    c.request_frame("f1")
+    c.broadcast("theme", "dark", sticky: true)
+    c.boot_island("player", topic: "play", data: "track-1")
+    c.set_style(.Select(".box"), "--x", "12px")
+    c.set_style_all(".item", "opacity", "", doc: true)
+    c.set_attr(.Root, "href", "https://example.com/ok")
+    c.remove_attr(.Doc("#a"), "data-open")
+    c.set_attr_all("a.ext", "data-kind", "ext", doc: true)
+    c.remove_attr_all("a.ext", "aria-busy")
+    c.load_style("dyn-css", " /assets/extra.css ")
+    c.unload_style("dyn-css")
+    c.text_words("hero", "split\n.hero\n\n50\nw")
+    assert c.host_count() == 12u64
+
+    // Rejected unsafe / empty commands (must add 0)
+    c.set_style(.Root, "", "1px")
+    c.set_style_all("", "color", "red")
+    c.set_style_all(".x", "", "red")
+    c.set_attr(.Root, "onclick", "x()")
+    c.set_attr(.Root, "srcdoc", "<p>")
+    c.set_attr(.Root, "bad name", "1")
+    c.set_attr(.Root, "href", "javascript:alert(1)")
+    c.set_attr(.Root, "SRC", "data:text/html,x")
+    c.set_attr(.Root, "xlink:href", "vbscript:x")
+    c.remove_attr(.Root, "onerror")
+    c.set_attr_all(".x", "href", "java\tscript:alert(1)")
+    c.set_attr_all("", "data-a", "1")
+    c.remove_attr_all(".x", "srcdoc")
+    c.remove_attr_all("", "data-a")
+    c.load_style("", "/ok.css")
+    c.load_style("s", "javascript:alert(1)")
+    c.load_style("s", "//evil.example/a.css")
+    c.load_style("s", "/\\evil.example/a.css")
+    c.load_style("s", "data:text/css,body{}")
+    c.load_style("s", std.text.from_utf8_lossy(['/', 'a', 10u8, 'b']))
+    c.unload_style("")
+    assert c.host_count() == 12u64
+
+    let st = Store.new()
+    let ops = OpBuffer.new()
+    let no_aims: [AimReq; 0] = []
+    let no_sse: [SseDecl; 0] = []
+    let no_tm: [TimerDecl; 0] = []
+    let no_sc: [ShortcutDecl; 0] = []
+    emit_effects(mut st, no_aims, no_sse, no_tm, no_sc, false, c.host, mut ops)
+    let host_ops = collect_host_ops(ops.encode())
+    assert host_ops.len() == 12u64
+    assert host_ops[0u64].0 == HC_RAF_ONCE
+    assert host_ops[1u64].0 == HC_BROADCAST
+    assert host_ops[2u64].0 == HC_BOOT_ISLAND
+    assert host_ops[3u64].0 == HC_SET_STYLE
+    assert host_ops[4u64].0 == HC_SET_STYLE_ALL
+    assert host_ops[5u64].0 == HC_SET_ATTR
+    assert host_ops[6u64].0 == HC_SET_ATTR
+    assert host_ops[7u64].0 == HC_SET_ATTR_ALL
+    assert host_ops[8u64].0 == HC_SET_ATTR_ALL
+    assert host_ops[9u64].0 == HC_STYLE_LINK
+    assert host_ops[10u64].0 == HC_STYLE_LINK
+    assert host_ops[11u64].0 == HC_TEXT_WORDS
+
+    let br = WireIn.new(host_ops[1u64].1)
+    assert br.str()? == "theme"
+    assert br.str()? == "dark"
+    assert br.bool()? == true
+
+    let lr = WireIn.new(host_ops[9u64].1)
+    assert lr.str()? == "dyn-css"
+    assert lr.bool()? == true
+    assert lr.str()? == "/assets/extra.css"
+}
+
+test "Slice 2 Subs route frames, broadcasts, cap callbacks, text_words, and event_ctrl" {
+    // audio_msg and gpu_context must NOT set wants_host.
+    let cap_sub = subs_collect<S2Msg>(true)
+    cap_sub.audio_msg { move m => .Audio(move m) }
+    cap_sub.gpu_context { move e => .Gpu(move e) }
+    assert !cap_sub.core.wants_host
+
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let h = web.host.dispatch(s2_app(), web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    let ow = WireOut.new(); ow.str("s2"); ow.u8(0u8); ow.bytes(empty)
+    assert web.host.dispatch(s2_app(), web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut out) == 1u64
+    let _ = web.host.dispatch(s2_app(), web.internal.HOST_COMMIT, h, 1u32, empty, mut out)
+
+    let fw = WireOut.new()
+    fw.f64(1234.5); fw.f32(16.0); fw.f32(2.0); fw.f32(1280.0); fw.f32(720.0); fw.f32(45.0)
+    let fp = fw.into_vec()
+    assert fp.len() == 28u64
+    let _ = s2_send(h, HK_RAF, scoped_key("", ""), fp)
+    let _ = s2_send(h, HK_RAF_ONCE, "f1", fp)
+
+    let bw = WireOut.new(); bw.str("dark")
+    let _ = s2_send(h, HK_BROADCAST, scoped_key("", "theme"), bw.into_vec())
+    let baw = WireOut.new(); baw.str("nav"); baw.str("/docs")
+    let _ = s2_send(h, HK_BROADCAST_ALL, scoped_key("", ""), baw.into_vec())
+
+    let _ = s2_send(h, HK_AUDIO_MSG, "", std.bytes.of_str("r"))
+    let _ = s2_send(h, HK_GPU_CONTEXT, "#gl", [1u8])
+    let _ = s2_send(h, HK_GPU_CONTEXT, "#gl2", [0u8])
+
+    let ww = WireOut.new()
+    ww.u32(2u32)
+    ww.u32(0u32); ww.f32(10.0); ww.f32(20.0); ww.f32(30.0); ww.f32(14.0); ww.str("Hello")
+    ww.u32(1u32); ww.f32(44.0); ww.f32(20.0); ww.f32(35.0); ww.f32(14.0); ww.str("world")
+    let last = s2_send(h, HK_TEXT_WORDS, "hero", ww.into_vec())
+    let txt = std.text.from_utf8_lossy(last)
+    assert txt.contains("raf:16:1280x720@2:45|once:1234:16|bc:dark|bca:nav=/docs|au:r|gpu:#gl:1|gpu:#gl2:0|tw:2:0:10:Hello")
+
+    // Conditional prevent_default + stop_propagation emit OP_CMD_EVENT_CTRL even with skip_draw.
+    let kw = WireOut.new(); kw.str("k"); kw.u8(0u8); kw.u8(0u8)
+    let kp = s2_send(h, HK_WIN_KEY, scoped_key("", "k"), kw.into_vec())
+    assert kp.len() >= 28u64
+    assert kp[24u64] == web.internal.OP_CMD_EVENT_CTRL && kp[25u64] == 1u8
+    assert kp[26u64] == web.internal.OP_CMD_EVENT_CTRL && kp[27u64] == 2u8
+
+    let _ = web.host.dispatch(s2_app(), web.internal.HOST_CLOSE, h, 1u32, empty, mut out)
+}
+
+test "MountOptions.client_only skips draw and keeps data-bw-feat; Head.body_style escapes" {
+    let app = App.new("co", s2_never_draw, s2_on).listen(s2_listen).tick(s2_tick)
+    let v = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v.mount(move app, src: "/co.wasm", client_only: true)
+    let View { core, routed: _ } = v
+    let html = ViewCore.into_ssr_html(move core)
+    assert html.contains("data-bw-island=\"co\"")
+    assert html.contains("data-bw-feat=\"motion,host\"")
+    assert html.ends_with("></div>")
+
+    let plain = page(Head { title: "T" }) { _v => }
+    assert plain.contains("</head><body>")
+
+    let styled = page(Head { title: "T", body_style: "background:#000;content:\"a&b\"" }) { _v => }
+    assert styled.contains("</head><body style=\"background:#000;content:&quot;a&amp;b&quot;\">")
+}

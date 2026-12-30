@@ -153,10 +153,12 @@ pub fn View.mount<M, S, C, P: Wire + Default + Storable>(
     }
     ViewCore.set_attr(mut v.core, "data-bw-boot", boot_str)
     if make_initial(app, move props) is .Some(state) {
-        let inner = view_from_core<C>(ViewCore.new_ssr(1024u64))
-        let draw_fn = app.draw
-        draw_fn(state, mut inner)
-        ViewCore.flush_ssr(mut inner.core)
+        let inner = view_from_core<C>(ViewCore.new_ssr(if o.client_only { 0u64 } else { 1024u64 }))
+        if !o.client_only {
+            let draw_fn = app.draw
+            draw_fn(state, mut inner)
+            ViewCore.flush_ssr(mut inner.core)
+        }
         let fm = inner.core.feat_mask
         if app.tick_fn is .Some(_) { fm = fm | FEAT_MOTION }
         if app.listen_fn is .Some(lf) {
@@ -169,7 +171,9 @@ pub fn View.mount<M, S, C, P: Wire + Default + Storable>(
         if !feat.is_empty() {
             ViewCore.set_attr(mut v.core, "data-bw-feat", feat)
         }
-        ViewCore.push_raw_bytes(mut v.core, inner.core.ssr.out.view_of())
+        if !o.client_only {
+            ViewCore.push_raw_bytes(mut v.core, inner.core.ssr.out.view_of())
+        }
     }
     ViewCore.close_el(mut v.core, had_key)
 }

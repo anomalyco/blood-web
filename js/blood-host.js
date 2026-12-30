@@ -6,13 +6,91 @@ const EMPTY = new Uint8Array(0);
 const ALIGN = ["start", "center", "end", "nearest"];
 const SAFE_ATTR_RE = /^[A-Za-z0-9._-]+$/;
 const SAFE_COLON_ATTR_RE = /^(?:data-|xml:|xlink:)[A-Za-z0-9._:-]+$/i;
+const URL_ATTRS = new Set(["href", "src", "action", "formaction", "poster", "cite", "data", "xlink:href"]);
+const CTRL_RE = /[\x00-\x1f\x7f]/;
+const SCHEME_RE = /^([^/?#]*):/;
 const MAX_MEASURED = 4096;
+const buses = new WeakMap();
 
 function isSafeAttrName(name) {
   if (typeof name !== "string" || !name) return false;
   const lo = name.toLowerCase();
   if (lo.startsWith("on") || lo === "srcdoc") return false;
   return SAFE_ATTR_RE.test(name) || SAFE_COLON_ATTR_RE.test(name);
+}
+
+function isUrlAttr(name) {
+  return URL_ATTRS.has(name.toLowerCase());
+}
+
+// Mirrors pkg/web/safe.blood is_safe_url.
+function isSafeUrl(raw) {
+  if (typeof raw !== "string") return false;
+  const s = raw.trim();
+  if (!s) return true;
+  const c0 = s[0];
+  if (c0 === "/" || c0 === "#" || c0 === "?" || c0 === ".") return true;
+  let sc = "";
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 32 || code === 127) continue;
+    const ch = s[i];
+    if (ch === "/" || ch === "?" || ch === "#") return true;
+    if (ch === ":") return sc === "https" || sc === "http" || sc === "mailto" || sc === "tel";
+    sc += ch.toLowerCase();
+  }
+  return true;
+}
+
+// Mirrors pkg/web/safe.blood is_safe_load_url.
+function isSafeLoadUrl(raw) {
+  if (typeof raw !== "string" || CTRL_RE.test(raw)) return false;
+  const s = raw.trim();
+  if (!s || s[0] === "\\") return false;
+  if (s[0] === "/") return s.length < 2 || (s[1] !== "/" && s[1] !== "\\");
+  if (s[0] === "#" || s[0] === "?" || s[0] === ".") return true;
+  const m = SCHEME_RE.exec(s);
+  if (!m) return true;
+  const sc = m[1].toLowerCase();
+  return sc === "https" || sc === "http";
+}
+
+function getBus() {
+  const k = typeof document !== "undefined" ? document : globalThis;
+  let b = buses.get(k);
+  if (!b) { b = { listeners: new Set(), sticky: new Map() }; buses.set(k, b); }
+  return b;
+}
+
+function emitBus(bus, topic, data) {
+  for (const fn of [...bus.listeners]) fn(topic, data);
+}
+
+function getRaf() {
+  if (typeof requestAnimationFrame === "function") return requestAnimationFrame;
+  return typeof window !== "undefined" && typeof window.requestAnimationFrame === "function" ? window.requestAnimationFrame : null;
+}
+
+function getCaf() {
+  if (typeof cancelAnimationFrame === "function") return cancelAnimationFrame;
+  return typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function" ? window.cancelAnimationFrame : null;
+}
+
+function num(v) {
+  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+
+function applyStyle(el, prop, val) {
+  const st = el?.style;
+  if (!st || !prop) return;
+  if (val === "") st.removeProperty?.(prop);
+  else st.setProperty?.(prop, val);
+}
+
+function applyAttr(el, name, set, val) {
+  if (!el) return;
+  if (set) el.setAttribute?.(name, val);
+  else el.removeAttribute?.(name);
 }
 
 class R {
@@ -51,6 +129,7 @@ class W {
   u32(v) { this.grow(4); this.dv.setUint32(this.p, v >>> 0, true); this.p += 4; return this; }
   i64(v) { this.grow(8); this.dv.setBigInt64(this.p, v, true); this.p += 8; return this; }
   f32(v) { this.grow(4); this.dv.setFloat32(this.p, v, true); this.p += 4; return this; }
+  f64(v) { this.grow(8); this.dv.setFloat64(this.p, v, true); this.p += 8; return this; }
   str(s) {
     const eb = te.encode(s);
     this.u32(eb.byteLength);
@@ -92,8 +171,179 @@ function encodePointer(e) {
     .f32(0).f32(0).f32(0).f32(0).done();
 }
 
+function encodeFrame(now, dt) {
+  const win = typeof window !== "undefined" ? window : null;
+  return new W(28)
+    .f64(now).f32(dt).f32(getDpr())
+    .f32(win?.innerWidth || 0).f32(win?.innerHeight || 0)
+    .f32(win?.scrollY || 0).done();
+}
+
 export function createHost(host) {
   const subs = new Map(); // `${kind}:${key}` -> { closed, stop }
+  const onceRafs = new Set();
+  let wordState = null;
+
+  function queryAll(sel, isDoc) {
+    const scope = isDoc ? (typeof document !== "undefined" ? document : null) : host.root;
+    if (!scope || !sel) return [];
+    try { return scope.querySelectorAll?.(sel) || []; } catch { return []; }
+  }
+
+  function resolveWordRoot(sel) {
+    const d = typeof document !== "undefined" ? document : null;
+    if (!sel) return host.root;
+    if (sel === "html" || sel === ":root") return d?.documentElement || null;
+    if (sel === "body") return d?.body || null;
+    try { const q = host.root?.querySelector?.(sel); if (q) return q; } catch {}
+    try { return d?.querySelector?.(sel) || null; } catch { return null; }
+  }
+
+  function undoWordCut(c) {
+    const first = c.parts[0];
+    if (first && first.parentNode === c.parent && !c.orig.isConnected) c.parent.insertBefore(c.orig, first);
+    for (const part of c.parts) part.remove?.();
+  }
+
+  function restoreWords() {
+    if (!wordState) return;
+    for (let i = wordState.cuts.length - 1; i >= 0; i--) undoWordCut(wordState.cuts[i]);
+    wordState = null;
+  }
+
+  function runTextWords(key, s, gen) {
+    if (s === "restore") { restoreWords(); return; }
+    const nl = s.indexOf("\n");
+    const op = nl < 0 ? s : s.slice(0, nl);
+    const rest = nl < 0 ? "" : s.slice(nl + 1);
+    if (op === "split") {
+      restoreWords();
+      const d = typeof document !== "undefined" ? document : null;
+      const win = typeof window !== "undefined" ? window : null;
+      const [rootSel = "", excludeSel = "", maxRaw = "0", baseCls = ""] = rest.split("\n");
+      const maxWords = Math.min(MAX_MEASURED, Math.max(0, Number(maxRaw) || 0));
+      const hostEl = resolveWordRoot(rootSel);
+      if (!hostEl || !d?.createTreeWalker || !d?.createRange || maxWords <= 0) {
+        defer(gen, 40, key, new Uint8Array(4));
+        return;
+      }
+      const vh = num(win?.innerHeight) || 800;
+      const gcs = win?.getComputedStyle || (typeof getComputedStyle === "function" ? getComputedStyle : null);
+      const tall = hostEl.getBoundingClientRect().height;
+      const range = d.createRange();
+      const plans = [];
+      let total = 0;
+      const walker = d.createTreeWalker(hostEl, 4);
+      for (let node = walker.nextNode(); node && total < maxWords; node = walker.nextNode()) {
+        const parent = node.parentElement;
+        if (!parent || !/\S/.test(node.data)) continue;
+        if (parent.closest?.("script,style,svg,canvas,textarea,input") || (excludeSel && parent.closest?.(excludeSel))) continue;
+        range.selectNodeContents(node);
+        const box = range.getBoundingClientRect();
+        if (box.width < 2 || box.height < 4 || box.bottom < -vh * 0.3 || box.top > vh * 1.5) continue;
+        const cs = gcs ? gcs(parent) : null;
+        if (cs && (cs.visibility === "hidden" || cs.whiteSpace?.startsWith("pre"))) continue;
+        const tokens = node.data.split(/(\s+)/);
+        const was = [];
+        let at = 0;
+        for (const tok of tokens) {
+          if (tok !== "" && !/^\s/.test(tok)) {
+            if (total + was.length >= maxWords) break;
+            range.setStart(node, at);
+            range.setEnd(node, at + tok.length);
+            const rects = range.getClientRects();
+            if (rects.length !== 1) { was.length = 0; break; }
+            was.push(rects[0]);
+          }
+          at += tok.length;
+        }
+        if (was.length === 0) continue;
+        plans.push({ node, tokens, was });
+        total += was.length;
+      }
+      const cuts = [];
+      for (const { node, tokens, was } of plans) {
+        const parent = node.parentNode;
+        if (!parent) continue;
+        const frag = d.createDocumentFragment();
+        const parts = [], els = [], words = [];
+        for (let ti = 0; ti < tokens.length; ti++) {
+          const tok = tokens[ti];
+          if (tok === "") continue;
+          if (/^\s/.test(tok)) { parts.push(frag.appendChild(d.createTextNode(tok))); continue; }
+          if (els.length >= was.length) {
+            parts.push(frag.appendChild(d.createTextNode(tokens.slice(ti).join(""))));
+            break;
+          }
+          const el = d.createElement("span");
+          if (baseCls) el.className = baseCls;
+          el.style.display = "inline-block";
+          el.style.textIndent = "0";
+          el.textContent = tok;
+          els.push(el);
+          words.push(tok);
+          parts.push(frag.appendChild(el));
+        }
+        parent.replaceChild(frag, node);
+        cuts.push({ orig: node, parent, parts, els, was, words });
+      }
+      for (let i = cuts.length - 1; i >= 0; i--) {
+        const c = cuts[i];
+        let same = true;
+        for (let k = 0; k < c.els.length && same; k++) {
+          const a = c.was[k], b = c.els[k].getBoundingClientRect();
+          same = Math.abs(a.left - b.left) < 0.5 && Math.abs(a.width - b.width) < 0.5 && Math.abs(a.top + a.bottom - b.top - b.bottom) < 2;
+        }
+        if (!same) { undoWordCut(c); cuts.splice(i, 1); }
+      }
+      if (cuts.length === 0 || Math.abs(hostEl.getBoundingClientRect().height - tall) > 0.01) {
+        for (let i = cuts.length - 1; i >= 0; i--) undoWordCut(cuts[i]);
+        defer(gen, 40, key, new Uint8Array(4));
+        return;
+      }
+      const spans = [], origText = [], items = [];
+      for (const c of cuts) {
+        for (let k = 0; k < c.els.length; k++) {
+          const idx = spans.length, el = c.els[k], q = c.was[k], word = c.words[k];
+          el.setAttribute("data-bw-w", String(idx));
+          spans.push(el);
+          origText.push(word);
+          items.push([idx, q, word]);
+        }
+      }
+      wordState = { cuts, spans, origText, baseCls };
+      const out = new W(4 + items.length * 32).u32(items.length);
+      for (const [idx, q, word] of items) {
+        out.u32(idx).f32(num(q.left)).f32(num(q.top)).f32(num(q.width)).f32(num(q.height)).str(word);
+      }
+      defer(gen, 40, key, out.done());
+    } else if (op === "pose" && wordState) {
+      for (const line of rest.split("\n")) {
+        if (!line) continue;
+        const p = line.split(",");
+        const el = wordState.spans[Number(p[0])];
+        if (!el) continue;
+        if (p.length < 2 || p[1] === "") { el.style.transform = ""; el.style.opacity = ""; continue; }
+        const x = p[1], y = p[2] || "0", rot = p[3] || "0", sx = p[4] || "1", sy = p[5] || "1";
+        const alpha = p[6] !== undefined && p[6] !== "" ? p[6] : "1";
+        el.style.transform = `translate3d(${x}px,${y}px,0) rotate(${rot}deg) scale(${sx},${sy})`;
+        el.style.opacity = alpha;
+      }
+    } else if (op === "text" && wordState) {
+      for (const line of rest.split("\n")) {
+        if (!line) continue;
+        const p = line.split("\t");
+        const idx = Number(p[0]);
+        const el = wordState.spans[idx];
+        if (!el) continue;
+        el.textContent = p[1] ? p[1] : wordState.origText[idx];
+        if (p.length >= 3) {
+          const extra = p[2];
+          el.className = wordState.baseCls ? (extra ? `${wordState.baseCls} ${extra}` : wordState.baseCls) : extra;
+        }
+      }
+    }
+  }
 
   const alive = (gen) => (!host.isMounted || host.isMounted()) && host.isCurrentGen(gen);
   const defer = (gen, kind, key, payload) => {
@@ -133,8 +383,8 @@ export function createHost(host) {
     delSub(kind, key);
     const id = `${kind}:${key}`;
     const entry = { closed: false, stop: null };
-    const send = (pl = EMPTY) => {
-      if (!entry.closed && alive(gen)) host.sendHost(kind, key, pl);
+    const send = (pl = EMPTY, ev = null) => {
+      if (!entry.closed && alive(gen)) host.sendHost(kind, key, pl, ev);
     };
     const r = new R(spec);
 
@@ -210,7 +460,7 @@ export function createHost(host) {
         const ctrl = ed || !!t?.closest?.("button,a[href],summary");
         const dlg = !!t?.closest?.("dialog,[popover],[role=\"dialog\"]");
         const cf = (ed ? 1 : 0) | (ctrl ? 2 : 0) | (dlg ? 4 : 0);
-        send(new W(32).str(e.key || "").u8(mods).u8(cf).done());
+        send(new W(32).str(e.key || "").u8(mods).u8(cf).done(), e);
       };
       window.addEventListener(name, fn, cap);
       entry.stop = () => window.removeEventListener(name, fn, cap);
@@ -225,6 +475,47 @@ export function createHost(host) {
       const fn = () => send(EMPTY);
       window.addEventListener(name, fn, { passive: true });
       entry.stop = () => window.removeEventListener(name, fn);
+    } else if (kind === 12) { // HK_RAF
+      const raf = getRaf();
+      if (!raf) return;
+      let prev = null, rid = null;
+      const tick = (now) => {
+        rid = null;
+        if (entry.closed || !alive(gen)) return;
+        const dt = prev === null ? 16.67 : Math.max(0, Math.min(100, now - prev));
+        prev = now;
+        send(encodeFrame(now, dt));
+        if (!entry.closed && alive(gen)) {
+          const nextRaf = getRaf();
+          if (nextRaf) rid = nextRaf(tick);
+        }
+      };
+      rid = raf(tick);
+      entry.stop = () => { if (rid !== null) { getCaf()?.(rid); rid = null; } };
+    } else if (kind === 13) { // HK_BROADCAST
+      const topic = r.str();
+      const bus = getBus();
+      const fn = (t, d) => { if (t === topic) send(new W(4 + d.length * 3).str(d).done()); };
+      bus.listeners.add(fn);
+      entry.stop = () => bus.listeners.delete(fn);
+      if (bus.sticky.has(topic)) {
+        const d = bus.sticky.get(topic);
+        queueMicrotask(() => { if (!entry.closed && alive(gen)) fn(topic, d); });
+      }
+    } else if (kind === 14) { // HK_BROADCAST_ALL
+      const bus = getBus();
+      const fn = (t, d) => send(new W(8 + (t.length + d.length) * 3).str(t).str(d).done());
+      bus.listeners.add(fn);
+      entry.stop = () => bus.listeners.delete(fn);
+      if (bus.sticky.size) {
+        const snap = [...bus.sticky.entries()];
+        queueMicrotask(() => {
+          for (const [t, d] of snap) {
+            if (entry.closed || !alive(gen)) break;
+            fn(t, d);
+          }
+        });
+      }
     } else {
       return;
     }
@@ -327,11 +618,7 @@ export function createHost(host) {
       }
       case 14: { // HC_MEASURE_ALL
         const key = r.str(), sel = r.str(), isDoc = r.u8() === 1;
-        const scope = isDoc ? (typeof document !== "undefined" ? document : null) : host.root;
-        let list = [];
-        if (scope && sel) {
-          try { list = scope.querySelectorAll?.(sel) || []; } catch { list = []; }
-        }
+        const list = queryAll(sel, isDoc);
         const n = Math.min(list.length, MAX_MEASURED);
         const w = new W(4 + n * 24).u32(n);
         for (let i = 0; i < n; i++) {
@@ -380,6 +667,102 @@ export function createHost(host) {
         defer(gen, 37, key, pl);
         break;
       }
+      case 20: { // HC_BROADCAST
+        const topic = r.str(), msg = r.str(), sticky = r.u8() === 1;
+        const bus = getBus();
+        if (sticky) bus.sticky.set(topic, msg);
+        queueMicrotask(() => emitBus(bus, topic, msg));
+        break;
+      }
+      case 21: { // HC_BOOT_ISLAND
+        const name = r.str(), topic = r.str(), msg = r.str();
+        if (typeof document === "undefined") break;
+        let target = null;
+        const all = document.querySelectorAll?.("[data-bw-island]") || [];
+        for (const el of all) {
+          if (el.getAttribute?.("data-bw-island") === name) { target = el; break; }
+        }
+        if (!target) break;
+        const bus = getBus();
+        const fire = () => { if (topic) queueMicrotask(() => emitBus(bus, topic, msg)); };
+        if (target.getAttribute?.("data-bw-hydrated") !== "1" && typeof window !== "undefined" && typeof window.__bwBoot === "function") {
+          let p;
+          try { p = Promise.resolve(window.__bwBoot(target)); } catch { p = Promise.resolve(); }
+          p.catch(() => {}).then(fire);
+        } else {
+          fire();
+        }
+        break;
+      }
+      case 22: { // HC_SET_STYLE
+        const el = resolveTarget(r), prop = r.str(), val = r.str();
+        applyStyle(el, prop, val);
+        break;
+      }
+      case 23: { // HC_SET_STYLE_ALL
+        const sel = r.str(), isDoc = r.u8() === 1, prop = r.str(), val = r.str();
+        if (!prop) break;
+        for (const el of queryAll(sel, isDoc)) applyStyle(el, prop, val);
+        break;
+      }
+      case 24: { // HC_SET_ATTR
+        const el = resolveTarget(r), name = r.str(), set = r.u8() === 1, val = r.str();
+        if (!isSafeAttrName(name) || (set && isUrlAttr(name) && !isSafeUrl(val))) break;
+        applyAttr(el, name, set, val);
+        break;
+      }
+      case 25: { // HC_SET_ATTR_ALL
+        const sel = r.str(), isDoc = r.u8() === 1, name = r.str(), set = r.u8() === 1, val = r.str();
+        if (!isSafeAttrName(name) || (set && isUrlAttr(name) && !isSafeUrl(val))) break;
+        for (const el of queryAll(sel, isDoc)) applyAttr(el, name, set, val);
+        break;
+      }
+      case 26: { // HC_STYLE_LINK
+        const id = r.str(), load = r.u8() === 1, href = r.str();
+        if (!id || typeof document === "undefined") break;
+        const cur = document.getElementById?.(id) || null;
+        if (!load) {
+          if (cur && cur.tagName === "LINK") cur.remove?.();
+          break;
+        }
+        if (!isSafeLoadUrl(href)) break;
+        const clean = href.trim();
+        if (cur) {
+          if (cur.tagName === "LINK") {
+            cur.setAttribute?.("rel", "stylesheet");
+            cur.setAttribute?.("href", clean);
+          }
+          break;
+        }
+        const head = document.head;
+        if (!head || typeof document.createElement !== "function") break;
+        const link = document.createElement("link");
+        link.id = id;
+        link.setAttribute?.("rel", "stylesheet");
+        link.setAttribute?.("href", clean);
+        head.appendChild?.(link);
+        break;
+      }
+      case 27: { // HC_TEXT_WORDS
+        const key = r.str(), cmd = r.str();
+        runTextWords(key, cmd, gen);
+        break;
+      }
+      case 28: { // HC_RAF_ONCE
+        const key = r.str();
+        const raf = getRaf();
+        if (!raf) break;
+        const start = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : null;
+        let rid = null;
+        rid = raf((now) => {
+          if (rid !== null) onceRafs.delete(rid);
+          if (!alive(gen)) return;
+          const dt = start === null ? 16.67 : Math.max(0, Math.min(100, now - start));
+          host.sendHost(41, key, encodeFrame(now, dt));
+        });
+        if (rid !== null && rid !== undefined) onceRafs.add(rid);
+        break;
+      }
     }
   }
 
@@ -389,7 +772,17 @@ export function createHost(host) {
       entry.stop?.();
     }
     subs.clear();
+    if (onceRafs.size) {
+      const caf = getCaf();
+      for (const rid of onceRafs) caf?.(rid);
+      onceRafs.clear();
+    }
   }
 
-  return { exec, stopSubs, stop: stopSubs };
+  function stop() {
+    stopSubs();
+    try { restoreWords(); } catch {}
+  }
+
+  return { exec, stopSubs, stop };
 }

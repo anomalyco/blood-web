@@ -305,6 +305,8 @@ priv fn emit_effects(
             emit_page_nav_cmd(mut ops, c)
         } else if c.kind == HOST_CMD_EXT {
             ops.cmd_host(c.id.to_u8(), c.body)
+        } else if c.kind == HOST_CMD_EVENT_CTRL {
+            ops.cmd_event_ctrl(c.id.to_u8())
         }
     }
 

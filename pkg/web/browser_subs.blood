@@ -296,6 +296,115 @@ pub fn Subs.clock<M>(mut sub: Subs<M>, key: str, f: (ClockEvent) -> M) {
     sub.core.wants_host = true
 }
 
+priv fn decode_frame(payload: [u8]) -> FrameEvent {
+    let r = WireIn.new(payload)
+    FrameEvent {
+        now_ms: r.f64() ?? 0.0,
+        dt_ms: r.f32() ?? 0.0,
+        dpr: r.f32() ?? 1.0,
+        vw: r.f32() ?? 0.0,
+        vh: r.f32() ?? 0.0,
+        scroll_y: r.f32() ?? 0.0,
+    }
+}
+
+/// Subscribes to a continuous `requestAnimationFrame` loop while declared.
+pub fn Subs.animation_frame<M>(mut sub: Subs<M>, f: (FrameEvent) -> M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_RAF, fk) {
+            sub.routed.push(f(decode_frame(sub.core.payload)))
+        }
+        return
+    }
+    decl_host_sub(mut sub, HK_RAF, move fk, [])
+}
+
+/// Receives the one-shot frame snapshot for `Cmds.request_frame(key)`.
+pub fn Subs.frame<M>(mut sub: Subs<M>, key: str, f: (FrameEvent) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_RAF_ONCE, key) {
+            sub.routed.push(f(decode_frame(sub.core.payload)))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}
+
+/// Subscribes to cross-island broadcasts on `topic` (replaying any sticky value on subscribe).
+pub fn Subs.broadcast<M>(mut sub: Subs<M>, topic: str, f: (move str) -> M) {
+    let fk = scoped_key(sub.core.prefix, topic)
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_BROADCAST, fk) {
+            let r = WireIn.new(sub.core.payload)
+            let data = r.str() ?? ""
+            sub.routed.push(f(move data))
+        }
+        return
+    }
+    let w = WireOut.with_capacity(4u64 + topic.len())
+    w.str(topic)
+    decl_host_sub(mut sub, HK_BROADCAST, move fk, w.into_vec())
+}
+
+/// Subscribes to all cross-island broadcasts on the document bus (replaying sticky values).
+pub fn Subs.broadcasts<M>(mut sub: Subs<M>, f: (move BroadcastMsg) -> M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_BROADCAST_ALL, fk) {
+            let r = WireIn.new(sub.core.payload)
+            let topic = r.str() ?? ""
+            let data = r.str() ?? ""
+            sub.routed.push(f(BroadcastMsg { topic: move topic, data: move data }))
+        }
+        return
+    }
+    decl_host_sub(mut sub, HK_BROADCAST_ALL, move fk, [])
+}
+
+/// Receives messages sent back from the opt-in AudioWorklet capability (`Cmds.audio`).
+/// Does not trigger loading `blood-host.js`.
+pub fn Subs.audio_msg<M>(mut sub: Subs<M>, f: (move str) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Host { kind, key: _ } && kind == HK_AUDIO_MSG {
+            sub.routed.push(f(std.text.from_utf8_lossy(sub.core.payload)))
+        }
+    }
+}
+
+/// Receives WebGL2 context loss/restore callbacks from `Cmds.gpu` for any canvas selector.
+/// Does not trigger loading `blood-host.js`.
+pub fn Subs.gpu_context<M>(mut sub: Subs<M>, f: (move GpuContextEvent) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Host { kind, key } && kind == HK_GPU_CONTEXT {
+            let lost = !sub.core.payload.is_empty() && sub.core.payload[0u64] == 1u8
+            sub.routed.push(f(GpuContextEvent { selector: key.clone(), lost }))
+        }
+    }
+}
+
+/// Receives measured word rects from `Cmds.text_words(key, "split\n...")`.
+pub fn Subs.text_words<M>(mut sub: Subs<M>, key: str, f: (move Vec<WordRect>) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_TEXT_WORDS, key) {
+            let r = WireIn.new(sub.core.payload)
+            let raw_n = (r.u32() ?? 0u32).to_u64()
+            let n = if raw_n > MAX_MEASURED_RECTS { MAX_MEASURED_RECTS } else { raw_n }
+            let out: Vec<WordRect> = []
+            for _i in 0..n {
+                if r.remaining() < 24u64 { break }
+                let index = r.u32() ?? 0u32
+                let rect = decode_rect(mut r)
+                let .Ok(text) = try { r.str()? } else { break }
+                out.push(WordRect { index, rect, text: move text })
+            }
+            sub.routed.push(f(move out))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}
+
 // ── Feature mask & declarative subscription diffing ──────────────────────────
 
 priv fn format_feat_mask(fm: u8) -> str {

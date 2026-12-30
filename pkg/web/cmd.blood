@@ -140,6 +140,7 @@ pub fn Cmds.abort<M>(mut c: Cmds<M>, id: RequestId) {
 
 priv const HOST_CMD_LOAD: u8 = 6u8
 priv const HOST_CMD_RELOAD: u8 = 7u8
+priv const HOST_CMD_EVENT_CTRL: u8 = 9u8
 
 pub fn Cmds.navigate<M>(mut c: Cmds<M>, url: str, o: NavigateOptions = NavigateOptions {}) {
     c.host.push(HostCmd {
@@ -198,6 +199,32 @@ pub fn Cmds.skip_draw<M>(mut c: Cmds<M>) {
 }
 
 pub fn Cmds.is_skip_draw<M>(c: Cmds<M>) -> bool { c.skip }
+
+/// Calls `event.preventDefault()` synchronously on the DOM or `window_key` event being dispatched.
+pub fn Cmds.prevent_default<M>(mut c: Cmds<M>) {
+    c.host.push(HostCmd {
+        kind: HOST_CMD_EVENT_CTRL, key: "", method: "", url: "", content_type: "", body: [], id: 1u64, flag: false,
+    })
+}
+
+/// Calls `event.stopPropagation()` synchronously on the DOM or `window_key` event being dispatched,
+/// and stops delegated ancestor bubbling inside the island.
+pub fn Cmds.stop_propagation<M>(mut c: Cmds<M>) {
+    c.host.push(HostCmd {
+        kind: HOST_CMD_EVENT_CTRL, key: "", method: "", url: "", content_type: "", body: [], id: 2u64, flag: false,
+    })
+}
+
+/// Returns the number of queued host commands (useful in pure reducer tests).
+pub fn Cmds.host_count<M>(c: Cmds<M>) -> u64 { c.host.len() }
+
+/// Drops all queued follow-up messages and host commands and resets `skip_draw`,
+/// preserving the monotonic `RequestId` counter.
+pub fn Cmds.clear<M>(mut c: Cmds<M>) {
+    c.queued.clear()
+    c.host.clear()
+    c.skip = false
+}
 
 /// Runs a child reducer's commands, sharing the monotonic `RequestId` counter and lifting
 /// queued child messages into `M`. A child's `skip_draw()` does not propagate to the parent;

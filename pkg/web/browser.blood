@@ -26,6 +26,15 @@ priv const HC_STORAGE_SET: u8 = 16u8
 priv const HC_STORAGE_REMOVE: u8 = 17u8
 priv const HC_CLIPBOARD_WRITE: u8 = 18u8
 priv const HC_CLOCK: u8 = 19u8
+priv const HC_BROADCAST: u8 = 20u8
+priv const HC_BOOT_ISLAND: u8 = 21u8
+priv const HC_SET_STYLE: u8 = 22u8
+priv const HC_SET_STYLE_ALL: u8 = 23u8
+priv const HC_SET_ATTR: u8 = 24u8
+priv const HC_SET_ATTR_ALL: u8 = 25u8
+priv const HC_STYLE_LINK: u8 = 26u8
+priv const HC_TEXT_WORDS: u8 = 27u8
+priv const HC_RAF_ONCE: u8 = 28u8
 
 // Inbound `IN_HOST` / `HostSubDecl` kinds (must match `js/blood-host.js`).
 priv const HK_RESIZE: u8 = 1u8
@@ -39,6 +48,9 @@ priv const HK_WIN_KEY: u8 = 8u8
 priv const HK_WIN_POINTER_DOWN: u8 = 9u8
 priv const HK_WIN_WHEEL: u8 = 10u8
 priv const HK_WIN_TOUCH_START: u8 = 11u8
+priv const HK_RAF: u8 = 12u8
+priv const HK_BROADCAST: u8 = 13u8
+priv const HK_BROADCAST_ALL: u8 = 14u8
 
 priv const HK_MEASURE: u8 = 32u8
 priv const HK_VIEWPORT: u8 = 33u8
@@ -46,6 +58,10 @@ priv const HK_MEASURE_ALL: u8 = 34u8
 priv const HK_STORAGE: u8 = 35u8
 priv const HK_CLIPBOARD: u8 = 36u8
 priv const HK_CLOCK: u8 = 37u8
+priv const HK_AUDIO_MSG: u8 = 38u8
+priv const HK_GPU_CONTEXT: u8 = 39u8
+priv const HK_TEXT_WORDS: u8 = 40u8
+priv const HK_RAF_ONCE: u8 = 41u8
 
 // ── Element targeting & options ──────────────────────────────────────────────
 
@@ -139,6 +155,20 @@ pub struct StorageOptions {
 pub struct ClipboardOptions {
     /// When non-empty, delivers the write outcome (`bool`) to `Subs.clipboard(reply_key, ...)`.
     pub reply_key: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct BroadcastOptions {
+    /// When `true`, stores the latest payload for `topic` and replays it to future subscribers.
+    pub sticky: bool = false
+}
+
+@derive(Eq, Show)
+pub struct BootIslandOptions {
+    /// Optional broadcast topic emitted after the target island finishes booting.
+    pub topic: str = ""
+    /// Optional broadcast payload paired with `topic`.
+    pub data: str = ""
 }
 
 // ── Value & event types ──────────────────────────────────────────────────────
@@ -253,6 +283,39 @@ pub struct ClockEvent {
     pub minute: u8 = 0u8
     pub second: u8 = 0u8
     pub ms: u16 = 0u16
+}
+
+/// Per-frame timing and viewport snapshot delivered by `Subs.animation_frame` and `Subs.frame`.
+@derive(Copy, Eq, Show)
+pub struct FrameEvent {
+    pub now_ms: f64 = 0.0
+    pub dt_ms: f32 = 0.0
+    pub dpr: f32 = 1.0
+    pub vw: f32 = 0.0
+    pub vh: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+}
+
+/// Cross-island broadcast message delivered by `Subs.broadcasts`.
+@derive(Eq, Show)
+pub struct BroadcastMsg {
+    pub topic: str = ""
+    pub data: str = ""
+}
+
+/// WebGL2 context loss/restore notification delivered by `Subs.gpu_context`.
+@derive(Eq, Show)
+pub struct GpuContextEvent {
+    pub selector: str = ""
+    pub lost: bool = false
+}
+
+/// Measured word span returned by `Cmds.text_words` (`split`) via `Subs.text_words`.
+@derive(Eq, Show)
+pub struct WordRect {
+    pub index: u32 = 0u32
+    pub rect: Rect = Rect {}
+    pub text: str = ""
 }
 
 // ── Additional element event descriptors (BW_EXT bundles) ────────────────────
@@ -465,4 +528,104 @@ pub fn Cmds.clock<M>(mut c: Cmds<M>, key: str) {
     let w = WireOut.with_capacity(4u64 + key.len())
     w.str(key)
     push_host_cmd(mut c, HC_CLOCK, w.into_vec())
+}
+
+/// Requests a single `requestAnimationFrame` callback; receive via `Subs.frame(key, ...)`.
+pub fn Cmds.request_frame<M>(mut c: Cmds<M>, key: str) {
+    let w = WireOut.with_capacity(4u64 + key.len())
+    w.str(key)
+    push_host_cmd(mut c, HC_RAF_ONCE, w.into_vec())
+}
+
+/// Publishes `(topic, data)` to the per-document cross-island broadcast bus on a microtask.
+pub fn Cmds.broadcast<M>(mut c: Cmds<M>, topic: str, data: str, o: BroadcastOptions = BroadcastOptions {}) {
+    let w = WireOut.with_capacity(9u64 + topic.len() + data.len())
+    w.str(topic); w.str(data); w.bool(o.sticky)
+    push_host_cmd(mut c, HC_BROADCAST, w.into_vec())
+}
+
+/// Boots the first `[data-bw-island]` matching `name` via `window.__bwBoot` if not yet hydrated,
+/// then optionally emits `(o.topic, o.data)` on the per-document broadcast bus.
+pub fn Cmds.boot_island<M>(mut c: Cmds<M>, name: str, o: BootIslandOptions = BootIslandOptions {}) {
+    let w = WireOut.with_capacity(12u64 + name.len() + o.topic.len() + o.data.len())
+    w.str(name); w.str(o.topic); w.str(o.data)
+    push_host_cmd(mut c, HC_BOOT_ISLAND, w.into_vec())
+}
+
+/// Sets an inline CSS property on `target`. Passing an empty `value` removes the property.
+pub fn Cmds.set_style<M>(mut c: Cmds<M>, target: Target, prop: str, value: str) {
+    if prop.is_empty() { return }
+    let w = WireOut.with_capacity(20u64 + prop.len() + value.len())
+    put_target(mut w, target); w.str(prop); w.str(value)
+    push_host_cmd(mut c, HC_SET_STYLE, w.into_vec())
+}
+
+/// Sets an inline CSS property on every element matching `selector` (island root unless `doc: true`).
+/// Passing an empty `value` removes the property.
+pub fn Cmds.set_style_all<M>(mut c: Cmds<M>, selector: str, prop: str, value: str, o: QueryOptions = QueryOptions {}) {
+    if selector.is_empty() || prop.is_empty() { return }
+    let w = WireOut.with_capacity(13u64 + selector.len() + prop.len() + value.len())
+    w.str(selector); w.bool(o.doc); w.str(prop); w.str(value)
+    push_host_cmd(mut c, HC_SET_STYLE_ALL, w.into_vec())
+}
+
+/// Sets an attribute on `target`. Refuses `on*`, `srcdoc`, invalid names, and unsafe URL values.
+pub fn Cmds.set_attr<M>(mut c: Cmds<M>, target: Target, name: str, value: str) {
+    if !is_safe_attr_name(name) { return }
+    if is_url_attr(name) && !is_safe_url(value) { return }
+    let w = WireOut.with_capacity(21u64 + name.len() + value.len())
+    put_target(mut w, target); w.str(name); w.bool(true); w.str(value)
+    push_host_cmd(mut c, HC_SET_ATTR, w.into_vec())
+}
+
+/// Removes an attribute from `target`. Refuses `on*`, `srcdoc`, and invalid names.
+pub fn Cmds.remove_attr<M>(mut c: Cmds<M>, target: Target, name: str) {
+    if !is_safe_attr_name(name) { return }
+    let w = WireOut.with_capacity(21u64 + name.len())
+    put_target(mut w, target); w.str(name); w.bool(false); w.str("")
+    push_host_cmd(mut c, HC_SET_ATTR, w.into_vec())
+}
+
+/// Sets an attribute on every element matching `selector` (island root unless `doc: true`).
+/// Refuses `on*`, `srcdoc`, invalid names, and unsafe URL values.
+pub fn Cmds.set_attr_all<M>(mut c: Cmds<M>, selector: str, name: str, value: str, o: QueryOptions = QueryOptions {}) {
+    if selector.is_empty() || !is_safe_attr_name(name) { return }
+    if is_url_attr(name) && !is_safe_url(value) { return }
+    let w = WireOut.with_capacity(14u64 + selector.len() + name.len() + value.len())
+    w.str(selector); w.bool(o.doc); w.str(name); w.bool(true); w.str(value)
+    push_host_cmd(mut c, HC_SET_ATTR_ALL, w.into_vec())
+}
+
+/// Removes an attribute from every element matching `selector` (island root unless `doc: true`).
+pub fn Cmds.remove_attr_all<M>(mut c: Cmds<M>, selector: str, name: str, o: QueryOptions = QueryOptions {}) {
+    if selector.is_empty() || !is_safe_attr_name(name) { return }
+    let w = WireOut.with_capacity(14u64 + selector.len() + name.len())
+    w.str(selector); w.bool(o.doc); w.str(name); w.bool(false); w.str("")
+    push_host_cmd(mut c, HC_SET_ATTR_ALL, w.into_vec())
+}
+
+/// Upserts `<link id="..." rel="stylesheet" href="...">` in `document.head`.
+/// Accepts `http:`, `https:`, and non-protocol-relative URLs without ASCII control bytes.
+pub fn Cmds.load_style<M>(mut c: Cmds<M>, id: str, href: str) {
+    if id.is_empty() || !is_safe_load_url(href) { return }
+    let clean = href.trim()
+    let w = WireOut.with_capacity(9u64 + id.len() + clean.len())
+    w.str(id); w.bool(true); w.str(clean)
+    push_host_cmd(mut c, HC_STYLE_LINK, w.into_vec())
+}
+
+/// Removes the `<link>` element with `id` (ignores non-`LINK` elements).
+pub fn Cmds.unload_style<M>(mut c: Cmds<M>, id: str) {
+    if id.is_empty() { return }
+    let w = WireOut.with_capacity(9u64 + id.len())
+    w.str(id); w.bool(false); w.str("")
+    push_host_cmd(mut c, HC_STYLE_LINK, w.into_vec())
+}
+
+/// Runs a word-splitting FX command (`split`, `pose`, `text`, or `restore`).
+/// `split` replies with measured `Vec<WordRect>` via `Subs.text_words(key, ...)`.
+pub fn Cmds.text_words<M>(mut c: Cmds<M>, key: str, cmd: str) {
+    let w = WireOut.with_capacity(8u64 + key.len() + cmd.len())
+    w.str(key); w.str(cmd)
+    push_host_cmd(mut c, HC_TEXT_WORDS, w.into_vec())
 }

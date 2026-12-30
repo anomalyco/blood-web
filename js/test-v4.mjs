@@ -3200,4 +3200,454 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (28/28 groups passed)");
+// ── 29. v4.2b Slice 2: rAF, broadcast/boot_island, DOM FX, text_words, CMD_CAP cb, OP_CMD_EVENT_CTRL ──
+{
+  const { createHost } = await import("./blood-host.js");
+  const { mountIsland, preloadFeatures } = await import("./blood-core.js");
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const mkW = () => {
+    const a = [];
+    const push = (b) => { for (const x of b) a.push(x); };
+    const api = {
+      u8(v) { a.push(v & 255); return api; },
+      u32(v) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); push(b); return api; },
+      u64(v) { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(v), true); push(b); return api; },
+      bytes(b) { api.u32(b.byteLength); push(b); return api; },
+      str(s) { return api.bytes(te.encode(s)); },
+      done() { return new Uint8Array(a); },
+    };
+    return api;
+  };
+  const mkFrame = (ops, count, strs = new Uint8Array(0), bins = new Uint8Array(0)) => {
+    const f = new Uint8Array(24 + ops.length + strs.byteLength + bins.byteLength);
+    const dv = new DataView(f.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, bins.byteLength ? 5 : 1, true);
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, strs.byteLength, true);
+    f.set(ops, 24);
+    f.set(strs, 24 + ops.length);
+    f.set(bins, 24 + ops.length + strs.byteLength);
+    return f;
+  };
+  const mkEl = (tag = "DIV") => {
+    const attrs = new Map();
+    const styles = new Map();
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id: "",
+      className: "",
+      textContent: "",
+      childNodes: [],
+      parentNode: null,
+      attrs,
+      styles,
+      style: {
+        setProperty(k, v) { styles.set(k, v); },
+        removeProperty(k) { styles.delete(k); },
+        display: "", textIndent: "", transform: "", opacity: "",
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === "id") el.id = String(v); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(c) { c.parentNode = el; el.childNodes.push(c); return c; },
+      insertBefore(n, ref) {
+        const idx = el.childNodes.indexOf(ref);
+        n.parentNode = el;
+        if (idx >= 0) el.childNodes.splice(idx, 0, n); else el.childNodes.push(n);
+        return n;
+      },
+      replaceChild(frag, old) {
+        const idx = el.childNodes.indexOf(old);
+        if (idx < 0) return;
+        old.parentNode = null;
+        old.isConnected = false;
+        const kids = frag.childNodes || [frag];
+        for (const k of kids) k.parentNode = el;
+        el.childNodes.splice(idx, 1, ...kids);
+      },
+      remove() {
+        if (!el.parentNode) return;
+        const idx = el.parentNode.childNodes.indexOf(el);
+        if (idx >= 0) el.parentNode.childNodes.splice(idx, 1);
+        el.parentNode = null;
+      },
+      closest() { return null; },
+      getBoundingClientRect() { return { left: 10, top: 20, width: 40, height: 16, bottom: 36 }; },
+    };
+    return el;
+  };
+  const flush = () => new Promise((r) => queueMicrotask(() => queueMicrotask(() => queueMicrotask(r))));
+
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCaf = globalThis.cancelAnimationFrame;
+
+  let nextRafId = 1;
+  const rafQ = new Map();
+  const cancelled = [];
+  globalThis.requestAnimationFrame = (cb) => { const id = nextRafId++; rafQ.set(id, cb); return id; };
+  globalThis.cancelAnimationFrame = (id) => { cancelled.push(id); rafQ.delete(id); };
+
+  const winListeners = new Map();
+  const head = mkEl("HEAD");
+  const byId = new Map();
+  const origHeadAppend = head.appendChild.bind(head);
+  head.appendChild = (c) => { if (c.id) byId.set(c.id, c); return origHeadAppend(c); };
+  const nonLink = mkEl("DIV"); nonLink.id = "keep-div"; byId.set("keep-div", nonLink);
+  const docItem = mkEl("SPAN");
+  const trickyName = 'a"][x="1';
+  const islandUnbooted = mkEl("DIV");
+  islandUnbooted.setAttribute("data-bw-island", trickyName);
+  const islandHydrated = mkEl("DIV");
+  islandHydrated.setAttribute("data-bw-island", "ready");
+  islandHydrated.setAttribute("data-bw-hydrated", "1");
+  const booted = [];
+  let bootShouldFail = false;
+
+  const wordHost = mkEl("P");
+  wordHost.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 20, bottom: 20 });
+  const origTextNode = {
+    nodeType: 3, data: "Hello world", parentElement: wordHost, parentNode: wordHost, isConnected: true,
+    remove() {},
+  };
+  wordHost.childNodes.push(origTextNode);
+  const wordRects = {
+    "0:5": { left: 10, top: 20, width: 40, height: 16, bottom: 36 },
+    "6:11": { left: 56, top: 20, width: 44, height: 16, bottom: 36 },
+  };
+  let curRangeKey = "";
+
+  globalThis.window = {
+    devicePixelRatio: 2, innerWidth: 1024, innerHeight: 768, scrollY: 50,
+    __bw_caps: {},
+    __bwBoot(el) {
+      booted.push(el);
+      if (bootShouldFail) return Promise.reject(new Error("boom"));
+      el.setAttribute("data-bw-hydrated", "1");
+      return Promise.resolve();
+    },
+    addEventListener(k, fn) { if (!winListeners.has(k)) winListeners.set(k, new Set()); winListeners.get(k).add(fn); },
+    removeEventListener(k, fn) { winListeners.get(k)?.delete(fn); },
+    getComputedStyle() { return { visibility: "visible", whiteSpace: "normal" }; },
+  };
+  globalThis.document = {
+    head,
+    createElement(tag) {
+      const e = mkEl(tag);
+      const origRemove = e.remove.bind(e);
+      e.remove = () => { if (e.id && byId.get(e.id) === e) byId.delete(e.id); origRemove(); };
+      if (tag === "span") {
+        e.getBoundingClientRect = () => e.textContent === "Hello" ? wordRects["0:5"] : wordRects["6:11"];
+      }
+      return e;
+    },
+    createTextNode(data) {
+      const n = { nodeType: 3, data, parentNode: null, remove() {
+        if (!n.parentNode) return;
+        const i = n.parentNode.childNodes.indexOf(n);
+        if (i >= 0) n.parentNode.childNodes.splice(i, 1);
+        n.parentNode = null;
+      } };
+      return n;
+    },
+    createDocumentFragment() {
+      return { childNodes: [], appendChild(c) { this.childNodes.push(c); return c; } };
+    },
+    createTreeWalker(root) {
+      const list = root === wordHost ? [origTextNode] : [];
+      let i = 0;
+      return { nextNode() { return list[i++] || null; } };
+    },
+    createRange() {
+      return {
+        selectNodeContents() {},
+        getBoundingClientRect() { return { left: 10, top: 20, width: 90, height: 16, bottom: 36 }; },
+        setStart(_n, s) { curRangeKey = `${s}:`; },
+        setEnd(_n, e) { curRangeKey += String(e); },
+        getClientRects() { return wordRects[curRangeKey] ? [wordRects[curRangeKey]] : []; },
+      };
+    },
+    getElementById(id) { return byId.get(id) || null; },
+    querySelector(sel) { return sel === ".hero" ? wordHost : null; },
+    querySelectorAll(sel) {
+      if (sel === "[data-bw-island]") return [islandUnbooted, islandHydrated];
+      if (sel === ".item") return [docItem];
+      return [];
+    },
+  };
+
+  try {
+    const localItem = mkEl("A");
+    const hostRoot = mkEl("DIV");
+    hostRoot.querySelector = (s) => s === ".item" ? localItem : null;
+    hostRoot.querySelectorAll = (s) => s === ".item" ? [localItem] : [];
+    const sent = [];
+    let unsubOnNextRaf = false;
+    let hx;
+    hx = createHost({
+      root: hostRoot,
+      nodeByKey: () => null,
+      isMounted: () => true,
+      isCurrentGen: (g) => g === 1,
+      sendHost(kind, key, pl, ev) {
+        sent.push({ kind, key, pl: pl.slice(), ev });
+        if (kind === 12 && unsubOnNextRaf) hx.exec(2, mkW().u8(12).str("").done(), 1);
+      },
+    });
+
+    // 1. HK_RAF (12) + HC_RAF_ONCE (28)
+    hx.exec(1, mkW().u8(12).str("").bytes(new Uint8Array(0)).done(), 1);
+    assert.equal(rafQ.size, 1);
+    const [id1, cb1] = [...rafQ.entries()][0]; rafQ.delete(id1);
+    cb1(1000);
+    assert.equal(rafQ.size, 1); // re-scheduled after send
+    const [id2, cb2] = [...rafQ.entries()][0]; rafQ.delete(id2);
+    unsubOnNextRaf = true;
+    cb2(1250); // dt = 250 -> clamped to 100; unsubscribes inside send -> no extra rAF!
+    assert.equal(rafQ.size, 0);
+    const rafMsgs = sent.filter((x) => x.kind === 12);
+    assert.equal(rafMsgs.length, 2);
+    assert.equal(rafMsgs[0].pl.byteLength, 28);
+    const dv0 = new DataView(rafMsgs[0].pl.buffer);
+    assert.equal(dv0.getFloat64(0, true), 1000);
+    assert.ok(Math.abs(dv0.getFloat32(8, true) - 16.67) < 0.01);
+    assert.equal(dv0.getFloat32(12, true), 2);
+    assert.equal(dv0.getFloat32(16, true), 1024);
+    assert.equal(dv0.getFloat32(20, true), 768);
+    assert.equal(dv0.getFloat32(24, true), 50);
+    assert.equal(new DataView(rafMsgs[1].pl.buffer).getFloat32(8, true), 100);
+
+    // One-shot rAF fire + cancel on stopSubs
+    hx.exec(28, mkW().str("once1").done(), 1);
+    const [oid1, ocb1] = [...rafQ.entries()][0]; rafQ.delete(oid1);
+    ocb1(2000);
+    assert.equal(sent.filter((x) => x.kind === 41 && x.key === "once1").length, 1);
+    hx.exec(28, mkW().str("once2").done(), 1);
+    const [oid2] = [...rafQ.entries()][0];
+    hx.stopSubs();
+    assert.ok(cancelled.includes(oid2));
+    assert.equal(rafQ.size, 0);
+
+    // 2. Broadcast bus (sticky + microtask + all + boot_island)
+    const sent2 = [];
+    const hx2 = createHost({
+      root: mkEl("DIV"), nodeByKey: () => null, isMounted: () => true, isCurrentGen: (g) => g === 1,
+      sendHost(kind, key, pl) { sent2.push({ kind, key, pl: pl.slice() }); },
+    });
+    hx.exec(20, mkW().str("theme").str("dark").u8(1).done(), 1);
+    hx2.exec(1, mkW().u8(13).str("theme").bytes(mkW().str("theme").done()).done(), 1);
+    hx2.exec(1, mkW().u8(14).str("").bytes(new Uint8Array(0)).done(), 1);
+    assert.equal(sent2.length, 0); // delivered via microtask, not sync
+    await flush();
+    assert.ok(sent2.some((x) => x.kind === 13 && td.decode(x.pl.subarray(4)) === "dark"));
+    assert.ok(sent2.some((x) => x.kind === 14));
+
+    // Closed before sticky replay does not receive
+    const sent3 = [];
+    const hx3 = createHost({
+      root: mkEl("DIV"), nodeByKey: () => null, isMounted: () => true, isCurrentGen: (g) => g === 1,
+      sendHost(kind, key, pl) { sent3.push({ kind, key, pl }); },
+    });
+    hx3.exec(1, mkW().u8(13).str("theme").bytes(mkW().str("theme").done()).done(), 1);
+    hx3.stopSubs();
+    await flush();
+    assert.equal(sent3.length, 0);
+
+    // boot_island with selector-injection name + already-hydrated + rejected boot
+    sent2.length = 0;
+    hx2.exec(1, mkW().u8(13).str("open").bytes(mkW().str("open").done()).done(), 1);
+    hx.exec(21, mkW().str(trickyName).str("open").str("hi").done(), 1);
+    await flush();
+    assert.deepEqual(booted, [islandUnbooted]);
+    assert.ok(sent2.some((x) => x.kind === 13 && x.key === "open" && td.decode(x.pl.subarray(4)) === "hi"));
+
+    sent2.length = 0;
+    hx.exec(21, mkW().str("ready").str("open").str("again").done(), 1);
+    await flush();
+    assert.equal(booted.length, 1); // already hydrated
+    assert.ok(sent2.some((x) => x.kind === 13 && x.key === "open" && td.decode(x.pl.subarray(4)) === "again"));
+
+    islandUnbooted.removeAttribute("data-bw-hydrated");
+    bootShouldFail = true;
+    hx.exec(21, mkW().str(trickyName).str("open").str("after-err").done(), 1);
+    await flush();
+    assert.equal(booted.length, 2);
+    hx2.stop();
+
+    // 3. DOM style/attr FX & dynamic stylesheets (with JS-side safety checks)
+    hx.exec(22, mkW().u8(2).str(".item").str("--x").str("8px").done(), 1);
+    assert.equal(localItem.styles.get("--x"), "8px");
+    hx.exec(22, mkW().u8(2).str(".item").str("--x").str("").done(), 1);
+    assert.equal(localItem.styles.has("--x"), false);
+    hx.exec(23, mkW().str(".item").u8(1).str("opacity").str("0.5").done(), 1);
+    assert.equal(docItem.styles.get("opacity"), "0.5");
+    assert.equal(localItem.styles.has("opacity"), false);
+
+    hx.exec(24, mkW().u8(2).str(".item").str("href").u8(1).str("https://example.com").done(), 1);
+    hx.exec(24, mkW().u8(2).str(".item").str("href").u8(1).str("javascript:alert(1)").done(), 1);
+    hx.exec(24, mkW().u8(2).str(".item").str("onclick").u8(1).str("x()").done(), 1);
+    hx.exec(24, mkW().u8(2).str(".item").str("srcdoc").u8(1).str("<x>").done(), 1);
+    assert.equal(localItem.getAttribute("href"), "https://example.com");
+    assert.equal(localItem.getAttribute("onclick"), null);
+    assert.equal(localItem.getAttribute("srcdoc"), null);
+    hx.exec(25, mkW().str(".item").u8(1).str("data-ok").u8(1).str("1").done(), 1);
+    hx.exec(25, mkW().str(".item").u8(1).str("src").u8(1).str("data:text/html,x").done(), 1);
+    assert.equal(docItem.getAttribute("data-ok"), "1");
+    assert.equal(docItem.getAttribute("src"), null);
+    hx.exec(25, mkW().str(".item").u8(1).str("data-ok").u8(0).str("").done(), 1);
+    assert.equal(docItem.getAttribute("data-ok"), null);
+
+    hx.exec(26, mkW().str("s1").u8(1).str("//evil.example/a.css").done(), 1);
+    hx.exec(26, mkW().str("s1").u8(1).str("javascript:x").done(), 1);
+    hx.exec(26, mkW().str("s1").u8(1).str("/a\nb.css").done(), 1);
+    assert.equal(byId.has("s1"), false);
+    hx.exec(26, mkW().str("s1").u8(1).str(" /css/a.css ").done(), 1);
+    assert.equal(byId.get("s1").getAttribute("href"), "/css/a.css");
+    assert.equal(byId.get("s1").getAttribute("rel"), "stylesheet");
+    hx.exec(26, mkW().str("s1").u8(1).str("/css/b.css").done(), 1);
+    assert.equal(byId.get("s1").getAttribute("href"), "/css/b.css");
+    assert.equal(head.childNodes.length, 1);
+    hx.exec(26, mkW().str("keep-div").u8(0).str("").done(), 1);
+    assert.equal(byId.has("keep-div"), true);
+    hx.exec(26, mkW().str("s1").u8(0).str("").done(), 1);
+    assert.equal(byId.has("s1"), false);
+
+    // 4. text_words: split, pose, text, stopSubs keeps, stop restores
+    hx.exec(27, mkW().str("hero").str("split\n.hero\n\n10\nw").done(), 1);
+    await flush();
+    const tw = sent.find((x) => x.kind === 40 && x.key === "hero");
+    assert.ok(tw);
+    const twdv = new DataView(tw.pl.buffer);
+    assert.equal(twdv.getUint32(0, true), 2);
+    assert.equal(twdv.getUint32(4, true), 0);
+    assert.equal(twdv.getFloat32(8, true), 10);
+    assert.equal(wordHost.childNodes.length, 3); // span, " ", span
+    hx.exec(27, mkW().str("hero").str("pose\n0,5,10,15,1,1,0.5").done(), 1);
+    assert.equal(wordHost.childNodes[0].style.transform, "translate3d(5px,10px,0) rotate(15deg) scale(1,1)");
+    assert.equal(wordHost.childNodes[0].style.opacity, "0.5");
+    hx.exec(27, mkW().str("hero").str("text\n1\tBlood\thi").done(), 1);
+    assert.equal(wordHost.childNodes[2].textContent, "Blood");
+    assert.equal(wordHost.childNodes[2].className, "w hi");
+    hx.stopSubs();
+    assert.equal(wordHost.childNodes.length, 3); // preserved across stopSubs
+    hx.stop();
+    assert.equal(wordHost.childNodes.length, 1);
+    assert.equal(wordHost.childNodes[0], origTextNode);
+
+    // 5. blood-core.js: CMD_CAP (38) two-way callbacks + OP_CMD_EVENT_CTRL (48) DOM & window_key
+    await preloadFeatures("host");
+    let audioCb = null, gpuCb = null, c2dArgs = null;
+    const canvasEl = mkEl("CANVAS");
+    globalThis.window.__bw_caps = {
+      canvas2d(el, d) { c2dArgs = [el, d.byteLength]; },
+      gpu(_el, _d, cb) { gpuCb = cb; },
+      audio(_d, cb) { audioCb = cb; },
+    };
+    const strs = te.encode("div#gl"); // "div" 0..3, "#gl" 3..6
+    const wkSubBin = mkW().u8(8).str("wk").bytes(new Uint8Array([0])).done();
+    const capBin = new Uint8Array([9, 8]);
+    const bins = new Uint8Array(wkSubBin.byteLength + capBin.byteLength);
+    bins.set(wkSubBin, 0);
+    bins.set(capBin, wkSubBin.byteLength);
+    const mountOps = [
+      1, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 1 "div" (parent)
+      1, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 2 "div" (child)
+      12, 1, 0, 0, 0, 1, 0, 1, 0, 10, 0, 0, 0, 0, 0, 0, 0, // click on parent -> id 10
+      12, 2, 0, 0, 0, 1, 0, 1, 0, 20, 0, 0, 0, 0, 0, 0, 0, // click on child -> id 20
+      4, 0, 0, 0, 0, 1, 0, 0, 0, // APPEND 0 1
+      4, 1, 0, 0, 0, 2, 0, 0, 0, // APPEND 1 2
+      38, 1, 3, 3, wkSubBin.byteLength, 2, // CMD_CAP canvas2d "#gl"
+      38, 2, 3, 3, wkSubBin.byteLength, 2, // CMD_CAP gpu "#gl"
+      38, 3, 0, 0, wkSubBin.byteLength, 2, // CMD_CAP audio
+      47, 1, 0, wkSubBin.byteLength, // OP_CMD_HOST HC_SUB_SET HK_WIN_KEY
+    ];
+    const mountFrame = mkFrame(mountOps, 10, strs, bins);
+    const ctrlFrame = mkFrame([48, 3], 1); // prevent + stop
+    const seen = [];
+    let stopChild = true;
+    const rootListeners = new Map();
+    const coreRoot = mkEl("DIV");
+    coreRoot.querySelector = (s) => s === "#gl" ? canvasEl : null;
+    coreRoot.addEventListener = (k, fn) => rootListeners.set(k, fn);
+    coreRoot.removeEventListener = (k) => rootListeners.delete(k);
+
+    const inst = mountIsland(coreRoot, {
+      wasmBytes: 0,
+      call(op, _id, inp) {
+        if (op === 3) return mountFrame;
+        if (op === 2) {
+          seen.push(inp.slice());
+          if (inp[0] === 1 && inp[6] === 20 && stopChild) return ctrlFrame;
+          if (inp[0] === 11 && inp[1] === 8) return mkFrame([48, 1], 1);
+        }
+        return new Uint8Array(0);
+      },
+    }, 1, "s2-core");
+
+    assert.deepEqual(c2dArgs, [canvasEl, 2]);
+    audioCb("r");
+    gpuCb(true);
+    gpuCb(false);
+    const auEv = seen.find((b) => b[0] === 11 && b[1] === 38);
+    assert.ok(auEv);
+    assert.equal(td.decode(auEv.subarray(10)), "r");
+    const gpuEvs = seen.filter((b) => b[0] === 11 && b[1] === 39);
+    assert.equal(gpuEvs.length, 2);
+    assert.equal(td.decode(gpuEvs[0].subarray(6, 9)), "#gl");
+    assert.equal(gpuEvs[0][13], 1);
+    assert.equal(gpuEvs[1][13], 0);
+
+    // DOM click on child: OP_CMD_EVENT_CTRL stops delegated bubble to parent synchronously.
+    seen.length = 0;
+    const parentEl = coreRoot.childNodes[0];
+    const childEl = parentEl.childNodes[0];
+    let prev = false, stop = false;
+    rootListeners.get("click")({
+      target: childEl, button: 0,
+      preventDefault() { prev = true; },
+      stopPropagation() { stop = true; },
+    });
+    assert.equal(prev, true);
+    assert.equal(stop, true);
+    assert.equal(seen.length, 1); // parent did NOT fire
+
+    // Without OP_CMD_EVENT_CTRL, click bubbles to parent and activeEv is clean.
+    seen.length = 0; stopChild = false; prev = false; stop = false;
+    rootListeners.get("click")({
+      target: childEl, button: 0,
+      preventDefault() { prev = true; },
+      stopPropagation() { stop = true; },
+    });
+    assert.equal(prev, false);
+    assert.equal(stop, false);
+    assert.equal(seen.length, 2);
+
+    // HK_WIN_KEY passes event through sendHost so OP_CMD_EVENT_CTRL calls preventDefault().
+    let wkPrev = false;
+    for (const fn of winListeners.get("keydown")) {
+      fn({ key: "k", target: childEl, preventDefault() { wkPrev = true; } });
+    }
+    assert.equal(wkPrev, true);
+
+    // After unmount, late audio/gpu callbacks are ignored.
+    inst.unmount();
+    const before = seen.length;
+    audioCb("late");
+    gpuCb(true);
+    assert.equal(seen.length, before);
+  } finally {
+    if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+    if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
+    if (origRaf === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = origRaf;
+    if (origCaf === undefined) delete globalThis.cancelAnimationFrame; else globalThis.cancelAnimationFrame = origCaf;
+  }
+}
+
+console.log("ok: test-v4.mjs (29/29 groups passed)");
