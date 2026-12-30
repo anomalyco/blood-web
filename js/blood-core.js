@@ -1321,6 +1321,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     if (BW_DEV && !quiet) {
       emitTrace("bwop", () => ({ reason, ops: count, bytes: byteLen, adopted, created, epoch }));
     }
+    if (BW_VDOM && (flags & 8) && curGen === gen) {
+      const post = rt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:mount");
+      if (post.byteLength) applyPatch(post, "post-mount");
+    }
     return { ok: true, adopted, created, ops: count, restoreMeta };
   }
 

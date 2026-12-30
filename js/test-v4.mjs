@@ -1400,8 +1400,8 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.equal(ioList[0].disconnected, true);
     assert.deepEqual(started, ["e1", "e2", "idle", "vis"]);
 
-    // Interact starts once, keeps focusin/click capture while booting, and removes all 3 on settle.
-    assert.equal(rInt.listeners.size, 3);
+    // Interact starts once, keeps focusin/click/submit capture while booting, and removes all 4 on settle.
+    assert.equal(rInt.listeners.size, 4);
     rInt.listeners.get("focusin")();
     assert.equal(rInt.listeners.has("pointerenter"), false);
     assert.deepEqual(started, ["e1", "e2", "idle", "vis", "int"]);
@@ -4114,4 +4114,364 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (30/30 groups passed)");
+// 31. blood-core: FLAG_POST_MOUNT (8) runs HOST_COMMIT after clean HOST_ADOPT (same DOM node, 0 remount)
+//     and does not double-commit on SSR mismatch fallback.
+{
+  const { mountIsland } = await import("./blood-core.js");
+  const te = new TextEncoder();
+  const mkFrame = (flags, epoch, build) => {
+    const body = [];
+    let strs = "";
+    let count = 0;
+    const u8 = (v) => body.push(v & 255);
+    const u32 = (v) => { body.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255); };
+    const u64 = (v) => { const b = BigInt(v); for (let i = 0; i < 8; i++) body.push(Number((b >> BigInt(i * 8)) & 255n)); };
+    const v32 = (v) => { while (v >= 128) { body.push((v & 127) | 128); v >>>= 7; } body.push(v); };
+    const str = (s) => { const off = strs.length; strs += s; v32(off); v32(s.length); };
+    const op = (c) => { count++; u8(c); };
+    build({ op, u8, u32, u64, str });
+    const sb = te.encode(strs);
+    const out = new Uint8Array(24 + body.length + sb.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1 | flags, true);
+    dv.setUint32(8, epoch, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, body.length, true);
+    dv.setUint32(20, sb.length, true);
+    out.set(body, 24);
+    out.set(sb, 24 + body.length);
+    return out;
+  };
+  const mkEl = (tag) => {
+    const attrs = new Map();
+    return {
+      nodeType: 1, tagName: tag.toUpperCase(), childNodes: [], parentNode: null, focused: 0,
+      get firstChild() { return this.childNodes[0] || null; },
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; },
+      removeChild(c) { const i = this.childNodes.indexOf(c); if (i >= 0) this.childNodes.splice(i, 1); c.parentNode = null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener() {}, removeEventListener() {},
+      focus() { this.focused++; },
+    };
+  };
+  const mkText = (v) => ({ nodeType: 3, nodeValue: v, parentNode: null });
+
+  // 31a. Clean adopt + FLAG_POST_MOUNT preserves DOM node identity, updates text, and executes post-mount CMD_FOCUS.
+  {
+    const root = mkEl("div");
+    const ssrSpan = mkEl("span");
+    const ssrText = mkText("ssr:0");
+    ssrSpan.appendChild(ssrText);
+    root.appendChild(ssrSpan);
+
+    const adoptFrame = mkFrame(8, 1, ({ op, u32, u64, str }) => {
+      op(13); u32(1); u32(0); u32(0); str("span"); u64(77n); // ADOPT_EL with key 77
+      op(14); u32(2); u32(1); u32(0); str("ssr:0");          // ADOPT_TEXT
+    });
+    const postFrame = mkFrame(0, 2, ({ op, u32, u64, str }) => {
+      op(7); u32(2); str("hydrated:42"); // SET_TEXT
+      op(24); u64(77n);                  // CMD_FOCUS
+    });
+    const calls = [];
+    const origWarn = console.warn;
+    let warns = 0;
+    console.warn = () => { warns++; };
+    try {
+      const h = mountIsland(root, {
+        wasmBytes: 0,
+        call(op, _id, input) {
+          calls.push({ op, in: Array.from(input || []) });
+          if (op === 6) return adoptFrame;
+          if (op === 3) return postFrame;
+          return new Uint8Array([1]);
+        },
+      }, 1, "pm");
+      assert.equal(warns, 0);
+      assert.deepEqual(calls.map((c) => c.op), [1, 6, 3]);
+      assert.deepEqual(calls[2].in, []);
+      assert.equal(root.childNodes[0], ssrSpan, "SSR span must be adopted in place");
+      assert.equal(ssrSpan.childNodes[0], ssrText, "SSR text node must be adopted in place");
+      assert.equal(ssrText.nodeValue, "hydrated:42");
+      assert.equal(ssrSpan.focused, 1, "post-mount CMD_FOCUS must run");
+      assert.equal(root.getAttribute("data-bw-hydrated"), "1");
+      h.unmount();
+    } finally {
+      console.warn = origWarn;
+    }
+  }
+
+  // 31b. Mismatch on adopt with FLAG_POST_MOUNT runs only the single force-clear COMMIT([1]), not a second COMMIT.
+  {
+    const root = mkEl("div");
+    root.appendChild(mkEl("p")); // mismatches expected <span>
+    const adoptFrame = mkFrame(8, 1, ({ op, u32, u64, str }) => {
+      op(13); u32(1); u32(0); u32(0); str("span"); u64(0n);
+    });
+    const calls = [];
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      const h = mountIsland(root, {
+        wasmBytes: 0,
+        call(op, _id, input) {
+          calls.push({ op, in: Array.from(input || []) });
+          if (op === 6) return adoptFrame;
+          return new Uint8Array(0);
+        },
+      }, 2, "pm-mis");
+      assert.deepEqual(calls.map((c) => c.op), [1, 6, 3]);
+      assert.deepEqual(calls[2].in, [1]);
+      h.unmount();
+    } finally {
+      console.warn = origWarn;
+    }
+  }
+}
+
+// 32. blood-net: ignore_inputs ignores bare Enter/Space on <button>, <a href>, <summary>, and role=button|link.
+{
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const winListeners = new Map();
+  globalThis.window = {
+    addEventListener(n, fn) { winListeners.set(n, fn); },
+    removeEventListener(n, fn) { if (winListeners.get(n) === fn) winListeners.delete(n); },
+  };
+  globalThis.document = { activeElement: null };
+  try {
+    const fired = [];
+    const net = createNet({
+      isCurrentGen: (g) => g === 1,
+      sendShortcut: (id) => fired.push(id),
+    }, () => {});
+    // prevent (16) | ignore_inputs (32) = 48; ctrl (2) | 48 = 50; no ignore_inputs = 16
+    net.setShortcuts([
+      { id: "enter", key: "Enter", flags: 48 },
+      { id: "space", key: " ", flags: 48 },
+      { id: "ctrl-enter", key: "Enter", flags: 50 },
+      { id: "slash", key: "/", flags: 48 },
+    ], 1);
+    const el = (tag, attrs = {}) => ({
+      nodeType: 1, tagName: tag,
+      hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k),
+      getAttribute: (k) => attrs[k] ?? null,
+    });
+    const fire = (key, target, extra = {}) => {
+      let prevented = false;
+      winListeners.get("keydown")({
+        key, target, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false,
+        repeat: false, isComposing: false, keyCode: 0,
+        preventDefault() { prevented = true; },
+        ...extra,
+      });
+      return prevented;
+    };
+    const controls = [
+      el("BUTTON"),
+      el("A", { href: "/docs" }),
+      el("SUMMARY"),
+      el("DIV", { role: "button" }),
+      el("SPAN", { role: "link" }),
+    ];
+    for (const c of controls) {
+      assert.equal(fire("Enter", c), false);
+      assert.equal(fire(" ", c), false);
+    }
+    assert.equal(fired.length, 0);
+
+    // Also respects document.activeElement when event target is a generic wrapper.
+    globalThis.document.activeElement = el("BUTTON");
+    assert.equal(fire("Enter", el("DIV")), false);
+    assert.equal(fired.length, 0);
+    globalThis.document.activeElement = null;
+
+    // <a> without href is NOT an activation target; Ctrl+Enter and "/" still fire on <button>.
+    assert.equal(fire("Enter", el("A")), true);
+    assert.equal(fire("Enter", el("BUTTON"), { ctrlKey: true }), true);
+    assert.equal(fire("/", el("BUTTON")), true);
+    assert.deepEqual(fired, ["enter", "ctrl-enter", "slash"]);
+
+    // With ignore_inputs disabled (16), Enter fires on <button>.
+    net.setShortcuts([{ id: "raw-enter", key: "Enter", flags: 16 }], 1);
+    assert.equal(fire("Enter", el("BUTTON")), true);
+    assert.equal(fired.at(-1), "raw-enter");
+    net.stopAll();
+  } finally {
+    if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+    if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
+  }
+}
+
+// 33. blood-boot: pre-hydration submit intercept & replay across eager/idle/visible/interact (BW_REPLAY).
+{
+  const { scheduleBoot } = await import("./blood-boot.js");
+  const origRIC = globalThis.requestIdleCallback;
+  const origIO = globalThis.IntersectionObserver;
+  const idleCbs = [];
+  const ios = [];
+  globalThis.requestIdleCallback = (fn) => idleCbs.push(fn);
+  globalThis.IntersectionObserver = class {
+    constructor(cb) { this.cb = cb; this.disconnected = false; ios.push(this); }
+    observe() {}
+    disconnect() { this.disconnected = true; }
+  };
+  class Node {
+    constructor(tag, attrs = {}) {
+      this.tagName = tag.toUpperCase();
+      this.attrs = new Map(Object.entries(attrs));
+      this.childNodes = [];
+      this.parentNode = null;
+      this.isConnected = true;
+      this.listeners = new Map();
+    }
+    appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    hasAttribute(k) { return this.attrs.has(k); }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    addEventListener(n, fn) {
+      let s = this.listeners.get(n);
+      if (!s) { s = new Set(); this.listeners.set(n, s); }
+      s.add(fn);
+    }
+    removeEventListener(n, fn) {
+      const s = this.listeners.get(n);
+      if (s) { s.delete(fn); if (s.size === 0) this.listeners.delete(n); }
+    }
+    dispatchEvent(ev) {
+      if (!ev.target) {
+        try { Object.defineProperty(ev, "target", { value: this, configurable: true }); } catch {}
+      }
+      for (let cur = this; cur; cur = ev.bubbles ? cur.parentNode : null) {
+        const s = cur.listeners.get(ev.type);
+        if (s) for (const fn of [...s]) fn(ev);
+      }
+      return !ev.defaultPrevented;
+    }
+  }
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  const mkSubmit = (submitter = null) => ({
+    type: "submit", bubbles: true, cancelable: true, defaultPrevented: false, submitter,
+    preventDefault() { this.defaultPrevented = true; },
+  });
+  try {
+    // 33a. Action-less form intercepted, kicks boot immediately, replays once after hydration, and cleans up.
+    for (const mode of ["eager", "idle", "visible", "interact"]) {
+      const root = new Node("div", { "data-bw-boot": mode });
+      const form = root.appendChild(new Node("form", mode === "idle" ? { action: "" } : {}));
+      const btn = form.appendChild(new Node("button", { type: "submit" }));
+      let starts = 0;
+      let resolveBoot;
+      const replayed = [];
+      scheduleBoot(root, () => {
+        starts++;
+        return new Promise((res) => { resolveBoot = res; });
+      });
+      assert.equal(starts, mode === "eager" ? 1 : 0);
+      const ev = mkSubmit(btn);
+      form.dispatchEvent(ev);
+      assert.equal(ev.defaultPrevented, true, `${mode}: action-less submit must be prevented`);
+      assert.equal(starts, 1, `${mode}: submit must kick boot immediately`);
+
+      // Simulate hydration attaching its submit handler and marking data-bw-hydrated="1".
+      root.setAttribute("data-bw-hydrated", "1");
+      root.addEventListener("submit", (e) => { if (e.__bwReplayed) replayed.push(e); });
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.equal(replayed.length, 1, `${mode}: submit must replay exactly once`);
+      assert.equal(replayed[0].submitter, btn);
+      assert.equal(root.listeners.get("submit").size, 1, `${mode}: pre-hydration submit listener must be removed`);
+    }
+    // Deferred idle/visible callbacks firing later must not re-start boot.
+    assert.equal(ios[0].disconnected, true);
+
+    // 33b. Form with explicit action="/login" is left untouched and does not replay or kick idle boot.
+    {
+      const root = new Node("div", { "data-bw-boot": "idle" });
+      const form = root.appendChild(new Node("form", { action: "/login" }));
+      let starts = 0;
+      scheduleBoot(root, () => { starts++; return Promise.resolve({}); });
+      const ev = mkSubmit();
+      form.dispatchEvent(ev);
+      assert.equal(ev.defaultPrevented, false);
+      assert.equal(starts, 0);
+    }
+
+    // 33c. Interact mode: click on submit button followed by submit does not double-replay.
+    {
+      const root = new Node("div", { "data-bw-boot": "interact" });
+      const form = root.appendChild(new Node("form"));
+      const btn = form.appendChild(new Node("button", { type: "submit" }));
+      let resolveBoot;
+      scheduleBoot(root, () => new Promise((res) => { resolveBoot = res; }));
+      btn.dispatchEvent({
+        type: "click", bubbles: true, cancelable: true, button: 0, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+      });
+      form.dispatchEvent(mkSubmit(btn));
+      let clicks = 0, submits = 0;
+      root.setAttribute("data-bw-hydrated", "1");
+      root.addEventListener("click", (e) => { if (e.__bwReplayed) clicks++; });
+      root.addEventListener("submit", (e) => { if (e.__bwReplayed) submits++; });
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.equal(clicks, 0);
+      assert.equal(submits, 1);
+    }
+
+    // 33d. Failed boot removes submit listener without replaying.
+    {
+      const root = new Node("div", { "data-bw-boot": "eager" });
+      const form = root.appendChild(new Node("form"));
+      let rejectBoot;
+      const p = scheduleBoot(root, () => new Promise((_res, rej) => { rejectBoot = rej; }));
+      p.catch(() => {});
+      form.dispatchEvent(mkSubmit());
+      let submits = 0;
+      form.addEventListener("submit", (e) => { if (e.__bwReplayed) submits++; });
+      rejectBoot(new Error("boom"));
+      await flush();
+      assert.equal(submits, 0);
+      assert.equal(root.listeners.size, 0);
+    }
+  } finally {
+    if (origRIC === undefined) delete globalThis.requestIdleCallback; else globalThis.requestIdleCallback = origRIC;
+    if (origIO === undefined) delete globalThis.IntersectionObserver; else globalThis.IntersectionObserver = origIO;
+  }
+}
+
+// 34. blood-host: HK_PAGE_RESTORE (15) fires only on window pageshow with persisted === true and cleans up.
+{
+  const { createHost } = await import("./blood-host.js");
+  const origWin = globalThis.window;
+  const winListeners = new Map();
+  globalThis.window = {
+    addEventListener(n, fn) { if (!winListeners.has(n)) winListeners.set(n, new Set()); winListeners.get(n).add(fn); },
+    removeEventListener(n, fn) { winListeners.get(n)?.delete(fn); },
+  };
+  try {
+    const sent = [];
+    const h = createHost({
+      isCurrentGen: (g) => g === 1,
+      sendHost: (kind, key, payload) => sent.push({ kind, key, len: payload.byteLength }),
+    });
+    // HC_SUB_SET (1): kind=15 (u8), key="" (u32 0), spec=[] (u32 0)
+    h.exec(1, new Uint8Array([15, 0, 0, 0, 0, 0, 0, 0, 0]), 1);
+    assert.equal(winListeners.get("pageshow")?.size, 1);
+    for (const fn of winListeners.get("pageshow")) fn({ persisted: false });
+    for (const fn of winListeners.get("pageshow")) fn({});
+    assert.equal(sent.length, 0);
+    for (const fn of winListeners.get("pageshow")) fn({ persisted: true });
+    assert.deepEqual(sent, [{ kind: 15, key: "", len: 0 }]);
+    // HC_SUB_DEL (2): kind=15, key=""
+    h.exec(2, new Uint8Array([15, 0, 0, 0, 0]), 1);
+    assert.equal(winListeners.get("pageshow")?.size, 0);
+  } finally {
+    if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+  }
+}
+
+console.log("ok: test-v4.mjs (34/34 groups passed)");

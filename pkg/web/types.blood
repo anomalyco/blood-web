@@ -96,7 +96,7 @@ pub struct ButtonOptions {
 }
 
 @derive(Copy, Eq, Show)
-pub enum FieldKind { Text, Area, Email, Number, Search, Tel, Url, Date }
+pub enum FieldKind { Text, Area, Email, Password, Number, Search, Tel, Url, Date }
 
 pub struct FieldOptions {
     pub kind: FieldKind = .Text
@@ -226,6 +226,7 @@ pub struct Head {
     pub viewport: view str = "width=device-width, initial-scale=1"
     pub icon: view str = ""
     pub icons: Icons = Icons {}
+    pub manifest: view str = ""
     pub lang: view str = "en"
     pub dir: Dir = .Ltr
     pub color_scheme: view str = ""
@@ -236,6 +237,7 @@ pub struct Head {
     pub social: Social = Social {}
     pub hold: Option<PaintHold> = .None
     pub noindex: bool = false
+    pub include_tap: bool = false
     pub body_style: view str = ""
     pub more: Vec<Head.Tag> = []
 }
@@ -369,8 +371,8 @@ pub fn Response.text(r: Response) -> str {
 }
 
 /// Decodes the response body as JSON via `std.json.decode`.
-/// Note: for manual JSON parsing in size-sensitive browser Wasm islands, prefer `std.json.Cursor`
-/// over `std.json.Doc.parse`, which eagerly links `f64` parsing even when no float fields are read.
+/// `@derive(std.Json)` is fine for full SPAs; `std.json.Doc.parse` is only heavy for tiny islands
+/// (it eagerly links `f64` parsing), where `web.Wire` or `std.json.Cursor` keeps Wasm smallest.
 pub fn Response.json<T: std.Json>(r: Response) -> Result<T, NetError> {
     let raw = std.text.from_utf8_lossy(r.body)
     match try { std.json.decode<T>(raw)? } {

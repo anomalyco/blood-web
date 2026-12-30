@@ -129,6 +129,16 @@ pub fn Subs.window_blur<M>(mut sub: Subs<M>, move msg: M) {
     decl_host_sub(mut sub, HK_WIN_BLUR, move fk, [])
 }
 
+/// Subscribes to `window` `pageshow` events restored from the back/forward cache (`persisted === true`).
+pub fn Subs.page_restore<M>(mut sub: Subs<M>, move msg: M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_PAGE_RESTORE, fk) { sub.routed.push(move msg) }
+        return
+    }
+    decl_host_sub(mut sub, HK_PAGE_RESTORE, move fk, [])
+}
+
 /// Subscribes to `window` `keydown` (or `keyup` when `keyup: true`) events while declared,
 /// reporting whether focus sits in an editable element, interactive control, or dialog/popover.
 pub fn Subs.window_key<M>(

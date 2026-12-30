@@ -9,6 +9,7 @@ pub const BWOP_HEADER_LEN: u64 = 24u64
 pub const FLAG_UTF16_OFFSETS: u16 = 1u16
 pub const FLAG_NON_ASCII: u16 = 2u16
 pub const FLAG_HAS_BIN: u16 = 4u16
+pub const FLAG_POST_MOUNT: u16 = 8u16
 
 pub const OP_CREATE_EL: u8 = 1u8
 pub const OP_CREATE_TEXT: u8 = 2u8

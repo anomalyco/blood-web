@@ -100,6 +100,45 @@ priv fn dispatch_end(h: u64, move m: Mounts, mut out: [u8]) -> u64 {
     n
 }
 
+priv fn flush_pending_mount<S: std.Storable, M: std.Storable, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+) -> bool {
+    let .Some(env) = std.mem.replace(mut entry.pending_mount, .None) else { return false }
+    let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return false }
+    let store = std.mem.replace(mut entry.store, Store.new())
+    let pending = std.mem.replace(mut entry.pending_cmds, [])
+    run_on_mount(app, mut state, mut store, mut pending, env)
+    entry.store = move store
+    entry.pending_cmds = move pending
+    let _ = std.hot.try_box_put<S>(entry.state_box, move state)
+    entry.dirty = true
+    true
+}
+
+priv fn run_adopt<S: std.Storable, M: std.Storable, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+) -> Vec<u8> {
+    let out = run_commit(mut entry, app, true)
+    if flush_pending_mount(mut entry, app) && out.len() >= 8u64 {
+        out[6u64] = out[6u64] | web.internal.FLAG_POST_MOUNT.to_u8()
+    }
+    out
+}
+
+priv fn run_host_commit<S: std.Storable, M: std.Storable, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+    input: [u8],
+) -> Vec<u8> {
+    if !input.is_empty() && input[0u64] == 1u8 {
+        entry.rec.force_clear = true
+    }
+    let _ = flush_pending_mount(mut entry, app)
+    run_commit(mut entry, app, false)
+}
+
 /// Registers an `App` inside `web.host.dispatch_all_prod` (or `dispatch_prod`) without HMR
 /// `HOST_SNAPSHOT`/`HOST_RESTORE`, so `S` does not need `Wire` and snapshot code is dropped under `--lto full`.
 pub fn Mounts.mount_prod<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
@@ -122,10 +161,10 @@ pub fn Mounts.mount_prod<S: std.Storable, M: std.Storable, P: Wire + Default + s
         let .Some(state) = make_initial(app, move props) else { return }
         let store = Store.new()
         store.reduced_motion = reduced
-        let pending: Vec<HostCmd> = []
-        if app.mount_fn is .Some(_) {
-            let env = decode_env(mut r, reduced)
-            run_on_mount(app, mut state, mut store, mut pending, env)
+        let pending_mount: Option<Env> = if app.mount_fn is .Some(_) {
+            .Some(decode_env(mut r, reduced))
+        } else {
+            .None
         }
         b.table.islands.push(MountEntry {
             id: b.arg,
@@ -134,11 +173,12 @@ pub fn Mounts.mount_prod<S: std.Storable, M: std.Storable, P: Wire + Default + s
             store: move store,
             rec: Reconciler.new(),
             ops: OpBuffer.new(),
-            pending_cmds: move pending,
+            pending_cmds: [],
             dirty: true,
             has_tick: app.tick_fn is .Some(_),
             tick_active: app.tick_fn is .Some(_),
             restore_status: .None,
+            pending_mount: move pending_mount,
         })
         b.table.last_out = [1u8]
         return
@@ -146,12 +186,9 @@ pub fn Mounts.mount_prod<S: std.Storable, M: std.Storable, P: Wire + Default + s
 
     let .Some(idx) = find_island(b.table, b.arg) else { return }
     if b.op == web.internal.HOST_ADOPT {
-        b.table.last_out = run_commit(mut b.table.islands[idx], app, true)
+        b.table.last_out = run_adopt(mut b.table.islands[idx], app)
     } else if b.op == web.internal.HOST_COMMIT {
-        if !b.input.is_empty() && b.input[0u64] == 1u8 {
-            b.table.islands[idx].rec.force_clear = true
-        }
-        b.table.last_out = run_commit(mut b.table.islands[idx], app, false)
+        b.table.last_out = run_host_commit(mut b.table.islands[idx], app, b.input)
     } else if b.op == web.internal.HOST_EVENT {
         b.table.last_out = run_event(mut b.table.islands[idx], app, b.input)
     } else if b.op == web.internal.HOST_FRAME {
@@ -260,6 +297,7 @@ priv struct BareEntry<S> {
     pub rec: Reconciler
     pub ops: OpBuffer
     pub pending_focus: Vec<u64>
+    pub pending_mount: Option<Env>
     pub last_out: Vec<u8>
 }
 
@@ -293,6 +331,23 @@ priv fn bare_drain<S: std.Storable, M: std.Storable>(
         }
     }
     skip
+}
+
+priv fn bare_flush_mount<S: std.Storable, M: std.Storable, P>(
+    mut e: BareEntry<S>,
+    app: App<S, M, P>,
+    mut st: S,
+) -> bool {
+    let .Some(env) = std.mem.replace(mut e.pending_mount, .None) else { return false }
+    let .Some(mf) = app.mount_fn else { return false }
+    let cmds = Cmds.new<M>()
+    mf(mut st, env, mut cmds)
+    let Cmds { queued, host, .. } = cmds
+    bare_take_focus(mut e.pending_focus, host)
+    if !queued.is_empty() {
+        let _ = bare_drain(app.on, mut st, mut e.pending_focus, move queued, false)
+    }
+    true
 }
 
 priv fn bare_commit<S, M, P>(mut e: BareEntry<S>, app: App<S, M, P>, state: S, adopt: bool) {
@@ -351,6 +406,7 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
             rec: Reconciler.new(),
             ops: OpBuffer.new(),
             pending_focus: [],
+            pending_mount: .None,
             last_out: [],
         })
     }
@@ -381,27 +437,30 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
             .None
         }
         if move st_opt is .Some(st) {
-            if app.mount_fn is .Some(mf) {
-                let cmds = Cmds.new<M>()
-                let env = decode_env(mut r, reduced)
-                mf(mut st, env, mut cmds)
-                let Cmds { queued, host, .. } = cmds
-                bare_take_focus(mut e.pending_focus, host)
-                if !queued.is_empty() {
-                    let _ = bare_drain(app.on, mut st, mut e.pending_focus, move queued, false)
-                }
+            e.pending_mount = if app.mount_fn is .Some(_) {
+                .Some(decode_env(mut r, reduced))
+            } else {
+                .None
             }
             e.state = .Some(move st)
         } else {
+            e.pending_mount = .None
             e.state = .None
         }
         e.last_out = [1u8]
     } else if op == web.internal.HOST_ADOPT || op == web.internal.HOST_COMMIT {
-        if op == web.internal.HOST_COMMIT && !input.is_empty() && input[0u64] == 1u8 {
+        let is_adopt = op == web.internal.HOST_ADOPT
+        if !is_adopt && !input.is_empty() && input[0u64] == 1u8 {
             e.rec.force_clear = true
         }
         if std.mem.replace(mut e.state, .None) is .Some(st) {
-            bare_commit(mut e, app, st, op == web.internal.HOST_ADOPT)
+            if !is_adopt {
+                let _ = bare_flush_mount(mut e, app, mut st)
+            }
+            bare_commit(mut e, app, st, is_adopt)
+            if is_adopt && bare_flush_mount(mut e, app, mut st) && e.last_out.len() >= 8u64 {
+                e.last_out[6u64] = e.last_out[6u64] | web.internal.FLAG_POST_MOUNT.to_u8()
+            }
             e.state = .Some(move st)
         }
     } else if op == web.internal.HOST_EVENT {
