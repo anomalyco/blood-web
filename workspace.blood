@@ -6,10 +6,12 @@ Workspace {
     toolchain: "0.0.28"
     members: [
         "pkg/sync",
+        "pkg/sync/sql",
         "pkg/web",
         "pkg/web/slots",
         "pkg/web/sync",
         "pkg/web/auth",
+        "pkg/web/auth/sql",
         "pkg/web/http",
         "pkg/web/dev",
         "pkg/web/build",

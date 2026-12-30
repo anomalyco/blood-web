@@ -1,0 +1,169 @@
+/// Tests for `web.http` sync push, pull, response, and SSE poke helpers.
+namespace web.http
+
+@derive(Eq, Show, std.Json)
+priv struct SyncTestOp {
+    pub title: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct ClientSchemaErr {
+    pub expected: u32 = 0u32
+}
+
+priv const TEST_SCHEMA: u32 = 2u32
+
+priv layer SyncTestApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/sync/room", 1u32)?
+        b.add(.Post, "/sync/room-bearer", 2u32)?
+        b.add(.Post, "/sync/room-small", 3u32)?
+        b.add(.Get, "/sync/room", 4u32)?
+        b.add(.Post, "/sync/pull", 5u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        match req.route_id() {
+            1u32 => match decode_sync_push<SyncTestOp>(req, TEST_SCHEMA, .{ allowed_origin: "https://app.example" }) {
+                .Ok(preq) => sync_json_response(200u16, sync.PushResponse { through: preq.ops.len(), rejected: [] }),
+                .Err(resp) => resp,
+            },
+            2u32 => match decode_sync_push<SyncTestOp>(req, TEST_SCHEMA, .{ check_csrf: false }) {
+                .Ok(preq) => sync_json_response(200u16, sync.PushResponse { through: preq.ops.len(), rejected: [] }),
+                .Err(resp) => resp,
+            },
+            3u32 => match decode_sync_push<SyncTestOp>(req, TEST_SCHEMA, .{ check_csrf: false, max_body_bytes: 16u64 }) {
+                .Ok(preq) => sync_json_response(200u16, sync.PushResponse { through: preq.ops.len(), rejected: [] }),
+                .Err(resp) => resp,
+            },
+            4u32 => match decode_sync_pull(req, TEST_SCHEMA) {
+                .Ok(preq) => sync_json_response(200u16, preq),
+                .Err(resp) => resp,
+            },
+            5u32 => match decode_sync_pull(req, TEST_SCHEMA, .{ allowed_origin: "https://app.example" }) {
+                .Ok(preq) => sync_json_response(200u16, preq),
+                .Err(resp) => resp,
+            },
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+priv fn check_sync_headers(res: http.TestRes) {
+    assert res.error is .None
+    assert res.header("cache-control") == .Some("no-store")
+    assert res.header("x-content-type-options") == .Some("nosniff")
+    assert res.content_type() == .Some("application/json; charset=utf-8")
+}
+
+test "decode_sync_push enforces CSRF 403, bearer bypass, 415, 413, 400, 426, and security headers" {
+    let cid = sync.ClientId.new(1u64, 2u64)
+    let body = sync.PushRequest<SyncTestOp> {
+        client: cid,
+        schema: TEST_SCHEMA,
+        ops: [.{ id: 1u64, op: SyncTestOp { title: "hi" } }],
+    }
+    provide { SyncTestApp } {
+        // Missing Origin / Sec-Fetch-Site -> 403.
+        let no_csrf = http.call_req(http.TestReq.post("/sync/room").json(body))
+        assert no_csrf.status == 403u16
+        check_sync_headers(no_csrf)
+
+        // Cross-site -> 403.
+        let cross = http.call_req(
+            http.TestReq.post("/sync/room")
+                .header("Origin", "https://evil.example")
+                .header("Sec-Fetch-Site", "cross-site")
+                .json(body),
+        )
+        assert cross.status == 403u16
+        check_sync_headers(cross)
+
+        // Same-origin -> 200.
+        let ok = http.call_req(
+            http.TestReq.post("/sync/room")
+                .header("Origin", "https://app.example")
+                .json(body),
+        )
+        assert ok.status == 200u16
+        check_sync_headers(ok)
+
+        // Bearer bypass (check_csrf: false) -> 200 without Origin.
+        let bearer = http.call_req(http.TestReq.post("/sync/room-bearer").bearer("tok").json(body))
+        assert bearer.status == 200u16
+        check_sync_headers(bearer)
+
+        // Wrong Content-Type -> 415.
+        let bad_ct = http.call_req(
+            http.TestReq.post("/sync/room-bearer")
+                .header("Content-Type", "text/plain")
+                .body_text("{}"),
+        )
+        assert bad_ct.status == 415u16
+        check_sync_headers(bad_ct)
+
+        // Body too large -> 413.
+        let big = http.call_req(http.TestReq.post("/sync/room-small").json(body))
+        assert big.status == 413u16
+        check_sync_headers(big)
+
+        // Invalid JSON -> 400.
+        let bad_json = http.call_req(
+            http.TestReq.post("/sync/room-bearer")
+                .header("Content-Type", "application/json")
+                .body_text("{not-json"),
+        )
+        assert bad_json.status == 400u16
+        check_sync_headers(bad_json)
+
+        // Schema mismatch -> 426, and `expected` decodes cleanly for `web.sync.Room`.
+        let stale = sync.PushRequest<SyncTestOp> { client: cid, schema: 1u32, ops: [] }
+        let mismatch = http.call_req(http.TestReq.post("/sync/room-bearer").json(stale))
+        assert mismatch.status == 426u16
+        check_sync_headers(mismatch)
+        let parsed = std.json.decode<ClientSchemaErr>(std.text.from_utf8_lossy(mismatch.body))?
+        assert parsed.expected == TEST_SCHEMA
+    }
+}
+
+test "decode_sync_pull parses GET query, POST JSON, 400, 426, and sync_error_response/sync_poke" {
+    let cid = sync.ClientId.new(0x11u64, 0x22u64)
+    provide { SyncTestApp } {
+        let ok = http.call_req(http.TestReq.get("/sync/room?since=7&client=${cid.to_hex()}&schema=2&snapshot=1"))
+        assert ok.status == 200u16
+        check_sync_headers(ok)
+        let decoded = std.json.decode<sync.PullRequest>(std.text.from_utf8_lossy(ok.body))?
+        assert decoded == sync.PullRequest { client: cid, schema: 2u32, since: 7u64, force_snapshot: true }
+
+        let bad_client = http.call_req(http.TestReq.get("/sync/room?client=short"))
+        assert bad_client.status == 400u16
+        check_sync_headers(bad_client)
+
+        let bad_since = http.call_req(http.TestReq.get("/sync/room?since=abc"))
+        assert bad_since.status == 400u16
+        check_sync_headers(bad_since)
+
+        let bad_schema = http.call_req(http.TestReq.get("/sync/room?schema=9"))
+        assert bad_schema.status == 426u16
+        check_sync_headers(bad_schema)
+
+        // POST pull enforces CSRF and schema check.
+        let preq = sync.PullRequest { client: cid, schema: 2u32, since: 3u64, force_snapshot: false }
+        assert http.call_req(http.TestReq.post("/sync/pull").json(preq)).status == 403u16
+        let post_ok = http.call_req(
+            http.TestReq.post("/sync/pull").header("Origin", "https://app.example").json(preq),
+        )
+        assert post_ok.status == 200u16
+        check_sync_headers(post_ok)
+    }
+
+    let gap = sync_error_response(.Gap { expected: 4u64, got: 6u64 })
+    assert gap.status == 409u16
+    assert gap.header("Cache-Control") == .Some("no-store")
+    assert gap.header("X-Content-Type-Options") == .Some("nosniff")
+
+    provide { std.sys.Random.Live, http.SseHub.Memory(.{}) } {
+        assert sync_poke("todos", 42u64, "1") == 0u64
+    }
+}
