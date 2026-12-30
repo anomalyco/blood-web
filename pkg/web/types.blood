@@ -296,7 +296,8 @@ pub fn Form.to_urlencoded(f: Form) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Client-side and server-side route parsing/formatting.
+/// Client-side and server-side route parsing/formatting. `parse` gets the path and its query
+/// (`/items?page=2`), as the browser's address and a server request's target both have them.
 pub trait Route {
     fn parse(path: str) -> Option<Self> from {}
     fn href(r: Self) -> str
@@ -396,11 +397,16 @@ pub fn Listen.flags(l: Listen) -> u8 {
     f
 }
 
+/// What made a pointer event: a finger can swipe where a mouse would select text.
+@derive(Copy, Eq, Show)
+pub enum PointerKind { Mouse, Touch, Pen }
+
 @derive(Copy, Eq, Show)
 pub struct PointerEv {
     pub button: u8 = 0u8
     pub x: f32 = 0.0
     pub y: f32 = 0.0
+    pub kind: PointerKind = .Mouse
 }
 
 impl Wire for PointerEv {
@@ -409,6 +415,7 @@ impl Wire for PointerEv {
         out.u8(x.button)
         out.f32(x.x)
         out.f32(x.y)
+        out.u8(match x.kind { .Mouse => 0u8, .Touch => 1u8, .Pen => 2u8 })
     }
     fn take(mut src: WireIn) -> Self fails { WireError } {
         if src.remaining() == 0u64 { return PointerEv {} }
@@ -416,7 +423,9 @@ impl Wire for PointerEv {
         if src.remaining() < 8u64 { return PointerEv { button } }
         let x = src.f32()?
         let y = src.f32()?
-        PointerEv { button, x, y }
+        if src.remaining() == 0u64 { return PointerEv { button, x, y } }
+        let kind: PointerKind = match src.u8()? { 1u8 => .Touch, 2u8 => .Pen, _ => .Mouse }
+        PointerEv { button, x, y, kind }
     }
 }
 

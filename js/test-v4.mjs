@@ -595,4 +595,66 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   }
 }
 
-console.log("ok: test-v4.mjs (7/7 groups passed)");
+// 8. blood-net: a route is the path and its query; a query-only link navigates; the opening address is the first route.
+{
+  const winListeners = new Map(), docListeners = new Map(), routes = [];
+  const origDoc = globalThis.document, origLocation = globalThis.location, origHistory = globalThis.history;
+  const at = new URL("https://x.test/items?page=1");
+  globalThis.window = {
+    __bwTrace: false,
+    dispatchEvent() {},
+    addEventListener(name, fn) { winListeners.set(name, fn); },
+    removeEventListener(name, fn) { if (winListeners.get(name) === fn) winListeners.delete(name); },
+  };
+  globalThis.document = {
+    addEventListener(name, fn) { docListeners.set(name, fn); },
+    removeEventListener(name, fn) { if (docListeners.get(name) === fn) docListeners.delete(name); },
+  };
+  globalThis.location = {
+    get origin() { return at.origin; },
+    get pathname() { return at.pathname; },
+    get search() { return at.search; },
+  };
+  const go = (url) => { const u = new URL(url, at); at.pathname = u.pathname; at.search = u.search; };
+  globalThis.history = { pushState(_s, _t, url) { go(url); }, replaceState(_s, _t, url) { go(url); } };
+  const root = { contains: () => true };
+  const net = createNet({ root, sendRoute: (path) => routes.push(path) }, () => {});
+  const click = (href) => {
+    let prevented = false;
+    const a = { getAttribute: () => href, hasAttribute: () => false, target: "" };
+    docListeners.get("click")({
+      button: 0, defaultPrevented: false, target: { closest: () => a },
+      preventDefault() { prevented = true; },
+    });
+    return prevented;
+  };
+  try {
+    net.setRouteSub(true);
+    await Promise.resolve();
+    assert.deepEqual(routes, ["/items?page=1"], "the opening address, query and all");
+
+    assert.equal(click("/items?page=2"), true);
+    assert.deepEqual(routes.at(-1), "/items?page=2", "a link changing only the query is a route");
+    assert.equal(at.search, "?page=2");
+    const before = routes.length;
+    assert.equal(click("/items?page=2"), true);
+    assert.equal(routes.length, before, "a link to where the page already is sends nothing");
+
+    go("/items?page=1");
+    winListeners.get("popstate")();
+    assert.equal(routes.at(-1), "/items?page=1", "Back sends the query too");
+
+    net.navigate("/new?from=list", false);
+    assert.equal(routes.at(-1), "/new?from=list");
+
+    net.setRouteSub(false);
+    assert.equal(docListeners.has("click"), false);
+    assert.equal(winListeners.has("popstate"), false);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.location = origLocation;
+    globalThis.history = origHistory;
+  }
+}
+
+console.log("ok: test-v4.mjs (8/8 groups passed)");

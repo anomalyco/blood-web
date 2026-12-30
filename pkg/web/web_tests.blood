@@ -483,6 +483,9 @@ test "pointer event descriptors route PointerEv coordinates" {
     }
     assert v.routed.len() == 1u64
     assert v.routed[0u64] == PointerEv { button: 0u8, x: 12.5, y: 34.0 }
+    let touch = WireOut.new()
+    Wire.put(PointerEv { x: 1.0, y: 2.0, kind: .Touch }, mut touch)
+    assert decode_raw<PointerEv>(touch.into_vec())? == PointerEv { x: 1.0, y: 2.0, kind: .Touch }
     assert POINTER_DOWN.code == EV_POINTER_DOWN
     assert POINTER_UP.code == EV_POINTER_UP
     assert POINTER_CANCEL.code == EV_POINTER_CANCEL

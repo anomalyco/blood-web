@@ -62,9 +62,12 @@ export function createNet(host, emitTrace) {
     }
   }
 
+  // A route is the path and its query, so `?tab=2` reaches `Route.parse` like `/items/2` does.
+  const here = () => location.pathname + location.search;
+
   function onPopState() {
     if (!routeOn) return;
-    host.sendRoute(location.pathname);
+    host.sendRoute(here());
   }
 
   function onDocClick(e) {
@@ -79,9 +82,10 @@ export function createNet(host, emitTrace) {
     if (url.origin !== location.origin) return;
     if (url.searchParams.get("nojs") === "1") return;
     e.preventDefault();
-    if (url.pathname !== location.pathname) {
-      history.pushState(null, "", url.pathname + url.search);
-      host.sendRoute(url.pathname);
+    const to = url.pathname + url.search;
+    if (to !== here()) {
+      history.pushState(null, "", to);
+      host.sendRoute(to);
     }
   }
 
@@ -91,6 +95,8 @@ export function createNet(host, emitTrace) {
     if (on) {
       window.addEventListener("popstate", onPopState);
       document.addEventListener("click", onDocClick);
+      // The address the page opened on is the first route, once the current patch has been applied.
+      queueMicrotask(() => { if (routeOn) host.sendRoute(here()); });
     } else {
       window.removeEventListener("popstate", onPopState);
       document.removeEventListener("click", onDocClick);
@@ -211,7 +217,7 @@ export function createNet(host, emitTrace) {
   function navigate(url, replace) {
     if (replace) history.replaceState(null, "", url);
     else history.pushState(null, "", url);
-    host.sendRoute(new URL(url, location.origin).pathname);
+    host.sendRoute(here());
   }
 
   function stopAll() {

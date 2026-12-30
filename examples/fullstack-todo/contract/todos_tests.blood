@@ -1,0 +1,8 @@
+namespace todo
+
+test "a filter is read from the path, whatever the query says" {
+    assert web.Route.parse<Filter>("/active") == .Some(.Active)
+    assert web.Route.parse<Filter>("/done?from=email") == .Some(.Done)
+    assert web.Route.parse<Filter>("/?q=milk") == .Some(.All)
+    assert web.Route.parse<Filter>("/elsewhere") is .None
+}

@@ -62,7 +62,7 @@ pub fn Filter.from_str(s: str) -> Filter {
 
 impl web.Route for Filter {
     fn parse(path: str) -> Option<Self> {
-        match path {
+        match path.split("?").get_cloned(0) ?? "" {
             "/" | "" => .Some(.All),
             "/active" => .Some(.Active),
             "/done" => .Some(.Done),

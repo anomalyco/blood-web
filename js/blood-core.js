@@ -301,7 +301,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
   function encodeDomPayload(evCode, e, el) {
     if ((evCode >= 1 && evCode <= 5) || evCode === 37) {
-      return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).done();
+      const kind = e.pointerType === "touch" ? 1 : e.pointerType === "pen" ? 2 : 0;
+      return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).u8(kind).done();
     }
     if (evCode === 10 || evCode === 11) return encodeKeyPayload(e);
     if (evCode === 12 || evCode === 13) {
