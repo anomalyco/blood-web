@@ -76,6 +76,32 @@ Measured Dec 29, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.26`, `--opt z --lto f
 
 More: [landing-page migration guide](docs/migrating-a-landing-page.md) and the historical [original design note](docs/research.md).
 
+## Use it from another repository
+
+Add `pkg/web` as a Git dependency. You don't need to vendor this repository or add a `workspace.blood` (a `.Path` dependency only reaches members of your own workspace). In your package's folder, run this with a full commit SHA from `dev`:
+
+```sh
+blood pkg add github:anomalyco/blood-web@<sha> --path pkg/web
+```
+
+This writes `package.lock` and adds the dependency to `package.blood`. An island that exports `bw_call` also declares it in `ffi`:
+
+```blood
+Package {
+    name: "app"
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "<sha>", path: "pkg/web" } }
+    ]
+}
+```
+
+- **Build:** use the Blood version this commit pins in `workspace.blood`, and the same `blood build ... --target wasm32-unknown-unknown` flags as [below](#build--test). `examples/counter` is a small package to start from.
+- **Update:** to move to another commit, change `rev` and run `blood pkg lock`. To follow `dev` instead, run `blood pkg add https://github.com/anomalyco/blood-web.git --branch dev --path pkg/web`; `package.lock` still pins one commit until you run `blood pkg update web`.
+- **Slots:** for `web.slots`, use `--path pkg/web/slots --name web.slots`.
+- **JS runtime:** the dependency doesn't include `js/`. Copy the `js/*.min.js` files you need from the same commit, and keep `blood-motion.min.js` and `blood-net.min.js` next to `blood-boot.min.js`, which loads them by relative URL.
+
 ## Build & test
 
 ```sh
