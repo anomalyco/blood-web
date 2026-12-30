@@ -195,6 +195,14 @@ test "web.host.dispatch_all_prod and Mounts.mount_prod support multiple non-Wire
     assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_CLOSE, h, 2u32, empty, mut out) == 0u64
 }
 
+test "View.mount renders islands whose state is not Wire" {
+    let html = render_view<()> { v =>
+        v.mount(App.from("alpha", nw_alpha_init, nw_draw, nw_on), src: "/assets/alpha.wasm")
+    }
+    assert html.contains("data-bw-island=\"alpha\"")
+    assert html.contains("v=10")
+}
+
 test "View.field forwards role and extra ARIA attrs" {
     let v = view_from_core<()>(ViewCore.new_ssr(256u64))
     v.field(

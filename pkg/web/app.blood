@@ -154,6 +154,7 @@ pub fn View.mount<M, S, C, P: Wire + Default + Storable>(
     ViewCore.set_attr(mut v.core, "data-bw-boot", boot_str)
     if make_initial(app, move props) is .Some(state) {
         let inner = view_from_core<C>(ViewCore.new_ssr(1024u64))
+        inner.core.html_span = true
         let draw_fn = app.draw
         draw_fn(state, mut inner)
         ViewCore.flush_ssr(mut inner.core)
