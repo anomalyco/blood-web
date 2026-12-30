@@ -324,7 +324,9 @@ pub fn query(url: str, name: str) -> Option<str> {
     let start: u64 = if qpos < hash_pos {
         qpos + 1u64
     } else {
-        if before_hash.starts_with("/") || before_hash.contains("://") { return .None }
+        let eq = before_hash.find("=") ?? before_hash.len()
+        let sch = before_hash.find("://") ?? before_hash.len()
+        if before_hash.starts_with("/") || sch < eq { return .None }
         0u64
     }
     if start >= hash_pos { return .None }

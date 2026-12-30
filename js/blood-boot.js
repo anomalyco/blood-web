@@ -109,6 +109,15 @@ function resolveTarget(root, snap) {
   return cur;
 }
 
+function isNativeSubmit(form, submitter) {
+  const fa = submitter?.getAttribute?.("formaction");
+  if (fa != null && fa !== "") return true;
+  const act = form.getAttribute?.("action");
+  if (act != null && act !== "") return true;
+  const method = submitter?.getAttribute?.("formmethod") || form.getAttribute?.("method") || "";
+  return String(method).toLowerCase() === "dialog";
+}
+
 // 0 = ignore (let browser handle), 1 = capture, 2 = capture + preventDefault (action-less owned form submit).
 function classifyClick(root, ev) {
   if (!ev || ev.__bwReplayed || ev.defaultPrevented) return 0;
@@ -127,17 +136,20 @@ function classifyClick(root, ev) {
         submitEl = cur;
       }
     }
-    if (tag === "FORM" && submitEl) {
-      // Progressive-enhancement forms with an explicit action submit natively once; do not replay.
-      const act = cur.getAttribute?.("action");
-      if (act != null && act !== "") return 0;
+    if (tag === "FORM" && submitEl && (!submitEl.form || submitEl.form === cur)) {
+      // Progressive-enhancement and dialog forms submit natively once; do not replay.
+      if (isNativeSubmit(cur, submitEl)) return 0;
       // Island-owned form without an action: suppress the premature GET reload until hydrated.
       return 2;
     }
     if (cur === root) break;
   }
-  // Do not replay a submit button owned by a <form> outside this island.
-  if (submitEl?.form && !isInside(root, submitEl.form)) return 0;
+  const own = submitEl?.form;
+  if (own) {
+    if (!isInside(root, own)) return 0;
+    if (isNativeSubmit(own, submitEl)) return 0;
+    return 2;
+  }
   return 1;
 }
 
@@ -180,8 +192,7 @@ function actionlessForm(root, ev) {
   if (!form || !isInside(root, form)) return null;
   const tag = form.tagName ? String(form.tagName).toUpperCase() : "";
   if (tag !== "FORM") return null;
-  const act = form.getAttribute?.("action");
-  return act == null || act === "" ? form : null;
+  return isNativeSubmit(form, ev.submitter) ? null : form;
 }
 
 function scheduleBootReplay(root, mode, start) {
@@ -234,7 +245,9 @@ function scheduleBootReplay(root, mode, start) {
       const st = resolveTarget(root, sb.snap);
       if (st && typeof st.dispatchEvent === "function") {
         const submitter = sb.sub ? resolveTarget(root, sb.sub) : null;
-        st.dispatchEvent(makeReplayEvent("submit", { submitter }));
+        st.dispatchEvent(makeReplayEvent("submit", {
+          submitter: submitter && submitter.form === st ? submitter : null,
+        }));
       }
     }
   };

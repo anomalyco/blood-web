@@ -162,6 +162,9 @@ test "web.query ignores fragments and bare pathnames/URLs; percent_encode, build
     assert query("a=1&b=2", "a") == .Some("1")
     assert query("a=1&b=2#c=3", "c") is .None
     assert query("flag", "flag") == .Some("")
+    assert query("since=5&ref=https://app.example", "since") == .Some("5")
+    assert query("ref=https://app.example", "ref") == .Some("https://app.example")
+    assert query("https://app.example/a=b", "a") is .None
 
     assert percent_encode("AZaz09-_.~") == "AZaz09-_.~"
     assert percent_encode("hello world! a+b=c&d/e?f#g") == "hello%20world%21%20a%2Bb%3Dc%26d%2Fe%3Ff%23g"

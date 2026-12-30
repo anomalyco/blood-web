@@ -22,13 +22,17 @@ export function createNet(host, emitTrace) {
     return !!t.isContentEditable;
   }
 
-  function isActivationTarget(t) {
+  function isActivationTarget(t, key) {
     if (!t || t.nodeType !== 1) return false;
     const tag = t.tagName;
     if (tag === "BUTTON" || tag === "SUMMARY") return true;
-    if (tag === "A" && (t.hasAttribute?.("href") || t.getAttribute?.("href") != null)) return true;
     const role = t.getAttribute?.("role");
-    return role === "button" || role === "link";
+    if (role === "button") return true;
+    if (key === "Enter") {
+      if (tag === "A" && (t.hasAttribute?.("href") || t.getAttribute?.("href") != null)) return true;
+      if (role === "link") return true;
+    }
+    return false;
   }
 
   function matchShortcuts(e, isUp) {
@@ -37,10 +41,11 @@ export function createNet(host, emitTrace) {
     const rawKey = typeof e.key === "string" ? e.key : "";
     const ek = rawKey.length === 1 ? rawKey.toLowerCase() : rawKey;
     const editable = isEditableTarget(e.target);
+    const target = e.composedPath?.()[0] ?? e.target;
     const active = typeof document !== "undefined" ? document.activeElement : null;
     const activating = (rawKey === "Enter" || rawKey === " ") &&
       !e.ctrlKey && !e.metaKey && !e.altKey &&
-      (isActivationTarget(e.target) || (active !== e.target && isActivationTarget(active)));
+      (isActivationTarget(target, rawKey) || (active !== target && isActivationTarget(active, rawKey)));
     for (const s of shortcuts) {
       const f = s.flags;
       if (!!(f & 128) !== isUp) continue;

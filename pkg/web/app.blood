@@ -90,6 +90,9 @@ pub fn App.tick<S, M, P>(
     p
 }
 
+/// Runs once in the browser when an island mounts. On SSR-hydrated islands it runs after DOM
+/// adoption, so the first `draw` and `listen` see `init(props)` state, followed by a post-mount
+/// commit; `client_only` and empty-root islands run it before their first commit.
 pub fn App.on_mount<S, M, P>(
     move p: App<S, M, P>,
     f: fn(mut S, Env, mut Cmds<M>) -> (),
