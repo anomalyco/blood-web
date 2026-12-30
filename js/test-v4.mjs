@@ -1,7 +1,7 @@
 // Fast zero-dependency unit tests for the blood-web v4 JS runtime (blood-net.js, blood-core.js).
 import assert from "node:assert/strict";
 import { createNet } from "./blood-net.js";
-import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-core.js";
+import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } from "./blood-core.js";
 
 // 1. emitTrace is gated behind window.__bwTrace and skips lazy payload factories when off.
 {
@@ -1615,7 +1615,8 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
         },
       };
       const inst2 = mountIsland(root2, rt2, 2, "path");
-      await new Promise((r) => setTimeout(r, 0)); // allow lazy blood-motion.js import
+      await preloadFeatures("motion");
+      for (let i = 0; i < 200 && rafs.size === 0; i++) await new Promise((r) => setTimeout(r, 10));
       const stepRaf = (ts) => {
         assert.equal(rafs.size, 1);
         const [[id, fn]] = [...rafs.entries()];
