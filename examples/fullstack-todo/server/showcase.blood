@@ -282,7 +282,7 @@ pub fn render_showcase(
         title: "blood-web v4 · Full-Stack To-Do",
         description: "Pure-Blood SSR, zero-import WASM island, SQLite WAL, two-tab SSE, and state-preserving hot reload.",
         theme_color: "#0c0d0f",
-        styles: "/assets/app.css",
+        styles: ["/assets/app.css"],
         preload: if nojs { "" } else { "/assets/todo.wasm" },
         noindex: true,
         more: move more,

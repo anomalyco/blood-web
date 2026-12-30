@@ -17,7 +17,7 @@ test "tier 0 site emits zero JS files and clean sitemap" {
         assert css_url.starts_with("/hex/assets/styles.")
         assert css_url.ends_with(".css")
 
-        site.add_page("/", web.Head { title: "Hex", styles: css_url }) { v =>
+        site.add_page("/", web.Head { title: "Hex", styles: [css_url.clone()] }) { v =>
             v.h1 { v => v.text("Hex") }
         }
         site.add_page("/404.html", web.Head { title: "404", noindex: true }) { v =>
@@ -94,11 +94,11 @@ test "tier 1 falls back to blood-tap.js when blood-tap.min.js is absent" {
     }
 }
 
-test "tier 2 emits blood-boot and copies unhashed motion and net siblings" {
+test "tier 2 emits blood-boot and content-hashes motion and net siblings" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("js")?
         std.sys.write_text("js/blood-tap.min.js", "export const tap=1;")?
-        std.sys.write_text("js/blood-boot.min.js", "import('./blood-motion.min.js');")?
+        std.sys.write_text("js/blood-boot.min.js", "import('./blood-motion.min.js');import(\"./blood-net.min.js\");")?
         std.sys.write_text("js/blood-motion.min.js", "export const m=1;")?
         std.sys.write_text("js/blood-net.min.js", "export const n=1;")?
 
@@ -126,8 +126,15 @@ test "tier 2 emits blood-boot and copies unhashed motion and net siblings" {
         assert rep.boot_emitted
         assert rep.boot_url.starts_with("/assets/blood-boot.")
         assert rep.runtime_url == rep.boot_url
-        assert std.sys.Fs.read_text("dist/assets/blood-motion.min.js")? == "export const m=1;"
-        assert std.sys.Fs.read_text("dist/assets/blood-net.min.js")? == "export const n=1;"
+        let m_hash = content_hash(std.bytes.of_str("export const m=1;"))
+        let n_hash = content_hash(std.bytes.of_str("export const n=1;"))
+        assert std.sys.Fs.read_text("dist/assets/blood-motion.${m_hash}.js")? == "export const m=1;"
+        assert std.sys.Fs.read_text("dist/assets/blood-net.${n_hash}.js")? == "export const n=1;"
+        assert !std.sys.Fs.exists("dist/assets/blood-motion.min.js")?
+        assert !std.sys.Fs.exists("dist/assets/blood-net.min.js")?
+        let boot_rel = "dist${rep.boot_url}"
+        let boot_js = std.sys.Fs.read_text(boot_rel)?
+        assert boot_js == "import('./blood-motion.${m_hash}.js');import(\"./blood-net.${n_hash}.js\");"
 
         let demo_html = std.sys.Fs.read_text("dist/demo/index.html")?
         assert demo_html.contains(rep.tap_url)
@@ -350,7 +357,7 @@ test "Site.build writes to real host paths with spaces and keeps manifest paths 
         assert css_url.ends_with(".css")
         assert !css_url.contains("\\")
 
-        site.add_page("/docs/start", web.Head { title: "Spaced", styles: css_url }) { v =>
+        site.add_page("/docs/start", web.Head { title: "Spaced", styles: [css_url.clone()] }) { v =>
             v.el("button") { v =>
                 v.tap(.DocAttr { name: "data-theme", value: "light", remember: true })
                 v.text("Theme")

@@ -181,6 +181,9 @@ pub enum Card { Auto, Summary, LargeImage, App, Player }
 pub struct Head.Tag {
     pub kind: str
     pub attrs: Vec<(str, str)>
+    /// Raw, **trusted-only** inner content written verbatim without HTML escaping
+    /// (for example inline `<style>` or `application/ld+json`). Never pass untrusted
+    /// input; callers must escape closing tags such as `</script>` themselves.
     pub body: str = ""
 }
 
@@ -211,13 +214,17 @@ pub struct Head {
     pub canonical: view str = ""
     pub viewport: view str = "width=device-width, initial-scale=1"
     pub icon: view str = ""
+    pub icons: Icons = Icons {}
     pub lang: view str = "en"
     pub dir: Dir = .Ltr
+    pub color_scheme: view str = ""
     pub theme_color: view str = ""
-    pub styles: view str = ""
+    pub styles: Vec<str> = []
     pub preload: view str = ""
+    pub preload_fonts: Vec<str> = []
+    pub social: Social = Social {}
+    pub hold: Option<PaintHold> = .None
     pub noindex: bool = false
-    pub layers: view str = "reset, kit, app"
     pub more: Vec<Head.Tag> = []
 }
 

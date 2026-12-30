@@ -31,6 +31,10 @@ pub fn Tier.label(t: Tier) -> str {
 @derive(Copy, Eq, Show)
 pub struct PageOptions {
     pub in_sitemap: bool = true
+    /// Optional explicit runtime tier recorded at registration for `Site.add_html`
+    /// (or override for `Site.add_page`). When `.None`, `Site.add_page` uses the tier
+    /// recorded directly by `web.render_page`, and `Site.add_html` scans emitted attributes.
+    pub tier: Option<Tier> = .None
 }
 
 pub struct AssetEntry {
@@ -38,6 +42,7 @@ pub struct AssetEntry {
     pub out_rel: str
     pub url: str
     pub bytes: Vec<u8>
+    priv is_runtime: bool = false
 }
 
 pub struct PageEntry {
@@ -55,93 +60,19 @@ pub struct RawEntry {
     pub bytes: Vec<u8>
 }
 
-pub struct PageReport {
-    pub route: str
-    pub out_rel: str
-    pub tier: Tier
-    pub html_bytes: u64
-    pub js_bytes: u64
-    pub island_count: u64
-}
-
-pub struct Report {
-    pub out_dir: str
-    pub pages: Vec<PageReport>
-    pub assets_written: u64
-    pub public_files_copied: u64
-    pub runtime_emitted: bool
-    pub runtime_url: str
-    pub runtime_bytes: u64
-    pub tap_emitted: bool
-    pub tap_url: str
-    pub tap_bytes: u64
-    pub boot_emitted: bool
-    pub boot_url: str
-    pub boot_bytes: u64
-    pub warnings: Vec<str>
-}
-
-pub fn Report.format_table(r: Report) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("blood-web build -> ")
-    out.push_str(r.out_dir)
-    out.push_str("\n")
-    for i in 0..r.pages.len() {
-        let p = r.pages[i]
-        out.push_str("  ")
-        out.push_str(pad_right(p.route, 18u64))
-        out.push_str(" tier=")
-        out.push_str(pad_right(p.tier.label(), 11u64))
-        out.push_str(" html=")
-        out.push_u64(p.html_bytes)
-        out.push_str("B  js=")
-        out.push_u64(p.js_bytes)
-        out.push_str("B  islands=")
-        out.push_u64(p.island_count)
-        out.push_str("  -> ")
-        out.push_str(p.out_rel)
-        out.push_byte('\n')
-    }
-    out.push_str("  assets=")
-    out.push_u64(r.assets_written)
-    out.push_str("  public=")
-    out.push_u64(r.public_files_copied)
-    if !r.runtime_emitted {
-        out.push_str("  runtime=none (0B)\n")
-    } else {
-        if r.tap_emitted {
-            out.push_str("  tap=")
-            out.push_str(r.tap_url)
-            out.push_str(" (")
-            out.push_u64(r.tap_bytes)
-            out.push_str("B)")
-        }
-        if r.boot_emitted {
-            out.push_str("  boot=")
-            out.push_str(r.boot_url)
-            out.push_str(" (")
-            out.push_u64(r.boot_bytes)
-            out.push_str("B)")
-        }
-        out.push_byte('\n')
-    }
-    for i in 0..r.warnings.len() {
-        out.push_str("  warn: ")
-        out.push_str(r.warnings[i])
-        out.push_byte('\n')
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 pub struct Site {
     pub out_dir: str
     pub origin: str
     pub base_path: str
     pub public_dir: str
+    /// When `true`, builds into a sibling staging directory and swaps it into `out_dir`,
+    /// removing stale files from prior builds. Refuses empty paths, `.`, `..`, roots, and symlinks.
+    pub clean: bool
     /// Tier 1 declarative runtime (`blood-tap.min.js`, falling back to `blood-tap.js`).
     pub tap_file: str
     /// Tier 2 single-request boot+core bundle (`blood-boot.min.js`). Sibling
-    /// `blood-motion.min.js` and `blood-net.min.js` are copied unhashed into `assets/` when present.
+    /// `blood-motion.min.js` and `blood-net.min.js` are content-hashed into `assets/` when present
+    /// and their relative `import(...)` specifiers inside `blood-boot` are rewritten before hashing.
     pub runtime_file: str
     pub emit_sitemap: bool
     pub emit_robots: bool
@@ -153,6 +84,8 @@ pub struct Site {
     priv assets: Vec<AssetEntry>
     priv pages: Vec<PageEntry>
     priv raws: Vec<RawEntry>
+    priv headers: Vec<HeaderRule>
+    priv page_warnings: Vec<str>
 }
 
 pub fn Site.new(out_dir: str) -> Site {
@@ -161,6 +94,7 @@ pub fn Site.new(out_dir: str) -> Site {
         origin: "",
         base_path: "",
         public_dir: "",
+        clean: false,
         tap_file: "js/blood-tap.min.js",
         runtime_file: "js/blood-boot.min.js",
         emit_sitemap: true,
@@ -171,6 +105,8 @@ pub fn Site.new(out_dir: str) -> Site {
         assets: [],
         pages: [],
         raws: [],
+        headers: [],
+        page_warnings: [],
     }
 }
 
@@ -197,21 +133,38 @@ pub fn Site.canonical(s: Site, path: str) -> str {
     "${orig}${p}"
 }
 
-/// Registers an in-memory asset with a BLAKE3 content hash (`assets/<stem>.<hash><ext>`)
-/// and returns its public URL (including `base_path`).
-pub fn Site.add_asset_bytes(mut s: Site, logical: str, move bytes: Vec<u8>) -> str {
+/// Adds a host-neutral `_headers` rule for `pattern` (for example `"/fonts/*"`).
+/// Validated before touching the filesystem in `Site.build` (rejects CR/LF/control bytes,
+/// non-root-relative patterns, and invalid HTTP header field names).
+pub fn Site.header(mut s: Site, pattern: str, name: str, value: str) {
+    s.headers.push(HeaderRule {
+        pattern: pattern.clone(),
+        name: name.clone(),
+        value: value.clone(),
+    })
+}
+
+priv fn push_asset(mut s: Site, logical: str, move bytes: Vec<u8>, is_runtime: bool) -> (str, str) {
     let hash = content_hash(bytes)
     let hashed = hashed_filename(logical, hash)
     let out_rel = "assets/${hashed}"
     let url = join_base(s.base_path, "/${out_rel}")
-    let ret = url.clone()
+    let ret_url = url.clone()
     s.assets.push(AssetEntry {
         logical: logical.clone(),
         out_rel: move out_rel,
         url: move url,
         bytes: move bytes,
+        is_runtime,
     })
-    ret
+    (ret_url, hashed)
+}
+
+/// Registers an in-memory asset with a BLAKE3 content hash (`assets/<stem>.<hash><ext>`)
+/// and returns its public URL (including `base_path`).
+pub fn Site.add_asset_bytes(mut s: Site, logical: str, move bytes: Vec<u8>) -> str {
+    let (url, _hashed) = push_asset(mut s, logical, move bytes, false)
+    url
 }
 
 /// Reads `src_path` from `std.sys.Fs`, hashes it with BLAKE3, and returns its public URL.
@@ -232,32 +185,57 @@ pub fn Site.add_css_bundle(mut s: Site, logical: str, src_paths: [str]) -> str n
     s.add_asset_bytes(logical, std.bytes.Bytes.into_vec(move buf))
 }
 
-/// Adds a pre-rendered HTML document (typically from `web.page`) at `route`
-/// (e.g. `"/"`, `"/privacy"`, `"/404.html"`), detecting Tier 0/1/2 from emitted attributes.
-pub fn Site.add_html(mut s: Site, route: str, move html: str, o: PageOptions = PageOptions {}) {
+priv fn push_page_entry(
+    mut s: Site,
+    route: str,
+    move html: str,
+    has_tap: bool,
+    island_count: u64,
+    o: PageOptions,
+) {
     let out_rel = route_to_file(route)
-    let has_tap = html.contains(" data-bw-tap=\"")
-    let island_count = count_substr(html, " data-bw-island=\"")
-    let tier: Tier = if island_count > 0u64 {
-        .Island
-    } else if has_tap {
-        .Tap
-    } else {
-        .Static
+    let (tier, eff_tap, eff_islands) = match o.tier {
+        .Some(.Static) => (Tier.Static, false, 0u64),
+        .Some(.Tap) => (Tier.Tap, true, 0u64),
+        .Some(.Island) => (Tier.Island, has_tap, if island_count > 0u64 { island_count } else { 1u64 }),
+        .None => {
+            let t: Tier = if island_count > 0u64 {
+                .Island
+            } else if has_tap {
+                .Tap
+            } else {
+                .Static
+            }
+            (t, has_tap, island_count)
+        }
     }
     s.pages.push(PageEntry {
         route: route.clone(),
         out_rel: move out_rel,
         html: move html,
         tier,
-        has_tap,
-        island_count,
+        has_tap: eff_tap,
+        island_count: eff_islands,
         in_sitemap: o.in_sitemap,
     })
 }
 
-/// Renders a full HTML document with `web.page(head, body)` and registers it at `route`.
-/// Pages with `head.noindex` are automatically excluded from `sitemap.xml`.
+/// Adds a pre-rendered HTML document at `route` (e.g. `"/"`, `"/privacy"`, `"/404.html"`).
+/// Pass `tier: .Some(...)` to record the tier explicitly without scanning HTML; otherwise
+/// detects Tier 0/1/2 from emitted `data-bw-tap` / `data-bw-island` attributes.
+pub fn Site.add_html(mut s: Site, route: str, move html: str, o: PageOptions = PageOptions {}) {
+    let (has_tap, island_count) = match o.tier {
+        .Some(.Static) => (false, 0u64),
+        .Some(.Tap) => (true, 0u64),
+        _ => web.scan_runtime_attrs(html),
+    }
+    push_page_entry(mut s, route, move html, has_tap, island_count, o)
+}
+
+/// Renders a full HTML document with `web.render_page(head, body)` and registers it at `route`,
+/// recording the runtime tier directly from SSR (no HTML substring scan).
+/// Pages with `head.noindex` are automatically excluded from `sitemap.xml`, and any
+/// non-fatal `head.validate()` issues are recorded in `Report.warnings`.
 pub fn Site.add_page(
     mut s: Site,
     route: str,
@@ -265,9 +243,14 @@ pub fn Site.add_page(
     o: PageOptions = PageOptions {},
     body: (mut web.View<()>) -> (),
 ) {
+    let issues = head.validate()
+    for i in 0..issues.len() {
+        s.page_warnings.push("${route}: ${issues[i]}")
+    }
     let in_sm = o.in_sitemap && !head.noindex
-    let html = web.page(head, body)
-    s.add_html(route, move html, PageOptions { in_sitemap: in_sm })
+    let rendered = web.render_page(head, body)
+    let web.RenderedPage { html, has_tap, island_count } = rendered
+    push_page_entry(mut s, route, move html, has_tap, island_count, PageOptions { in_sitemap: in_sm, tier: o.tier })
 }
 
 /// Adds a raw UTF-8 file (e.g. `llms.txt`, `site.webmanifest`, `index.md`).
@@ -295,18 +278,36 @@ priv fn resolve_tap_file(configured: str) -> str needs { std.sys.Fs } fails { st
     ""
 }
 
-/// Builds the complete static site into `s.out_dir`.
-/// Emits `blood-tap.<hash>.js` only when a page uses `data-bw-tap`, and `blood-boot.<hash>.js`
-/// (plus unhashed sibling `blood-motion.min.js` / `blood-net.min.js` when present) only when a
-/// page mounts a `data-bw-island`.
-pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
-    let flavor = std.path.host_flavor()
-    if !is_safe_out_dir_in(flavor, s.out_dir) {
+priv fn rewrite_lazy_imports(move boot_bytes: Vec<u8>, rewrites: [(str, str)]) -> Vec<u8> {
+    if rewrites.is_empty() { return boot_bytes }
+    let text = std.text.from_utf8_slice(boot_bytes) catch {
+        std.Malformed { .. } => return boot_bytes,
+    }
+    let cur = text
+    for i in 0..rewrites.len() {
+        let (orig, hashed) = rewrites[i]
+        cur = cur.replace("\"./${orig}\"", "\"./${hashed}\"")
+        cur = cur.replace("'./${orig}'", "'./${hashed}'")
+    }
+    std.bytes.of_str(cur)
+}
+
+priv fn validate_site(s: Site, flavor: std.path.PathFlavor) -> str fails { std.sys.IoError } {
+    if s.clean {
+        if !is_safe_clean_dir_in(flavor, s.out_dir) {
+            fail std.sys.io(.Invalid, s.out_dir)
+        }
+    } else if !is_safe_out_dir_in(flavor, s.out_dir) {
         fail std.sys.io(.Invalid, s.out_dir)
     }
     let out_dir = std.path.trim_dir_in(flavor, s.out_dir)
-
-    // Validate all output-relative paths before touching the filesystem.
+    if s.clean && !s.public_dir.is_empty() {
+        let norm_out = std.path.normalize_in(flavor, out_dir)
+        let norm_pub = std.path.normalize_in(flavor, std.path.trim_dir_in(flavor, s.public_dir))
+        if norm_out == norm_pub || std.path.is_under_in(flavor, norm_pub, norm_out) {
+            fail std.sys.io(.Invalid, s.out_dir)
+        }
+    }
     for i in 0..s.assets.len() {
         let a = s.assets[i]
         let leaf = asset_leaf_name(a.logical)
@@ -326,22 +327,108 @@ pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.Io
             fail std.sys.io(.Invalid, r.out_rel)
         }
     }
+    for i in 0..s.headers.len() {
+        let h = s.headers[i]
+        if !is_safe_header_rule(h.pattern, h.name, h.value) {
+            fail std.sys.io(.Invalid, h.name)
+        }
+    }
     if s.emit_manifest && !s.manifest_path.is_empty() {
         let last = s.manifest_path.byte(s.manifest_path.len() - 1u64)
         if !is_safe_out_dir_in(flavor, s.manifest_path) || is_any_sep(last) {
             fail std.sys.io(.Invalid, s.manifest_path)
         }
     }
+    out_dir
+}
 
-    std.sys.Fs.make_dir_all(out_dir)?
+priv fn check_existing_clean_target(out_dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(out_dir) catch {
+        e => {
+            if e.kind is .NotFound { return false }
+            fail e
+        }
+    }
+    if !(st.kind is .Dir) {
+        fail std.sys.io(.Invalid, out_dir)
+    }
+    true
+}
+
+priv fn swap_staged_dir(stage_dir: str, old_dir: str, out_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let had_existing = check_existing_clean_target(out_dir)?
+    if had_existing {
+        std.sys.Fs.rename(out_dir, old_dir)?
+        let move_err: Option<std.sys.IoError> = try {
+            std.sys.Fs.rename(stage_dir, out_dir)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if move_err is .Some(e) {
+            let _restored = try { std.sys.Fs.rename(old_dir, out_dir)?; true } catch { std.sys.IoError { .. } => false }
+            remove_tree_quiet(stage_dir)
+            fail e
+        }
+        std.sys.Fs.remove_tree(old_dir)?
+    } else {
+        std.sys.Fs.rename(stage_dir, out_dir)?
+    }
+}
+
+priv fn write_site_into(
+    mut s: Site,
+    flavor: std.path.PathFlavor,
+    write_dir: str,
+    report_out_dir: str,
+) -> (Report, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(write_dir)?
+
+    let tracked: Vec<TrackedFile> = []
+    let user_js_total = ByteSize {}
+    let wasm_total = ByteSize {}
 
     // 1. Copy public/ directory recursively if configured and present.
     let copied: u64 = 0u64
     if !s.public_dir.is_empty() && std.sys.Fs.exists(s.public_dir)? {
-        copied = copy_dir_recursive(flavor, s.public_dir, out_dir)?
+        let ctx = CopyContext { flavor, base_path: s.base_path.clone() }
+        copied = copy_dir_recursive(ctx, s.public_dir, write_dir, "", mut tracked)?
     }
 
-    // 2. Emit Tier 1 (blood-tap) and Tier 2 (blood-boot + lazy siblings) only when needed.
+    // Track user-registered hashed assets and raw files.
+    for i in 0..s.assets.len() {
+        let a = s.assets[i]
+        if !a.is_runtime {
+            if classify_tracked(a.out_rel) is .Some(kind) {
+                tracked.push(TrackedFile {
+                    url: a.url.clone(),
+                    rel_url: "/${a.out_rel}",
+                    kind,
+                    size: ByteSize.of(a.bytes),
+                })
+            }
+        }
+    }
+    for i in 0..s.raws.len() {
+        let r = s.raws[i]
+        if classify_tracked(r.out_rel) is .Some(kind) {
+            let rel_url = "/${r.out_rel}"
+            tracked.push(TrackedFile {
+                url: join_base(s.base_path, rel_url),
+                rel_url,
+                kind,
+                size: ByteSize.of(r.bytes),
+            })
+        }
+    }
+    for i in 0..tracked.len() {
+        match tracked[i].kind {
+            .UserJs => user_js_total.add(tracked[i].size),
+            .Wasm => wasm_total.add(tracked[i].size),
+        }
+    }
+
+    // 2. Emit Tier 1 (blood-tap) and Tier 2 (blood-boot + hashed lazy siblings) only when needed.
     let needs_tap = false
     let needs_boot = false
     for i in 0..s.pages.len() {
@@ -352,51 +439,54 @@ pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.Io
 
     let tap_emitted = false
     let tap_url = ""
-    let tap_bytes: u64 = 0u64
+    let tap_size = ByteSize {}
     if needs_tap {
         let tap_src = resolve_tap_file(s.tap_file)?
         if !tap_src.is_empty() {
             let tb = std.sys.Fs.read(tap_src)?
-            tap_bytes = tb.len()
-            tap_url = s.add_asset_bytes("blood-tap.js", move tb)
+            tap_size = ByteSize.of(tb)
+            let (u, _h) = push_asset(mut s, "blood-tap.js", move tb, true)
+            tap_url = u
             tap_emitted = true
         }
     }
 
     let boot_emitted = false
     let boot_url = ""
-    let boot_bytes: u64 = 0u64
-    let boot_siblings: Vec<RawEntry> = []
+    let boot_size = ByteSize {}
+    let lazy_js_total = ByteSize {}
     if needs_boot && !s.runtime_file.is_empty() && std.sys.Fs.exists(s.runtime_file)? {
-        let rb = std.sys.Fs.read(s.runtime_file)?
-        boot_bytes = rb.len()
-        boot_url = s.add_asset_bytes("blood-boot.js", move rb)
-        boot_emitted = true
-        // Keep lazy feature chunks unhashed beside blood-boot.<hash>.js so its relative
-        // `import("./blood-motion.min.js")` and `import("./blood-net.min.js")` resolve.
-        let sib_names: [str; 2] = ["blood-motion.min.js", "blood-net.min.js"]
-        for i in 0..sib_names.len() {
-            let name = sib_names[i]
-            let src = sibling_path(s.runtime_file, name)
+        let raw_boot = std.sys.Fs.read(s.runtime_file)?
+        let sibs: [(str, str); 2] = [
+            ("blood-motion.min.js", "blood-motion.js"),
+            ("blood-net.min.js", "blood-net.js"),
+        ]
+        let rewrites: Vec<(str, str)> = []
+        for i in 0..sibs.len() {
+            let (src_name, logical) = sibs[i]
+            let src = sibling_path(s.runtime_file, src_name)
             if std.sys.Fs.exists(src)? {
                 let bytes = std.sys.Fs.read(src)?
-                boot_siblings.push(RawEntry { out_rel: "assets/${name}", bytes })
+                lazy_js_total.add(ByteSize.of(bytes))
+                let (_u, hashed_leaf) = push_asset(mut s, logical, move bytes, true)
+                rewrites.push((src_name.clone(), hashed_leaf))
             }
         }
+        // Rewrite relative lazy imports before hashing blood-boot so a lazy chunk change
+        // automatically busts blood-boot's immutable content hash without editing blood-core.js.
+        let rb = rewrite_lazy_imports(move raw_boot, rewrites)
+        boot_size = ByteSize.of(rb)
+        let (u, _h) = push_asset(mut s, "blood-boot.js", move rb, true)
+        boot_url = u
+        boot_emitted = true
     }
 
-    // 3. Write content-hashed assets and any unhashed Tier 2 sibling chunks.
+    // 3. Write content-hashed assets (including hashed runtime and lazy chunks).
     for i in 0..s.assets.len() {
         let a = s.assets[i]
-        let dst = join_host_rel(flavor, out_dir, a.out_rel)
+        let dst = join_host_rel(flavor, write_dir, a.out_rel)
         ensure_parent(flavor, dst)?
         write_file(dst, a.bytes)?
-    }
-    for i in 0..boot_siblings.len() {
-        let sib = boot_siblings[i]
-        let dst = join_host_rel(flavor, out_dir, sib.out_rel)
-        ensure_parent(flavor, dst)?
-        write_file(dst, sib.bytes)?
     }
 
     // 4. Write pages (injecting hashed runtime scripts only on pages that use them).
@@ -407,17 +497,35 @@ pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.Io
         let page_boot = if p.island_count > 0u64 && boot_emitted { boot_url.clone() } else { "" }
         let html = inject_head_scripts(p.html, page_tap, page_boot)
         let html_bytes = html.len()
-        let dst = join_host_rel(flavor, out_dir, p.out_rel)
+        let dst = join_host_rel(flavor, write_dir, p.out_rel)
         ensure_parent(flavor, dst)?
         write_file(dst, html)?
-        let js_b = (if page_tap.is_empty() { 0u64 } else { tap_bytes })
-            + (if page_boot.is_empty() { 0u64 } else { boot_bytes })
+
+        let p_rt = ByteSize {}
+        if !page_tap.is_empty() { p_rt.add(tap_size) }
+        if !page_boot.is_empty() { p_rt.add(boot_size) }
+        let p_lazy = if !page_boot.is_empty() { lazy_js_total } else { ByteSize {} }
+        let p_user = ByteSize {}
+        let p_wasm = ByteSize {}
+        for j in 0..tracked.len() {
+            if page_references(html, tracked[j]) {
+                match tracked[j].kind {
+                    .UserJs => p_user.add(tracked[j].size),
+                    .Wasm => p_wasm.add(tracked[j].size),
+                }
+            }
+        }
+        let js_b = p_rt.raw + p_user.raw
         reports.push(PageReport {
             route: p.route.clone(),
             out_rel: p.out_rel.clone(),
             tier: p.tier,
             html_bytes,
             js_bytes: js_b,
+            runtime_js: p_rt,
+            lazy_js: p_lazy,
+            user_js: p_user,
+            wasm: p_wasm,
             island_count: p.island_count,
         })
     }
@@ -425,82 +533,115 @@ pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.Io
     // 5. Write raw files.
     for i in 0..s.raws.len() {
         let r = s.raws[i]
-        let dst = join_host_rel(flavor, out_dir, r.out_rel)
+        let dst = join_host_rel(flavor, write_dir, r.out_rel)
         ensure_parent(flavor, dst)?
         write_file(dst, r.bytes)?
     }
 
     let runtime_emitted = tap_emitted || boot_emitted
     let runtime_url = if boot_emitted { boot_url.clone() } else { tap_url.clone() }
-    let runtime_bytes = tap_bytes + boot_bytes
+    let runtime_js_total = ByteSize {}
+    runtime_js_total.add(tap_size)
+    runtime_js_total.add(boot_size)
+    let runtime_bytes = runtime_js_total.raw
 
     // 6. Optional sitemap.xml, robots.txt, _headers, build-manifest.json.
     if s.emit_sitemap && !s.origin.is_empty() {
-        let xml = render_sitemap(s)
-        write_file(std.path.join_in(flavor, out_dir, "sitemap.xml"), xml)?
+        write_file(std.path.join_in(flavor, write_dir, "sitemap.xml"), render_sitemap(s))?
     }
     if s.emit_robots {
-        let rob = render_robots(s)
-        write_file(std.path.join_in(flavor, out_dir, "robots.txt"), rob)?
+        write_file(std.path.join_in(flavor, write_dir, "robots.txt"), render_robots(s))?
     }
-    if s.emit_cf_headers {
-        write_file(std.path.join_in(flavor, out_dir, "_headers"), cloudflare_headers())?
+    let write_headers = s.emit_cf_headers || !s.headers.is_empty()
+    if write_headers {
+        let hdr = render_headers(s.emit_cf_headers, s.headers)
+        write_file(std.path.join_in(flavor, write_dir, "_headers"), hdr)?
     }
+    let external_manifest = ""
     if s.emit_manifest {
-        let man = render_manifest(s, reports, runtime_url, tap_url, boot_url)
-        let man_dst = if s.manifest_path.is_empty() {
-            std.path.join_in(flavor, out_dir, "build-manifest.json")
+        let man = render_manifest(
+            s, reports, runtime_url, tap_url, boot_url,
+            runtime_js_total, lazy_js_total, user_js_total, wasm_total,
+        )
+        if s.manifest_path.is_empty() {
+            write_file(std.path.join_in(flavor, write_dir, "build-manifest.json"), man)?
         } else {
-            ensure_parent(flavor, s.manifest_path)?
-            s.manifest_path.clone()
+            external_manifest = man
         }
-        write_file(man_dst, man)?
     }
 
     let warnings: Vec<str> = []
+    for i in 0..s.page_warnings.len() {
+        warnings.push(s.page_warnings[i].clone())
+    }
     let bp = s.base_path.trim()
     if !bp.is_empty() && bp != "/" {
         let root_files = std.bytes.Bytes.new()
         if s.emit_robots { push_csv(mut root_files, "robots.txt") }
-        if s.emit_cf_headers { push_csv(mut root_files, "_headers") }
+        if write_headers { push_csv(mut root_files, "_headers") }
         if s.emit_manifest && s.manifest_path.is_empty() { push_csv(mut root_files, "build-manifest.json") }
         if root_files.len() > 0u64 {
             let names = std.text.from_utf8_lossy(root_files.view_of())
-            warnings.push("base_path is \"${bp}\": wrote ${names} inside ${out_dir}; if ${out_dir} is a subfolder of a larger site rather than the site root, use Site.for_subpath (and set manifest_path to write the manifest outside out_dir)")
+            warnings.push("base_path is \"${bp}\": wrote ${names} inside ${report_out_dir}; if ${report_out_dir} is a subfolder of a larger site rather than the site root, use Site.for_subpath (and set manifest_path to write the manifest outside out_dir)")
         }
     }
 
-    Report {
-        out_dir,
+    let rep = Report {
+        out_dir: report_out_dir.clone(),
         pages: move reports,
-        assets_written: s.assets.len() + boot_siblings.len(),
+        assets_written: s.assets.len(),
         public_files_copied: copied,
         runtime_emitted,
         runtime_url,
         runtime_bytes,
         tap_emitted,
         tap_url,
-        tap_bytes,
+        tap_bytes: tap_size.raw,
         boot_emitted,
         boot_url,
-        boot_bytes,
+        boot_bytes: boot_size.raw,
+        runtime_js: runtime_js_total,
+        lazy_js: lazy_js_total,
+        user_js: user_js_total,
+        wasm: wasm_total,
         warnings: move warnings,
     }
+    (rep, external_manifest)
 }
 
-priv fn count_substr(hay: str, needle: str) -> u64 {
-    if needle.is_empty() || hay.len() < needle.len() { return 0u64 }
-    let count: u64 = 0u64
-    let pos: u64 = 0u64
-    let n = hay.len()
-    while pos < n {
-        let at = hay.find_from(needle, pos) ?? n
-        if at >= n { break }
-        count += 1u64
-        pos = at + needle.len()
+/// Builds the complete static site into `s.out_dir`.
+/// Emits `blood-tap.<hash>.js` only when a page uses `data-bw-tap`, and `blood-boot.<hash>.js`
+/// (plus content-hashed `blood-motion.<hash>.js` / `blood-net.<hash>.js` when present) only when
+/// a page mounts a `data-bw-island`.
+pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let out_dir = validate_site(s, flavor)?
+
+    let (rep, external_manifest) = if s.clean {
+        let _ = check_existing_clean_target(out_dir)?
+        ensure_parent(flavor, out_dir)?
+        let (stage_dir, old_dir) = pick_stage_paths(flavor, out_dir)?
+        let built = try {
+            write_site_into(mut s, flavor, stage_dir, out_dir)?
+        } catch {
+            e => {
+                remove_tree_quiet(stage_dir)
+                fail e
+            }
+        }
+        swap_staged_dir(stage_dir, old_dir, out_dir)?
+        built
+    } else {
+        write_site_into(mut s, flavor, out_dir, out_dir)?
     }
-    count
+
+    if !external_manifest.is_empty() {
+        ensure_parent(flavor, s.manifest_path)?
+        write_file(s.manifest_path, external_manifest)?
+    }
+    rep
 }
+
 
 priv fn push_module_script(mut out: std.bytes.Bytes, src: str) {
     out.push_str("<script type=\"module\" src=\"")
@@ -554,19 +695,40 @@ priv fn push_csv(mut out: std.bytes.Bytes, item: str) {
     out.push_str(item)
 }
 
-priv fn copy_dir_recursive(flavor: std.path.PathFlavor, src: str, dst: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+priv struct CopyContext {
+    pub flavor: std.path.PathFlavor
+    pub base_path: str
+}
+
+priv fn copy_dir_recursive(
+    ctx: CopyContext,
+    src: str,
+    dst: str,
+    rel_prefix: str,
+    mut tracked: Vec<TrackedFile>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dst)?
     let entries = std.sys.Fs.list(src)?
     let count: u64 = 0u64
     for i in 0..entries.len() {
         let e = entries[i]
         if e.name == "." || e.name == ".." { continue }
-        let sp = std.path.join_in(flavor, src, e.name)
-        let dp = std.path.join_in(flavor, dst, e.name)
+        let sp = std.path.join_in(ctx.flavor, src, e.name)
+        let dp = std.path.join_in(ctx.flavor, dst, e.name)
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
         match e.kind {
-            .Dir => { count += copy_dir_recursive(flavor, sp, dp)? }
+            .Dir => { count += copy_dir_recursive(ctx, sp, dp, rel, mut tracked)? }
             .File => {
                 let bytes = std.sys.Fs.read(sp)?
+                if classify_tracked(rel) is .Some(kind) {
+                    let rel_url = "/${rel}"
+                    tracked.push(TrackedFile {
+                        url: join_base(ctx.base_path, rel_url),
+                        rel_url,
+                        kind,
+                        size: ByteSize.of(bytes),
+                    })
+                }
                 write_file(dp, bytes)?
                 count += 1u64
             }
@@ -574,85 +736,4 @@ priv fn copy_dir_recursive(flavor: std.path.PathFlavor, src: str, dst: str) -> u
         }
     }
     count
-}
-
-priv fn render_sitemap(s: Site) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-    out.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
-    for i in 0..s.pages.len() {
-        let p = s.pages[i]
-        if !p.in_sitemap || p.out_rel == "404.html" { continue }
-        out.push_str("  <url><loc>")
-        web.push_escaped(mut out, s.canonical(p.route))
-        out.push_str("</loc></url>\n")
-    }
-    out.push_str("</urlset>\n")
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn render_robots(s: Site) -> str {
-    if s.emit_sitemap && !s.origin.is_empty() {
-        let sm = s.canonical("/sitemap.xml")
-        "User-agent: *\nAllow: /\nSitemap: ${sm}\n"
-    } else {
-        "User-agent: *\nAllow: /\n"
-    }
-}
-
-priv fn render_manifest(
-    s: Site,
-    reports: Vec<PageReport>,
-    runtime_url: str,
-    tap_url: str,
-    boot_url: str,
-) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\n  \"base_path\": ")
-    std.json.push_str(mut out, s.base_path)
-    out.push_str(",\n  \"runtime\": ")
-    std.json.push_str(mut out, runtime_url)
-    out.push_str(",\n  \"tap_runtime\": ")
-    std.json.push_str(mut out, tap_url)
-    out.push_str(",\n  \"boot_runtime\": ")
-    std.json.push_str(mut out, boot_url)
-    out.push_str(",\n  \"assets\": {\n")
-    for i in 0..s.assets.len() {
-        let a = s.assets[i]
-        out.push_str("    ")
-        std.json.push_str(mut out, a.logical)
-        out.push_str(": ")
-        std.json.push_str(mut out, a.url)
-        if i + 1u64 < s.assets.len() { out.push_byte(',') }
-        out.push_byte('\n')
-    }
-    out.push_str("  },\n  \"pages\": [\n")
-    for i in 0..reports.len() {
-        let p = reports[i]
-        out.push_str("    {\"route\":")
-        std.json.push_str(mut out, p.route)
-        out.push_str(",\"file\":")
-        std.json.push_str(mut out, p.out_rel)
-        out.push_str(",\"tier\":")
-        out.push_u64(p.tier.rank().to_u64())
-        out.push_str(",\"html_bytes\":")
-        out.push_u64(p.html_bytes)
-        out.push_str(",\"js_bytes\":")
-        out.push_u64(p.js_bytes)
-        out.push_str(",\"islands\":")
-        out.push_u64(p.island_count)
-        out.push_byte('}')
-        if i + 1u64 < reports.len() { out.push_byte(',') }
-        out.push_byte('\n')
-    }
-    out.push_str("  ]\n}\n")
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn pad_right(s: str, width: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(if s.len() > width { s.len() } else { width })
-    out.push_str(s)
-    let i = s.len()
-    while i < width { out.push_byte(' '); i += 1u64 }
-    std.text.from_utf8_lossy(out.view_of())
 }

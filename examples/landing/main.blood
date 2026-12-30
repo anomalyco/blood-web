@@ -101,44 +101,42 @@ priv fn faq_item(q: str, a: str, mut v: web.View<()>) {
     }
 }
 
-priv fn base_head_tags(title: str, desc: str, canonical: str) -> Vec<web.Head.Tag> {
+priv fn base_head_tags() -> Vec<web.Head.Tag> {
     let more: Vec<web.Head.Tag> = []
-    more.push(web.Head.Tag.meta("color-scheme", "dark light"))
     more.push(web.Head.Tag.link("manifest", "/site.webmanifest"))
     let llms = web.Head.Tag.link("alternate", "/llms.txt")
     let llms_typed = web.Head.Tag.attr(move llms, "type", "text/plain")
     more.push(web.Head.Tag.attr(move llms_typed, "title", "llms.txt"))
-    more.push(web.Head.Tag.meta("og:site_name", "blood-web"))
-    more.push(web.Head.Tag.meta("og:title", title))
-    more.push(web.Head.Tag.meta("og:description", desc))
-    if !canonical.is_empty() {
-        more.push(web.Head.Tag.meta("og:url", canonical))
-    }
-    more.push(web.Head.Tag.meta("twitter:site", "@anomalyco"))
-    more.push(web.Head.Tag.meta("twitter:title", title))
-    more.push(web.Head.Tag.meta("twitter:description", desc))
     more
 }
 
-priv fn home_page(css_url: str, canonical: str) -> str {
-    let title = "blood-web — web pages and apps in Blood"
-    let desc = "Static sites, server-rendered HTML, live updates, and WebAssembly islands from one Blood library."
-    let more = base_head_tags(title, desc, canonical)
+priv fn site_social() -> web.Social {
+    web.Social {
+        card: .Summary,
+        site: "@anomalyco",
+        site_name: "blood-web",
+    }
+}
+
+priv fn add_home_page(mut site: web.build.Site, css_url: str, canonical: str) {
+    let more = base_head_tags()
     more.push(web.Head.Tag {
         kind: "script",
         attrs: [("type", "application/ld+json")],
         body: "{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareSourceCode\",\"name\":\"blood-web\",\"codeRepository\":\"https://github.com/anomalyco/blood-web\",\"programmingLanguage\":\"Blood\",\"license\":\"https://opensource.org/licenses/MIT\"}",
     })
     let head = web.Head {
-        title,
-        description: desc,
+        title: "blood-web — web pages and apps in Blood",
+        description: "Static sites, server-rendered HTML, live updates, and WebAssembly islands from one Blood library.",
         canonical,
-        icon: "/favicon.svg",
+        icons: web.Icons { svg: "/favicon.svg" },
+        color_scheme: "dark light",
         theme_color: "#0b0909",
-        styles: css_url,
+        styles: [css_url.clone()],
+        social: site_social(),
         more: move more,
     }
-    web.page(head) { v =>
+    site.add_page("/", head) { v =>
         v.main(class: "page") { v =>
             draw_header(true, mut v)
 
@@ -188,21 +186,20 @@ priv fn home_page(css_url: str, canonical: str) -> str {
     }
 }
 
-priv fn demo_page(css_url: str, counter_wasm: str, todo_wasm: str, canonical: str) -> str {
-    let title = "Demo — blood-web"
-    let desc = "Interactive zero-import Blood WebAssembly islands."
-    let more = base_head_tags(title, desc, canonical)
+priv fn add_demo_page(mut site: web.build.Site, css_url: str, counter_wasm: str, todo_wasm: str, canonical: str) {
     let head = web.Head {
-        title,
-        description: desc,
+        title: "Demo — blood-web",
+        description: "Interactive zero-import Blood WebAssembly islands.",
         canonical,
-        icon: "/favicon.svg",
+        icons: web.Icons { svg: "/favicon.svg" },
+        color_scheme: "dark light",
         theme_color: "#0b0909",
-        styles: css_url,
+        styles: [css_url.clone()],
         preload: counter_wasm,
-        more: move more,
+        social: site_social(),
+        more: base_head_tags(),
     }
-    web.page(head) { v =>
+    site.add_page("/demo", head) { v =>
         v.main(class: "page") { v =>
             draw_header(true, mut v)
 
@@ -241,20 +238,19 @@ priv fn demo_page(css_url: str, counter_wasm: str, todo_wasm: str, canonical: st
     }
 }
 
-priv fn privacy_page(css_url: str, canonical: str) -> str {
-    let title = "Privacy — blood-web"
-    let desc = "Privacy notice for blood-web."
-    let more = base_head_tags(title, desc, canonical)
+priv fn add_privacy_page(mut site: web.build.Site, css_url: str, canonical: str) {
     let head = web.Head {
-        title,
-        description: desc,
+        title: "Privacy — blood-web",
+        description: "Privacy notice for blood-web.",
         canonical,
-        icon: "/favicon.svg",
+        icons: web.Icons { svg: "/favicon.svg" },
+        color_scheme: "dark light",
         theme_color: "#0b0909",
-        styles: css_url,
-        more: move more,
+        styles: [css_url.clone()],
+        social: site_social(),
+        more: base_head_tags(),
     }
-    web.page(head) { v =>
+    site.add_page("/privacy", head) { v =>
         v.main(class: "page") { v =>
             draw_header(false, mut v)
             v.el("article", class: "prose") { v =>
@@ -267,20 +263,19 @@ priv fn privacy_page(css_url: str, canonical: str) -> str {
     }
 }
 
-priv fn not_found_page(css_url: str) -> str {
-    let title = "Not found — blood-web"
-    let desc = "Page not found."
-    let more = base_head_tags(title, desc, "")
+priv fn add_not_found_page(mut site: web.build.Site, css_url: str) {
     let head = web.Head {
-        title,
-        description: desc,
-        icon: "/favicon.svg",
+        title: "Not found — blood-web",
+        description: "Page not found.",
+        icons: web.Icons { svg: "/favicon.svg" },
+        color_scheme: "dark light",
         theme_color: "#0b0909",
-        styles: css_url,
+        styles: [css_url.clone()],
+        social: site_social(),
         noindex: true,
-        more: move more,
+        more: base_head_tags(),
     }
-    web.page(head) { v =>
+    site.add_page("/404.html", head) { v =>
         v.main(class: "page") { v =>
             draw_header(false, mut v)
             v.section(class: "prose") { v =>
@@ -320,6 +315,7 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
     }
 
     let site = web.build.Site.new(out_dir)
+    site.clean = true
     site.origin = "https://anoma.ly"
     site.public_dir = "examples/landing/public"
     site.tap_file = "js/blood-tap.min.js"
@@ -329,10 +325,13 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
     let counter_url = site.add_asset("counter.wasm", "target/counter.wasm")?
     let todo_url = site.add_asset("todo-mini.wasm", "target/todo-mini.wasm")?
 
-    site.add_html("/", home_page(css_url, site.canonical("/")))
-    site.add_html("/demo", demo_page(css_url, counter_url, todo_url, site.canonical("/demo/")))
-    site.add_html("/privacy", privacy_page(css_url, site.canonical("/privacy/")))
-    site.add_html("/404.html", not_found_page(css_url), in_sitemap: false)
+    let home_canon = site.canonical("/")
+    let demo_canon = site.canonical("/demo/")
+    let priv_canon = site.canonical("/privacy/")
+    add_home_page(mut site, css_url, home_canon)
+    add_demo_page(mut site, css_url, counter_url, todo_url, demo_canon)
+    add_privacy_page(mut site, css_url, priv_canon)
+    add_not_found_page(mut site, css_url)
 
     site.add_raw("llms.txt", "# blood-web\n\nWeb framework for Blood: static sites (0 KB JS), declarative tap actions (blood-tap.js, 0 KB WASM), SSR, SSE, and zero-import wasm32 islands.\n")
     site.add_raw("site.webmanifest", "{\"name\":\"blood-web\",\"short_name\":\"blood-web\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#0b0909\",\"theme_color\":\"#0b0909\",\"icons\":[{\"src\":\"/favicon.svg\",\"sizes\":\"any\",\"type\":\"image/svg+xml\"}]}\n")

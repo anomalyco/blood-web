@@ -253,6 +253,67 @@ pub fn is_safe_out_dir_in(flavor: std.path.PathFlavor, dir: str) -> bool {
     }
 }
 
+priv fn has_parent_segment(p: str) -> bool {
+    let n = p.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_any_sep(p.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && !is_any_sep(p.byte(i)) { i += 1u64 }
+        if i - start == 2u64 && p.byte(start) == '.' && p.byte(start + 1u64) == '.' {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates an output directory for destructive `Site.clean = true` replacement under `flavor`.
+/// Stricter than `is_safe_out_dir_in`: also rejects whitespace-only paths, `.`, `..`, any
+/// remaining `..` traversal segment after normalization, filesystem/drive roots, and paths
+/// without a concrete leaf directory name.
+pub fn is_safe_clean_dir_in(flavor: std.path.PathFlavor, dir: str) -> bool {
+    if dir.trim().is_empty() { return false }
+    if !is_safe_out_dir_in(flavor, dir) { return false }
+    let trimmed = std.path.trim_dir_in(flavor, dir)
+    let norm = std.path.normalize_in(flavor, trimmed)
+    if norm.is_empty() || norm == "." || norm == ".." { return false }
+    if std.path.is_root_in(flavor, norm) { return false }
+    if has_parent_segment(norm) { return false }
+    let leaf = std.path.file_name_in(flavor, norm) ?? ""
+    !leaf.is_empty() && leaf != "." && leaf != ".."
+}
+
+/// Picks unused sibling staging and backup directory paths next to `out_dir` on the same
+/// filesystem so `Site.clean` can swap the finished build in with `rename`.
+priv fn pick_stage_paths(
+    flavor: std.path.PathFlavor,
+    out_dir: str,
+) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let norm = std.path.normalize_in(flavor, out_dir)
+    let parent = std.path.parent_in(flavor, norm) ?? ""
+    let leaf = std.path.file_name_in(flavor, norm) ?? ""
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        fail std.sys.io(.Invalid, out_dir)
+    }
+    let (pid, seq) = std.sys.Fs.temp_seed(leaf)
+    let pid_u: u64 = if pid < 0 { 0u64 } else { pid.to_u64() }
+    for attempt in 0u64..32u64 {
+        let tag = "${pid_u}-${seq + attempt}"
+        let stage_leaf = ".${leaf}.bw-stage-${tag}"
+        let old_leaf = ".${leaf}.bw-old-${tag}"
+        let stage = if parent.is_empty() { stage_leaf } else { std.path.join_in(flavor, parent, stage_leaf) }
+        let old = if parent.is_empty() { old_leaf } else { std.path.join_in(flavor, parent, old_leaf) }
+        if !std.sys.Fs.exists(stage)? && !std.sys.Fs.exists(old)? {
+            return (stage, old)
+        }
+    }
+    fail std.sys.io(.Exists, out_dir)
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
 priv fn join_host_rel(flavor: std.path.PathFlavor, base: str, rel: str) -> str {
     let cur = base.clone()
     let parts = rel.split("/")

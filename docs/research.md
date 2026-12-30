@@ -5,14 +5,14 @@
 >
 > | This note says | What shipped |
 > | --- | --- |
-> | Resumable islands with no hydration pass | SSR with in-place hydration: the browser downloads the WASM, runs `init`, builds the view, and adopts the server's nodes by `data-b` and `<!--b:N-->` markers |
-> | `web.build`, `web.serve`, and `web.mount` hosts for one `App` | `web_build.Site` for static output and `bw_*` exports for islands and SPAs. No `web.serve`, no `App` type |
-> | One kernel covers every mode | Static, build-time SSR, islands, and SPA are proven. Streaming (`stream_chunk`, `Cell` holes) and Live (`LiveSession`) are helpers without a server |
-> | `Cell` scopes, live refresh, single-flight mutations | A three-state `Cell<T, E>` (`.Pending`, `.Ready`, `.Failed`) |
-> | Derives for routes, forms, RPC, and components | Hand-written `Router`, `form_parse`, `check_csrf`, and `View.scope` |
-> | Hot reload that keeps state | No dev server and no hot reload |
-> | A 3–5 KB gzip client runtime | `blood-dom.min.js` is about 9.5 KB gzip; optional canvas, WebGL2, audio, and Worker files add more |
-> | A BIR→JS backend if WASM exceeds 20–25 KB gzip | The counter is about 29 KB gzip. No JS backend was built |
+> | Resumable islands with no hydration pass | SSR with zero-marker in-place hydration: the browser streams/compiles the WASM, runs `init`, builds the view, and adopts server DOM nodes by position and tag (no `data-b` or `<!--b:N-->` markers) |
+> | `web.build`, `web.serve`, and `web.mount` hosts for one `App` | `web.App` (with `App.listen` + `Subs` and `v.mount`), `web.build.Site` (static output, typed Capo.js-ordered `web.Head`, `clean`, `header`, hashed lazy chunks, honest `Report` bytes), `web.http` (SSR/SSE/static server helpers), and `web.host.dispatch` / `dispatch_all` / `dispatch_bare` (`bw_call`) |
+> | One kernel covers every mode | Static (Tier 0), declarative tap (Tier 1), SSR + hydrated islands (Tier 2), SPA, and full-stack HTTP/SSE (`examples/fullstack-todo`), plus opt-in VDOM-free `web.slots`. No streaming-hole or server-driven LiveView runtime |
+> | `Cell` scopes, live refresh, single-flight mutations | `Cmds.fetch` (`Request` / `RequestId`), `App.listen` + `Subs`, and opt-in `Remote`, `Query`, `Keyed`, and `TestApp` |
+> | Derives for routes, forms, RPC, and components | `@derive(web.Wire)` for binary encoding; `Form`, `check_csrf`, `View.memo`, and `web.build.render_entry` for the rest |
+> | Hot reload that keeps state | `pkg/web/dev` + `js/blood-dev.js` with `std.hot` state-preserving WASM, CSS, and server hot reload |
+> | A 3–5 KB gzip client runtime | Split by tier: `blood-tap.min.js` (Tier 1, ~0.6 KB gzip / 493 B br), `blood-boot.min.js` (Tier 2 boot + core, ~7.7 KB gzip / 6.9 KB br), plus lazy `blood-motion.min.js` and `blood-net.min.js` (content-hashed by `web.build`); optional Canvas 2D, WebGL2, audio, and Worker adapters |
+> | A BIR→JS backend if WASM exceeds 20–25 KB gzip | `counter.wasm` (`dispatch_bare`) is ~31.6 KB br (~30.6 KB with `wasm-opt -Oz`); `web.slots` is smaller. No JS backend was built |
 
 - **Date:** December 25, 2026
 - **Result:** 20/20 tracks completed (694s wall time), all read-only. The raw reports are not in this repository.

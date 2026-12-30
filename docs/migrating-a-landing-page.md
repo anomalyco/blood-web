@@ -1,47 +1,80 @@
 # Migrating a Landing Page to `blood-web`
 
-This guide covers moving an existing Anomaly static site (`hex/site`, `darkline/site`, `deadbolt/site`, `baku/site`) onto `pkg/web` + `pkg/web/build` with zero Node/npm/Vite in the build.
+This guide covers moving a static or mostly-static site onto `pkg/web` + `pkg/web/build` (`v4`, Blood `0.0.26`) with zero Node, npm, or Vite in the build. See `examples/landing/main.blood` for a complete runnable site covering all three tiers.
 
 ## 1. Which tier does each page need?
 
-`pkg/web` infers the tier automatically from the helpers a page calls:
+When you register a page with `Site.add_page`, `web.render_page` records its runtime tier directly during SSR (no HTML substring scanning):
 
 | Tier | Triggered by | Shipped to browser | Typical pages |
 | --- | --- | --- | --- |
-| **0 (static)** | Plain HTML/SVG, `<details>`, `<dialog>`, `popover`, `command`/`commandfor`, View Transitions | **0 B JS, 0 B WASM** (no `<script>` tag) | `/privacy`, `/404.html`, docs, changelogs |
-| **1 (ops)** | `client_tab`, `client_platform_tabs`, `client_copy`, `client_theme_toggle`, `client_toggle_class`, `client_toggle_hidden`, `client_dialog_open`/`close`, `client_share`, `client_scroll_to` | `blood-dom.<hash>.js` (**12.8 KiB brotli**), **0 B WASM** | Product landing pages with OS download tabs, copy buttons, theme toggle |
-| **2 (wasm)** | `v.mount(app, MountOptions { ... })` | `blood-dom.<hash>.js` + lazy `.wasm` (`load`, `idle`, `visible`, or `interact`) | Interactive demos, calculators, playgrounds, full SPAs |
+| **0 (static)** | Plain HTML/SVG, `<details>`, `<dialog>`, `popover`, View Transitions | **0 B framework JS, 0 B WASM** (no `<script>` tag) | `/privacy`, `/404.html`, docs, changelogs |
+| **1 (tap)** | `v.tap(.Tab / .Copy / .Toggle / .DocAttr)` | `blood-tap.<hash>.js` (~0.5 KiB br), **0 B WASM** | Landing pages with OS tabs, copy buttons, theme toggles |
+| **2 (island)** | `v.mount(app, src: ..., ...)` | `blood-boot.<hash>.js` + content-hashed lazy `blood-motion.<hash>.js` / `blood-net.<hash>.js` + `.wasm` | Interactive demos, calculators, playgrounds, full SPAs |
 
-If every page in a `Site` is Tier 0, `web.build` does not even copy `blood-dom.js` into `dist/`.
+If every page in a `Site` is Tier 0, `web.build` emits no framework JS at all. If you pass pre-rendered HTML to `Site.add_html`, you can pass `tier: .Some(.Static | .Tap | .Island)` to record the tier explicitly without scanning attributes.
 
-## 2. Minimal site setup (including `anoma.ly/<name>/` slash paths)
+## 2. Minimal site setup
 
 ```blood
 namespace my_site
 
-priv fn build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let site = web.build.Site.new("dist")
-    site.origin = "https://anoma.ly"
-    site.base_path = "/hex"               // omit or "" for a root domain like deadbolt.pw
+    site.clean = true                     // stage in a sibling dir and swap, dropping stale files
+    site.origin = "https://example.com"
     site.public_dir = "public"            // copied recursively (fonts, icons, og.png, images)
-    site.runtime_file = "js/blood-dom.min.js"
+    site.tap_file = "js/blood-tap.min.js"
+    site.runtime_file = "js/blood-boot.min.js"
+    site.header("/fonts/*", "Cache-Control", "public, max-age=31536000, immutable")
 
-    // BLAKE3 content-hashed -> /hex/assets/styles.<12hex>.css
-    let css = site.add_asset("styles.css", "styles.css")?
+    // BLAKE3 content-hashed -> /assets/styles.<12hex>.css
+    let css_url = site.add_asset("styles.css", "styles.css")?
+    let canonical = site.canonical("/")
 
-    let h = web.Head.new("Hex — local voice dictation")
-    h.description = "Hold a shortcut, speak, and Hex pastes it where you are."
-    h.canonical = site.canonical("/")
-    h.favicon_svg(site.url("/favicon.svg"))
-    h.preload_font(site.url("/fonts/ibm-plex-mono-400.woff2"))
-    h.stylesheet(css)
-    h.og = web.OgMeta { site_name: "Hex", image: site.canonical("/og.png"), image_width: "1200", image_height: "630" }
-    h.twitter = web.TwitterMeta { site: "@anomalyco" }
+    let head = web.Head {
+        title: "My App — fast local tool",
+        description: "One short sentence describing the page.",
+        canonical,
+        viewport: "width=device-width, initial-scale=1, viewport-fit=cover",
+        color_scheme: "dark light",
+        theme_color: "#0a0a0a",
+        styles: [css_url.clone()],
+        preload_fonts: ["/fonts/mono-400.woff2"],
+        icons: web.Icons {
+            ico: "/favicon.ico",
+            svg: "/favicon.svg",
+            png32: "/favicon-32.png",
+            apple: "/apple-touch-icon.png",
+        },
+        social: web.Social {
+            card: .LargeImage,
+            site: "@example",
+            site_name: "My App",
+            creator: "@author",
+            image: site.canonical("/og.png"),
+            image_width: 1200u32,
+            image_height: 630u32,
+            image_alt: "My App preview",
+        },
+        // Optional synchronous pre-paint hold (skips under prefers-reduced-motion, self-releases).
+        hold: .Some(web.PaintHold {
+            class: "intro",
+            once_key: "my-app-intro",
+            on_reload: true,
+            timeout_ms: 1500u32,
+        }),
+    }
 
-    let v = web.View.new<web.NoMsg>()
-    // ... build page with v.main, v.header, v.svg, v.client_platform_tabs, v.client_copy ...
-    site.add_page("/", web.Document.from_view(move h, v))
-    site.add_raw("llms.txt", "# Hex\n...")
+    site.add_page("/", head) { v =>
+        v.main { v =>
+            v.h1 { v => v.text("My App") }
+        }
+    }
+    site.add_page("/404.html", web.Head { title: "Not found", styles: [css_url], noindex: true }) { v =>
+        v.h1 { v => v.text("404") }
+    }
+    site.add_raw("llms.txt", "# My App\n")
 
     let rep = site.build()?
     std.sys.Stdio.write_out(rep.format_table())?
@@ -49,71 +82,60 @@ priv fn build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoErro
 }
 ```
 
-`site.build()` automatically emits:
-- `index.html`, `<route>/index.html`, and `404.html` (set `doc.in_sitemap = false` on `404.html`)
-- `assets/<name>.<blake3-12>.<ext>` (immutable cache-busted assets)
+### `<head>` ordering and safety
+
+`web.Head` emits `<head>` in deterministic 14-tier Capo.js / Unhead v2 order (CSP → charset → viewport → base → title → preconnect → async script → `@import` style → sync script / `PaintHold` → stylesheets → preload → defer/module script → prefetch → remaining meta, canonical, icons, social, and JSON-LD). `preload_fonts` sits at tier `70` right after stylesheets (tier `60`) and infers `type` from `.woff2`, `.woff`, `.ttf`, or `.otf` (defaulting to `font/woff2`).
+
+URLs in `canonical`, `styles`, `preload_fonts`, `icons`, and `social.image` reject unsafe schemes (such as `javascript:` and `data:`) and ASCII control bytes. `Head.validate()` checks for non-fatal issues (such as `SocialCard.LargeImage` with an empty `image`), and `Site.add_page` forwards them into `Report.warnings`. Extra tags in `Head.more` write `Head.Tag.body` **verbatim** — treat `body` as trusted-only and never pass unescaped user input.
+
+### What `site.build()` emits
+
+- `index.html`, `<route>/index.html`, and `404.html` (pages with `head.noindex = true` or `in_sitemap: false` are omitted from `sitemap.xml`)
+- `assets/<name>.<blake3-12>.<ext>` (immutable cache-busted assets, including `blood-tap`, `blood-boot`, and rewritten lazy `blood-motion` / `blood-net` chunks)
 - `sitemap.xml` (when `origin` is set) and `robots.txt`
-- `_headers` (Cloudflare immutable caching on `/assets/*`, `application/wasm`, `nosniff`, `X-Frame-Options: DENY`)
-- `build-manifest.json` (per-route tier, HTML bytes, JS bytes, island count, and asset URL map)
+- `_headers` (default security, immutable `/assets/*`, and `/*.wasm` rules merged with `site.header(...)`; CR/LF and invalid field names are rejected before writing)
+- `build-manifest.json` and `Report` with honest raw + gzip byte counts split into `runtime_js`, `lazy_js`, `user_js` (from `add_asset*`, `add_raw*`, and `public_dir`), and `wasm`
+
+When `site.clean = true`, `Site.build` refuses empty paths, `.`, `..`, parent traversal, filesystem/drive roots, symlinks, regular files, and paths that equal or contain `public_dir`. It writes into a sibling staging directory and swaps it into `out_dir` via `rename`.
 
 ### Building into a subfolder of an existing site
 
-Use `Site.new` + `site.base_path` only when `out_dir` **is** the Worker/site root (otherwise `Report` prints a warning about root-only files). When outputting into a subfolder of an existing site (for example `../site/dist/hex` served at `/hex`), use `Site.for_subpath(out_dir, base_path)` instead — it disables `emit_robots`, `emit_cf_headers`, and `emit_manifest` so you do not emit root-only files or expose a manifest inside the subfolder:
+Use `Site.for_subpath(out_dir, base_path)` when outputting into a subfolder of a larger site (for example `public/news` served at `/news`). It disables `emit_robots`, `emit_cf_headers`, and `emit_manifest` so root-only files stay out of the subfolder:
 
 ```blood
-let site = web.build.Site.for_subpath("../site/dist/hex", "/hex")
-site.origin = "https://anoma.ly"
-// Optional: write build-manifest.json outside out_dir so it isn't served publicly.
+let site = web.build.Site.for_subpath("public/news", "/news")
+site.origin = "https://example.com"
+// Optional: write build-manifest.json outside out_dir so it is not served publicly.
 site.emit_manifest = true
 site.manifest_path = "target/build-manifest.json"
 ```
 
 ### Reading CLI arguments or environment variables (`.Env` cap)
 
-If your build binary calls `std.os.args()` or reads `std.sys.Env` under `provide { std.sys.Host }` (for example, to accept an output directory argument), add `.Env` to `caps` in `package.blood` and `std.sys.Env` to the function's `needs` set:
+Add `.Env` to `caps` in `package.blood` and `std.sys.Env` to `needs` when calling `std.os.args()` under `provide { std.sys.Host }`. `std.os.args()[0]` is the first user argument (not the program name).
 
-```blood
-caps: [.Fs, .Stdio, .Env]
+## 3. Mapping common UI pieces
+
+- **Tabs (Tier 1, 0 B WASM):** `v.tap(.Tab { group: "os", panel: "mac", selected: true })` on each tab button, paired with `data-bw-panel-group="os"` and `data-bw-panel-id="mac"` on each panel.
+- **Copy button (Tier 1):** `v.tap(.Copy { text: cmd, done: "Copied" })`.
+- **Toggle / theme switch (Tier 1):** `v.tap(.Toggle { target: "panel" })` and `v.tap(.DocAttr { name: "data-theme", value: "dark", remember: true })`.
+- **FAQs / accordions (Tier 0):** `v.el("details") { v => v.attr("name", "faq"); v.el("summary") { ... }; v.p { ... } }`.
+- **Interactive islands (Tier 2):** define a `web.App` (`App.new(name, draw, on)`, plus `App.listen` for `Subs` such as `response`, `events`, `route`, `after`, `every`, and `shortcut`), generate its `bw_call` entry with `web.build.write_entry` (or call `web.host.dispatch` / `web.host.dispatch_bare`), and mount it with `v.mount(my_app.app(), src: wasm_url, build_id: "1", boot: .Interact)`.
+- **Custom JS / third-party modules:** hash with `site.add_asset("widget.js", "src/widget.js")?` and add `web.Head.Tag.script(url, true)` to `Head.more`. `Report.user_js` and `PageReport.js_bytes` count it automatically.
+- **JSON-LD:** push a `web.Head.Tag { kind: "script", attrs: [("type", "application/ld+json")], body: trusted_json }` into `Head.more` (placed in tier `100`).
+- **Inline SVG:** `v.el("svg", decorative: true) { v => v.attr("viewBox", "0 0 32 32"); ... }`.
+
+## 4. Deploying and previewing
+
+`blood-web` emits static files into `dist/`; point any static host or deploy tool (for example Cloudflare Workers/Pages or Netlify, which read `_headers` directly) at `dist/`. Preview locally with:
+
+```sh
+bun js/serve.mjs dist 4173
 ```
 
-In Blood, `std.os.args()` returns only the arguments after the program name (`args[0]` is the first user argument, not `argv[0]`). See `examples/landing/package.blood` and `examples/landing/main.blood` for a complete example.
+## 5. Dynamic sites and current limits
 
-## 3. Mapping common React/Vite pieces
-
-- **Hex-style OS download tabs (`Download.tsx`):** `v.client_platform_tabs("os")` on the wrapper, `v.client_tab("os", "mac" | "linux" | "windows", selected)` on each button (includes `role="tab"`, `aria-selected`, `tabindex`, and Left/Right arrow-key navigation), and `v.client_tab_panel("os", id, selected)` on each panel.
-- **Copy command button (`useCopy`):** `v.client_copy(cmd, "Copied")` — sets `data-copied="true"` and swaps the label for 1.6s.
-- **Share button (`SendLink`):** `v.client_share("Hex")` — calls `navigator.share` with clipboard fallback.
-- **Theme toggle (no FOUC):** set `h.theme_init = true` and add `v.client_theme_toggle()` on a button.
-- **FAQs / accordions:** `v.details { v => v.attr("name", "faq"); v.summary { ... }; v.p { ... } }` (0 KB JS).
-- **Custom WebGL / canvas / third-party JS** (e.g. Hex's `Shout`, Baku's GL, Stripe): keep it as a standalone ES module + Custom Element:
-  ```blood
-  h.import_map("three", site.url("/vendor/three.module.js"))
-  h.module_script(site.add_asset("shout.js", "src/shout.js")?)
-  v.custom("hex-shout") { v => v.attr("data-idle", site.url("/shout-idle.webp")) }
-  ```
-- **JSON-LD:** `h.add_json_ld(json)` — automatically escapes `<`, `>`, `&`, `U+2028`, and `U+2029` so `</script>` cannot break out.
-- **Inline SVG:** `v.svg("0 0 64 64") { v => v.svg_path("...") }` (works in both SSR HTML and WASM SPA via `createElementNS`).
-
-## 4. Deploying to Cloudflare
-
-`blood-web` only emits static build artifacts (`dist/`), not deploy config. Point whatever deploy tool your repo uses — Thermite, `cloudflare.config.ts`, Pulumi, or Wrangler — at `dist/`.
-
-For example, with `wrangler.jsonc` (one option, not a requirement):
-
-```jsonc
-{
-  "name": "my-site",
-  "compatibility_date": "2026-12-01",
-  "workers_dev": false,
-  "assets": { "directory": "./dist", "not_found_handling": "404-page" }
-}
-```
-
-Preview locally with `bun js/serve.mjs dist 4173`.
-
-## 5. Known gaps before migrating complex/dynamic sites
-
-- **No `pkg/http` live server adapter yet:** `pkg/web` is pure `caps: []` and already provides `Router`, `form_parse`, `check_csrf`, `stream_chunk`, `LiveSession`, `sse_bwop`, `mime_type`, and `etag`, ready to plug into `anomalyco/blood`'s `pkg/http` once `blood-pkg` / toolchain package pinning is wired.
-- **No CSS/JS bundler or Markdown parser built in:** plain CSS with native `@layer` and nesting works directly; for Markdown content, plug in Blood's `pkg/md` and pass the result through `web.SafeHtml.raw_trusted`.
-- **No `wasm-opt` / Brotli encoder in-tree:** `blood build --opt z` already produces small binaries; run `wasm-opt -Oz` in CI if installed, and let Cloudflare/CDN handle Brotli/gzip on the wire.
-- **Shared island `draw` without duplicate `@export`s:** if a native SSG binary wants to call `draw` from two different WASM islands for `resume: true`, put each island's pure `State`/`Msg`/`draw`/`on` in a `caps: []` package with no `ffi:` block and keep the 40-line `@export("bw_*")` wrapper in its own `cdylib` entry package.
+- **Live HTTP/SSR server:** use `pkg/web/http` (gzip SSR via `web.http.page`, precompressed `.br`/`.gz` static serving, SSE, CSRF) and `pkg/web/dev` for state-preserving HMR — see `examples/fullstack-todo`.
+- **No built-in CSS/JS bundler or Markdown parser:** plain CSS (or `site.add_css_bundle` + `web.build.rewrite_css_urls`) works directly. For Markdown, render with Blood's `pkg/md` and pass trusted output via `web.Html.trusted`.
+- **No `wasm-opt` or Brotli encoder in `web.build`:** `Report` reports raw and `std.compress.gzip` sizes. Build islands with `--opt z --lto full`, optionally run `wasm-opt -Oz` in CI, and let your CDN (or `web.http` precompressed `.br` files) serve Brotli on the wire.
+- **Shared island `draw` without duplicate `@export`s:** keep each island's pure `State`/`Msg`/`draw`/`on` in a `caps: []` package with no `ffi:` block and put the `@export("bw_call")` wrapper in its own `cdylib` entry package (see `web.build.render_entry` and `examples/fullstack-todo/wasm`).
