@@ -534,6 +534,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     let adopted = 0;
     let created = 0;
     let mismatch = false;
+    let adoptCursors = null;
     let restoreMeta = null;
     let lastTplId = -1;
     let lastTpl = null;
@@ -779,7 +780,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           const id = r.u32(), html = r.str();
           const t = document.createElement("template");
           t.innerHTML = html;
-          templates.set(id, { proto: t.content ? t.content.firstChild : t.firstChild, steps: null, refs: null, leaf: false });
+          templates.set(id, {
+            proto: t.content ? t.content.firstChild : t.firstChild,
+            steps: null, refs: null, leaf: false,
+            noTbody: html.includes("<table") && !/<tbody\b/i.test(html),
+          });
           lastTplId = -1;
           break;
         }
@@ -913,6 +918,146 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           });
           break;
         }
+        case 39: { // ADOPT_SLOTS (markerless in-place SSR adoption; same wire layout as SPAWN_SLOTS)
+          const id = r.u32(), attach = r.u32(), base = r.u32();
+          const nt = r.u8();
+          const textMap = nt ? new Map() : null;
+          for (let j = 0; j < nt; j++) { const off = r.u8(); textMap.set(off, r.str()); }
+          const nb = r.u8();
+          const binds = nb ? new Array(nb * 3) : null;
+          for (let j = 0; j < nb; j++) {
+            binds[j * 3] = r.u8(); binds[j * 3 + 1] = r.u8(); binds[j * 3 + 2] = r.u32();
+          }
+          if (mismatch || attach === 0) { mismatch = true; break; }
+          const entry = id === lastTplId ? lastTpl : (lastTplId = id, lastTpl = templates.get(id));
+          const proto = entry?.proto;
+          let par = nodes[attach - 1];
+          if (!proto || !par) { mismatch = true; break; }
+          // Unwrap implicit <tbody> when adopting <tr> rows directly into a <table> ChildSlot.
+          if (par.tagName === "TABLE" && proto.tagName === "TR") {
+            const fc = par.childNodes?.[0];
+            if (fc && fc.nodeType === 1 && fc.tagName === "TBODY") par = fc;
+          }
+          if (!adoptCursors) adoptCursors = new Map();
+          const ci = adoptCursors.get(par) || 0;
+          const live = par.childNodes?.[ci];
+          if (!live || live.nodeType !== 1 || live.tagName.toLowerCase() !== proto.tagName.toLowerCase()) {
+            mismatch = true; break;
+          }
+          const stepChild = (cur, idx, pcur) => {
+            if (!cur) return null;
+            if (cur.tagName === "TABLE") {
+              const fc = cur.childNodes?.[0], pfc = pcur?.childNodes?.[0];
+              if (fc && fc.nodeType === 1 && fc.tagName === "TBODY" &&
+                  (entry.noTbody || (pfc && pfc.nodeType === 1 && pfc.tagName === "TR"))) {
+                cur = fc;
+              }
+            }
+            return cur.childNodes?.[idx] || null;
+          };
+          const steps = entry.steps;
+          const sc = steps ? steps.length : 0;
+          const refs = entry.refs || (entry.refs = [null]);
+          const pRefs = new Array(sc + 1);
+          refs[0] = live;
+          pRefs[0] = proto;
+          const hasNextTextSib = (j, st, lastIdx) => {
+            if (!textMap) return false;
+            const rl = st.rel.length;
+            for (let q = j + 1; q < sc; q++) {
+              const sq = steps[q];
+              if (sq.from !== st.from || sq.rel.length !== rl || sq.rel[rl - 1] !== lastIdx + 1) continue;
+              let same = true;
+              for (let m = 0; m < rl - 1; m++) if (sq.rel[m] !== st.rel[m]) { same = false; break; }
+              if (same && textMap.has(q + 1)) return true;
+            }
+            return false;
+          };
+          let ok = true;
+          for (let j = 0; j < sc; j++) {
+            const st = steps[j], rel = st.rel, rl = rel.length;
+            if (rl === 0) { ok = false; break; }
+            let cur = refs[st.from], pcur = pRefs[st.from];
+            for (let k = 0; k < rl - 1; k++) {
+              const nc = stepChild(cur, rel[k], pcur);
+              const np = stepChild(pcur, rel[k], null);
+              if (!nc || nc.nodeType !== 1 || (np && np.nodeType === 1 && nc.tagName.toLowerCase() !== np.tagName.toLowerCase())) {
+                cur = null; break;
+              }
+              cur = nc; pcur = np;
+            }
+            if (!cur) { ok = false; break; }
+            const lastIdx = rel[rl - 1], off = j + 1;
+            const pNode = stepChild(pcur, lastIdx, null);
+            let node = stepChild(cur, lastIdx, pcur);
+            const hasExp = textMap !== null && textMap.has(off);
+            const expText = hasExp ? textMap.get(off) : null;
+            if (hasExp || (pNode && pNode.nodeType === 3)) {
+              if (!hasExp) {
+                if (!node || node.nodeType !== 3) {
+                  const tn = document.createTextNode("");
+                  node ? cur.insertBefore(tn, node) : cur.appendChild(tn);
+                  node = tn;
+                }
+              } else {
+                const nextSib = hasNextTextSib(j, st, lastIdx);
+                let want = expText;
+                // HTML5 parsers strip one leading '\n' right after <textarea>, <pre>, or <listing>.
+                if (lastIdx === 0 && expText.startsWith("\n") && /^(TEXTAREA|PRE|LISTING)$/.test(cur.tagName)) {
+                  const raw = node && node.nodeType === 3 ? node.nodeValue : null;
+                  if (!(raw !== null && (raw === expText || (nextSib && raw.startsWith(expText))))) {
+                    want = expText.slice(1);
+                  }
+                }
+                if (want === "") {
+                  if (!node || node.nodeType !== 3) {
+                    const tn = document.createTextNode(expText);
+                    node ? cur.insertBefore(tn, node) : cur.appendChild(tn);
+                    node = tn;
+                  } else if (node.nodeValue.length > 0) {
+                    if (nextSib && typeof node.splitText === "function") {
+                      node.splitText(0);
+                      if (expText !== "") node.nodeValue = expText;
+                    } else { ok = false; break; }
+                  } else if (expText !== "") {
+                    node.nodeValue = expText;
+                  }
+                } else if (node && node.nodeType === 3 && node.nodeValue === want) {
+                  if (want !== expText) node.nodeValue = expText;
+                } else if (node && node.nodeType === 3 && nextSib && node.nodeValue.length > want.length &&
+                           node.nodeValue.startsWith(want) && typeof node.splitText === "function") {
+                  node.splitText(want.length);
+                  if (want !== expText) node.nodeValue = expText;
+                } else {
+                  ok = false; break;
+                }
+              }
+            } else if (!node || node.nodeType !== 1 || (pNode && pNode.nodeType === 1 && node.tagName.toLowerCase() !== pNode.tagName.toLowerCase())) {
+              ok = false; break;
+            }
+            refs[off] = node;
+            pRefs[off] = pNode;
+          }
+          if (!ok) { mismatch = true; break; }
+          live.__bh = base;
+          nodes[base] = live;
+          for (let j = 0; j < sc; j++) {
+            const nd = refs[j + 1], did = base + 1 + j;
+            nd.__bh = did;
+            nodes[did] = nd;
+          }
+          if (entry.leaf) live.__bspan = sc;
+          for (let j = 0; j < nb; j++) {
+            const el = refs[binds[j * 3]], ev = binds[j * 3 + 1], sl = binds[j * 3 + 2];
+            if (el) {
+              bindOne(el, ev, ev === 36 ? 1 : 0, sl);
+              if (!attached.has(ev)) ensureDelegated(ev);
+            }
+          }
+          adoptCursors.set(par, ci + 1);
+          adopted++;
+          break;
+        }
         default:
           throw new Error(`unknown BWOP opcode ${op}`);
       }
@@ -920,6 +1065,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     flushFrag();
     if (lastTpl !== null) {
       for (const e of templates.values()) if (e.refs) e.refs.fill(null);
+    }
+    if (!mismatch && adoptCursors) {
+      for (const [p, used] of adoptCursors) {
+        if ((p.childNodes?.length || 0) !== used) { mismatch = true; break; }
+      }
     }
 
     if (mismatch) return { ok: false, adopted, created, ops: count, restoreMeta, postCmds };

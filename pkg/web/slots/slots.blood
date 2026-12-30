@@ -442,12 +442,27 @@ pub fn Template.instance(t: Template, base_node_id: u32) -> Instance {
     Instance { base: base_node_id, span: t.span() }
 }
 
+priv fn push_adopt_slots_head(mut b: web.OpBuffer, tpl_id: u32, attach_code: u32, base_node_id: u32, n_texts: u8) {
+    b.body.push_byte(web.internal.OP_ADOPT_SLOTS)
+    b.body.push_u32_le(tpl_id)
+    b.body.push_u32_le(attach_code)
+    b.body.push_u32_le(base_node_id)
+    b.body.push_byte(n_texts)
+    b.count += 1u32
+}
+
 /// Allocates `t.span()` DOM IDs, clones the template (detached), and returns its `Instance`.
+/// During `HOST_ADOPT`, a detached mount cannot be matched to an SSR parent cursor, so it emits
+/// a detached `OP_ADOPT_SLOTS` (`attach_code = 0`) that triggers a clean remount fallback.
 pub fn Template.mount<Msg>(t: Template, mut arena: Arena<Msg>) -> Instance {
     let span = t.span()
     let base = arena.alloc_node_ids(span)
     arena.ensure_template(t)
-    arena.ops.spawn_slots_head(t.id, 0u32, base, 0u8)
+    if arena.adopting {
+        push_adopt_slots_head(mut arena.ops, t.id, 0u32, base, 0u8)
+    } else {
+        arena.ops.spawn_slots_head(t.id, 0u32, base, 0u8)
+    }
     arena.ops.spawn_slots_binds(0u8)
     Instance { base, span }
 }
@@ -482,7 +497,11 @@ pub fn Template.spawn<Msg>(
     arena.ensure_template(t)
     if fits {
         let attach_code = if attach_parent == SLOT_NONE { 0u32 } else { attach_parent + 1u32 }
-        arena.ops.spawn_slots_head(t.id, attach_code, base, nt.to_u8())
+        if arena.adopting {
+            push_adopt_slots_head(mut arena.ops, t.id, attach_code, base, nt.to_u8())
+        } else {
+            arena.ops.spawn_slots_head(t.id, attach_code, base, nt.to_u8())
+        }
         for i in 0..nt {
             arena.ops.spawn_slots_text(text_slots[i].off.to_u8(), text_vals[i])
         }
@@ -491,6 +510,10 @@ pub fn Template.spawn<Msg>(
             let bi = binds[i]
             arena.ops.spawn_slots_bind(bi.slot.off.to_u8(), bi.kind, bi.handler)
         }
+    } else if arena.adopting {
+        // Unfused (>255 slots/binds) adoption signals mismatch so the host cleanly remounts.
+        push_adopt_slots_head(mut arena.ops, t.id, 0u32, base, 0u8)
+        arena.ops.spawn_slots_binds(0u8)
     } else {
         arena.ops.spawn_slots_head(t.id, 0u32, base, 0u8)
         arena.ops.spawn_slots_binds(0u8)
@@ -540,6 +563,7 @@ pub struct Arena<Msg> {
     priv slots: Vec<Option<(Msg, u8)>>
     priv free_slots: Vec<u32>
     priv pending_free: Vec<u32>
+    priv adopting: bool
 }
 
 pub fn Arena.new<Msg>() -> Arena<Msg> {
@@ -552,13 +576,20 @@ pub fn Arena.new<Msg>() -> Arena<Msg> {
         slots: [],
         free_slots: [],
         pending_free: [],
+        adopting: false,
     }
 }
+
+/// Whether this arena is currently emitting `OP_ADOPT_SLOTS` for in-place SSR hydration.
+pub fn Arena.is_adopting<Msg>(a: Arena<Msg>) -> bool { a.adopting }
+
+priv fn set_arena_adopting<Msg>(mut a: Arena<Msg>, on: bool) { a.adopting = on }
 
 /// Starts a new patch batch, incrementing `epoch` and clearing `ops`.
 pub fn Arena.begin<Msg>(mut a: Arena<Msg>) {
     a.epoch += 1u32
     a.ops.clear(a.epoch)
+    a.adopting = false
 }
 
 /// Allocates a unique template ID for `Template.Builder.new`.
@@ -654,6 +685,7 @@ pub fn Arena.reset<Msg>(mut a: Arena<Msg>) {
     a.slots.clear()
     a.free_slots.clear()
     a.pending_free.clear()
+    a.adopting = false
 }
 
 /// Minimal `std.Storable` host wrapper for VDOM-free freestanding `wasm32` islands and SPAs.

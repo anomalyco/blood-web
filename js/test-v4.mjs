@@ -897,4 +897,283 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   }
 }
 
-console.log("ok: test-v4.mjs (10/10 groups passed)");
+// 11. blood-core: OP_ADOPT_SLOTS (39) markerless in-place SSR adoption & remount fallback.
+{
+  const te = new TextEncoder();
+  class ANode {
+    constructor(tag, type = 1, val = "") {
+      this.tagName = tag.toUpperCase();
+      this.nodeType = type;
+      this.nodeValue = val;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.attrs = new Map();
+      this.listeners = new Map();
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] || null) : null;
+    }
+    appendChild(c) {
+      if (c.nodeType === 11) {
+        const kids = c.childNodes.slice(); c.childNodes = [];
+        for (const k of kids) this.appendChild(k);
+        return c;
+      }
+      c.parentNode = this; this.childNodes.push(c); return c;
+    }
+    insertBefore(c, ref) {
+      if (!ref) return this.appendChild(c);
+      const i = this.childNodes.indexOf(ref);
+      if (i < 0) return this.appendChild(c);
+      c.parentNode = this; this.childNodes.splice(i, 0, c); return c;
+    }
+    removeChild(c) {
+      const i = this.childNodes.indexOf(c);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      c.parentNode = null;
+    }
+    splitText(off) {
+      const head = this.nodeValue.slice(0, off);
+      const tail = this.nodeValue.slice(off);
+      this.nodeValue = head;
+      const next = new ANode("#text", 3, tail);
+      if (this.parentNode) this.parentNode.insertBefore(next, this.nextSibling);
+      return next;
+    }
+    cloneNode(deep) {
+      const n = new ANode(this.tagName, this.nodeType, this.nodeValue);
+      if (deep) for (const k of this.childNodes) n.appendChild(k.cloneNode(true));
+      return n;
+    }
+    set innerHTML(html) {
+      const mk = (tag, ...kids) => { const e = new ANode(tag); for (const k of kids) e.appendChild(k); return e; };
+      const tx = (s) => new ANode("#text", 3, s);
+      let first = null;
+      if (html === "<button> </button>") first = mk("button", tx(" "));
+      else if (html === "<table></table>") first = mk("table");
+      else if (html === "<tr><td> </td></tr>") first = mk("tr", mk("td", tx(" ")));
+      // Simulate HTML5 parser inserting implicit <tbody> inside <template> too:
+      else if (html === "<table><tr><td> </td></tr></table>") first = mk("table", mk("tbody", mk("tr", mk("td", tx(" ")))));
+      else if (html === "<pre> </pre>") first = mk("pre", tx(" "));
+      else if (html === "<textarea> </textarea>") first = mk("textarea", tx(" "));
+      else if (html === "<listing> </listing>") first = mk("listing", tx(" "));
+      else if (html === "<div>  </div>") first = mk("div", tx("  "));
+      else if (html === "<div> <b></b></div>") first = mk("div", tx(" "), mk("b"));
+      this.content = { firstChild: first };
+    }
+    setAttribute(k, v) { this.attrs.set(k, v); }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(n, fn) { this.listeners.set(n, fn); }
+    removeEventListener(n, fn) { if (this.listeners.get(n) === fn) this.listeners.delete(n); }
+    set textContent(v) { this.childNodes = []; this.nodeValue = v; }
+  }
+  const el = (tag, ...kids) => { const n = new ANode(tag); for (const k of kids) n.appendChild(k); return n; };
+  const tx = (s) => new ANode("#text", 3, s);
+  const mkEnc = () => {
+    const ops = []; let arena = ""; let count = 0;
+    const u8 = (v) => ops.push(v & 255);
+    const u32 = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+    const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+    const str = (s) => { const off = arena.length; arena += s; v32(off); v32(s.length); };
+    const defTpl = (id, html, leaf, paths) => {
+      count++; u8(33); u32(id); str(html);
+      count++; u8(35); u32(id); u8(leaf ? 1 : 0); u32(paths.length);
+      for (const p of paths) { u8(p.length); for (const x of p) v32(x); }
+    };
+    const slots = (code, id, attach, base, texts = [], binds = []) => {
+      count++; u8(code); u32(id); u32(attach); u32(base);
+      u8(texts.length); for (const [o, s] of texts) { u8(o); str(s); }
+      u8(binds.length); for (const [o, ev, sl] of binds) { u8(o); u8(ev); u32(sl); }
+    };
+    return {
+      u8, u32, str, defTpl, slots, op(c) { count++; u8(c); },
+      done(epoch = 1) {
+        const sb = te.encode(arena);
+        const out = new Uint8Array(24 + ops.length + sb.length);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, 0x504f5742, true); dv.setUint16(4, 4, true); dv.setUint16(6, 1, true);
+        dv.setUint32(8, epoch, true); dv.setUint32(12, count, true);
+        dv.setUint32(16, ops.length, true); dv.setUint32(20, sb.length, true);
+        out.set(ops, 24); out.set(sb, 24 + ops.length);
+        return out;
+      },
+    };
+  };
+  const origDoc = globalThis.document;
+  const origWarn = console.warn;
+  globalThis.document = {
+    createElement: (t) => new ANode(t, 1),
+    createTextNode: (s) => new ANode("#text", 3, s),
+    createDocumentFragment: () => new ANode("#frag", 11),
+  };
+  const warns = [];
+  console.warn = (...a) => warns.push(a.join(" "));
+  const runAdopt = (root, adoptPatch, remountPatch, onEvent) => {
+    let remounted = false;
+    const rt = {
+      wasmBytes: 0,
+      call(op, _id, input) {
+        if (op === 6) return adoptPatch;
+        if (op === 3) { remounted = true; assert.equal(input[0], 1); return remountPatch; }
+        if (op === 2 && onEvent) return onEvent(input);
+        return new Uint8Array(0);
+      },
+    };
+    const inst = mountIsland(root, rt, 1, "s");
+    return { inst, remounted };
+  };
+  try {
+    // 11a. Basic in-place adoption preserves DOM node identity, binds events, and updates text.
+    {
+      const ssrTxt = tx("5");
+      const ssrBtn = el("button", ssrTxt);
+      const root = el("div", ssrBtn);
+      const e = mkEnc();
+      e.defTpl(1, "<button> </button>", true, [[0]]);
+      e.slots(39, 1, 1, 10, [[1, "5"]], [[0, 1, 7]]);
+      const upd = mkEnc(); upd.op(7); upd.u32(11); upd.str("6");
+      const seen = [];
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0), (inp) => {
+        const dv = new DataView(inp.buffer, inp.byteOffset, inp.byteLength);
+        seen.push(Number(dv.getBigUint64(6, true)));
+        return upd.done(2);
+      });
+      assert.equal(remounted, false);
+      assert.equal(root.childNodes[0], ssrBtn);
+      assert.equal(ssrBtn.childNodes[0], ssrTxt);
+      root.listeners.get("click")({ target: ssrBtn, button: 0, clientX: 0, clientY: 0, preventDefault() {}, stopPropagation() {} });
+      assert.deepEqual(seen, [7]);
+      assert.equal(ssrTxt.nodeValue, "6");
+      inst.unmount();
+    }
+
+    // 11b. Implicit <tbody>: both inside-template and <tr> rows adopted into <table> ChildSlot.
+    {
+      const tdTxt = tx("cell");
+      const ssrTable = el("table", el("tbody", el("tr", el("td", tdTxt))));
+      const root = el("div", ssrTable);
+      const e = mkEnc();
+      e.defTpl(1, "<table><tr><td> </td></tr></table>", true, [[0, 0, 0]]);
+      e.slots(39, 1, 1, 1, [[1, "cell"]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false);
+      assert.equal(root.childNodes[0], ssrTable);
+      assert.equal(tdTxt.__bh, 2);
+      inst.unmount();
+    }
+    {
+      const r1 = el("tr", el("td", tx("a")));
+      const r2 = el("tr", el("td", tx("b")));
+      const ssrTable = el("table", el("tbody", r1, r2));
+      const root = el("div", ssrTable);
+      const e = mkEnc();
+      e.defTpl(1, "<table></table>", false, []);
+      e.defTpl(2, "<tr><td> </td></tr>", true, [[0, 0]]);
+      e.slots(39, 1, 1, 1);
+      e.slots(39, 2, 2, 10, [[1, "a"]]);
+      e.slots(39, 2, 2, 20, [[1, "b"]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false);
+      assert.equal(r1.__bh, 10);
+      assert.equal(r2.__bh, 20);
+      inst.unmount();
+    }
+
+    // 11c. <pre>, <textarea>, <listing> stripped leading newline (including lone "\n").
+    for (const tag of ["pre", "textarea", "listing"]) {
+      const ssrEl = el(tag, tx("hi")); // browser stripped leading '\n'
+      const root = el("div", ssrEl);
+      const e = mkEnc();
+      e.defTpl(1, `<${tag}> </${tag}>`, true, [[0]]);
+      e.slots(39, 1, 1, 1, [[1, "\nhi"]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false, tag);
+      assert.equal(root.childNodes[0], ssrEl);
+      assert.equal(ssrEl.childNodes[0].nodeValue, "\nhi");
+      inst.unmount();
+    }
+    {
+      const ssrPre = el("pre"); // lone "\n" stripped to empty element
+      const root = el("div", ssrPre);
+      const e = mkEnc();
+      e.defTpl(1, "<pre> </pre>", true, [[0]]);
+      e.slots(39, 1, 1, 1, [[1, "\n"]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false);
+      assert.equal(ssrPre.childNodes[0].nodeValue, "\n");
+      inst.unmount();
+    }
+
+    // 11d. Empty and adjacent text slots via UTF-16 splitText (including surrogate pairs).
+    for (const [ssr, a, b] of [["😀ok", "😀", "ok"], ["world", "", "world"], ["hello", "hello", ""], ["", "", ""]]) {
+      const ssrDiv = ssr ? el("div", tx(ssr)) : el("div");
+      const root = el("div", ssrDiv);
+      const e = mkEnc();
+      e.defTpl(1, "<div>  </div>", true, [[0], [1]]);
+      e.slots(39, 1, 1, 1, [[1, a], [2, b]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false, `${a}|${b}`);
+      assert.equal(ssrDiv.childNodes.length, 2);
+      assert.equal(ssrDiv.childNodes[0].nodeValue, a);
+      assert.equal(ssrDiv.childNodes[1].nodeValue, b);
+      assert.equal(ssrDiv.childNodes[0].__bh, 2);
+      assert.equal(ssrDiv.childNodes[1].__bh, 3);
+      inst.unmount();
+    }
+    {
+      // Empty text slot before a sibling element inserts before <b>.
+      const ssrB = el("b");
+      const ssrDiv = el("div", ssrB);
+      const root = el("div", ssrDiv);
+      const e = mkEnc();
+      e.defTpl(1, "<div> <b></b></div>", true, [[0], [1]]);
+      e.slots(39, 1, 1, 1, [[1, ""]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false);
+      assert.equal(ssrDiv.childNodes[0].nodeType, 3);
+      assert.equal(ssrDiv.childNodes[0].nodeValue, "");
+      assert.equal(ssrDiv.childNodes[1], ssrB);
+      inst.unmount();
+    }
+
+    // 11e. Mismatches (tag, text, trailing text, extra sibling, detached attach=0) cleanly remount.
+    const mkRemount = () => {
+      const rm = mkEnc();
+      rm.op(27); // CLEAR_ROOT
+      rm.defTpl(1, "<button> </button>", true, [[0]]);
+      rm.slots(36, 1, 1, 1, [[1, "1"]]);
+      return rm.done(2);
+    };
+    const mkAdoptBtn = (attach = 1) => {
+      const e = mkEnc();
+      e.defTpl(1, "<button> </button>", true, [[0]]);
+      e.slots(39, 1, attach, 1, [[1, "1"]]);
+      return e.done(1);
+    };
+    const badCases = [
+      ["tag", el("div", el("span", tx("1"))), mkAdoptBtn(1)],
+      ["text", el("div", el("button", tx("2"))), mkAdoptBtn(1)],
+      ["trailing-text", el("div", el("button", tx("10"))), mkAdoptBtn(1)],
+      ["extra-sibling", el("div", el("button", tx("1")), el("button", tx("2"))), mkAdoptBtn(1)],
+      ["detached", el("div", el("button", tx("1"))), mkAdoptBtn(0)],
+    ];
+    warns.length = 0;
+    for (const [label, root, patch] of badCases) {
+      const { inst, remounted } = runAdopt(root, patch, mkRemount());
+      assert.equal(remounted, true, label);
+      assert.equal(root.childNodes.length, 1, label);
+      assert.equal(root.childNodes[0].tagName, "BUTTON", label);
+      assert.equal(root.childNodes[0].childNodes[0].nodeValue, "1", label);
+      inst.unmount();
+    }
+    assert.equal(warns.length, badCases.length);
+  } finally {
+    globalThis.document = origDoc;
+    console.warn = origWarn;
+  }
+}
+
+console.log("ok: test-v4.mjs (11/11 groups passed)");

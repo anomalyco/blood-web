@@ -428,13 +428,38 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
 }
 
 priv fn diff_extras(old_t: Tree, oei_u: u32, mut new_t: Tree, ni: u64, nei_u: u32, h: u32, mut ops: OpBuffer) {
-    if nei_u == NO_NODE {
+    let has_old = oei_u != NO_NODE
+    let has_new = nei_u != NO_NODE
+    let oei = if has_old { oei_u.to_u64() } else { 0u64 }
+    let nei = if has_new { nei_u.to_u64() } else { 0u64 }
+    if has_old {
+        let empty: [u8; 0] = []
+        let osv = old_t.strs.view_of()
+        for i in 0..old_t.extras[oei].str_props.len() {
+            let op = old_t.extras[oei].str_props[i]
+            let kept = has_new && (for j in 0..new_t.extras[nei].str_props.len() {
+                if tree_span_eq(old_t, op.name, new_t, new_t.extras[nei].str_props[j].name) { break true }
+            } else { false })
+            if !kept {
+                let olo = op.name.off.to_u64()
+                ops.set_prop_str_b(h, osv[olo..(olo + op.name.len.to_u64())], empty)
+            }
+        }
+        for i in 0..old_t.extras[oei].bool_props.len() {
+            let op = old_t.extras[oei].bool_props[i]
+            let kept = has_new && (for j in 0..new_t.extras[nei].bool_props.len() {
+                if tree_span_eq(old_t, op.name, new_t, new_t.extras[nei].bool_props[j].name) { break true }
+            } else { false })
+            if !kept {
+                let olo = op.name.off.to_u64()
+                ops.set_prop_bool_b(h, osv[olo..(olo + op.name.len.to_u64())], false)
+            }
+        }
+    }
+    if !has_new {
         new_t.nodes[ni].bindings_dirty = false
         return
     }
-    let nei = nei_u.to_u64()
-    let has_old = oei_u != NO_NODE
-    let oei = if has_old { oei_u.to_u64() } else { 0u64 }
     let nsp = new_t.extras[nei].str_props.len()
     for j in 0..nsp {
         let np = new_t.extras[nei].str_props[j]

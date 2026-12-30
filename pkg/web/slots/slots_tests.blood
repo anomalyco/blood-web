@@ -85,7 +85,7 @@ priv fn skip_op_payload(body: [u8], op: u8, mut p: u64) {
             p += 1u64
             for _ in 0..d { let _ = read_uleb(body, mut p) }
         }
-    } else if op == web.internal.OP_SPAWN_SLOTS {
+    } else if op == web.internal.OP_SPAWN_SLOTS || op == web.internal.OP_ADOPT_SLOTS {
         let nt = body[p + 12u64].to_u64()
         p += 13u64
         for _ in 0..nt { p += 1u64; skip_sref(body, mut p) }
@@ -512,7 +512,7 @@ test "serve handles INIT, OPEN, ADOPT, READ, EVENT, and CLOSE" {
     let need = dispatch<CounterState, Msg>(counter_init, counter_mount, counter_event, web.internal.HOST_ADOPT, h, 1u32, empty, mut tiny)
     assert need > web.internal.BWOP_HEADER_LEN
     assert dispatch<CounterState, Msg>(counter_init, counter_mount, counter_event, web.internal.HOST_READ, h, 1u32, empty, mut out) == need
-    assert out[web.internal.BWOP_HEADER_LEN] == web.internal.OP_CLEAR_ROOT
+    assert out[web.internal.BWOP_HEADER_LEN] == web.internal.OP_DEF_TEMPLATE
 
     let ev = web.WireOut.new()
     ev.u8(web.internal.IN_DOM); ev.u32(1u32); ev.u8(web.EV_CLICK); ev.u64(0u64); ev.bytes(empty)
