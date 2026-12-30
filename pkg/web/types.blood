@@ -138,6 +138,7 @@ pub enum Aria {
 
 /// Tier 1 declarative page actions that run with `blood-tap.js` and zero WASM.
 /// `Copy` sets `data-bw-copied="1"` for 1400 ms after a successful clipboard write (useful for styling icon-only buttons).
+/// `done` replaces the label only on text-only buttons; buttons with child elements or no text keep their content.
 @derive(Eq, Show)
 pub enum Tap {
     Copy { text: str, done: str = "Copied" }
@@ -299,13 +300,14 @@ pub fn Form.from_urlencoded(raw: str) -> Form {
     f
 }
 
+/// Percent-encodes names and values so `Form.from_urlencoded` reads back the same pairs.
 pub fn Form.to_urlencoded(f: Form) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..f.items.len() {
         if i > 0u64 { out.push_byte('&') }
-        out.push_str(f.items[i].0)
+        push_form_encoded(mut out, f.items[i].0)
         out.push_byte('=')
-        out.push_str(f.items[i].1)
+        push_form_encoded(mut out, f.items[i].1)
     }
     std.text.from_utf8_lossy(out.view_of())
 }
