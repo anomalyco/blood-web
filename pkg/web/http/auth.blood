@@ -1,0 +1,108 @@
+/// HTTP seam connecting `pkg/http` requests and responses to `web.auth`:
+/// strict Bearer-before-cookie extraction, `HttpOnly` session cookies, mutation CSRF
+/// checks, and JSON auth error responses.
+namespace web.http
+
+/// Options for formatting `Set-Cookie` session headers. Cookies are always `HttpOnly`.
+@derive(Eq, Show)
+pub struct SessionCookieOptions {
+    pub name: str = "bw_session"
+    pub path: str = "/"
+    pub max_age_s: i64 = 604_800i64
+    pub secure: bool = true
+    pub same_site: http.SameSite = .Lax
+}
+
+/// Options for `check_mutation_csrf`.
+@derive(Eq, Show)
+pub struct CsrfOptions {
+    pub allowed_origin: str = ""
+    pub require_json: bool = false
+}
+
+/// Extracts a `web.auth.Credential` from `req` with strict `Authorization` precedence.
+///
+/// If an `Authorization` header is present at all (including empty, non-UTF-8, another
+/// scheme, or a malformed `Bearer` value), this returns `.Bearer(token)` or
+/// `.MalformedBearer` and never falls back to the session cookie.
+pub fn extract_credential(req: http.Request, cookie_name: str = "bw_session") -> web.auth.Credential {
+    let has_auth = (try http.header(req.rx.view_of(), req.head, "Authorization")) is .Ok(_)
+    if has_auth {
+        return match req.bearer() {
+            .Some(tok) => .Bearer(tok),
+            .None => .MalformedBearer,
+        }
+    }
+    let .Some(cookie_hdr) = req.header("Cookie") else { return .None }
+    match http.Cookie.get(cookie_hdr, cookie_name) {
+        .Some(v) if !v.is_empty() => .Cookie(v),
+        _ => .None,
+    }
+}
+
+/// Formats a `Set-Cookie` header value for `token` with `HttpOnly` always enabled.
+/// Returns `""` if `http.Cookie.format` rejects invalid RFC 6265 characters or
+/// `SameSite.None` without `secure: true`.
+pub fn session_cookie_header(token: str, o: SessionCookieOptions = SessionCookieOptions {}) -> str {
+    let age: u64 = if o.max_age_s <= 0i64 { 0u64 } else { o.max_age_s.to_u64() }
+    let attrs = http.CookieOptions {
+        http_only: true,
+        secure: o.secure,
+        same_site: o.same_site,
+        path: o.path.clone(),
+        max_age: .Some(age),
+    }
+    http.Cookie.format(o.name, token, attrs) ?? ""
+}
+
+/// Formats a `Set-Cookie` header value that clears the session cookie (`Max-Age=0`,
+/// empty value, `HttpOnly` always enabled). Returns `""` if rejected by `http.Cookie.format`.
+pub fn clear_session_cookie_header(o: SessionCookieOptions = SessionCookieOptions {}) -> str {
+    let attrs = http.CookieOptions {
+        http_only: true,
+        secure: o.secure,
+        same_site: o.same_site,
+        path: o.path.clone(),
+        max_age: .Some(0u64),
+    }
+    http.Cookie.format(o.name, "", attrs) ?? ""
+}
+
+/// Checks CSRF on `req` for cookie-authenticated mutations.
+/// Safe methods (`GET`, `HEAD`, `OPTIONS`) and non-cookie (bearer) requests return `true`.
+/// Cookie-authenticated mutations must pass `check_csrf` and, when `o.require_json` is
+/// true, carry an `application/json` `Content-Type` media type (case-insensitive).
+pub fn check_mutation_csrf(
+    req: http.Request,
+    via_cookie: bool,
+    o: CsrfOptions = CsrfOptions {},
+) -> bool {
+    match req.method() {
+        .Get | .Head | .Options => return true,
+        _ => {},
+    }
+    if !via_cookie { return true }
+    if !check_csrf(req, o.allowed_origin) { return false }
+    if o.require_json {
+        let ct = req.header("Content-Type") ?? ""
+        let semi = ct.find(";") ?? ct.len()
+        let media = ct[0u64..semi].trim()
+        if !web.eq_ci(media, "application/json") { return false }
+    }
+    true
+}
+
+/// Builds a JSON error response `{"error":"<code>"}` for `err` with `Cache-Control: no-store`,
+/// `X-Content-Type-Options: nosniff`, and `WWW-Authenticate: Bearer` on token/auth 401s.
+pub fn auth_error_response(err: web.auth.Error) -> http.Response {
+    let status = err.http_status()
+    let body = "{\"error\":\"${err.code()}\"}"
+    let resp = http.Response.text(status, move body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+    match err {
+        .Unauthenticated | .Expired | .InvalidToken => resp.with_header("WWW-Authenticate", "Bearer"),
+        _ => resp,
+    }
+}
