@@ -2483,7 +2483,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   assert.equal(listeners.size, 0, "all interact wake listeners must be removed after first wake");
 }
 
-// 24. blood-tap.js sets and clears data-bw-copied="1" on copy buttons.
+// 24. blood-tap.js sets and clears data-bw-copied="1" on copy buttons and only swaps text-only labels.
 {
   const origDoc = globalThis.document;
   const origNav = globalThis.navigator;
@@ -2525,6 +2525,30 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     timerFn();
     assert.equal(el.textContent, "Copy");
     assert.equal(el.getAttribute("data-bw-copied"), null);
+
+    // Icon-only, icon + label, and empty buttons keep their content and still get data-bw-copied.
+    for (const [firstElementChild, text] of [[{}, ""], [{}, "Copy"], [null, ""]]) {
+      const iconAttrs = new Map([["data-bw-tap", "copy"], ["data-bw-copy", "icon"]]);
+      let writes = 0;
+      const icon = {
+        firstElementChild,
+        get textContent() { return text; },
+        set textContent(_) { writes++; },
+        dataset: {},
+        getAttribute: (k) => iconAttrs.get(k) ?? null,
+        setAttribute: (k, v) => iconAttrs.set(k, String(v)),
+        removeAttribute: (k) => iconAttrs.delete(k),
+        closest: () => icon,
+      };
+      clickHandler({ target: icon });
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(copiedText, "icon");
+      assert.equal(icon.getAttribute("data-bw-copied"), "1");
+      timerFn();
+      assert.equal(icon.getAttribute("data-bw-copied"), null);
+      assert.equal(writes, 0, "copy must not replace child elements or fill an empty button");
+    }
   } finally {
     if (origDoc === undefined) delete globalThis.document;
     else globalThis.document = origDoc;

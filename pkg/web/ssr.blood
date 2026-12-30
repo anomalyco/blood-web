@@ -391,6 +391,17 @@ pub fn SsrSink.push_text(mut s: SsrSink, text: str) {
     push_escaped(mut s.out, text)
 }
 
+/// Place of the innermost open element's children.
+pub fn SsrSink.html_place(s: SsrSink) -> HtmlPlace {
+    let place: HtmlPlace = .Wrapped
+    for i in 0..s.stack.len() {
+        let f = s.stack[i]
+        let lo = f.tag_off.to_u64()
+        place = HtmlPlace.inside(place, std.text.from_utf8_lossy(s.tag_buf.view_of()[lo..(lo + f.tag_len.to_u64())]))
+    }
+    place
+}
+
 pub fn SsrSink.push_raw_str(mut s: SsrSink, html: str) {
     if s.suppress_depth > 0u32 { return }
     if s.tag_open { s.flush_open() }
@@ -544,8 +555,31 @@ pub struct RenderedPage {
     pub island_count: u64
 }
 
+priv fn is_literal_text_tag(tag: str) -> bool { eq_ci(tag, "script") || eq_ci(tag, "style") }
+
 priv fn is_raw_text_tag(tag: str) -> bool {
-    eq_ci(tag, "script") || eq_ci(tag, "style") || eq_ci(tag, "textarea") || eq_ci(tag, "title")
+    is_literal_text_tag(tag) || eq_ci(tag, "textarea") || eq_ci(tag, "title")
+}
+
+/// Whether island SSR wraps `View.html` in a `<span>`. Shared by SSR and adoption.
+@derive(Copy, Eq, Show)
+priv enum HtmlPlace {
+    Wrapped
+    /// Directly inside an element whose content is text, or where HTML parsers drop or move a `<span>`.
+    Bare
+    /// Anywhere inside `<svg>` or `<math>`, where a `<span>` ends the graphic.
+    Foreign
+}
+
+/// Place of the children of a `tag` element that is itself at `outer`.
+pub fn HtmlPlace.inside(outer: HtmlPlace, tag: str) -> HtmlPlace {
+    if outer is .Foreign { return if eq_ci(tag, "foreignObject") { .Wrapped } else { .Foreign } }
+    if eq_ci(tag, "svg") || eq_ci(tag, "math") { return .Foreign }
+    if is_raw_text_tag(tag) { return .Bare }
+    for t in ["option", "optgroup", "select", "table", "thead", "tbody", "tfoot", "tr", "colgroup"] {
+        if eq_ci(tag, t) { return .Bare }
+    }
+    .Wrapped
 }
 
 priv fn skip_raw_text_end(html: str, start: u64, tag: str) -> u64 {

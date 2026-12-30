@@ -46,6 +46,9 @@ priv struct ViewCore {
     pub has_island: bool
     pub has_tap: bool
     pub feat_mask: u8
+    /// Wraps `View.html` in the `<span>` that `OP_CREATE_HTML` creates (island SSR only,
+    /// where `HtmlPlace` allows it).
+    pub html_span: bool
 }
 
 pub fn ViewCore.new_render_with(move store: Store, move tree: Tree, move memos: MemoStore, memo_enabled: bool) -> ViewCore {
@@ -70,6 +73,7 @@ pub fn ViewCore.new_render_with(move store: Store, move tree: Tree, move memos: 
         has_island: false,
         has_tap: false,
         feat_mask: 0u8,
+        html_span: false,
     }
 }
 
@@ -95,6 +99,7 @@ pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
             has_island: false,
             has_tap: false,
             feat_mask: 0u8,
+            html_span: false,
         }
     }
     ViewCore.new_render_with(move store, Tree.new(), MemoStore.new(), false)
@@ -121,6 +126,7 @@ pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
         has_island: false,
         has_tap: false,
         feat_mask: 0u8,
+        html_span: false,
     }
 }
 
@@ -177,6 +183,7 @@ pub fn ViewCore.new_route_with(move store: Store, move memos: MemoStore, move ta
         has_island: false,
         has_tap: false,
         feat_mask: 0u8,
+        html_span: false,
     }
 }
 
@@ -279,12 +286,30 @@ pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
     let _ = Tree.push_node(mut c.tree, parent, Node.new(.Text, sp, 0u64, 0u32, 0u32))
 }
 
+priv fn html_place(c: ViewCore) -> HtmlPlace {
+    if use_ssr_sink(c) { return SsrSink.html_place(c.ssr) }
+    let place: HtmlPlace = .Wrapped
+    for i in 0..c.open_stack.len() {
+        place = HtmlPlace.inside(place, Tree.span_str(c.tree, c.tree.nodes[c.open_stack[i].to_u64()].text))
+    }
+    place
+}
+
 pub fn ViewCore.push_raw_html(mut c: ViewCore, s: str) {
-    if use_ssr_sink(c) { SsrSink.push_raw_str(mut c.ssr, s); return }
     if c.is_route() { return }
+    if c.html_span && (html_place(c) is .Wrapped) {
+        let wrapped = std.bytes.of_str("<span>${s}</span>")
+        ViewCore.push_raw_bytes(mut c, wrapped)
+        return
+    }
+    if use_ssr_sink(c) { SsrSink.push_raw_str(mut c.ssr, s); return }
     let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    // `<style>` and `<script>` hold literal text, so the client needs a text node, not a `<span>`.
+    let literal = !c.is_ssr() && parent != NO_NODE
+        && is_literal_text_tag(Tree.span_str(c.tree, c.tree.nodes[parent.to_u64()].text))
+    let kind: NodeKind = if literal { .Text } else { .RawHtml }
     let sp = Tree.intern(mut c.tree, s)
-    let _ = Tree.push_node(mut c.tree, parent, Node.new(.RawHtml, sp, 0u64, 0u32, 0u32))
+    let _ = Tree.push_node(mut c.tree, parent, Node.new(kind, sp, 0u64, 0u32, 0u32))
 }
 
 pub fn ViewCore.push_raw_bytes(mut c: ViewCore, html: [u8]) {

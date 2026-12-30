@@ -190,6 +190,10 @@ priv fn hex_digit(n: u8) -> u8 {
     if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
 }
 
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
 /// Lowercase hex encoding for compact, attribute-safe binary props.
 pub fn hex_encode(bytes: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
@@ -240,6 +244,23 @@ pub fn percent_decode(s: str, plus_space: bool) -> str {
         }
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Appends `s` as an `application/x-www-form-urlencoded` name or value (space becomes `+`).
+priv fn push_form_encoded(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if alnum || b == '*' || b == '-' || b == '.' || b == '_' {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper(b >> 4u8))
+            out.push_byte(hex_digit_upper(b & 15u8))
+        }
+    }
 }
 
 /// Reads the first query parameter named `name` from a URL or raw query string.

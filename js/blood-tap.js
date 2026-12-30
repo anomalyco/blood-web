@@ -1,5 +1,6 @@
 // blood-tap.js — Tier 1 declarative page actions (zero WASM).
 // Copy buttons receive `data-bw-copied="1"` for 1400 ms after a successful clipboard write.
+// The label swaps to `data-bw-done` only on text-only buttons; child elements and empty buttons are left alone.
 document.addEventListener("click", (e) => {
   const el = e.target?.closest?.("[data-bw-tap]");
   if (!el) return;
@@ -23,14 +24,15 @@ document.addEventListener("click", (e) => {
   } else if (kind === "copy") {
     const text = el.getAttribute("data-bw-copy") ?? "";
     const done = el.getAttribute("data-bw-done") || "Copied";
-    const orig = el.dataset.bwOrig ?? (el.dataset.bwOrig = el.textContent || "Copy");
     if (!navigator.clipboard?.writeText) return;
+    const swap = !el.firstElementChild && el.textContent.trim() !== "";
+    const orig = swap ? (el.dataset.bwOrig ??= el.textContent) : "";
     navigator.clipboard.writeText(text).then(() => {
-      el.textContent = done;
+      if (swap) el.textContent = done;
       el.setAttribute("data-bw-copied", "1");
       clearTimeout(el._bwT);
       el._bwT = setTimeout(() => {
-        el.textContent = orig;
+        if (swap) el.textContent = orig;
         el.removeAttribute("data-bw-copied");
       }, 1400);
     }).catch(() => {});
