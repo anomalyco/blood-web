@@ -4,9 +4,11 @@
 namespace web.http
 
 /// Options for formatting `Set-Cookie` session headers. Cookies are always `HttpOnly`.
+/// Defaults to `__Host-bw_session` (requires `secure: true` and `path: "/"`). For local
+/// HTTP development with `secure: false`, pass an explicit name such as `"bw_session"`.
 @derive(Eq, Show)
 pub struct SessionCookieOptions {
-    pub name: str = "bw_session"
+    pub name: str = "__Host-bw_session"
     pub path: str = "/"
     pub max_age_s: i64 = 604_800i64
     pub secure: bool = true
@@ -20,14 +22,33 @@ pub struct CsrfOptions {
     pub require_json: bool = false
 }
 
+priv fn has_duplicate_header(rx: [u8], lines: std.bytes.Span, first: std.bytes.Span, name: str) -> bool {
+    let end = lines.off.to_u64() + lines.len.to_u64()
+    if end > rx.len() || end > std.u32.MAX.to_u64() { return false }
+    let pos = first.off.to_u64() + first.len.to_u64()
+    while pos + 1u64 < end && !(rx[pos] == 13u8 && rx[pos + 1u64] == 10u8) {
+        pos += 1u64
+    }
+    let next_off = pos + 2u64
+    if next_off >= end { return false }
+    let rest = std.bytes.Span {
+        off: next_off.to_u32(),
+        len: (end - next_off).to_u32(),
+    }
+    (try http.header_in(rx, rest, name)) is .Ok(_)
+}
+
 /// Extracts a `web.auth.Credential` from `req` with strict `Authorization` precedence.
 ///
 /// If an `Authorization` header is present at all (including empty, non-UTF-8, another
-/// scheme, or a malformed `Bearer` value), this returns `.Bearer(token)` or
-/// `.MalformedBearer` and never falls back to the session cookie.
-pub fn extract_credential(req: http.Request, cookie_name: str = "bw_session") -> web.auth.Credential {
-    let has_auth = (try http.header(req.rx.view_of(), req.head, "Authorization")) is .Ok(_)
-    if has_auth {
+/// scheme, duplicate headers, or a malformed `Bearer` value), this returns `.Bearer(token)`
+/// or `.MalformedBearer` and never falls back to the session cookie.
+pub fn extract_credential(req: http.Request, cookie_name: str = "__Host-bw_session") -> web.auth.Credential {
+    let rx = req.rx.view_of()
+    if (try http.header_in(rx, req.head.headers, "Authorization")) is .Ok(first) {
+        if has_duplicate_header(rx, req.head.headers, first, "Authorization") {
+            return .MalformedBearer
+        }
         return match req.bearer() {
             .Some(tok) => .Bearer(tok),
             .None => .MalformedBearer,
@@ -40,10 +61,16 @@ pub fn extract_credential(req: http.Request, cookie_name: str = "bw_session") ->
     }
 }
 
+priv fn valid_cookie_prefix(o: SessionCookieOptions) -> bool {
+    !(o.name.starts_with("__Host-") && (!o.secure || o.path != "/"))
+}
+
 /// Formats a `Set-Cookie` header value for `token` with `HttpOnly` always enabled.
-/// Returns `""` if `http.Cookie.format` rejects invalid RFC 6265 characters or
+/// Returns `.None` if `o.name` starts with `__Host-` without `secure: true` and
+/// `path: "/"`, or if `http.Cookie.format` rejects invalid RFC 6265 characters or
 /// `SameSite.None` without `secure: true`.
-pub fn session_cookie_header(token: str, o: SessionCookieOptions = SessionCookieOptions {}) -> str {
+pub fn session_cookie_header(token: str, o: SessionCookieOptions = SessionCookieOptions {}) -> Option<str> {
+    if !valid_cookie_prefix(o) { return .None }
     let age: u64 = if o.max_age_s <= 0i64 { 0u64 } else { o.max_age_s.to_u64() }
     let attrs = http.CookieOptions {
         http_only: true,
@@ -52,12 +79,14 @@ pub fn session_cookie_header(token: str, o: SessionCookieOptions = SessionCookie
         path: o.path.clone(),
         max_age: .Some(age),
     }
-    http.Cookie.format(o.name, token, attrs) ?? ""
+    http.Cookie.format(o.name, token, attrs)
 }
 
 /// Formats a `Set-Cookie` header value that clears the session cookie (`Max-Age=0`,
-/// empty value, `HttpOnly` always enabled). Returns `""` if rejected by `http.Cookie.format`.
-pub fn clear_session_cookie_header(o: SessionCookieOptions = SessionCookieOptions {}) -> str {
+/// empty value, `HttpOnly` always enabled). Returns `.None` if `o.name` starts with
+/// `__Host-` without `secure: true` and `path: "/"`, or if rejected by `http.Cookie.format`.
+pub fn clear_session_cookie_header(o: SessionCookieOptions = SessionCookieOptions {}) -> Option<str> {
+    if !valid_cookie_prefix(o) { return .None }
     let attrs = http.CookieOptions {
         http_only: true,
         secure: o.secure,
@@ -65,23 +94,24 @@ pub fn clear_session_cookie_header(o: SessionCookieOptions = SessionCookieOption
         path: o.path.clone(),
         max_age: .Some(0u64),
     }
-    http.Cookie.format(o.name, "", attrs) ?? ""
+    http.Cookie.format(o.name, "", attrs)
 }
 
-/// Checks CSRF on `req` for cookie-authenticated mutations.
-/// Safe methods (`GET`, `HEAD`, `OPTIONS`) and non-cookie (bearer) requests return `true`.
-/// Cookie-authenticated mutations must pass `check_csrf` and, when `o.require_json` is
+/// Checks CSRF on `req` for state-changing requests.
+/// Safe methods (`GET`, `HEAD`, `OPTIONS`) and `.Bearer(_)` credentials return `true`.
+/// All other credentials (`.None`, `.Cookie(_)`, and `.MalformedBearer`) must pass
+/// `check_csrf` (preventing login/signup CSRF by default) and, when `o.require_json` is
 /// true, carry an `application/json` `Content-Type` media type (case-insensitive).
 pub fn check_mutation_csrf(
     req: http.Request,
-    via_cookie: bool,
+    cred: web.auth.Credential,
     o: CsrfOptions = CsrfOptions {},
 ) -> bool {
     match req.method() {
         .Get | .Head | .Options => return true,
         _ => {},
     }
-    if !via_cookie { return true }
+    if cred is .Bearer(_) { return true }
     if !check_csrf(req, o.allowed_origin) { return false }
     if o.require_json {
         let ct = req.header("Content-Type") ?? ""

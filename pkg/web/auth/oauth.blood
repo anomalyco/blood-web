@@ -42,9 +42,11 @@ priv fn push_query_param(mut out: str, key: str, value: str) {
 }
 
 /// Builds an OAuth 2.0 authorization URL with `response_type=code` and PKCE `S256`.
+/// Strips any `#...` fragment from `config.authorize_url` (RFC 6749 section 3.1).
 /// All parameter values are RFC 3986 percent-encoded; `scopes` are space-joined.
 pub fn authorize_url(config: OAuthConfig, state: str, challenge: str) -> str {
-    let out = config.authorize_url.clone()
+    let base_end = config.authorize_url.find("#") ?? config.authorize_url.len()
+    let out = config.authorize_url[0u64..base_end].clone()
     if !out.contains("?") {
         out.push("?")
     }

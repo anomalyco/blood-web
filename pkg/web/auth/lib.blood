@@ -38,6 +38,7 @@ pub enum Error {
     CsrfRejected
     WeakPassword
     InvalidPassword
+    PasswordHashFailed
     StoreFailed(str)
 }
 
@@ -47,7 +48,7 @@ pub fn Error.http_status(e: Error) -> u16 {
         .Unauthenticated | .Expired | .InvalidToken | .InvalidPassword => 401u16,
         .Forbidden | .InteractiveRequired | .CsrfRejected => 403u16,
         .WeakPassword => 400u16,
-        .StoreFailed(_) => 500u16,
+        .PasswordHashFailed | .StoreFailed(_) => 500u16,
     }
 }
 
@@ -62,6 +63,7 @@ pub fn Error.code(e: Error) -> str {
         .CsrfRejected => "csrf_rejected",
         .WeakPassword => "weak_password",
         .InvalidPassword => "invalid_password",
+        .PasswordHashFailed => "password_hash_failed",
         .StoreFailed(_) => "store_failed",
     }
 }
@@ -136,6 +138,8 @@ pub fn base64url_encode(data: [u8]) -> str {
 }
 
 /// Options for `mint_token`.
+/// `preview_len` is capped at `prefix.len() + 8` bytes so a large value cannot expose the
+/// full raw token (including through `MintedToken`'s `std.Show`).
 @derive(Eq, Show)
 pub struct TokenOptions {
     pub prefix: str = "sess_"
@@ -177,6 +181,8 @@ pub fn verify_token_hash(raw: str, expected_hash_hex: str) -> bool {
 }
 
 /// Mints an opaque token from caller-supplied `entropy` (at least 32 bytes).
+/// Caps `preview` at `min(o.preview_len, o.prefix.len() + 8, raw.len())` bytes (rounded
+/// down to a UTF-8 char boundary) so it can never expose the full raw token.
 pub fn mint_token(entropy: [u8], o: TokenOptions = TokenOptions {}) -> MintedToken fails { Error } {
     if entropy.len() < MIN_TOKEN_ENTROPY_BYTES {
         fail .InvalidToken
@@ -184,7 +190,8 @@ pub fn mint_token(entropy: [u8], o: TokenOptions = TokenOptions {}) -> MintedTok
     let encoded = base64url_encode(entropy)
     let raw = "${o.prefix}${encoded}"
     let hash_hex = hash_token(raw)
-    let cut = raw.floor_char_boundary(std.num.min(o.preview_len, raw.len()))
+    let max_preview = std.num.min(o.prefix.len() + 8u64, raw.len())
+    let cut = raw.floor_char_boundary(std.num.min(o.preview_len, max_preview))
     let preview = raw[0u64..cut].clone()
     MintedToken { raw, hash_hex, preview }
 }
@@ -211,13 +218,26 @@ pub struct SessionPolicy {
     pub refresh_within_ms: i64 = 86_400_000i64
 }
 
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
 /// Returns true when `s` has reached its sliding or absolute expiry at `now_ms`.
+/// A negative `max_expires_at_ms` is treated as expired (`0` means unset).
 pub fn Session.is_expired(s: Session, now_ms: i64) -> bool {
+    if s.max_expires_at_ms < 0i64 { return true }
     if now_ms >= s.expires_at_ms { return true }
     s.max_expires_at_ms > 0i64 && now_ms >= s.max_expires_at_ms
 }
 
-/// Returns `.Some(new_expires_at_ms)` clamped to `max_expires_at_ms` when `s` is active
+/// Returns `.Some(new_expires_at_ms)` clamped to both `created_at_ms + policy.max_ttl_ms`
+/// (when `policy.max_ttl_ms > 0`) and `max_expires_at_ms` (when `> 0`) when `s` is active
 /// and strictly less than `policy.refresh_within_ms` remains before `expires_at_ms`.
 pub fn Session.next_expiry(s: Session, now_ms: i64, policy: SessionPolicy) -> Option<i64> {
     if s.is_expired(now_ms) { return .None }
@@ -228,15 +248,13 @@ pub fn Session.next_expiry(s: Session, now_ms: i64, policy: SessionPolicy) -> Op
         s.expires_at_ms - policy.refresh_within_ms
     }
     if now_ms <= threshold { return .None }
-    let candidate = if now_ms > std.i64.MAX - policy.ttl_ms {
-        std.i64.MAX
-    } else {
-        now_ms + policy.ttl_ms
+    let clamped = sat_add_i64(now_ms, policy.ttl_ms)
+    if policy.max_ttl_ms > 0i64 {
+        let policy_cap = sat_add_i64(s.created_at_ms, policy.max_ttl_ms)
+        if clamped > policy_cap { clamped = policy_cap }
     }
-    let clamped = if s.max_expires_at_ms > 0i64 && candidate > s.max_expires_at_ms {
-        s.max_expires_at_ms
-    } else {
-        candidate
+    if s.max_expires_at_ms > 0i64 && clamped > s.max_expires_at_ms {
+        clamped = s.max_expires_at_ms
     }
     if clamped <= s.expires_at_ms { return .None }
     .Some(clamped)

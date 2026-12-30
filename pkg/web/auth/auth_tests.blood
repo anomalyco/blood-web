@@ -18,6 +18,7 @@ test "error status codes and machine codes" {
     assert Error.InteractiveRequired.http_status() == 403u16
     assert Error.CsrfRejected.http_status() == 403u16
     assert Error.WeakPassword.http_status() == 400u16
+    assert Error.PasswordHashFailed.http_status() == 500u16
     assert Error.StoreFailed("db down").http_status() == 500u16
 
     assert Error.Unauthenticated.code() == "unauthenticated"
@@ -28,6 +29,7 @@ test "error status codes and machine codes" {
     assert Error.CsrfRejected.code() == "csrf_rejected"
     assert Error.WeakPassword.code() == "weak_password"
     assert Error.InvalidPassword.code() == "invalid_password"
+    assert Error.PasswordHashFailed.code() == "password_hash_failed"
     assert Error.StoreFailed("db down").code() == "store_failed"
 }
 
@@ -120,6 +122,15 @@ test "mint_token enforces entropy, hashes, previews, and redacts Show" {
         _ => { assert false; return },
     }
     assert utf.preview == ""
+
+    // Huge preview_len is capped at prefix.len() + 8 so the raw token cannot leak.
+    let huge = mint_token(ent, TokenOptions { prefix: "tok_", preview_len: 999u64 }) catch {
+        _ => { assert false; return },
+    }
+    assert huge.preview.len() == 4u64 + 8u64
+    assert huge.preview == huge.raw[0u64..12u64].clone()
+    let huge_shown = std.text.show(huge)
+    assert !huge_shown.contains(huge.raw)
 }
 
 test "session expiry and sliding refresh clamp to absolute max" {
@@ -167,6 +178,47 @@ test "session expiry and sliding refresh clamp to absolute max" {
     }
     assert capped.is_expired(2500i64)
     assert capped.next_expiry(2400i64, policy) == .None
+
+    // Omitting max_expires_at_ms still clamps to created_at_ms + policy.max_ttl_ms
+    // and stops sliding once that cap is reached.
+    let no_max = Session {
+        id: "s2",
+        user_id: "u1",
+        token_hash: "h",
+        created_at_ms: 100i64,
+        expires_at_ms: 2300i64,
+    }
+    assert no_max.next_expiry(2100i64, policy) == .Some(2600i64)
+    let at_policy_cap = Session {
+        id: "s2",
+        user_id: "u1",
+        token_hash: "h",
+        created_at_ms: 100i64,
+        expires_at_ms: 2600i64,
+    }
+    assert at_policy_cap.next_expiry(2500i64, policy) == .None
+
+    // Saturates cleanly when created_at_ms + policy.max_ttl_ms would overflow i64.
+    let near_max = Session {
+        id: "s3",
+        user_id: "u1",
+        token_hash: "h",
+        created_at_ms: std.i64.MAX - 500i64,
+        expires_at_ms: std.i64.MAX - 100i64,
+    }
+    assert near_max.next_expiry(std.i64.MAX - 200i64, policy) == .Some(std.i64.MAX)
+
+    // Negative max_expires_at_ms is treated as expired.
+    let neg_max = Session {
+        id: "s4",
+        user_id: "u1",
+        token_hash: "h",
+        created_at_ms: 0i64,
+        expires_at_ms: 1000i64,
+        max_expires_at_ms: -1i64,
+    }
+    assert neg_max.is_expired(0i64)
+    assert neg_max.next_expiry(900i64, policy) == .None
 }
 
 test "Store.Memory and authenticate_credential enforce fail-closed semantics" {
@@ -319,14 +371,28 @@ test "Argon2id PHC round-trip, wrong password, and tampered or oversized params"
         assert short_pw == .Err(.WeakPassword)
 
         let short_salt: Result<str, Error> = try hash_password("correct-horse", sample_entropy(1u8, 15u64), fast)
-        assert short_salt == .Err(.InvalidPassword)
+        assert short_salt == .Err(.PasswordHashFailed)
+
+        let bad_bounds: Result<str, Error> = try hash_password(
+            "correct-horse",
+            salt,
+            PasswordOptions { memory_kib: 64u32, iterations: 1u32, parallelism: 1u32, min_bytes: 32u64, max_bytes: 16u64 },
+        )
+        assert bad_bounds == .Err(.PasswordHashFailed)
+
+        let bad_cost: Result<str, Error> = try hash_password(
+            "correct-horse",
+            salt,
+            PasswordOptions { memory_kib: 64u32, iterations: 0u32, parallelism: 1u32 },
+        )
+        assert bad_cost == .Err(.PasswordHashFailed)
 
         let encoded = hash_password("correct-horse-battery", salt, fast) catch {
             _ => { assert false; return },
         }
         assert encoded.starts_with("$$argon2id$$v=19$$m=64,t=1,p=1$$")
-        assert verify_password("correct-horse-battery", encoded)
-        assert !verify_password("wrong-horse-battery", encoded)
+        assert (try verify_password("correct-horse-battery", encoded)) == .Ok(true)
+        assert (try verify_password("wrong-horse-battery", encoded)) == .Ok(false)
 
         // Unpadded salt/hash and tampered hash byte.
         let parts = encoded.split("$$")
@@ -337,7 +403,7 @@ test "Argon2id PHC round-trip, wrong password, and tampered or oversized params"
             "A${parts[5u64][1u64..parts[5u64].len()]}"
         }
         let tampered = "$$argon2id$$v=19$$m=64,t=1,p=1$$${parts[4u64]}$$${bad_hash}"
-        assert !verify_password("correct-horse-battery", tampered)
+        assert (try verify_password("correct-horse-battery", tampered)) == .Ok(false)
 
         // Oversized cost params must be rejected before allocating.
         let huge_m = "$$argon2id$$v=19$$m=999999999,t=1,p=1$$${parts[4u64]}$$${parts[5u64]}"
@@ -347,14 +413,14 @@ test "Argon2id PHC round-trip, wrong password, and tampered or oversized params"
         let bad_alg = "$$argon2i$$v=19$$m=64,t=1,p=1$$${parts[4u64]}$$${parts[5u64]}"
         let lead_zero = "$$argon2id$$v=19$$m=064,t=1,p=1$$${parts[4u64]}$$${parts[5u64]}"
         let padded = "${encoded}="
-        assert !verify_password("correct-horse-battery", huge_m)
-        assert !verify_password("correct-horse-battery", huge_t)
-        assert !verify_password("correct-horse-battery", huge_p)
-        assert !verify_password("correct-horse-battery", bad_v)
-        assert !verify_password("correct-horse-battery", bad_alg)
-        assert !verify_password("correct-horse-battery", lead_zero)
-        assert !verify_password("correct-horse-battery", padded)
-        assert !verify_password("correct-horse-battery", "not-a-phc-string")
+        assert (try verify_password("correct-horse-battery", huge_m)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", huge_t)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", huge_p)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", bad_v)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", bad_alg)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", lead_zero)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", padded)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", "not-a-phc-string")) == .Ok(false)
     }
 }
 
@@ -380,6 +446,17 @@ test "OAuth2 PKCE S256 matches RFC 7636 Appendix B and encodes URLs and forms" {
     }
     let url = authorize_url(cfg, "st&1", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
     assert url == "https://auth.example.com/authorize?response_type=code&client_id=app%201&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb%3Fa%3D1&state=st%261&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=openid%20profile%20email"
+
+    // Strips any fragment before checking for '?' and appending query params (RFC 6749 §3.1).
+    let frag_cfg = OAuthConfig {
+        client_id: "cid",
+        authorize_url: "https://idp.test/authorize#frag",
+        token_url: "https://idp.test/token",
+        redirect_uri: "https://app.test/cb",
+    }
+    let frag_url = authorize_url(frag_cfg, "s1", "c1")
+    assert frag_url == "https://idp.test/authorize?response_type=code&client_id=cid&redirect_uri=https%3A%2F%2Fapp.test%2Fcb&state=s1&code_challenge=c1&code_challenge_method=S256"
+    assert !frag_url.contains("#")
 
     let pub_form = token_exchange_form(cfg, "code+1", verifier)
     assert pub_form == "grant_type=authorization_code&client_id=app+1&code=code%2B1&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb%3Fa%3D1&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
