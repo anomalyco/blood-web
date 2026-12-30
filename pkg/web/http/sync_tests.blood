@@ -136,11 +136,49 @@ test "decode_sync_pull parses GET query, POST JSON, 400, 426, and sync_error_res
         let decoded = std.json.decode<sync.PullRequest>(std.text.from_utf8_lossy(ok.body))?
         assert decoded == sync.PullRequest { client: cid, schema: 2u32, since: 7u64, force_snapshot: true }
 
-        let bad_client = http.call_req(http.TestReq.get("/sync/room?client=short"))
+        // Missing or empty schema on GET -> 400 (never defaults to expected_schema).
+        let missing_schema = http.call_req(http.TestReq.get("/sync/room"))
+        assert missing_schema.status == 400u16
+        check_sync_headers(missing_schema)
+
+        let empty_schema = http.call_req(http.TestReq.get("/sync/room?schema="))
+        assert empty_schema.status == 400u16
+        check_sync_headers(empty_schema)
+
+        // Strict snapshot parsing: absent/empty/0/false -> false, 1/true -> true, else 400.
+        let snap_false_urls = [
+            "/sync/room?schema=2",
+            "/sync/room?schema=2&snapshot=",
+            "/sync/room?schema=2&snapshot=0",
+            "/sync/room?schema=2&snapshot=false",
+        ]
+        for i in 0..snap_false_urls.len() {
+            let r = http.call_req(http.TestReq.get(snap_false_urls[i]))
+            assert r.status == 200u16
+            let d = std.json.decode<sync.PullRequest>(std.text.from_utf8_lossy(r.body))?
+            assert !d.force_snapshot
+        }
+        let snap_true = http.call_req(http.TestReq.get("/sync/room?schema=2&snapshot=true"))
+        assert snap_true.status == 200u16
+        let snap_true_d = std.json.decode<sync.PullRequest>(std.text.from_utf8_lossy(snap_true.body))?
+        assert snap_true_d.force_snapshot
+
+        let snap_bad_urls = [
+            "/sync/room?schema=2&snapshot=yes",
+            "/sync/room?schema=2&snapshot=2",
+            "/sync/room?schema=2&snapshot=TRUE",
+        ]
+        for i in 0..snap_bad_urls.len() {
+            let r = http.call_req(http.TestReq.get(snap_bad_urls[i]))
+            assert r.status == 400u16
+            check_sync_headers(r)
+        }
+
+        let bad_client = http.call_req(http.TestReq.get("/sync/room?schema=2&client=short"))
         assert bad_client.status == 400u16
         check_sync_headers(bad_client)
 
-        let bad_since = http.call_req(http.TestReq.get("/sync/room?since=abc"))
+        let bad_since = http.call_req(http.TestReq.get("/sync/room?schema=2&since=abc"))
         assert bad_since.status == 400u16
         check_sync_headers(bad_since)
 

@@ -53,7 +53,7 @@ pub fn main() -> u8 {
         let port: u16 = (std.num.parse_u64(parse_flag(args, "--port", "8545")) ?? 8545u64).to_u16()
         let root = parse_flag(args, "--root", ".")
         let blood_bin = parse_flag(args, "--blood", "blood")
-        let db_path = parse_flag(args, "--db", "${root}/target/todos.db")
+        let db_path = parse_flag(args, "--db", "${root}/target/todos-v2.db")
         let cache_dir = parse_flag(args, "--cache-dir", "/tmp/blood-web-v4-cache")
         let demo = has_flag(args, "--demo-edits")
         let x64 = has_flag(args, "--x64")

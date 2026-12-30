@@ -85,8 +85,9 @@ pub fn decode_sync_push<Op: std.Json>(
 }
 
 /// Decodes a `sync.PullRequest` from `GET` query parameters
-/// (`since`, `client`, `schema`, `snapshot`) or from a `POST` JSON body, and rejects
-/// `schema != expected_schema` with `426 Upgrade Required`.
+/// (`since`, `client`, `schema`, `snapshot`) or from a `POST` JSON body. On `GET`, `schema`
+/// is required (`400` when missing or empty) and `snapshot` accepts only absent/empty/`0`/`false`
+/// or `1`/`true` (`400` otherwise). Rejects `schema != expected_schema` with `426 Upgrade Required`.
 pub fn decode_sync_pull(
     req: http.Request,
     expected_schema: u32,
@@ -125,10 +126,16 @@ pub fn decode_sync_pull(
             }
             n.to_u32()
         },
-        _ => expected_schema,
+        _ => return .Err(rpc_error_response(400u16, "missing schema")),
     }
-    let snap_raw = web.query(q, "snapshot") ?? "0"
-    let force_snapshot = snap_raw == "1" || snap_raw == "true"
+    let force_snapshot: bool = match web.query(q, "snapshot") {
+        .None => false,
+        .Some(raw) => match raw {
+            "" | "0" | "false" => false,
+            "1" | "true" => true,
+            _ => return .Err(rpc_error_response(400u16, "invalid snapshot")),
+        },
+    }
     let chex = web.query(q, "client") ?? ""
     let client = if chex.is_empty() {
         sync.ClientId.new(0u64, 0u64)

@@ -1,4 +1,4 @@
-/// Portable `sql.Db`-backed implementation of `web.auth.Store` (SQLite and PostgreSQL).
+/// Portable `sql.Db` persistence for `web.auth` sessions and API tokens.
 Package {
     name: "web.auth.sql"
     src: "."

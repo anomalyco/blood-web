@@ -8,6 +8,10 @@
 namespace sync.sql
 
 /// Bounded retention and batch-size configuration for `sync.sql`.
+///
+/// Note that `sync_clients` retains one row per `(room_id, user_id, client_id)` for idempotent
+/// deduplication and is not bounded here; callers should authenticate and rate-limit new client
+/// IDs and periodically prune inactive ones with `delete_client` if needed.
 @derive(Copy, Eq, Show)
 pub struct StoreOptions {
     /// Maximum number of recent events retained per room in `sync_tail`.
@@ -15,6 +19,8 @@ pub struct StoreOptions {
     /// Maximum number of rejection receipts retained per `(room, user, client)`.
     pub max_receipts: u64 = 100u64
     /// Maximum number of operations accepted in a single `PushRequest`.
+    /// The client's `max_batch` must not exceed the server's `StoreOptions.max_batch` (both
+    /// default to `64`), otherwise oversized pushes return 413 and are retried.
     pub max_batch: u64 = 64u64
 }
 
@@ -118,6 +124,10 @@ priv fn has_receipt(xs: [sync.RejectedOp], id: u64) -> bool {
 }
 
 /// Creates `sync_rooms`, `sync_tail`, `sync_clients`, and `sync_rejections` if absent.
+///
+/// `sync_clients` keeps one row per `(room_id, user_id, client_id)` for idempotent dedup, so
+/// callers should authenticate and rate-limit new client IDs and periodically prune inactive
+/// clients via `delete_client` if needed.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(
         "CREATE TABLE IF NOT EXISTS sync_rooms (room_id TEXT PRIMARY KEY, gen BIGINT NOT NULL DEFAULT 1, seq BIGINT NOT NULL DEFAULT 0)",
@@ -137,10 +147,12 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
     )?
 }
 
-/// Ensures `room_id` exists in `sync_rooms` inside `tx` and returns `(gen, seq)`.
+/// Ensures `room_id` exists in `sync_rooms` inside a write transaction `tx`, acquires a row
+/// lock on the room (so PostgreSQL `READ COMMITTED` serializes concurrent pushes per room before
+/// reading `seq`/`through`), and returns `(gen, seq)`.
 pub fn ensure_room_tx(tx: sql.Tx, room_id: str) -> (u64, u64) needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(mk_q(
-        "INSERT INTO sync_rooms (room_id, gen, seq) VALUES (?, 1, 0) ON CONFLICT (room_id) DO NOTHING",
+        "INSERT INTO sync_rooms (room_id, gen, seq) VALUES (?, 1, 0) ON CONFLICT (room_id) DO UPDATE SET seq = sync_rooms.seq",
         [sql.text(room_id)],
     ))?
     let row = tx.query_one<RoomMetaRow>(mk_q(
@@ -188,15 +200,21 @@ pub fn room_meta_tx(tx: sql.Tx, room_id: str) -> (u64, u64) needs { sql.Db } fai
     }
 }
 
-/// Atomically increments `gen` and clears `sync_tail` for `room_id` (for backup restores or
-/// history resets), returning the new `gen`.
-pub fn bump_gen(room_id: str) -> u64 needs { sql.Db } fails { sql.Error } {
+/// Atomically increments `gen`, advances `seq` to `max(seq + 1, min_seq)`, and clears `sync_tail`
+/// for `room_id` (for backup restores or history resets), returning the new `gen`.
+///
+/// Advancing `seq` forces clients already at `since == old_seq` to receive `NeedSnapshot` on
+/// their next pull. For backup restores to a lower `seq`, callers must pass `min_seq` strictly
+/// above the pre-restore high-water mark until `gen` is carried on the sync wire protocol.
+pub fn bump_gen(room_id: str, min_seq: u64 = 0u64) -> u64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx =>
-        let (gen, _seq) = ensure_room_tx(tx, room_id)?
+        let (gen, seq) = ensure_room_tx(tx, room_id)?
         let next_gen = gen.checked_add(1u64) ?? (fail sql.Error.Usage)
+        let bumped_seq = seq.checked_add(1u64) ?? (fail sql.Error.Usage)
+        let next_seq = if min_seq > bumped_seq { min_seq } else { bumped_seq }
         let _ = tx.exec(mk_q(
-            "UPDATE sync_rooms SET gen = ? WHERE room_id = ?",
-            [sql.int(to_sql_i64(next_gen)?), sql.text(room_id)],
+            "UPDATE sync_rooms SET gen = ?, seq = ? WHERE room_id = ?",
+            [sql.int(to_sql_i64(next_gen)?), sql.int(to_sql_i64(next_seq)?), sql.text(room_id)],
         ))?
         let _ = tx.exec(mk_q(
             "DELETE FROM sync_tail WHERE room_id = ?",
@@ -224,7 +242,8 @@ pub fn last_mut_id(
     }
 }
 
-/// Upserts the `last_mut_id` (`through`) watermark for `(room_id, user, client)`.
+/// Upserts the `last_mut_id` (`through`) watermark for `(room_id, user, client)`, ignoring stale
+/// writes that would lower an existing watermark.
 pub fn advance_client(
     tx: sql.Tx,
     room_id: str,
@@ -235,9 +254,31 @@ pub fn advance_client(
     let uid = to_sql_i64(user.raw)?
     let mid = to_sql_i64(through)?
     let _ = tx.exec(mk_q(
-        "INSERT INTO sync_clients (room_id, user_id, client_id, last_mut_id) VALUES (?, ?, ?, ?) ON CONFLICT (room_id, user_id, client_id) DO UPDATE SET last_mut_id = excluded.last_mut_id",
+        "INSERT INTO sync_clients (room_id, user_id, client_id, last_mut_id) VALUES (?, ?, ?, ?) ON CONFLICT (room_id, user_id, client_id) DO UPDATE SET last_mut_id = excluded.last_mut_id WHERE excluded.last_mut_id > sync_clients.last_mut_id",
         [sql.text(room_id), sql.int(uid), sql.text(client.to_hex()), sql.int(mid)],
     ))?
+}
+
+/// Deletes the deduplication watermark and retained rejection receipts for
+/// `(room_id, user, client)`, returning true if any row was removed.
+pub fn delete_client(
+    room_id: str,
+    user: sync.UserId,
+    client: sync.ClientId,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let uid = to_sql_i64(user.raw)?
+    let cid = client.to_hex()
+    sql.tx_write { mut tx =>
+        let n_rej = tx.exec(mk_q(
+            "DELETE FROM sync_rejections WHERE room_id = ? AND user_id = ? AND client_id = ?",
+            [sql.text(room_id), sql.int(uid), sql.text(cid)],
+        ))?
+        let n_cli = tx.exec(mk_q(
+            "DELETE FROM sync_clients WHERE room_id = ? AND user_id = ? AND client_id = ?",
+            [sql.text(room_id), sql.int(uid), sql.text(cid)],
+        ))?
+        n_cli > 0i64 || n_rej > 0i64
+    }?
 }
 
 /// Inserts a single JSON-encoded event into `sync_tail` at `seq`.
@@ -359,16 +400,19 @@ pub fn trim_rejections(
     }
 }
 
-/// Loads and decodes all `sync_tail` events for `room_id` with `seq > since` in ascending order.
+/// Loads and decodes all `sync_tail` events for `room_id` with `since < seq <= up_to` in
+/// ascending order.
 pub fn load_tail<Event: std.Json>(
     tx: sql.Tx,
     room_id: str,
     since: u64,
+    up_to: u64 = 0x7fff_ffff_ffff_ffffu64,
 ) -> Vec<sync.StampedEvent<Event>> needs { sql.Db } fails { sql.Error, std.json.Bad } {
     let s = to_sql_i64(since)?
+    let hi = to_sql_i64(up_to)?
     let rows = tx.query_as<TailRow>(mk_q(
-        "SELECT seq, event_json FROM sync_tail WHERE room_id = ? AND seq > ? ORDER BY seq ASC",
-        [sql.text(room_id), sql.int(s)],
+        "SELECT seq, event_json FROM sync_tail WHERE room_id = ? AND seq > ? AND seq <= ? ORDER BY seq ASC",
+        [sql.text(room_id), sql.int(s), sql.int(hi)],
     ))?
     let out: Vec<sync.StampedEvent<Event>> = Vec.with_capacity(rows.len())
     for r in move rows {
@@ -404,11 +448,11 @@ pub fn begin_push<Op>(
     let expected = through.checked_add(1u64) ?? (fail sql.Error.Usage)
     for i in 0..req.ops.len() {
         let id = req.ops[i].id
-        let _ = to_sql_i64(id)?
         if id <= through { continue }
         if id != expected {
             fail sync.ServerError.Gap { expected, got: id }
         }
+        let _ = to_sql_i64(id)?
         expected = expected.checked_add(1u64) ?? (fail sql.Error.Usage)
     }
 
@@ -458,12 +502,15 @@ pub fn PushTx.through(p: PushTx) -> u64 { p.through }
 pub fn PushTx.is_seen(p: PushTx, mut_id: u64) -> bool { mut_id <= p.through }
 
 /// Appends `events` emitted by accepted operation `mut_id` and advances `through`.
+/// Fails with `sql.Error.Usage` before writing if `mut_id != p.through() + 1`.
 pub fn PushTx.record_accepted<Event: std.Json>(
     mut p: PushTx,
     tx: sql.Tx,
     mut_id: u64,
     events: [Event],
 ) needs { sql.Db } fails { sql.Error } {
+    let expected = p.through.checked_add(1u64) ?? (fail sql.Error.Usage)
+    if mut_id != expected { fail sql.Error.Usage }
     for i in 0..events.len() {
         p.seq = p.seq.checked_add(1u64) ?? (fail sql.Error.Usage)
         append_event(tx, p.room_id, p.seq, events[i])?
@@ -472,12 +519,15 @@ pub fn PushTx.record_accepted<Event: std.Json>(
 }
 
 /// Records an explicit rejection receipt for operation `mut_id` and advances `through`.
+/// Fails with `sql.Error.Usage` before writing if `mut_id != p.through() + 1`.
 pub fn PushTx.record_rejected(
     mut p: PushTx,
     tx: sql.Tx,
     mut_id: u64,
     reason: str,
 ) needs { sql.Db } fails { sql.Error } {
+    let expected = p.through.checked_add(1u64) ?? (fail sql.Error.Usage)
+    if mut_id != expected { fail sql.Error.Usage }
     record_rejection(tx, p.room_id, p.user, p.client, mut_id, reason)?
     p.rejected.push(sync.RejectedOp { id: mut_id, reason: reason.clone() })
     p.added_rejection = true
@@ -509,7 +559,10 @@ pub fn PushTx.finish(move p: PushTx, tx: sql.Tx) -> sync.PushOutcome needs { sql
 
 /// Reads a consistent pull delta or snapshot requirement inside the caller's `sql.tx`.
 ///
-/// Never writes to `sync_rooms`, so it is safe inside read-only transactions.
+/// Never writes to `sync_rooms`, so it is safe inside read-only transactions. On PostgreSQL,
+/// callers MUST open `tx` with `REPEATABLE READ` (e.g. `Pg.begin_with`) so room metadata, client
+/// watermark, tail, and the domain snapshot share one consistent snapshot (SQLite `sql.tx`
+/// already provides snapshot isolation).
 pub fn read_pull<Event: std.Json>(
     tx: sql.Tx,
     room_id: str,
@@ -543,13 +596,17 @@ pub fn read_pull<Event: std.Json>(
     if req.since < tail_from {
         return .NeedSnapshot { gen, seq, through }
     }
-    let events = load_tail<Event>(tx, room_id, req.since)?
+    let events = load_tail<Event>(tx, room_id, req.since, seq)?
     .Changes { gen, seq, through, from_seq: req.since, events: move events }
 }
 
 /// Convenience wrapper around `read_pull` when the caller already holds the projected `snapshot`
 /// and needs no per-user event filtering. For lazy snapshot loading or visibility filtering,
 /// call `read_pull` directly.
+///
+/// On PostgreSQL, callers MUST open `tx` with `REPEATABLE READ` (e.g. `Pg.begin_with`) so room
+/// metadata, client watermark, tail, and the domain snapshot share one consistent snapshot
+/// (SQLite `sql.tx` already provides snapshot isolation).
 pub fn pull_from<S, Event: std.Json>(
     tx: sql.Tx,
     room_id: str,

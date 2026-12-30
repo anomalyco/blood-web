@@ -225,7 +225,7 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
         std.sys.Process.ignore_sigpipe()
         let args = cli.parse_self<Args>() catch { u => return cli.report(move u) }
         let root_dir = args.root
-        let db_path = if args.db.is_empty() { "${root_dir}/target/todos.db" } else { args.db }
+        let db_path = if args.db.is_empty() { "${root_dir}/target/todos-v2.db" } else { args.db }
         let wasm_path = if args.wasm.is_empty() { "${root_dir}/target/todo.wasm" } else { args.wasm }
         let release_wasm_path = if args.release_wasm.is_empty() { "${root_dir}/target/todo.release.wasm" } else { args.release_wasm }
         let port_file = args.port_file
