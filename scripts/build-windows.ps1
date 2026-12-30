@@ -1,6 +1,6 @@
 #requires -Version 5.1
 # Build, check, lint, and test blood-web on Windows x64 (PowerShell 5.1 and 7).
-# Downloads and SHA-256-verifies the pinned official Blood 0.0.27 archive unless
+# Downloads and SHA-256-verifies the pinned official Blood 0.0.28 archive unless
 # -BloodBin (or BLOOD_BIN) is supplied. Keeps BLOOD_CACHE_DIR and --db strictly
 # outside the checkout and never mutates global PATH, registry, or machine state.
 [CmdletBinding()]
@@ -20,10 +20,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Pinned official anomalyco/blood v0.0.27 (commit 635fdfc3b31d20361847ba01d5da6d3fd8193937).
-$BloodVersion = '0.0.27'
+# Pinned official anomalyco/blood v0.0.28 (commit c3b7430d145ebedb7248e0b92a86780d14c8c211).
+$BloodVersion = '0.0.28'
 $BloodZipName = "blood-$BloodVersion-windows-x86_64.zip"
-$BloodZipSha256 = '38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051'
+$BloodZipSha256 = '096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b'
 $BloodZipUrl = "https://github.com/anomalyco/blood/releases/download/v$BloodVersion/$BloodZipName"
 
 $Root = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
@@ -305,6 +305,9 @@ try {
     New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
 
     if (-not $SkipWasm) {
+        Write-Step 'Building slots-counter.wasm (wasm32-unknown-unknown)'
+        Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, 'build', 'slots_counter.bw_call', '-o', 'target/slots-counter.wasm', '--emit', 'cdylib', '--target', 'wasm32-unknown-unknown', '--opt', 'z', '--lto', 'full')
+
         Write-Step 'Building counter.wasm (wasm32-unknown-unknown)'
         Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, 'build', 'counter.bw_call', '-o', 'target/counter.wasm', '--emit', 'cdylib', '--target', 'wasm32-unknown-unknown', '--opt', 'z', '--lto', 'full')
 

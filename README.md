@@ -3,7 +3,7 @@
 > [!WARNING]
 > This is experimental and very early — do not rely on it. It may change entirely or be removed without notice.
 
-A web framework for [Blood](https://github.com/anomalyco/blood) (`v4`, Blood `0.0.27`). Write pages, servers, and islands in one language; each page ships only the runtime it uses, from **0 B of JS and WASM** up to a full-stack app with state-preserving hot reload.
+A web framework for [Blood](https://github.com/anomalyco/blood) (`v4`, Blood `0.0.28`). Write pages, servers, and islands in one language; each page ships only the runtime it uses, from **0 B of JS and WASM** up to a full-stack app with state-preserving hot reload.
 
 - **No user-written JS or TS.** Apps are Blood only. The framework ships its own dependency-free JS in `js/`: a tiny Tier 1 tap runtime, a single-request Tier 2 boot+core bundle with lazy motion/net chunks, and optional Canvas 2D, WebGL2, Web Audio, and Worker adapters.
 - **Zero-import WASM.** Islands are freestanding `wasm32-unknown-unknown` modules exporting `bw_call` with no host imports, no `wasm-bindgen`, and no Node, npm, or Vite in the build.
@@ -129,10 +129,10 @@ bun js/serve.mjs target/landing-dist 4173
 
 ### Windows x64
 
-Requires LLVM 16+ (`clang.exe`, `lld-link.exe`, and `wasm-ld.exe`), MSVC C++ Build Tools with the Windows SDK, and [Bun](https://bun.sh) for the JS test suites and `js/serve.mjs` (pass `-SkipJs` to skip the JS step). `scripts/build-windows.ps1` works in Windows PowerShell 5.1 and PowerShell 7, downloads and SHA-256-verifies the official Blood `0.0.27` Windows x64 archive (unless `-BloodBin` or `BLOOD_BIN` is set), and keeps `BLOOD_CACHE_DIR` and `--db` outside the checkout:
+Requires LLVM 16+ (`clang.exe`, `lld-link.exe`, and `wasm-ld.exe`), MSVC C++ Build Tools with the Windows SDK, and [Bun](https://bun.sh) for the JS test suites and `js/serve.mjs` (pass `-SkipJs` to skip the JS step). `scripts/build-windows.ps1` works in Windows PowerShell 5.1 and PowerShell 7, downloads and SHA-256-verifies the official Blood `0.0.28` Windows x64 archive (unless `-BloodBin` or `BLOOD_BIN` is set), and keeps `BLOOD_CACHE_DIR` and `--db` outside the checkout:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```
 
-Pass `-LlvmBin <dir>` if LLVM is not in `C:\Program Files\LLVM\bin` or on `PATH`, or `-BloodZip <path>` to reuse a pre-downloaded `blood-0.0.27-windows-x86_64.zip` (still SHA-256-verified).
+Pass `-LlvmBin <dir>` if LLVM is not in `C:\Program Files\LLVM\bin` or on `PATH`, or `-BloodZip <path>` to reuse a pre-downloaded `blood-0.0.28-windows-x86_64.zip` (still SHA-256-verified).

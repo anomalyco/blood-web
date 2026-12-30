@@ -1,9 +1,9 @@
-// blood-web v4 workspace (Blood 0.0.27).
+// blood-web v4 workspace (Blood 0.0.28).
 // Note: the legacy `examples/blood-lang` snapshot (35K LOC, v1 API) remains on
 // disk outside `members` pending a follow-up decision to archive or remove it;
 // the live site lives in `anomalyco/blood/site/`.
 Workspace {
-    toolchain: "0.0.27"
+    toolchain: "0.0.28"
     members: [
         "pkg/sync",
         "pkg/web",

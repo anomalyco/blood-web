@@ -357,7 +357,7 @@ pub layer SqliteTodos: Todos needs { sql.Db, AppCfg } {
         let (_seq, items) = db_snapshot()
         .{
             greeting: SERVER_GREETING,
-            build_tag: "blood 0.0.27",
+            build_tag: "blood 0.0.28",
             contract_hash: AppCfg.contract_hash(),
             total: items.len().to_i64(),
         }
