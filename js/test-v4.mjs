@@ -1416,4 +1416,241 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   }
 }
 
-console.log("ok: test-v4.mjs (15/15 groups passed)");
+// 15. Slim production boot bundles: blood-boot-prod.min.js and blood-boot-slots-pure.min.js.
+{
+  const { existsSync, readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { dirname, join } = await import("node:path");
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const prodCode = readFileSync(join(dir, "blood-boot-prod.min.js"), "utf8");
+  const pureCode = readFileSync(join(dir, "blood-boot-slots-pure.min.js"), "utf8");
+
+  for (const tok of ["integer_overflow", "bw:trace", "hmr-swap"]) {
+    assert.equal(prodCode.includes(tok), false, `prod bundle must strip ${tok}`);
+    assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
+  }
+  assert.equal(prodCode.includes("./blood-motion.min.js"), true);
+  assert.equal(prodCode.includes("./blood-net.min.js"), true);
+  for (const tok of ["blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet"]) {
+    assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
+  }
+
+  // Minimal DOM + HTML parser sufficient for counter / slots-counter mount, adopt, and clicks.
+  class SNode {
+    constructor(tag, nodeType = 1, text = "") {
+      this.tagName = tag ? tag.toUpperCase() : "";
+      this.nodeType = nodeType;
+      this.nodeValue = text;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.className = "";
+      this._content = tag && tag.toLowerCase() === "template" ? new SNode("#frag", 11) : null;
+    }
+    get content() { return this._content; }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] || null) : null;
+    }
+    set textContent(v) {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      if (v !== "") this.appendChild(new SNode("", 3, String(v)));
+    }
+    set innerHTML(html) {
+      const target = this._content || this;
+      target.childNodes = [];
+      const stack = [target];
+      const re = /<\/([a-zA-Z0-9]+)>|<([a-zA-Z0-9]+)([^>]*)>|([^<]+)/g;
+      let m;
+      while ((m = re.exec(html))) {
+        if (m[1]) {
+          if (stack.length > 1) stack.pop();
+        } else if (m[2]) {
+          const el = new SNode(m[2], 1);
+          const ar = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+          let am;
+          while ((am = ar.exec(m[3] || ""))) el.setAttribute(am[1], am[2]);
+          stack[stack.length - 1].appendChild(el);
+          stack.push(el);
+        } else if (m[4]) {
+          stack[stack.length - 1].appendChild(new SNode("", 3, m[4]));
+        }
+      }
+    }
+    appendChild(ch) {
+      if (ch.nodeType === 11) {
+        const kids = ch.childNodes.slice();
+        ch.childNodes = [];
+        for (const k of kids) this.appendChild(k);
+        return ch;
+      }
+      if (ch.parentNode) ch.parentNode.removeChild(ch);
+      ch.parentNode = this;
+      this.childNodes.push(ch);
+      return ch;
+    }
+    insertBefore(ch, ref) {
+      if (!ref) return this.appendChild(ch);
+      const i = this.childNodes.indexOf(ref);
+      if (i < 0) return this.appendChild(ch);
+      if (ch.parentNode) ch.parentNode.removeChild(ch);
+      ch.parentNode = this;
+      this.childNodes.splice(i, 0, ch);
+      return ch;
+    }
+    removeChild(ch) {
+      const i = this.childNodes.indexOf(ch);
+      if (i >= 0) { this.childNodes.splice(i, 1); ch.parentNode = null; }
+      return ch;
+    }
+    cloneNode(deep) {
+      const c = new SNode(this.tagName, this.nodeType, this.nodeValue);
+      c.className = this.className;
+      for (const [k, v] of this.attrs) c.attrs.set(k, v);
+      if (deep) for (const k of this.childNodes) c.appendChild(k.cloneNode(true));
+      return c;
+    }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === "class") this.className = String(v); }
+    removeAttribute(k) { this.attrs.delete(k); if (k === "class") this.className = ""; }
+    hasAttribute(k) { return this.attrs.has(k); }
+    addEventListener(n, fn) {
+      const arr = this.listeners.get(n) || [];
+      arr.push(fn);
+      this.listeners.set(n, arr);
+    }
+    removeEventListener(n, fn) {
+      const arr = this.listeners.get(n) || [];
+      this.listeners.set(n, arr.filter((f) => f !== fn));
+    }
+    dispatch(name, target) {
+      for (const fn of this.listeners.get(name) || []) fn({ target, button: 0, clientX: 0, clientY: 0 });
+    }
+  }
+
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+  const origWarn = console.warn;
+  const warns = [];
+  const wasmMap = new Map();
+  const slotsWasm = join(dir, "..", "target", "slots-counter.wasm");
+  const counterWasm = join(dir, "..", "target", "counter.wasm");
+  if (existsSync(slotsWasm)) wasmMap.set("/slots-counter.wasm", readFileSync(slotsWasm));
+  if (existsSync(counterWasm)) wasmMap.set("/counter.wasm", readFileSync(counterWasm));
+
+  globalThis.window = { __bwTrace: true, dispatchEvent() { throw new Error("prod must not emit bw:trace"); } };
+  globalThis.document = {
+    readyState: "complete",
+    querySelectorAll: () => [],
+    createElement: (t) => new SNode(t, 1),
+    createTextNode: (s) => new SNode("", 3, s),
+    createDocumentFragment: () => new SNode("#frag", 11),
+  };
+  globalThis.fetch = async (url) => {
+    const key = url.split("?")[0];
+    const buf = wasmMap.get(key);
+    if (!buf) return { ok: false, status: 404 };
+    const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    return { ok: true, status: 200, headers: new Map([["content-type", "application/octet-stream"]]), arrayBuffer: async () => ab };
+  };
+  console.warn = (...a) => warns.push(a.join(" "));
+
+  try {
+    const prod = await import("./blood-boot-prod.min.js");
+    const pure = await import("./blood-boot-slots-pure.min.js");
+    assert.equal(typeof prod.bootIsland, "function");
+    assert.equal(typeof pure.bootIsland, "function");
+
+    if (wasmMap.has("/slots-counter.wasm")) {
+      const mod = await WebAssembly.compile(wasmMap.get("/slots-counter.wasm"));
+      assert.equal(WebAssembly.Module.imports(mod).length, 0);
+
+      // (a) Fresh mount via OP_SPAWN_SLOTS + increment/decrement (incl. negative).
+      const r1 = new SNode("div", 1);
+      r1.setAttribute("data-bw-island", "slots-counter");
+      r1.setAttribute("data-bw-src", "/slots-counter.wasm?fresh");
+      const h1 = await pure.bootIsland(r1);
+      assert.ok(h1);
+      assert.equal(h1.swap, undefined);
+      assert.equal(r1.getAttribute("data-bw-hydrated"), "1");
+      const div1 = r1.childNodes[0];
+      const [dec1, span1, inc1] = div1.childNodes;
+      assert.equal(span1.childNodes[0].nodeValue, "0");
+      r1.dispatch("click", inc1);
+      assert.equal(span1.childNodes[0].nodeValue, "1");
+      r1.dispatch("click", inc1);
+      assert.equal(span1.childNodes[0].nodeValue, "2");
+      r1.dispatch("click", dec1);
+      r1.dispatch("click", dec1);
+      r1.dispatch("click", dec1);
+      assert.equal(span1.childNodes[0].nodeValue, "-1");
+      h1.unmount();
+      assert.equal(r1.getAttribute("data-bw-hydrated"), null);
+
+      // (b) In-place SSR adoption via OP_ADOPT_SLOTS (39) preserves exact node identity.
+      const r2 = new SNode("div", 1);
+      r2.setAttribute("data-bw-island", "slots-counter");
+      r2.setAttribute("data-bw-src", "/slots-counter.wasm?adopt");
+      r2.innerHTML = '<div class="counter"><button class="counter__btn" aria-label="Decrement">-</button><span class="counter__val">0</span><button class="counter__btn" aria-label="Increment">+</button></div>';
+      const origDiv = r2.childNodes[0];
+      const [origDec, origSpan, origInc] = origDiv.childNodes;
+      const origText = origSpan.childNodes[0];
+      const h2 = await pure.bootIsland(r2);
+      assert.ok(h2);
+      assert.equal(warns.length, 0);
+      assert.equal(r2.childNodes[0], origDiv);
+      assert.equal(origDiv.childNodes[0], origDec);
+      assert.equal(origDiv.childNodes[1], origSpan);
+      assert.equal(origDiv.childNodes[2], origInc);
+      assert.equal(origSpan.childNodes[0], origText);
+      r2.dispatch("click", origInc);
+      assert.equal(origText.nodeValue, "1");
+      r2.dispatch("click", origDec);
+      r2.dispatch("click", origDec);
+      assert.equal(origText.nodeValue, "-1");
+      h2.unmount();
+
+      // (c) SSR mismatch cleanly falls back to remount.
+      const r3 = new SNode("div", 1);
+      r3.setAttribute("data-bw-island", "slots-counter");
+      r3.setAttribute("data-bw-src", "/slots-counter.wasm?mismatch");
+      r3.innerHTML = "<p>stale</p>";
+      const h3 = await pure.bootIsland(r3);
+      assert.ok(h3);
+      assert.equal(warns.length, 1);
+      assert.equal(r3.childNodes[0].tagName, "DIV");
+      assert.equal(r3.childNodes[0].childNodes[1].childNodes[0].nodeValue, "0");
+      h3.unmount();
+    }
+
+    if (wasmMap.has("/counter.wasm")) {
+      const rc = new SNode("div", 1);
+      rc.setAttribute("data-bw-island", "counter");
+      rc.setAttribute("data-bw-src", "/counter.wasm?prod");
+      const hc = await prod.bootIsland(rc);
+      assert.ok(hc);
+      assert.equal(hc.swap, undefined);
+      assert.equal(rc.getAttribute("data-bw-hydrated"), "1");
+      const [decC, spanC, incC] = rc.childNodes[0].childNodes;
+      assert.equal(spanC.childNodes[0].nodeValue, "0");
+      rc.dispatch("click", incC);
+      assert.equal(spanC.childNodes[0].nodeValue, "1");
+      rc.dispatch("click", decC);
+      rc.dispatch("click", decC);
+      assert.equal(spanC.childNodes[0].nodeValue, "-1");
+      hc.unmount();
+    }
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
+    console.warn = origWarn;
+  }
+}
+
+console.log("ok: test-v4.mjs (16/16 groups passed)");

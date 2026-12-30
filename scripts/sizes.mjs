@@ -31,7 +31,7 @@ const minJs = jsEntries
 const srcJs = jsEntries
   .filter((f) => /^blood-.*\.js$/.test(f) && !f.endsWith(".min.js"))
   .map((f) => join("js", f));
-const defaultWasm = ["counter", "todo-mini", "crud", "todo.release"]
+const defaultWasm = ["slots-counter", "counter", "todo-mini", "crud", "todo.release"]
   .map((name) => join("target", `${name}.wasm`))
   .filter((p) => existsSync(p));
 
@@ -57,6 +57,11 @@ for (const file of srcJs) {
   const lines = text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
   totalLines += lines;
 }
+const scRaw = measured.get(join("target", "slots-counter.wasm"));
+const spRaw = measured.get(join("js", "blood-boot-slots-pure.min.js"));
+if (scRaw && spRaw) {
+  console.log(`\nCombined \`slots-counter.wasm\` + \`blood-boot-slots-pure.min.js\`: raw ${fmt(scRaw.raw + spRaw.raw)}, gz-9 ${fmt(scRaw.gz + spRaw.gz)}, br-11 ${fmt(scRaw.br + spRaw.br)}.`);
+}
 console.log(`\nNon-minified \`js/blood-*.js\`: ${totalLines.toLocaleString("en-US")} lines across ${srcJs.length} file(s).`);
 
 if (checkWasmOpt) {
@@ -70,6 +75,7 @@ if (checkWasmOpt) {
       mkdirSync(tmpDir, { recursive: true });
       console.log("\n| File (`wasm-opt -Oz`) | Raw | Saved | gzip -9 | brotli -11 |");
       console.log("| :--- | ---: | ---: | ---: | ---: |");
+      const optMeasured = new Map();
       for (const file of wasmFiles) {
         const tmp = join(tmpDir, `bw-sizes-${process.pid}-${basename(file)}`);
         try {
@@ -89,11 +95,17 @@ if (checkWasmOpt) {
           }
           const orig = measured.get(file);
           const opt = measure(readFileSync(tmp));
+          optMeasured.set(file, opt);
           const pct = orig.raw > 0 ? (((orig.raw - opt.raw) / orig.raw) * 100).toFixed(1) : "0.0";
           console.log(`| \`${file}\` | ${fmt(opt.raw)} | ${pct}% | ${fmt(opt.gz)} | ${fmt(opt.br)} |`);
         } finally {
           if (existsSync(tmp)) unlinkSync(tmp);
         }
+      }
+      const scOpt = optMeasured.get(join("target", "slots-counter.wasm"));
+      const spJs = measured.get(join("js", "blood-boot-slots-pure.min.js"));
+      if (scOpt && spJs) {
+        console.log(`\nCombined \`slots-counter.wasm\` (\`-Oz\`) + \`blood-boot-slots-pure.min.js\`: raw ${fmt(scOpt.raw + spJs.raw)}, gz-9 ${fmt(scOpt.gz + spJs.gz)}, br-11 ${fmt(scOpt.br + spJs.br)}.`);
       }
     }
   }

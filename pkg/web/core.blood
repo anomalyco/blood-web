@@ -171,7 +171,11 @@ pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payl
 }
 
 pub fn ViewCore.is_route(c: ViewCore) -> bool { c.mode is .Route }
-pub fn ViewCore.is_ssr(c: ViewCore) -> bool { c.mode is .Ssr }
+/// Returns `true` only during native SSR passes; constant-folded to `false` on `wasm32`
+/// via `std.os.target()` so freestanding client islands never link `SsrSink` rendering code.
+pub fn ViewCore.is_ssr(c: ViewCore) -> bool {
+    if std.os.target() is .Wasm { false } else { c.mode is .Ssr }
+}
 
 pub fn ViewCore.scope_id(c: ViewCore) -> Id {
     let n = c.scope_stack.len()

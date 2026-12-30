@@ -3,49 +3,63 @@
 /// remain strictly private to `pkg/web` in Blood 0.0.26.
 namespace web
 
-priv fn dispatch_table(
+priv enum DispatchStep {
+    Done(u64)
+    Run(Mounts)
+}
+
+priv fn dispatch_frame(mut table: InstanceTable, op: u32, arg: u32, input: [u8]) {
+    let found: Option<u64> = .None
+    for i in 0..table.islands.len() {
+        if table.islands[i].id == arg { found = .Some(i); break }
+    }
+    if found is .Some(idx) {
+        let epoch = table.islands[idx].rec.epoch
+        let st = std.mem.replace(mut table.islands[idx].store, Store.new())
+        let res = if op == web.internal.HOST_LAYOUT {
+            apply_layout_measures(mut st, table.islands[idx].rec.current, epoch, input)
+        } else {
+            let r = WireIn.new(input)
+            let dt = r.f32() ?? 0.016
+            step_springs_frame(mut st, table.islands[idx].rec.current, epoch, dt)
+        }
+        table.islands[idx].store = move st
+        table.last_out = move res
+    } else {
+        table.last_out = []
+    }
+}
+
+priv fn dispatch_begin(
     op: u32,
     h: u64,
     arg: u32,
     input: [u8],
     mut out: [u8],
-    run: (mut Mounts) -> (),
-) -> u64 {
+    with_motion: bool,
+) -> DispatchStep {
     if op == web.internal.HOST_INIT {
-        return std.hot.box_new(InstanceTable.new())
+        return .Done(std.hot.box_new(InstanceTable.new()))
     }
-    let .Some(table) = std.hot.try_box_take<InstanceTable>(h) else { return 0u64 }
+    let .Some(table) = std.hot.try_box_take<InstanceTable>(h) else { return .Done(0u64) }
 
     if op == web.internal.HOST_READ {
         let n = copy_last_out(table.last_out, mut out)
         if n <= out.len() { table.last_out = [] }
         let _ = std.hot.try_box_put<InstanceTable>(h, move table)
-        return n
+        return .Done(n)
     }
 
     if op == web.internal.HOST_FRAME || op == web.internal.HOST_LAYOUT {
-        let found: Option<u64> = .None
-        for i in 0..table.islands.len() {
-            if table.islands[i].id == arg { found = .Some(i); break }
-        }
-        if found is .Some(idx) {
-            let epoch = table.islands[idx].rec.epoch
-            let st = std.mem.replace(mut table.islands[idx].store, Store.new())
-            let res = if op == web.internal.HOST_LAYOUT {
-                apply_layout_measures(mut st, table.islands[idx].rec.current, epoch, input)
-            } else {
-                let r = WireIn.new(input)
-                let dt = r.f32() ?? 0.016
-                step_springs_frame(mut st, table.islands[idx].rec.current, epoch, dt)
-            }
-            table.islands[idx].store = move st
-            table.last_out = move res
-        } else {
+        if !with_motion {
             table.last_out = []
+            let _ = std.hot.try_box_put<InstanceTable>(h, move table)
+            return .Done(0u64)
         }
+        dispatch_frame(mut table, op, arg, input)
         let n = copy_last_out(table.last_out, mut out)
         let _ = std.hot.try_box_put<InstanceTable>(h, move table)
-        return n
+        return .Done(n)
     }
 
     let target_name = if op == web.internal.HOST_OPEN || op == web.internal.HOST_RESTORE {
@@ -66,15 +80,17 @@ priv fn dispatch_table(
     for i in 0..input.len() { in_vec.push(input[i]) }
 
     table.last_out = []
-    let m = Mounts {
+    .Run(Mounts {
         op,
         arg,
         target_name,
         input: move in_vec,
         table: move table,
         handled: false,
-    }
-    run(mut m)
+    })
+}
+
+priv fn dispatch_end(h: u64, move m: Mounts, mut out: [u8]) -> u64 {
     let Mounts { table: done_table, .. } = m
     let n = copy_last_out(done_table.last_out, mut out)
     if n <= out.len() { done_table.last_out = [] }
@@ -82,7 +98,67 @@ priv fn dispatch_table(
     n
 }
 
+priv fn mount_no_hmr<S: Wire + std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
+    mut b: Mounts,
+    app: App<S, M, P>,
+) {
+    if b.handled || app.name != b.target_name { return }
+    b.handled = true
+
+    if b.op == web.internal.HOST_OPEN {
+        let r = WireIn.new(b.input)
+        let _name = r.str() ?? ""
+        let reduced = (r.u8() ?? 0u8) == 1u8
+        let prop_bytes = r.bytes() ?? []
+        let props: P = if prop_bytes.is_empty() {
+            Default.default<P>()
+        } else {
+            decode<P>(prop_bytes) ?? Default.default<P>()
+        }
+        let .Some(state) = make_initial(app, move props) else { return }
+        let store = Store.new()
+        store.reduced_motion = reduced
+        let pending: Vec<HostCmd> = []
+        if app.mount_fn is .Some(_) {
+            let env = decode_env(mut r, reduced)
+            run_on_mount(app, mut state, mut store, mut pending, env)
+        }
+        b.table.islands.push(MountEntry {
+            id: b.arg,
+            part_name: app.name.clone(),
+            state_box: std.hot.box_new(move state),
+            store: move store,
+            rec: Reconciler.new(),
+            ops: OpBuffer.new(),
+            pending_cmds: move pending,
+            dirty: true,
+            restore_status: .None,
+        })
+        b.table.last_out = [1u8]
+        return
+    }
+
+    let .Some(idx) = find_island(b.table, b.arg) else { return }
+    if b.op == web.internal.HOST_ADOPT {
+        b.table.last_out = run_commit(mut b.table.islands[idx], app, true)
+    } else if b.op == web.internal.HOST_COMMIT {
+        if !b.input.is_empty() && b.input[0u64] == 1u8 {
+            b.table.islands[idx].rec.force_clear = true
+        }
+        b.table.last_out = run_commit(mut b.table.islands[idx], app, false)
+    } else if b.op == web.internal.HOST_EVENT {
+        b.table.last_out = run_event(mut b.table.islands[idx], app, b.input)
+    } else if b.op == web.internal.HOST_CLOSE {
+        let sbox = b.table.islands[idx].state_box
+        let _ = std.hot.try_box_drop<S>(sbox)
+        let _ = b.table.islands.remove(idx) catch { NotFound => return }
+        b.table.last_out = []
+    }
+}
+
 /// Dispatches one host call for a single `App` with full HMR, motion, and network support.
+/// Calls `Mounts.mount` directly (without capturing `app` in a closure) so `--lto full`
+/// can constant-propagate unset `App` hooks.
 pub fn web.host.dispatch<S: Wire + std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
     app: App<S, M, P>,
     op: u32,
@@ -91,7 +167,34 @@ pub fn web.host.dispatch<S: Wire + std.Storable, M: std.Storable, P: Wire + Defa
     input: [u8],
     mut out: [u8],
 ) -> u64 {
-    dispatch_table(op, h, arg, input, mut out) { m => m.mount(app) }
+    match dispatch_begin(op, h, arg, input, mut out, true) {
+        .Done(n) => n,
+        .Run(m) => {
+            m.mount(app)
+            dispatch_end(h, move m, mut out)
+        },
+    }
+}
+
+/// Production single-`App` dispatcher that omits HMR `HOST_SNAPSHOT`/`HOST_RESTORE`
+/// (dropping `State`'s `Wire` codec and tree/store snapshot code under `--lto full`)
+/// and keeps `HOST_FRAME`/`HOST_LAYOUT` spring stepping opt-in via the trailing `motion` flag (`true`).
+pub fn web.host.dispatch_prod<S: Wire + std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
+    app: App<S, M, P>,
+    op: u32,
+    h: u64,
+    arg: u32,
+    input: [u8],
+    mut out: [u8],
+    motion: bool = false,
+) -> u64 {
+    match dispatch_begin(op, h, arg, input, mut out, motion) {
+        .Done(n) => n,
+        .Run(m) => {
+            mount_no_hmr(mut m, app)
+            dispatch_end(h, move m, mut out)
+        },
+    }
 }
 
 /// Dispatches one host call across multiple apps registered with `Mounts.mount`.
@@ -103,7 +206,13 @@ pub fn web.host.dispatch_all(
     input: [u8],
     mut out: [u8],
 ) -> u64 {
-    dispatch_table(op, h, arg, input, mut out) { m => mounts(mut m) }
+    match dispatch_begin(op, h, arg, input, mut out, true) {
+        .Done(n) => n,
+        .Run(m) => {
+            mounts(mut m)
+            dispatch_end(h, move m, mut out)
+        },
+    }
 }
 
 /// Persistent `std.hot` state for `web.host.dispatch_bare` (no `fn` pointers).
