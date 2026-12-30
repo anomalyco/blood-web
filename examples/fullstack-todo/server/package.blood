@@ -1,4 +1,4 @@
-/// Native full-stack To-Do server: pkg/http, @derive(http.Api), sql.sqlite WAL, SSE, and SSR.
+/// Native full-stack To-Do server: pkg/http, pkg/sync + sql.sqlite WAL, SSE poke/ping, and SSR.
 Package {
     name: "todo.server"
     src: "."
@@ -6,6 +6,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "web" }
+        Dep { name: "sync" }
         Dep { name: "web.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "todo" }
         Dep { name: "todo.ui" }

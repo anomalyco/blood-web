@@ -1,71 +1,306 @@
-/// Pure-Blood SQLite persistence (`sql.sqlite` WAL), `@derive(http.Api) service Todos`,
-/// 0-JS progressive form POST handlers (CSRF-checked), and SSE broadcast.
+/// Atomic SQLite WAL adapter for `pkg/sync` (`sql.tx_write` push, `sql.tx` pull),
+/// `TodoPolicy` (`Event != Op`), 0-JS form mutation helper, and `/api/meta`.
 namespace todo.server
 
 // Demo-edit anchor (toggled only by `web.dev --demo-edits`):
 pub const SERVER_GREETING: str = "SQLite WAL · pure Blood"
 
+pub const ROOM_ID: str = "todos"
 pub const SSE_TOPIC: str = "todos"
+pub const DEFAULT_USER: sync.UserId = sync.UserId { raw: 1u64 }
+pub const DEFAULT_MAX_TAIL: u64 = 256u64
 
 @derive(sql.Row)
-pub struct TodoRow {
-    pub id: i64
-    pub title: str
-    pub done: i64
-    pub created_at: i64
+priv struct RoomRow {
+    pub schema: i64
+    pub seq: i64
+    pub tail_from: i64
+    pub state_json: str
 }
 
-pub fn TodoRow.into_todo(move r: TodoRow) -> todo.Todo {
-    .{
-        id: todo.TodoId.from_raw(r.id),
-        title: move r.title,
-        done: r.done != 0i64,
-        created_at: r.created_at,
+@derive(sql.Row)
+priv struct TailRow {
+    pub seq: i64
+    pub event_json: str
+}
+
+/// Builds a parameterized `sql.Query` from a `?`-placeholder template for `sql.Tx.*`.
+priv fn mk_q(tmpl: str, params: [sql.Val]) -> sql.Query {
+    let b = sql.begin(params.len(), tmpl.len())
+    let start: u64 = 0u64
+    let pi: u64 = 0u64
+    for i in 0..tmpl.len() {
+        if tmpl.byte(i) == 63u8 { // '?'
+            if i > start { b.lit(tmpl[start..i].clone()) }
+            if pi < params.len() { b.push_val(params[pi].clone()); pi += 1u64 }
+            start = i + 1u64
+        }
     }
+    if start < tmpl.len() { b.lit(tmpl[start..tmpl.len()].clone()) }
+    b.finish()
 }
 
 pub fn migrations() -> Vec<sql.Migration> {
     [
         .{
             version: 1i64,
-            name: "001_init_todos",
-            up: "CREATE TABLE IF NOT EXISTS todos (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+            name: "001_init_sync",
+            up: "CREATE TABLE IF NOT EXISTS sync_rooms (room_id TEXT PRIMARY KEY, schema INTEGER NOT NULL, seq INTEGER NOT NULL, tail_from INTEGER NOT NULL, state_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sync_tail (room_id TEXT NOT NULL, seq INTEGER NOT NULL, event_json TEXT NOT NULL, PRIMARY KEY (room_id, seq)); CREATE TABLE IF NOT EXISTS sync_clients (room_id TEXT NOT NULL, user_id INTEGER NOT NULL, client_hex TEXT NOT NULL, through INTEGER NOT NULL, PRIMARY KEY (room_id, user_id, client_hex)); CREATE TABLE IF NOT EXISTS sync_rejections (room_id TEXT NOT NULL, user_id INTEGER NOT NULL, client_hex TEXT NOT NULL, op_id INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (room_id, user_id, client_hex, op_id)); CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
         },
     ]
 }
 
-/// Runs forward-only migrations and seeds 4 crisp sample tasks once on a brand-new database.
+/// Server validation/enrichment policy (`TodoOp` -> `TodoEvent`, trimming titles & stamping `created_at`).
+@derive(Copy)
+pub struct TodoPolicy {
+    pub now_ms: i64
+}
+
+priv fn check_title(raw: str) -> Result<str, str> {
+    let t = raw.trim()
+    if t.is_empty() { return .Err("Title cannot be empty.") }
+    if t.len() > todo.MAX_TITLE_BYTES { return .Err("Title is too long (max 280 bytes).") }
+    .Ok(move t)
+}
+
+impl sync.ServerPolicy<todo.TodoState, todo.TodoOp, todo.TodoEvent> for TodoPolicy {
+    fn execute(p: Self, _user: sync.UserId, state: todo.TodoState, op: todo.TodoOp, _next_seq: u64) -> Result<Vec<todo.TodoEvent>, str> {
+        match op {
+            .Create { id, title } => {
+                let .Ok(clean) = check_title(title) else {
+                    return match check_title(title) { .Err(e) => .Err(move e), .Ok(_) => .Err("Invalid title.") }
+                }
+                if state.items.contains(id) { return .Ok([]) }
+                .Ok([.Created(todo.Todo { id, title: move clean, done: false, created_at: p.now_ms })])
+            },
+            .SetDone { id, done } => {
+                if !state.items.contains(id) { return .Ok([]) }
+                .Ok([.DoneSet { id, done }])
+            },
+            .Rename { id, title } => {
+                let clean = match check_title(title) { .Ok(t) => t, .Err(e) => return .Err(move e) }
+                if !state.items.contains(id) { return .Ok([]) }
+                .Ok([.Renamed { id, title: move clean }])
+            },
+            .Delete { id } => {
+                if !state.items.contains(id) { return .Ok([]) }
+                .Ok([.Deleted { id }])
+            },
+            .ClearDone => .Ok([.ClearedDone]),
+        }
+    }
+    fn visible(_p: Self, _user: sync.UserId, _event: todo.TodoEvent) -> bool { true }
+    fn project(_p: Self, _user: sync.UserId, state: todo.TodoState) -> todo.TodoState {
+        todo.TodoState.from_vec(state.to_vec())
+    }
+}
+
+/// Runs migrations, ensures the `todos` room row exists, and seeds 4 sample tasks once.
 pub fn init_db(seed: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
+    let _ = sql.exec(
+        "INSERT OR IGNORE INTO sync_rooms (room_id, schema, seq, tail_from, state_json) VALUES (?, ?, 0, 0, '[]')",
+        [sql.text(ROOM_ID), sql.int(todo.SYNC_SCHEMA.to_i64())],
+    )?
     if !seed { return }
     let already: Option<str> = sql.scalar_opt<str>("SELECT v FROM meta WHERE k = 'seeded'", [])?
     if already is .Some(_) { return }
-    let count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM todos", [])?
-    if count == 0i64 {
-        let now = std.sys.Clock.wall().ns / 1_000_000i64
-        let _ = sql.exec("INSERT INTO todos (title, done, created_at) VALUES (?, 1, ?)", [sql.text("Render SSR HTML and adopt with zero DOM creates"), sql.int(now)])?
-        let _ = sql.exec("INSERT INTO todos (title, done, created_at) VALUES (?, 0, ?)", [sql.text("Open a second tab to watch live SSE sync"), sql.int(now.saturating_add(1i64))])?
-        let _ = sql.exec("INSERT INTO todos (title, done, created_at) VALUES (?, 0, ?)", [sql.text("Type a draft, then trigger a client WASM hot reload"), sql.int(now.saturating_add(2i64))])?
-        let _ = sql.exec("INSERT INTO todos (title, done, created_at) VALUES (?, 0, ?)", [sql.text("Toggle 0-JS mode to test plain HTML form POSTs"), sql.int(now.saturating_add(3i64))])?
-    }
+    let now = std.sys.Clock.wall().ns / 1_000_000i64
+    let sample = todo.TodoState.from_vec([
+        .{ id: todo.TodoId.new(0u64, 1u64), title: "Render SSR HTML and adopt with zero DOM creates", done: true, created_at: now },
+        .{ id: todo.TodoId.new(0u64, 2u64), title: "Open a second tab to watch live sync pokes", done: false, created_at: now.saturating_add(1i64) },
+        .{ id: todo.TodoId.new(0u64, 3u64), title: "Type a draft, then trigger a client WASM hot reload", done: false, created_at: now.saturating_add(2i64) },
+        .{ id: todo.TodoId.new(0u64, 4u64), title: "Toggle 0-JS mode to test plain HTML form POSTs", done: false, created_at: now.saturating_add(3i64) },
+    ])
+    let _ = sql.exec(
+        "UPDATE sync_rooms SET state_json = ? WHERE room_id = ? AND seq = 0",
+        [sql.text(std.json.encode(sample)), sql.text(ROOM_ID)],
+    )?
     let _ = sql.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('seeded', '1')", [])?
 }
 
-@derive(Copy, Eq, Show)
-pub enum Error {
-    NotFound
-    BadTitle
-    DbFailed
+priv fn load_room_tx(tx: sql.Tx) -> (u32, u64, u64, todo.TodoState) needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    let row = tx.query_one<RoomRow>(mk_q(
+        "SELECT schema, seq, tail_from, state_json FROM sync_rooms WHERE room_id = ?",
+        [sql.text(ROOM_ID)],
+    ))?
+    let state = std.json.decode<todo.TodoState>(row.state_json)?
+    (row.schema.to_u32(), row.seq.to_u64(), row.tail_from.to_u64(), move state)
 }
 
-impl http.Status for Error {
-    fn status(e: Self) -> u16 {
-        match e {
-            .NotFound => 404u16,
-            .BadTitle => 400u16,
-            .DbFailed => 500u16,
+priv fn trim_tail_tx(tx: sql.Tx, seq: u64, tail_from: u64, max_tail: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    if seq <= tail_from || seq - tail_from <= max_tail { return tail_from }
+    let next_from = seq - max_tail
+    let _ = tx.exec(mk_q(
+        "DELETE FROM sync_tail WHERE room_id = ? AND seq <= ?",
+        [sql.text(ROOM_ID), sql.int(next_from.to_i64())],
+    ))?
+    next_from
+}
+
+/// Atomically applies a `sync.PushRequest` (state + bounded event tail + `(user, client) -> through`
+/// + rejection receipts) inside a single `sql.tx_write` (`BEGIN IMMEDIATE`).
+pub fn sync_push(
+    user: sync.UserId,
+    req: sync.PushRequest<todo.TodoOp>,
+    max_tail: u64 = DEFAULT_MAX_TAIL,
+) -> sync.PushOutcome needs { sql.Db, std.sys.Clock } fails { sql.Error, sync.ServerError, std.json.Bad } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let policy = TodoPolicy { now_ms }
+    let chex = req.client.to_hex()
+    let uid = user.raw.to_i64()
+    sql.tx_write { mut tx =>
+        let (schema, seq, tail_from, state) = load_room_tx(tx)?
+        if req.schema != schema {
+            fail sync.ServerError.SchemaMismatch { expected: schema, got: req.schema }
         }
-    }
+        let through: u64 = (tx.scalar_opt<i64>(mk_q(
+            "SELECT through FROM sync_clients WHERE room_id = ? AND user_id = ? AND client_hex = ?",
+            [sql.text(ROOM_ID), sql.int(uid), sql.text(chex.clone())],
+        ))? ?? 0i64).to_u64()
+
+        // Pre-validate contiguity before mutating anything.
+        let expect = through + 1u64
+        for i in 0..req.ops.len() {
+            let oid = req.ops[i].id
+            if oid > through {
+                if oid != expect { fail sync.ServerError.Gap { expected: expect, got: oid } }
+                expect += 1u64
+            }
+        }
+
+        let rejected: Vec<sync.RejectedOp> = []
+        let start_seq = seq
+        let cur_through = through
+        for i in 0..req.ops.len() {
+            let oid = req.ops[i].id
+            if oid <= through {
+                // Replay stored rejection receipt for idempotent retries after a dropped 200.
+                let prev_rej = tx.scalar_opt<str>(mk_q(
+                    "SELECT reason FROM sync_rejections WHERE room_id = ? AND user_id = ? AND client_hex = ? AND op_id = ?",
+                    [sql.text(ROOM_ID), sql.int(uid), sql.text(chex.clone()), sql.int(oid.to_i64())],
+                ))?
+                if prev_rej is .Some(reason) {
+                    rejected.push(sync.RejectedOp { id: oid, reason: move reason })
+                }
+            } else {
+                match sync.ServerPolicy.execute(policy, user, state, req.ops[i].op, seq + 1u64) {
+                    .Ok(evs) => {
+                        for ev in move evs {
+                            seq += 1u64
+                            sync.Apply.apply(ev, mut state)
+                            let _ = tx.exec(mk_q(
+                                "INSERT INTO sync_tail (room_id, seq, event_json) VALUES (?, ?, ?)",
+                                [sql.text(ROOM_ID), sql.int(seq.to_i64()), sql.text(std.json.encode(ev))],
+                            ))?
+                        }
+                    },
+                    .Err(reason) => {
+                        let _ = tx.exec(mk_q(
+                            "INSERT OR REPLACE INTO sync_rejections (room_id, user_id, client_hex, op_id, reason) VALUES (?, ?, ?, ?, ?)",
+                            [sql.text(ROOM_ID), sql.int(uid), sql.text(chex.clone()), sql.int(oid.to_i64()), sql.text(reason)],
+                        ))?
+                        rejected.push(sync.RejectedOp { id: oid, reason: move reason })
+                    },
+                }
+                cur_through = oid
+            }
+        }
+
+        let next_from = trim_tail_tx(tx, seq, tail_from, max_tail)?
+        if seq != start_seq || next_from != tail_from {
+            let _ = tx.exec(mk_q(
+                "UPDATE sync_rooms SET seq = ?, tail_from = ?, state_json = ? WHERE room_id = ?",
+                [sql.int(seq.to_i64()), sql.int(next_from.to_i64()), sql.text(std.json.encode(state)), sql.text(ROOM_ID)],
+            ))?
+        }
+        if cur_through != through {
+            let _ = tx.exec(mk_q(
+                "INSERT INTO sync_clients (room_id, user_id, client_hex, through) VALUES (?, ?, ?, ?) ON CONFLICT(room_id, user_id, client_hex) DO UPDATE SET through = excluded.through",
+                [sql.text(ROOM_ID), sql.int(uid), sql.text(chex), sql.int(cur_through.to_i64())],
+            ))?
+        }
+        let poke: Option<sync.Poke> = if seq > start_seq { .Some(sync.Poke { seq }) } else { .None }
+        sync.PushOutcome {
+            response: sync.PushResponse { through: cur_through, rejected: move rejected },
+            poke,
+        }
+    }?
+}
+
+/// Consistent snapshot read of `sync_rooms` + `sync_clients.through` + `sync_tail`.
+pub fn sync_pull(
+    user: sync.UserId,
+    req: sync.PullRequest,
+) -> sync.PullResponse<todo.TodoState, todo.TodoEvent> needs { sql.Db } fails { sql.Error, sync.ServerError, std.json.Bad } {
+    let policy = TodoPolicy { now_ms: 0i64 }
+    let chex = req.client.to_hex()
+    let uid = user.raw.to_i64()
+    sql.tx { mut tx =>
+        let (schema, seq, tail_from, state) = load_room_tx(tx)?
+        if req.schema != schema {
+            fail sync.ServerError.SchemaMismatch { expected: schema, got: req.schema }
+        }
+        let through: u64 = (tx.scalar_opt<i64>(mk_q(
+            "SELECT through FROM sync_clients WHERE room_id = ? AND user_id = ? AND client_hex = ?",
+            [sql.text(ROOM_ID), sql.int(uid), sql.text(chex)],
+        ))? ?? 0i64).to_u64()
+        let body: sync.PullBody<todo.TodoState, todo.TodoEvent> =
+            if req.force_snapshot || req.since < tail_from || req.since > seq {
+                .Snapshot { state: sync.ServerPolicy.project(policy, user, state) }
+            } else {
+                let rows = tx.query_as<TailRow>(mk_q(
+                    "SELECT seq, event_json FROM sync_tail WHERE room_id = ? AND seq > ? ORDER BY seq ASC",
+                    [sql.text(ROOM_ID), sql.int(req.since.to_i64())],
+                ))?
+                let events: Vec<sync.StampedEvent<todo.TodoEvent>> = []
+                for r in move rows {
+                    let ev = std.json.decode<todo.TodoEvent>(r.event_json)?
+                    if sync.ServerPolicy.visible(policy, user, ev) {
+                        events.push(sync.StampedEvent { seq: r.seq.to_u64(), event: move ev })
+                    }
+                }
+                .Changes { from_seq: req.since, events: move events }
+            }
+        sync.PullResponse { seq, through, body: move body }
+    }?
+}
+
+/// Applies a single 0-JS HTML form mutation through the same atomic sync log and returns a poke.
+pub fn sync_apply_form_op(op: todo.TodoOp) -> Option<sync.Poke> needs { sql.Db, std.sys.Clock } fails { sql.Error, std.json.Bad } {
+    let policy = TodoPolicy { now_ms: std.sys.Clock.wall().ns / 1_000_000i64 }
+    sql.tx_write { mut tx =>
+        let (_schema, seq, tail_from, state) = load_room_tx(tx)?
+        let .Ok(evs) = sync.ServerPolicy.execute(policy, DEFAULT_USER, state, op, seq + 1u64) else {
+            return .None
+        }
+        if evs.is_empty() { return .None }
+        for ev in move evs {
+            seq += 1u64
+            sync.Apply.apply(ev, mut state)
+            let _ = tx.exec(mk_q(
+                "INSERT INTO sync_tail (room_id, seq, event_json) VALUES (?, ?, ?)",
+                [sql.text(ROOM_ID), sql.int(seq.to_i64()), sql.text(std.json.encode(ev))],
+            ))?
+        }
+        let next_from = trim_tail_tx(tx, seq, tail_from, DEFAULT_MAX_TAIL)?
+        let _ = tx.exec(mk_q(
+            "UPDATE sync_rooms SET seq = ?, tail_from = ?, state_json = ? WHERE room_id = ?",
+            [sql.int(seq.to_i64()), sql.int(next_from.to_i64()), sql.text(std.json.encode(state)), sql.text(ROOM_ID)],
+        ))?
+        .Some(sync.Poke { seq })
+    }?
+}
+
+/// Reads the current `(seq, todos)` snapshot for SSR and `/api/meta`.
+pub fn db_snapshot() -> (u64, Vec<todo.Todo>) needs { sql.Db } {
+    let row_opt = sql.query_opt<RoomRow>(
+        "SELECT schema, seq, tail_from, state_json FROM sync_rooms WHERE room_id = ?",
+        [sql.text(ROOM_ID)],
+    ) ?? .None
+    let .Some(row) = row_opt else { return (0u64, []) }
+    let st = std.json.decode<todo.TodoState>(row.state_json) ?? todo.TodoState.from_vec([])
+    (row.seq.to_u64(), st.to_vec())
 }
 
 /// Monotonic SSE event sequence + immutable server configuration.
@@ -101,159 +336,30 @@ pub layer AppCfg.Live(config: Config, move seq: Atomic<u64>): AppCfg {
     fn contract_hash() -> str { config.contract_hash.clone() }
     fn dev_mode() -> bool { config.dev_mode }
     fn demo_edits() -> bool { config.demo_edits }
-    fn next_seq() -> u64 {
-        seq.fetch_add(1u64, .SeqCst).wrapping_add(1u64)
-    }
+    fn next_seq() -> u64 { seq.fetch_add(1u64, .SeqCst).wrapping_add(1u64) }
 }
 
-pub fn publish_event(ev: todo.Event) needs { http.SseHub, AppCfg } {
+pub fn publish_poke(poke: sync.Poke) needs { http.SseHub, AppCfg } {
     let id = AppCfg.next_seq()
-    let data = std.json.encode(ev)
-    let _ = http.SseHub.publish(SSE_TOPIC, .{
-        event: "todo",
-        id: "${id}",
-        data,
-    })
+    let _ = http.SseHub.publish(SSE_TOPIC, .{ event: "poke", id: "${id}", data: std.json.encode(poke) })
 }
 
-pub fn db_list() -> Vec<todo.Todo> needs { sql.Db } fails { Error } {
-    let rows = sql.query_as<TodoRow>("SELECT id, title, done, created_at FROM todos ORDER BY id ASC", []) catch {
-        _ => fail .DbFailed,
-    }
-    let out: Vec<todo.Todo> = []
-    for r in move rows { out.push(r.into_todo()) }
-    out
-}
-
-pub fn db_create(raw_title: str) -> todo.Todo needs { sql.Db, std.sys.Clock } fails { Error } {
-    let title = raw_title.trim()
-    if title.is_empty() || title.len() > 280u64 { fail .BadTitle }
-    let now = std.sys.Clock.wall().ns / 1_000_000i64
-    let row = sql.returning_one<TodoRow>(
-        "INSERT INTO todos (title, done, created_at) VALUES (?, 0, ?) RETURNING id, title, done, created_at",
-        [sql.text(title), sql.int(now)],
-    ) catch {
-        _ => fail .DbFailed,
-    }
-    row.into_todo()
-}
-
-pub fn db_patch(id: todo.TodoId, patch: todo.PatchTodo) -> todo.Todo needs { sql.Db } fails { Error } {
-    let raw = id.raw()
-    let cur = sql.query_opt<TodoRow>("SELECT id, title, done, created_at FROM todos WHERE id = ?", [sql.int(raw)]) catch {
-        _ => fail .DbFailed,
-    }
-    let .Some(existing) = cur else { fail .NotFound }
-    let next_title = match patch.title {
-        .Some(t) => {
-            let trimmed = t.trim()
-            if trimmed.is_empty() || trimmed.len() > 280u64 { fail .BadTitle }
-            trimmed
-        },
-        .None => existing.title.clone(),
-    }
-    let next_done: i64 = match patch.done {
-        .Some(d) => if d { 1i64 } else { 0i64 },
-        .None => existing.done,
-    }
-    let row = sql.returning_opt<TodoRow>(
-        "UPDATE todos SET title = ?, done = ? WHERE id = ? RETURNING id, title, done, created_at",
-        [sql.text(next_title), sql.int(next_done), sql.int(raw)],
-    ) catch {
-        _ => fail .DbFailed,
-    }
-    let .Some(updated) = row else { fail .NotFound }
-    updated.into_todo()
-}
-
-pub fn db_toggle(id: todo.TodoId) -> todo.Todo needs { sql.Db } fails { Error } {
-    let row = sql.returning_opt<TodoRow>(
-        "UPDATE todos SET done = CASE WHEN done = 0 THEN 1 ELSE 0 END WHERE id = ? RETURNING id, title, done, created_at",
-        [sql.int(id.raw())],
-    ) catch {
-        _ => fail .DbFailed,
-    }
-    let .Some(updated) = row else { fail .NotFound }
-    updated.into_todo()
-}
-
-pub fn db_delete(id: todo.TodoId) -> bool needs { sql.Db } fails { Error } {
-    let n = sql.exec("DELETE FROM todos WHERE id = ?", [sql.int(id.raw())]) catch {
-        _ => fail .DbFailed,
-    }
-    n > 0i64
-}
-
-pub fn db_clear_done() -> i64 needs { sql.Db } fails { Error } {
-    sql.exec("DELETE FROM todos WHERE done != 0", []) catch {
-        _ => fail .DbFailed,
-    }
-}
-
-pub fn db_count() -> i64 needs { sql.Db } {
-    sql.scalar<i64>("SELECT COUNT(*) FROM todos", []) ?? 0i64
-}
-
-/// Typed HTTP API derived by `pkg/http` (`@derive(http.Api)`).
-/// Generates `Todos.Http.{Routes, Route, Url, contract, handle, App, Client}`.
+/// Typed metadata endpoint (consumed by `web.Query` alongside `web.sync.Room`).
 @derive(http.Api)
-@http.Api(prefix: "/api", description: "Full-stack Blood To-Do API")
+@http.Api(prefix: "/api", description: "Full-stack Blood To-Do metadata API")
 pub service Todos {
-    @http.get(path: "/todos", description: "List all tasks", public: true)
-    fn list() -> Vec<todo.Todo> fails { Error }
-
-    @http.post(path: "/todos", status: 201, description: "Create a task")
-    @http.body(input)
-    fn create(input: todo.NewTodo) -> todo.Todo fails { Error }
-
-    // Path `{id}` stays `i64` at the HTTP boundary: `todo` is `caps: []` (no `http` dep)
-    // and `impl http.ParamValue for todo.TodoId` here is rejected by the orphan rule.
-    @http.patch(path: "/todos/{id}", description: "Update a task's title or completion")
-    @http.body(input)
-    fn update(id: i64, input: todo.PatchTodo) -> todo.Todo fails { Error }
-
-    @http.delete(path: "/todos/{id}", description: "Delete a task")
-    fn remove(id: i64) -> todo.DeleteResult fails { Error }
-
-    @http.post(path: "/todos/clear-done", description: "Remove all completed tasks")
-    fn clear_done() -> todo.ClearResult fails { Error }
-
     @http.get(path: "/meta", description: "Server greeting and build metadata", public: true)
     fn meta() -> todo.ServerMeta
 }
 
-pub layer SqliteTodos: Todos needs { sql.Db, std.sys.Clock, http.SseHub, AppCfg } {
-    fn list() -> Vec<todo.Todo> fails { Error } {
-        db_list()?
-    }
-    fn create(input: todo.NewTodo) -> todo.Todo fails { Error } {
-        let item = db_create(input.title)?
-        publish_event(.Created(item.clone()))
-        item
-    }
-    fn update(id: i64, input: todo.PatchTodo) -> todo.Todo fails { Error } {
-        let .Some(tid) = todo.TodoId.from_db(id) else { fail .NotFound }
-        let item = db_patch(tid, input)?
-        publish_event(.Updated(item.clone()))
-        item
-    }
-    fn remove(id: i64) -> todo.DeleteResult fails { Error } {
-        let .Some(tid) = todo.TodoId.from_db(id) else { fail .NotFound }
-        if !db_delete(tid)? { fail .NotFound }
-        publish_event(.Deleted(tid))
-        .{ id: tid, deleted: true }
-    }
-    fn clear_done() -> todo.ClearResult fails { Error } {
-        let removed = db_clear_done()?
-        publish_event(.Cleared)
-        .{ removed }
-    }
+pub layer SqliteTodos: Todos needs { sql.Db, AppCfg } {
     fn meta() -> todo.ServerMeta {
+        let (_seq, items) = db_snapshot()
         .{
             greeting: SERVER_GREETING,
             build_tag: "blood 0.0.26",
             contract_hash: AppCfg.contract_hash(),
-            total: db_count(),
+            total: items.len().to_i64(),
         }
     }
 }
