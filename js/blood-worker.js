@@ -789,6 +789,7 @@ function applyAssetResponse(res, u, headers, cacheImmutableIfV, noindex) {
 // --- BWW2 (web.worker v2) binary step-based runner ---
 // Matches pkg/web/worker_v2.blood and pkg/web/worker_v2_codec.blood.
 
+const tdKeepBom = new TextDecoder("utf-8", { ignoreBOM: true });
 const tdFatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const EMPTY_U8 = new Uint8Array(0);
 const BWW2_MAGIC = 0x32575742;
@@ -811,8 +812,13 @@ const RANGE_SIMPLE_RE = /^bytes=(\d+-\d*|-[1-9]\d*)$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const DIGITS_RE = /^\d+$/;
 
+const MAX_JWKS_ENTRIES = 64;
+const MAX_JWKS_BYTES = 256 * 1024;
+const JWKS_TIMEOUT_MS = 5000;
+
 const v2States = new WeakMap();
 const jwksCache = new Map();
+const jwksInflight = new Map();
 
 function bytesToHex(bytes) {
   let out = "";
@@ -967,7 +973,7 @@ class BinReader {
   str() {
     const n = this.u32();
     this.need(n);
-    const s = n === 0 ? "" : td.decode(this.buf.subarray(this.pos, this.pos + n));
+    const s = n === 0 ? "" : tdKeepBom.decode(this.buf.subarray(this.pos, this.pos + n));
     this.pos += n;
     return s;
   }
@@ -1283,8 +1289,15 @@ function takeRequestStream(request, reqState, maxBytes) {
     reqState.bodyUsed = true;
     return { err: "too_large" };
   }
+  if (!request.body) {
+    reqState.bodyUsed = true;
+    return { body: EMPTY_U8 };
+  }
+  if (maxBytes > 0n && cl === null) {
+    reqState.bodyUsed = true;
+    return { err: "length_required" };
+  }
   reqState.bodyUsed = true;
-  if (!request.body) return { body: EMPTY_U8 };
   const body = cl !== null && cl <= MAX_SAFE_BI ? wrapFixedLength(request.body, Number(cl)) : request.body;
   return { body };
 }
@@ -1298,14 +1311,57 @@ function b64urlDecode(s) {
   return out;
 }
 
-async function fetchJwks(url, nowMs) {
-  const res = await fetch(url, { headers: { accept: "application/json" } });
-  if (!res || !res.ok) throw new Error(`jwks_http_${res ? res.status : 0}`);
-  const jwks = await res.json();
-  if (!jwks || !Array.isArray(jwks.keys)) throw new Error("jwks_invalid");
-  const entry = { rawKeys: jwks.keys, keys: new Map(), fetchedAt: nowMs, lastRefreshAt: nowMs };
+function setJwksEntry(url, entry) {
+  jwksCache.delete(url);
+  while (jwksCache.size >= MAX_JWKS_ENTRIES) {
+    jwksCache.delete(jwksCache.keys().next().value);
+  }
   jwksCache.set(url, entry);
-  return entry;
+}
+
+function fetchJwks(url, nowMs) {
+  const existing = jwksInflight.get(url);
+  if (existing) return existing;
+  const prev = jwksCache.get(url);
+  if (prev && Array.isArray(prev.rawKeys)) {
+    prev.lastAttemptAt = nowMs;
+  } else {
+    setJwksEntry(url, { rawKeys: null, keys: null, fetchedAt: 0, lastAttemptAt: nowMs });
+  }
+  const p = (async () => {
+    try {
+      const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(JWKS_TIMEOUT_MS)
+        : undefined;
+      const res = await fetch(url, {
+        redirect: "manual",
+        signal,
+        headers: { accept: "application/json" },
+      });
+      if (!res || !res.ok) throw new Error(`jwks_http_${res ? res.status : 0}`);
+      const raw = await readBoundedBytes(res, MAX_JWKS_BYTES);
+      const jwks = JSON.parse(td.decode(raw));
+      if (!jwks || !Array.isArray(jwks.keys)) throw new Error("jwks_invalid");
+      const doneMs = Date.now();
+      const entry = { rawKeys: jwks.keys, keys: new Map(), fetchedAt: doneMs, lastAttemptAt: doneMs };
+      setJwksEntry(url, entry);
+      return entry;
+    } catch (err) {
+      const failMs = Date.now();
+      const cur = jwksCache.get(url);
+      if (cur && Array.isArray(cur.rawKeys)) {
+        cur.lastAttemptAt = failMs;
+      } else {
+        setJwksEntry(url, { rawKeys: null, keys: null, fetchedAt: 0, lastAttemptAt: failMs });
+      }
+      throw err;
+    }
+  })();
+  jwksInflight.set(url, p);
+  p.finally(() => {
+    if (jwksInflight.get(url) === p) jwksInflight.delete(url);
+  }).catch(() => {});
+  return p;
 }
 
 async function verifyJwtRs256(o) {
@@ -1326,23 +1382,51 @@ async function verifyJwtRs256(o) {
     return outErr(14, "invalid_json");
   }
   if (!header || typeof header !== "object" || Array.isArray(header)) return outErr(14, "invalid_header");
+  if (Object.hasOwn(header, "crit")) return outErr(14, "unsupported_crit");
   if (header.alg !== "RS256") return outErr(14, "invalid_alg");
   if (typeof header.kid !== "string" || header.kid.length === 0) return outErr(14, "missing_kid");
   if (!claims || typeof claims !== "object" || Array.isArray(claims)) return outErr(14, "invalid_claims");
 
+  let parsedJwksUrl;
+  try { parsedJwksUrl = new URL(o.jwksUrl); } catch { return outErr(14, "invalid_jwks_url"); }
+  if (parsedJwksUrl.protocol !== "https:") return outErr(14, "invalid_jwks_url");
+
   const nowMs = Date.now();
+  const hasValidKeys = (e) => Boolean(e && Array.isArray(e.rawKeys));
+  const isUsableStale = (e) => hasValidKeys(e) && nowMs - e.fetchedAt <= MAX_STALE_MS;
+  const canAttempt = (e) => !e || nowMs - e.lastAttemptAt >= o.jwksCooldownMs;
   let entry = jwksCache.get(o.jwksUrl);
-  let fetchedNow = false;
-  if (!entry || nowMs - entry.fetchedAt >= o.jwksTtlMs) {
-    entry = await fetchJwks(o.jwksUrl, nowMs);
-    fetchedNow = true;
+  let attemptedNow = false;
+  if (!hasValidKeys(entry) || nowMs - entry.fetchedAt >= o.jwksTtlMs) {
+    if (jwksInflight.has(o.jwksUrl) || canAttempt(entry)) {
+      attemptedNow = true;
+      try {
+        entry = await fetchJwks(o.jwksUrl, nowMs);
+      } catch (err) {
+        const fallback = jwksCache.get(o.jwksUrl);
+        if (!isUsableStale(fallback)) throw err;
+        entry = fallback;
+      }
+    } else if (!isUsableStale(entry)) {
+      return outErr(14, "jwks_cooldown");
+    }
   }
-  const findJwk = (e) => e.rawKeys.find((k) => k && k.kid === header.kid && k.kty === "RSA");
+  const findJwk = (e) => e.rawKeys.find((k) =>
+    k && k.kid === header.kid && k.kty === "RSA"
+    && (k.use === undefined || k.use === "sig")
+    && (k.alg === undefined || k.alg === "RS256")
+    && (k.key_ops === undefined || (Array.isArray(k.key_ops) && k.key_ops.includes("verify"))));
   let jwk = findJwk(entry);
-  if (!jwk && !fetchedNow && nowMs - entry.lastRefreshAt >= o.jwksCooldownMs) {
-    entry.lastRefreshAt = nowMs;
-    entry = await fetchJwks(o.jwksUrl, nowMs);
-    jwk = findJwk(entry);
+  if (!jwk && !attemptedNow && (jwksInflight.has(o.jwksUrl) || canAttempt(entry))) {
+    try {
+      entry = await fetchJwks(o.jwksUrl, nowMs);
+      jwk = findJwk(entry);
+    } catch (err) {
+      const fallback = jwksCache.get(o.jwksUrl);
+      if (!isUsableStale(fallback)) throw err;
+      entry = fallback;
+      jwk = findJwk(entry);
+    }
   }
   if (!jwk) return outErr(14, "unknown_kid");
   if (typeof jwk.n !== "string" || typeof jwk.e !== "string") return outErr(14, "invalid_jwk");
@@ -1454,7 +1538,14 @@ async function execV2Call(call, env, ctx, request, reqState, runtime) {
         writeBodyErr(w, 0); return w.finish();
       }
       try {
-        const fd = await request.formData();
+        let fd;
+        if (call.maxBytes > 0n) {
+          const limit = call.maxBytes > MAX_SAFE_BI ? Number.MAX_SAFE_INTEGER : Number(call.maxBytes);
+          const bytes = await readBoundedBytes(request, limit);
+          fd = await new Response(bytes, { headers: { "content-type": request.headers.get("content-type") || "" } }).formData();
+        } else {
+          fd = await request.formData();
+        }
         const fields = [];
         const files = [];
         let total = 0n;
@@ -1481,7 +1572,8 @@ async function execV2Call(call, env, ctx, request, reqState, runtime) {
           w.str(f.field); w.str(f.name); w.str(f.contentType); w.u64(f.size); w.u32(f.handle);
         }
       } catch (e) {
-        writeBodyErr(w, 2, errMsg(e));
+        if (e instanceof BodyTooLargeError) writeBodyErr(w, 0);
+        else writeBodyErr(w, 2, errMsg(e));
       }
       return w.finish();
     }
@@ -1512,14 +1604,18 @@ async function execV2Call(call, env, ctx, request, reqState, runtime) {
       const w = outcomeWriter(4, 256);
       try {
         const hasBody = method !== "GET" && method !== "HEAD" && call.body.byteLength > 0;
+        const headers = pairsToHeaders(call.headers);
         const init = {
           method,
-          headers: pairsToHeaders(call.headers),
+          headers,
           body: hasBody ? call.body : undefined,
           redirect: "manual",
           signal,
         };
-        if (call.cacheTtlS > 0) init.cf = { cacheTtl: call.cacheTtlS };
+        if (call.cacheTtlS > 0 && (method === "GET" || method === "HEAD")
+          && !SCOPED_REQUEST_HEADERS.some((name) => headers.has(name))) {
+          init.cf = { cacheTtl: call.cacheTtlS };
+        }
         const res = await fetch(call.url, init);
         const skip = method === "HEAD" || res.status === 204 || res.status === 205 || res.status === 304 || res.status < 200;
         const body = skip ? EMPTY_U8 : await readBoundedBytes(res, maxBytes);
@@ -1757,7 +1853,8 @@ async function execV2Call(call, env, ctx, request, reqState, runtime) {
     }
     case 28: { // Custom
       try {
-        const fn = runtime.actions && typeof runtime.actions[call.name] === "function"
+        const fn = runtime.actions && Object.hasOwn(runtime.actions, call.name)
+          && typeof runtime.actions[call.name] === "function"
           ? runtime.actions[call.name]
           : null;
         if (!fn) return outErr(16, `unknown action: ${call.name}`);
@@ -1791,6 +1888,23 @@ function applyR2MetaHeaders(h, obj) {
   }
 }
 
+function respInit(status, headers) {
+  return { status, headers, encodeBody: headers.has("content-encoding") ? "manual" : "automatic" };
+}
+
+function r2ErrorHeaders(pairs) {
+  const h = new Headers();
+  for (const [name, value] of pairs) {
+    const lower = name.toLowerCase();
+    if (lower === "cache-control" || lower === "etag" || lower === "last-modified" || lower.startsWith("content-")) {
+      continue;
+    }
+    h.set(name, value);
+  }
+  h.set("cache-control", "no-store");
+  return h;
+}
+
 async function materializeR2Stream(opts, request, env, ctx) {
   const bucket = env && env[opts.binding];
   if (!bucket || typeof bucket.get !== "function") {
@@ -1798,52 +1912,81 @@ async function materializeR2Stream(opts, request, env, ctx) {
   }
   const isHead = request.method === "HEAD";
   const rangeHdr = request.headers.get("range");
-  const cache = opts.cacheKey && typeof caches !== "undefined" && caches && caches.default
-    && typeof caches.default.match === "function"
-    ? caches.default
-    : null;
+  const hasRange = opts.forwardRange && request.method === "GET" && request.headers.has("range") && !request.headers.has("if-range");
+  let cacheKeyReq = null;
+  if (opts.cacheKey && typeof caches !== "undefined" && caches && caches.default
+    && typeof caches.default.match === "function") {
+    try {
+      const parsed = new URL(opts.cacheKey);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        cacheKeyReq = new Request(opts.cacheKey);
+      }
+    } catch {}
+  }
+  const cache = cacheKeyReq ? caches.default : null;
   const bypass = request.headers.has("if-match")
     || request.headers.has("if-unmodified-since")
     || request.headers.has("if-range")
     || (rangeHdr !== null && !RANGE_SIMPLE_RE.test(rangeHdr.trim()));
   if (cache && !bypass) {
     const fwd = new Headers();
-    for (const name of ["range", "if-none-match", "if-modified-since"]) {
-      const v = request.headers.get(name);
-      if (v !== null) fwd.set(name, v);
+    if (hasRange && rangeHdr !== null) fwd.set("range", rangeHdr);
+    if (opts.forwardConditional) {
+      for (const name of ["if-none-match", "if-modified-since"]) {
+        const v = request.headers.get(name);
+        if (v !== null) fwd.set(name, v);
+      }
     }
     try {
       const hit = await cache.match(new Request(opts.cacheKey, { headers: fwd }));
       if (hit) {
-        if (isHead) { cancelBody(hit.body); return new Response(null, { status: hit.status, headers: hit.headers }); }
-        return hit;
+        const hh = pairsToHeaders(opts.headers, new Headers(hit.headers), false);
+        if (isHead) { cancelBody(hit.body); return new Response(null, respInit(hit.status, hh)); }
+        return new Response(hit.body, respInit(hit.status, hh));
       }
     } catch {}
   }
 
   const getOpts = {};
-  const hasRange = opts.forwardRange && request.headers.has("range");
   if (hasRange) getOpts.range = request.headers;
   if (opts.forwardConditional) getOpts.onlyIf = request.headers;
-  const obj = await bucket.get(opts.key, getOpts);
+  let obj;
+  try {
+    obj = await bucket.get(opts.key, getOpts);
+  } catch (err) {
+    if (hasRange && String(err?.message || err).includes("(10039)")) {
+      const head = await bucket.head(opts.key);
+      if (head === null || head === undefined) {
+        return new Response(null, { status: opts.notFoundStatus || 404, headers: r2ErrorHeaders(opts.headers) });
+      }
+      const eh = r2ErrorHeaders(opts.headers);
+      eh.set("content-range", `bytes */${head.size}`);
+      return new Response(null, { status: 416, headers: eh });
+    }
+    throw err;
+  }
   if (obj === null || obj === undefined) {
-    return new Response(null, { status: opts.notFoundStatus || 404, headers: pairsToHeaders(opts.headers) });
+    return new Response(null, { status: opts.notFoundStatus || 404, headers: r2ErrorHeaders(opts.headers) });
   }
 
   const h = new Headers();
   if (!("body" in obj) || obj.body == null) {
+    const isGetHead = request.method === "GET" || isHead;
+    const isNotMod = isGetHead
+      && (request.headers.has("if-none-match") || request.headers.has("if-modified-since"))
+      && !request.headers.has("if-match")
+      && !request.headers.has("if-unmodified-since");
+    if (!isNotMod) {
+      return new Response(null, { status: 412, headers: r2ErrorHeaders(opts.headers) });
+    }
+    if (obj.httpMetadata && obj.httpMetadata.cacheControl) h.set("cache-control", obj.httpMetadata.cacheControl);
     if (obj.httpEtag) h.set("etag", obj.httpEtag);
     if (obj.uploaded) {
       const d = obj.uploaded instanceof Date ? obj.uploaded : new Date(obj.uploaded);
       if (!Number.isNaN(d.getTime())) h.set("last-modified", d.toUTCString());
     }
     pairsToHeaders(opts.headers, h, false);
-    const isGetHead = request.method === "GET" || isHead;
-    const isNotMod = isGetHead
-      && (request.headers.has("if-none-match") || request.headers.has("if-modified-since"))
-      && !request.headers.has("if-match")
-      && !request.headers.has("if-unmodified-since");
-    return new Response(null, { status: isNotMod ? 304 : 412, headers: h });
+    return new Response(null, { status: 304, headers: h });
   }
 
   const size = Number(obj.size ?? 0);
@@ -1866,9 +2009,9 @@ async function materializeR2Stream(opts, request, env, ctx) {
     }
     if (!valid) {
       cancelBody(obj.body);
-      pairsToHeaders(opts.headers, h, false);
-      h.set("content-range", `bytes */${size}`);
-      return new Response(null, { status: 416, headers: h });
+      const eh = r2ErrorHeaders(opts.headers);
+      eh.set("content-range", `bytes */${size}`);
+      return new Response(null, { status: 416, headers: eh });
     }
     const end = start + len - 1;
     applyR2MetaHeaders(h, obj);
@@ -1876,40 +2019,41 @@ async function materializeR2Stream(opts, request, env, ctx) {
     pairsToHeaders(opts.headers, h, false);
     h.set("content-range", `bytes ${start}-${end}/${size}`);
     h.set("content-length", String(len));
-    if (isHead) { cancelBody(obj.body); return new Response(null, { status: 206, headers: h }); }
-    return new Response(obj.body, { status: 206, headers: h });
+    if (isHead) { cancelBody(obj.body); return new Response(null, respInit(206, h)); }
+    return new Response(obj.body, respInit(206, h));
   }
 
   applyR2MetaHeaders(h, obj);
   h.set("accept-ranges", "bytes");
   h.set("content-length", String(size));
   pairsToHeaders(opts.headers, h, false);
-  if (isHead) { cancelBody(obj.body); return new Response(null, { status: 200, headers: h }); }
+  if (isHead) { cancelBody(obj.body); return new Response(null, respInit(200, h)); }
   if (cache && !bypass && typeof cache.put === "function" && request.method === "GET"
     && opts.maxCacheBytes > 0n && BigInt(size) <= opts.maxCacheBytes
     && typeof obj.body.tee === "function") {
     const [clientBody, cacheBody] = obj.body.tee();
     const toCache = wrapFixedLength(cacheBody, size);
-    const put = Promise.resolve(cache.put(new Request(opts.cacheKey), new Response(toCache, { status: 200, headers: h }))).catch(() => {});
+    const put = Promise.resolve(cache.put(cacheKeyReq, new Response(toCache, respInit(200, h)))).catch(() => {});
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(put);
-    return new Response(clientBody, { status: 200, headers: h });
+    return new Response(clientBody, respInit(200, h));
   }
-  return new Response(obj.body, { status: 200, headers: h });
+  return new Response(obj.body, respInit(200, h));
 }
 
 async function materializeV2Reply(reply, request, env, ctx, reqState) {
   if (reply.t === 1) { // Http
     const h = pairsToHeaders(reply.headers);
     const noBody = request.method === "HEAD" || reply.status === 204 || reply.status === 205 || reply.status === 304 || reply.status < 200;
-    return new Response(noBody ? null : reply.body, { status: reply.status, headers: h });
+    return new Response(noBody ? null : reply.body, respInit(reply.status, h));
   }
   if (reply.t === 2) { // Asset
     if (!env.ASSETS || typeof env.ASSETS.fetch !== "function") return new Response("not found", { status: 404 });
     const u = new URL(request.url);
     if (reply.pathOverride) u.pathname = reply.pathOverride;
-    const canBody = request.method !== "GET" && request.method !== "HEAD" && !reqState.bodyUsed && !request.bodyUsed;
+    const isBodyMethod = request.method !== "GET" && request.method !== "HEAD";
+    const canBody = isBodyMethod && !reqState.bodyUsed && !request.bodyUsed;
     let assetReq = request;
-    if (reply.pathOverride || canBody) {
+    if (reply.pathOverride || isBodyMethod) {
       if (canBody) reqState.bodyUsed = true;
       assetReq = new Request(u.toString(), {
         method: request.method,

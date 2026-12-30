@@ -51,18 +51,21 @@ async function sha256Hex(str) {
 function makeMockCaches() {
   const stored = new Map();
   const matched = [];
+  const matchedHeaders = [];
   let puts = 0;
   let deletes = 0;
   return {
     stored,
     matched,
+    matchedHeaders,
     get puts() { return puts; },
     get deletes() { return deletes; },
-    reset() { stored.clear(); matched.length = 0; puts = 0; deletes = 0; },
+    reset() { stored.clear(); matched.length = 0; matchedHeaders.length = 0; puts = 0; deletes = 0; },
     api: {
       default: {
         async match(req) {
           matched.push(req.url);
+          matchedHeaders.push(new Headers(req.headers));
           const hit = stored.get(req.url);
           return hit ? hit.clone() : undefined;
         },
@@ -759,6 +762,53 @@ async function runV2Suite(modPath) {
       assert.equal(r.headers.get("x-a"), "1");
     });
 
+    // Asset after body consumed on POST (no pathOverride) rebuilds Request without body.
+    let seenAssetReq = null;
+    await withV2((op) => {
+      if (op === 1) return stepCall(1, (w) => w.u32(64));
+      return stepReply(2, (w) => w.str("").pairs([]).bool(false).bool(false));
+    }, {}, async (w) => {
+      const orig = new Request("https://example.test/form", { method: "POST", headers: { "x-k": "v" }, body: "hello" });
+      const r = await w.fetch(orig, {
+        ASSETS: {
+          async fetch(ar) {
+            seenAssetReq = ar;
+            if (ar.bodyUsed) throw new TypeError("Body already used");
+            return new Response("asset-ok", { status: 200 });
+          },
+        },
+      });
+      assert.equal(await r.text(), "asset-ok");
+      assert.notEqual(seenAssetReq, orig);
+      assert.equal(seenAssetReq.method, "POST");
+      assert.equal(seenAssetReq.headers.get("x-k"), "v");
+      assert.equal(seenAssetReq.body, null);
+      assert.equal(seenAssetReq.bodyUsed, false);
+    });
+
+    // Reply.Http sets encodeBody: "manual" iff content-encoding is present.
+    {
+      const OrigResponse = globalThis.Response;
+      const seenEncode = [];
+      globalThis.Response = class extends OrigResponse {
+        constructor(body, init) {
+          if (init && "encodeBody" in init) seenEncode.push(init.encodeBody);
+          super(body, init);
+        }
+      };
+      try {
+        await withV2(() => replyText(200, "gz", [["content-encoding", "gzip"]]), {}, async (w) => {
+          await w.fetch(new Request("https://example.test/gz"));
+        });
+        await withV2(() => replyText(200, "plain"), {}, async (w) => {
+          await w.fetch(new Request("https://example.test/plain"));
+        });
+      } finally {
+        globalThis.Response = OrigResponse;
+      }
+      assert.deepEqual(seenEncode, ["manual", "automatic"]);
+    }
+
     // Proxy streams unconsumed request.body.
     const origFetch = globalThis.fetch;
     let proxiedBody = "";
@@ -864,27 +914,76 @@ async function runV2Suite(modPath) {
       request: new Request("https://example.test/up", { method: "POST", headers: { "content-length": "100" }, body: "x" }),
     });
     assert.deepEqual(fdBig, { ok: false, err: "TooLarge" });
+
+    // ReadFormData streaming guard without content-length stops before buffering full stream.
+    let fdPulls = 0;
+    let fdCancelled = false;
+    const hugeFormStream = new ReadableStream({
+      pull(ctl) {
+        fdPulls++;
+        if (fdPulls > 10) { ctl.close(); return; }
+        ctl.enqueue(new Uint8Array(64).fill(0x61));
+      },
+      cancel() { fdCancelled = true; },
+    }, { highWaterMark: 0 });
+    const fdStreamBig = await oneCall(stepCall(2, (w) => w.u64(100n)), {
+      request: new Request("https://example.test/up", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: hugeFormStream,
+        duplex: "half",
+      }),
+    });
+    assert.deepEqual(fdStreamBig, { ok: false, err: "TooLarge" });
+    assert.ok(fdPulls <= 3, `expected bounded pulls, got ${fdPulls}`);
+    assert.equal(fdCancelled, true);
+
+    // ReadFormData with maxBytes > Number.MAX_SAFE_INTEGER clamps safely.
+    const fdHugeCap = await oneCall(stepCall(2, (w) => w.u64(18446744073709551615n)), {
+      request: new Request("https://example.test/up", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "a=1&b=2",
+      }),
+    });
+    assert.deepEqual(fdHugeCap, { ok: true, v: { fields: [["a", "1"], ["b", "2"]], files: [] } });
   }
 
   // 8. Fetch binary + cacheTtlS + timeout + maxBytes.
   {
     const origFetch = globalThis.fetch;
     try {
+      let lastCf = "unset";
       globalThis.fetch = async (url, init) => {
         if (url.endsWith("/slow")) {
           return new Promise((_res, rej) => {
             init.signal.addEventListener("abort", () => rej(init.signal.reason || new Error("aborted")));
           });
         }
-        assert.deepEqual(init.cf, { cacheTtl: 60 });
-        assert.deepEqual([...init.body], [9, 0, 8]);
-        return new Response(new Uint8Array([0xff, 0x00, 0x7f]), { status: 201, headers: { "x-up": "yes" } });
+        lastCf = init.cf;
+        if (init.method === "POST") {
+          assert.deepEqual([...init.body], [9, 0, 8]);
+          return new Response(new Uint8Array([0xff, 0x00, 0x7f]), { status: 201, headers: { "x-up": "yes" } });
+        }
+        return new Response("ok", { status: 200 });
       };
       const ok = await oneCall(stepCall(4, (w) =>
         w.str("POST").str("https://up.test/bin").pairs([["x-in", "1"]]).bytes(new Uint8Array([9, 0, 8])).u32(1000).u32(100).u32(60)));
       assert.equal(ok.status, 201);
+      assert.equal(lastCf, undefined);
       assert.deepEqual([...ok.body], [0xff, 0x00, 0x7f]);
       assert.equal(ok.error, "");
+
+      for (const m of ["GET", "HEAD"]) {
+        await oneCall(stepCall(4, (w) =>
+          w.str(m).str("https://up.test/pub").pairs([["accept", "text/plain"]]).bytes(new Uint8Array(0)).u32(1000).u32(100).u32(60)));
+        assert.deepEqual(lastCf, { cacheTtl: 60 });
+        for (const hdr of ["Authorization", "Cookie", "Proxy-Authorization", "X-Api-Key"]) {
+          await oneCall(stepCall(4, (w) =>
+            w.str(m).str("https://up.test/priv").pairs([[hdr, "secret"]]).bytes(new Uint8Array(0)).u32(1000).u32(100).u32(60)));
+          assert.equal(lastCf, undefined, `${m} with ${hdr} must not set init.cf`);
+        }
+      }
 
       const to = await oneCall(stepCall(4, (w) =>
         w.str("GET").str("https://up.test/slow").pairs([]).bytes(new Uint8Array(0)).u32(20).u32(0).u32(0)));
@@ -934,6 +1033,14 @@ async function runV2Suite(modPath) {
     assert.equal(seen[0].args[3], 2.5);
     assert.equal(seen[0].args[4], "hi");
     assert.deepEqual([...seen[0].args[5]], [1, 2]);
+
+    // Leading U+FEFF BOM is preserved in BinReader.str().
+    await oneCall(stepCall(8, (w) => w.str("DB").d1Stmt({
+      sql: "INS",
+      params: [{ t: "s", v: "\uFEFFbom-text" }],
+      mode: 0,
+    })), { env: { DB: db } });
+    assert.equal(seen[1].args[0], "\uFEFFbom-text");
 
     const rFirst = await oneCall(stepCall(8, (w) => w.str("DB").d1Stmt({ sql: "ONE", mode: 1 })), { env: { DB: db } });
     assert.equal(rFirst.rowsJson, '{"id":1,"name":"a"}');
@@ -1012,6 +1119,16 @@ async function runV2Suite(modPath) {
           if (rh === "bytes=999-") {
             return { ...meta, range: { offset: 999 }, body: mkStream(new Uint8Array(0)) };
           }
+          if (rh === "bytes=500-") {
+            throw new Error("get: The requested range is not satisfiable. (10039)");
+          }
+          if (rh === "bytes=501-") {
+            store.delete(key);
+            throw new Error("get: The requested range is not satisfiable. (10039)");
+          }
+          if (rh === "bytes=502-") {
+            throw new Error("get: internal failure (10001)");
+          }
         }
         return { ...meta, body: mkStream(r.data), async arrayBuffer() { return r.data.slice().buffer; } };
       },
@@ -1078,6 +1195,28 @@ async function runV2Suite(modPath) {
       env: { B },
     });
     assert.deepEqual(putReqBig, { ok: false, err: "too_large" });
+    const putReqNoLen = await oneCall(stepCall(13, (w) => w.str("B").str("req3.bin").u64(100n).r2PutOpts()), {
+      request: new Request("https://example.test/u", { method: "PUT", body: mkStream(te.encode("hello")), duplex: "half" }),
+      env: { B },
+    });
+    assert.deepEqual(putReqNoLen, { ok: false, err: "length_required" });
+    const putReqBadLen = await oneCall(stepCall(13, (w) => w.str("B").str("req4.bin").u64(100n).r2PutOpts()), {
+      request: new Request("https://example.test/u", { method: "PUT", headers: { "content-length": "abc" }, body: mkStream(te.encode("hello")), duplex: "half" }),
+      env: { B },
+    });
+    assert.deepEqual(putReqBadLen, { ok: false, err: "length_required" });
+    const putReqEmpty = await oneCall(stepCall(13, (w) => w.str("B").str("empty.bin").u64(100n).r2PutOpts()), {
+      request: new Request("https://example.test/u", { method: "PUT" }),
+      env: { B },
+    });
+    assert.equal(putReqEmpty.ok, true);
+    assert.equal(putReqEmpty.v.size, 0n);
+
+    // Leading U+FEFF BOM preserved in R2 key.
+    const bomPut = await oneCall(stepCall(12, (w) => w.str("B").str("\uFEFFkey.txt").bytes(te.encode("b")).r2PutOpts()), { env: { B } });
+    assert.equal(bomPut.ok, true);
+    assert.equal(store.has("\uFEFFkey.txt"), true);
+    store.delete("\uFEFFkey.txt");
 
     // Copy + Sha256 + List + Delete.
     const cp = await oneCall(stepCall(15, (w) => w.str("B").str("a.txt").str("p/copy.txt").r2PutOpts()), { env: { B } });
@@ -1095,8 +1234,13 @@ async function runV2Suite(modPath) {
     // Multipart create / uploadPart / complete / abort.
     const mpc = await oneCall(stepCall(19, (w) => w.str("B").str("mp.bin").r2PutOpts()), { env: { B } });
     assert.deepEqual(mpc, { ok: true, v: "u1" });
+    const mppNoLen = await oneCall(stepCall(20, (w) => w.str("B").str("mp.bin").str("u1").u32(1).u64(100n)), {
+      request: new Request("https://example.test/mp", { method: "PUT", body: mkStream(te.encode("part1")), duplex: "half" }),
+      env: { B },
+    });
+    assert.deepEqual(mppNoLen, { ok: false, err: "length_required" });
     const mpp = await oneCall(stepCall(20, (w) => w.str("B").str("mp.bin").str("u1").u32(1).u64(100n)), {
-      request: new Request("https://example.test/mp", { method: "PUT", body: "part1" }),
+      request: new Request("https://example.test/mp", { method: "PUT", headers: { "content-length": "5" }, body: "part1" }),
       env: { B },
     });
     assert.deepEqual(mpp, { ok: true, v: "p1" });
@@ -1164,10 +1308,162 @@ async function runV2Suite(modPath) {
         assert.equal(headCancelled, true);
       });
 
-      await withV2(() => r2Reply("missing.txt", { nf: 404 }), {}, async (w) => {
+      // Cache hit overlays current opts.headers and preserves status.
+      await withV2(() => r2Reply("a.txt", { cacheKey: "https://cache.test/a.txt", maxCache: 100n, headers: [["x-c", "2"], ["x-new", "yes"]] }), {}, async (w) => {
+        const rHit2 = await w.fetch(new Request("https://example.test/a"), { B }, ctx);
+        assert.equal(rHit2.status, 200);
+        assert.equal(rHit2.headers.get("x-c"), "2");
+        assert.equal(rHit2.headers.get("x-new"), "yes");
+        assert.equal(rHit2.headers.get("etag"), '"e10"');
+        assert.equal(await rHit2.text(), "0123456789");
+      });
+
+      // Cache match only forwards range when hasRange, and conditionals when forwardConditional.
+      mc.matchedHeaders.length = 0;
+      await withV2(() => r2Reply("a.txt", { cacheKey: "https://cache.test/a.txt", range: false, cond: false }), {}, async (w) => {
+        await w.fetch(new Request("https://example.test/a", {
+          headers: { range: "bytes=2-5", "if-none-match": '"e10"', "if-modified-since": "Wed, 21 Oct 2015 07:28:00 GMT" },
+        }), { B });
+      });
+      assert.equal(mc.matchedHeaders[0].has("range"), false);
+      assert.equal(mc.matchedHeaders[0].has("if-none-match"), false);
+      assert.equal(mc.matchedHeaders[0].has("if-modified-since"), false);
+
+      mc.matchedHeaders.length = 0;
+      await withV2(() => r2Reply("a.txt", { cacheKey: "https://cache.test/a.txt", range: true, cond: true }), {}, async (w) => {
+        const rHeadRange = await w.fetch(new Request("https://example.test/a", {
+          method: "HEAD",
+          headers: { range: "bytes=2-5", "if-none-match": '"e10"' },
+        }), { B });
+        assert.equal(rHeadRange.status, 200);
+      });
+      assert.equal(mc.matchedHeaders[0].has("range"), false);
+      assert.equal(mc.matchedHeaders[0].get("if-none-match"), '"e10"');
+
+      // Invalid / non-absolute cacheKey disables caching instead of throwing on cache.put.
+      const putsBefore = mc.puts;
+      for (const badKey of ["/relative/a.txt", "not a url"]) {
+        await withV2(() => r2Reply("a.txt", { cacheKey: badKey, maxCache: 100n }), {}, async (w) => {
+          const r = await w.fetch(new Request("https://example.test/a"), { B }, ctx);
+          assert.equal(r.status, 200);
+          assert.equal(await r.text(), "0123456789");
+        });
+      }
+      assert.equal(mc.puts, putsBefore);
+
+      // If-Range and HEAD+Range return full 200 (not 206).
+      await withV2(() => r2Reply("a.txt"), {}, async (w) => {
+        const rIfRange = await w.fetch(new Request("https://example.test/a", {
+          headers: { range: "bytes=2-5", "if-range": '"e10"' },
+        }), { B });
+        assert.equal(rIfRange.status, 200);
+        assert.equal(await rIfRange.text(), "0123456789");
+
+        const rHeadR = await w.fetch(new Request("https://example.test/a", {
+          method: "HEAD",
+          headers: { range: "bytes=2-5" },
+        }), { B });
+        assert.equal(rHeadR.status, 200);
+        assert.equal(rHeadR.headers.get("content-length"), "10");
+        assert.equal(rHeadR.headers.has("content-range"), false);
+      });
+
+      // Error-safe headers on 404 / 412 / 416 (fallback and throwing (10039)).
+      const noisyHeaders = [
+        ["cache-control", "public, max-age=31536000"],
+        ["etag", '"caller"'],
+        ["last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"],
+        ["content-type", "application/octet-stream"],
+        ["content-encoding", "gzip"],
+        ["content-disposition", "attachment"],
+        ["x-keep", "ok"],
+      ];
+      const assertErrHeaders = (res, expectRange = null) => {
+        assert.equal(res.headers.get("cache-control"), "no-store");
+        assert.equal(res.headers.has("etag"), false);
+        assert.equal(res.headers.has("last-modified"), false);
+        assert.equal(res.headers.has("content-type"), false);
+        assert.equal(res.headers.has("content-encoding"), false);
+        assert.equal(res.headers.has("content-disposition"), false);
+        assert.equal(res.headers.get("x-keep"), "ok");
+        assert.equal(res.headers.get("content-range"), expectRange);
+      };
+
+      await withV2(() => r2Reply("missing.txt", { nf: 404, headers: noisyHeaders }), {}, async (w) => {
         const r404 = await w.fetch(new Request("https://example.test/m"), { B });
         assert.equal(r404.status, 404);
+        assertErrHeaders(r404);
       });
+
+      await withV2(() => r2Reply("a.txt", { headers: noisyHeaders }), {}, async (w) => {
+        const r412 = await w.fetch(new Request("https://example.test/a", { headers: { "if-match": '"wrong"' } }), { B });
+        assert.equal(r412.status, 412);
+        assertErrHeaders(r412);
+
+        const r416Fallback = await w.fetch(new Request("https://example.test/a", { headers: { range: "bytes=999-" } }), { B });
+        assert.equal(r416Fallback.status, 416);
+        assertErrHeaders(r416Fallback, "bytes */10");
+
+        const r416Throw = await w.fetch(new Request("https://example.test/a", { headers: { range: "bytes=500-" } }), { B });
+        assert.equal(r416Throw.status, 416);
+        assertErrHeaders(r416Throw, "bytes */10");
+
+        await assert.rejects(
+          () => w.fetch(new Request("https://example.test/a", { headers: { range: "bytes=502-" } }), { B }),
+          /10001/,
+        );
+      });
+
+      // (10039) when head() returns null -> notFoundStatus with error-safe headers.
+      store.set("vanish.txt", { data: te.encode("abc"), etag: "ev", hm: {} });
+      await withV2(() => r2Reply("vanish.txt", { nf: 410, headers: noisyHeaders }), {}, async (w) => {
+        const r410 = await w.fetch(new Request("https://example.test/v", { headers: { range: "bytes=501-" } }), { B });
+        assert.equal(r410.status, 410);
+        assertErrHeaders(r410);
+      });
+
+      // 304 preserves obj.httpMetadata.cacheControl unless caller overrides it.
+      store.set("cc.txt", { data: te.encode("abc"), etag: "ecc", hm: { cacheControl: "public, max-age=120" } });
+      await withV2(() => r2Reply("cc.txt"), {}, async (w) => {
+        const r304 = await w.fetch(new Request("https://example.test/cc", { headers: { "if-none-match": '"ecc"' } }), { B });
+        assert.equal(r304.status, 304);
+        assert.equal(r304.headers.get("cache-control"), "public, max-age=120");
+      });
+      await withV2(() => r2Reply("cc.txt", { headers: [["cache-control", "private, max-age=5"]] }), {}, async (w) => {
+        const r304 = await w.fetch(new Request("https://example.test/cc", { headers: { "if-none-match": '"ecc"' } }), { B });
+        assert.equal(r304.status, 304);
+        assert.equal(r304.headers.get("cache-control"), "private, max-age=5");
+      });
+
+      // R2Stream sets encodeBody: "manual" for pre-compressed content-encoding (origin and cache hit).
+      store.set("gz.txt", { data: te.encode("gzdata"), etag: "egz", hm: { contentEncoding: "gzip", contentType: "text/plain" } });
+      {
+        const OrigResponse = globalThis.Response;
+        const seenEncode = [];
+        globalThis.Response = class extends OrigResponse {
+          constructor(body, init) {
+            if (init && "encodeBody" in init) seenEncode.push(init.encodeBody);
+            super(body, init);
+          }
+        };
+        try {
+          const gzWaits = [];
+          await withV2(() => r2Reply("gz.txt", { cacheKey: "https://cache.test/gz.txt", maxCache: 100n }), {}, async (w) => {
+            const r1 = await w.fetch(new Request("https://example.test/gz"), { B }, { waitUntil: (p) => gzWaits.push(p) });
+            await r1.text();
+            await Promise.all(gzWaits);
+            const r2 = await w.fetch(new Request("https://example.test/gz"), { B });
+            await r2.text();
+          });
+          await withV2(() => r2Reply("a.txt"), {}, async (w) => {
+            const r3 = await w.fetch(new Request("https://example.test/a"), { B });
+            await r3.text();
+          });
+        } finally {
+          globalThis.Response = OrigResponse;
+        }
+        assert.deepEqual(seenEncode, ["manual", "manual", "manual", "automatic"]);
+      }
     } finally {
       if (origCaches === undefined) delete globalThis.caches;
       else globalThis.caches = origCaches;
@@ -1243,14 +1539,18 @@ async function runV2Suite(modPath) {
     let jwksKeys = [jwk1];
     let jwksFetches = 0;
     const jwksUrl = `https://auth.test/jwks-${encodeURIComponent(modPath)}.json`;
+    let jwksHandler = null;
     globalThis.fetch = async (url, init) => {
-      assert.equal(url, jwksUrl);
       assert.equal(init.headers.accept, "application/json");
+      assert.equal(init.redirect, "manual");
+      assert.ok(init.signal instanceof AbortSignal);
+      if (jwksHandler) return jwksHandler(url, init);
+      assert.equal(url, jwksUrl);
       jwksFetches++;
       return new Response(JSON.stringify({ keys: jwksKeys }), { status: 200 });
     };
     const verify = (token, opts = {}) => oneCall(stepCall(24, (w) =>
-      w.str(token).str(jwksUrl).str("https://auth.test").str("my-api")
+      w.str(token).str(opts.url ?? jwksUrl).str("https://auth.test").str("my-api")
         .u32(opts.skew ?? 60).u32(opts.maxLife ?? 0).u32(opts.ttl ?? 3_600_000).u32(opts.cooldown ?? 60_000)));
     try {
       const nowS = Math.floor(now / 1000);
@@ -1289,6 +1589,133 @@ async function runV2Suite(modPath) {
       assert.deepEqual(await verify(await signJwt(kp1.privateKey, { alg: "RS256", kid: "k1" }, { ...base, iat: curS, exp: curS + 300 }), { maxLife: 100 }), { ok: false, err: "token_lifetime_exceeded" });
       assert.deepEqual(await verify(await signJwt(kp1.privateKey, { alg: "RS256", kid: "k1" }, { ...base, iat: curS, exp: curS + 300, nbf: curS + 200 })), { ok: false, err: "token_not_yet_valid" });
       assert.deepEqual(await verify(await signJwt(kp1.privateKey, { alg: "RS256", kid: "k1" }, new Uint8Array([0xff, 0xfe]))), { ok: false, err: "invalid_json" });
+
+      // Reject crit header (even empty array).
+      assert.deepEqual(await verify(await signJwt(kp1.privateKey, { alg: "RS256", kid: "k1", crit: ["exp"] }, { ...base, iat: curS, exp: curS + 300 })), { ok: false, err: "unsupported_crit" });
+      assert.deepEqual(await verify(await signJwt(kp1.privateKey, { alg: "RS256", kid: "k1", crit: [] }, { ...base, iat: curS, exp: curS + 300 })), { ok: false, err: "unsupported_crit" });
+
+      // Reject non-https / invalid jwksUrl without fetching.
+      const beforeBadUrl = jwksFetches;
+      const validTok = await signJwt(kp1.privateKey, { alg: "RS256", kid: "k1" }, { ...base, iat: curS, exp: curS + 300 });
+      for (const bad of ["http://auth.test/jwks.json", "ftp://auth.test/jwks.json", "not-a-url"]) {
+        assert.deepEqual(await verify(validTok, { url: bad }), { ok: false, err: "invalid_jwks_url" });
+      }
+      assert.equal(jwksFetches, beforeBadUrl);
+
+      // JWK use / alg / key_ops validation.
+      const tag = encodeURIComponent(modPath);
+      const filterUrl = `https://auth.test/filter-${tag}.json`;
+      jwksHandler = async () => new Response(JSON.stringify({
+        keys: [
+          { ...jwk1, kid: "enc", use: "enc" },
+          { ...jwk1, kid: "rs384", alg: "RS384" },
+          { ...jwk1, kid: "ops-bad", key_ops: ["encrypt"] },
+          { ...jwk1, kid: "ops-str", key_ops: "verify" },
+          { ...jwk1, kid: "good", use: "sig", alg: "RS256", key_ops: ["verify"] },
+        ],
+      }), { status: 200 });
+      for (const badKid of ["enc", "rs384", "ops-bad", "ops-str"]) {
+        const t = await signJwt(kp1.privateKey, { alg: "RS256", kid: badKid }, { ...base, iat: curS, exp: curS + 300 });
+        assert.deepEqual(await verify(t, { url: filterUrl }), { ok: false, err: "unknown_kid" });
+      }
+      const tGood = await signJwt(kp1.privateKey, { alg: "RS256", kid: "good" }, { ...base, iat: curS, exp: curS + 300 });
+      assert.equal((await verify(tGood, { url: filterUrl })).ok, true);
+
+      // Oversized JWKS (> 256 KiB) rejected.
+      const bigUrl = `https://auth.test/big-${tag}.json`;
+      jwksHandler = async () => new Response(new Uint8Array(256 * 1024 + 1).fill(0x20), { status: 200 });
+      const rBig = await verify(validTok, { url: bigUrl });
+      assert.equal(rBig.ok, false);
+      assert.match(rBig.err, /too large/i);
+
+      // Cold failure records lastAttemptAt and enforces cooldown.
+      const failUrl = `https://auth.test/fail-${tag}.json`;
+      let failCalls = 0;
+      let shouldFail = true;
+      jwksHandler = async () => {
+        failCalls++;
+        if (shouldFail) return new Response("err", { status: 503 });
+        return new Response(JSON.stringify({ keys: [jwk1] }), { status: 200 });
+      };
+      assert.deepEqual(await verify(validTok, { url: failUrl, cooldown: 60_000 }), { ok: false, err: "jwks_http_503" });
+      assert.equal(failCalls, 1);
+      now += 10_000;
+      assert.deepEqual(await verify(validTok, { url: failUrl, cooldown: 60_000 }), { ok: false, err: "jwks_cooldown" });
+      assert.equal(failCalls, 1);
+      now += 60_000;
+      shouldFail = false;
+      const tokAfter = await signJwt(kp1.privateKey, { alg: "RS256", kid: "k1" }, { ...base, iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + 300 });
+      assert.equal((await verify(tokAfter, { url: failUrl, cooldown: 60_000 })).ok, true);
+      assert.equal(failCalls, 2);
+
+      // Concurrent in-flight deduplication per URL.
+      const dedupUrl = `https://auth.test/dedup-${tag}.json`;
+      let dedupCalls = 0;
+      let releaseDedup;
+      const gate = new Promise((r) => { releaseDedup = r; });
+      jwksHandler = async () => {
+        dedupCalls++;
+        await gate;
+        return new Response(JSON.stringify({ keys: [jwk1] }), { status: 200 });
+      };
+      const dedupFrame = stepCall(24, (w) =>
+        w.str(tokAfter).str(dedupUrl).str("https://auth.test").str("my-api")
+          .u32(60).u32(0).u32(3_600_000).u32(60_000));
+      const dedupOuts = new Map();
+      await withV2((op, reqId, input) => {
+        if (op === 1) return dedupFrame;
+        dedupOuts.set(reqId, decodeOutcome(input));
+        return replyText(200, "done");
+      }, {}, async (w) => {
+        const p1 = w.fetch(new Request("https://example.test/1"));
+        const p2 = w.fetch(new Request("https://example.test/2"));
+        await new Promise((r) => setTimeout(r, 0));
+        releaseDedup();
+        await Promise.all([p1, p2]);
+      });
+      assert.equal(dedupOuts.size, 2);
+      for (const out of dedupOuts.values()) assert.equal(out.ok, true);
+      assert.equal(dedupCalls, 1);
+
+      // Stale grace window on failed refresh (and expiry beyond 24h).
+      const staleUrl = `https://auth.test/stale-${tag}.json`;
+      let staleCalls = 0;
+      let staleFail = false;
+      jwksHandler = async () => {
+        staleCalls++;
+        if (staleFail) return new Response("down", { status: 502 });
+        return new Response(JSON.stringify({ keys: [jwk1] }), { status: 200 });
+      };
+      assert.equal((await verify(tokAfter, { url: staleUrl, ttl: 1000, cooldown: 60_000 })).ok, true);
+      assert.equal(staleCalls, 1);
+      staleFail = true;
+      now += 61_000; // past ttl (1s) and cooldown (60s), within 24h stale grace
+      const tokStale = await signJwt(kp1.privateKey, { alg: "RS256", kid: "k1" }, { ...base, iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + 300 });
+      assert.equal((await verify(tokStale, { url: staleUrl, ttl: 1000, cooldown: 60_000 })).ok, true);
+      assert.equal(staleCalls, 2);
+      now += 5_000; // within cooldown: serves stale without refetching
+      assert.equal((await verify(tokStale, { url: staleUrl, ttl: 1000, cooldown: 60_000 })).ok, true);
+      assert.equal(staleCalls, 2);
+      now += 86_400_000; // past MAX_STALE_MS
+      const tokOld = await signJwt(kp1.privateKey, { alg: "RS256", kid: "k1" }, { ...base, iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + 300 });
+      assert.deepEqual(await verify(tokOld, { url: staleUrl, ttl: 1000, cooldown: 60_000 }), { ok: false, err: "jwks_http_502" });
+      assert.equal(staleCalls, 3);
+
+      // jwksCache capped at 64 entries (oldest evicted).
+      const evictCounts = new Map();
+      jwksHandler = async (u) => {
+        evictCounts.set(u, (evictCounts.get(u) || 0) + 1);
+        return new Response(JSON.stringify({ keys: [jwk1] }), { status: 200 });
+      };
+      for (let i = 0; i < 65; i++) {
+        const u = `https://auth.test/cap-${tag}-${i}.json`;
+        assert.equal((await verify(tokOld, { url: u })).ok, true);
+      }
+      // Entry 64 is still cached; entry 0 was evicted.
+      assert.equal((await verify(tokOld, { url: `https://auth.test/cap-${tag}-64.json` })).ok, true);
+      assert.equal(evictCounts.get(`https://auth.test/cap-${tag}-64.json`), 1);
+      assert.equal((await verify(tokOld, { url: `https://auth.test/cap-${tag}-0.json` })).ok, true);
+      assert.equal(evictCounts.get(`https://auth.test/cap-${tag}-0.json`), 2);
     } finally {
       Date.now = origNow;
       globalThis.fetch = origFetch;
@@ -1325,6 +1752,10 @@ async function runV2Suite(modPath) {
     assert.deepEqual(c4, { ok: false, err: "action fail" });
     const c5 = await oneCall(stepCall(28, (w) => w.str("missing").bytes(new Uint8Array(0))), { options: { actions } });
     assert.equal(c5.ok, false);
+    for (const proto of ["toString", "constructor", "hasOwnProperty", "valueOf"]) {
+      const cp = await oneCall(stepCall(28, (w) => w.str(proto).bytes(new Uint8Array(0))), { options: { actions } });
+      assert.deepEqual(cp, { ok: false, err: `unknown action: ${proto}` });
+    }
 
     for (const trapOp of [0, 1, 3]) {
       const origInst = WebAssembly.instantiate;
