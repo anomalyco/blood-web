@@ -21,8 +21,8 @@ jobs:
     permissions:
       contents: read
     env:
-      BLOOD_VERSION: "0.0.26"
-      BLOOD_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+      BLOOD_VERSION: "0.0.27"
+      BLOOD_SHA256: "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a"
       BLOOD_TOOLCHAIN: "local"
       SOURCE_DATE_EPOCH: "1700000000"
     steps:
@@ -85,10 +85,10 @@ jobs:
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/blood-web-dl/blood-0.0.26-linux-x86_64.tar.gz
-          key: blood-0.0.26-linux-x86_64-48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          path: ${{ runner.temp }}/blood-web-dl/blood-0.0.27-linux-x86_64.tar.gz
+          key: blood-0.0.27-linux-x86_64-cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
 
-      - name: Install and verify Blood 0.0.26
+      - name: Install and verify Blood 0.0.27
         shell: bash
         run: |
           set -euo pipefail
@@ -187,8 +187,8 @@ jobs:
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/blood-web-tc/downloads/blood-0.0.26-windows-x86_64.zip
-          key: blood-0.0.26-windows-x86_64-99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
+          path: ${{ runner.temp }}/blood-web-tc/downloads/blood-0.0.27-windows-x86_64.zip
+          key: blood-0.0.27-windows-x86_64-38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051
 
       - name: Verify LLVM, Bun, and PowerShell script hygiene
         shell: pwsh
@@ -254,7 +254,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $bloodExe = Join-Path $env:RUNNER_TEMP 'blood-web-tc\blood-0.0.26\bin\blood.exe'
+          $bloodExe = Join-Path $env:RUNNER_TEMP 'blood-web-tc\blood-0.0.27\bin\blood.exe'
           $env:BLOOD_TOOLCHAIN = 'local'
           $env:BLOOD_CC = 'C:\Program Files\LLVM\bin\clang.exe'
           $env:PATH = "C:\Program Files\LLVM\bin;$($env:PATH)"

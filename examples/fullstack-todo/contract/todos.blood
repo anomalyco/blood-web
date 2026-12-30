@@ -172,7 +172,7 @@ impl sync.Apply<TodoState> for TodoEvent {
 @derive(Eq, Show, Default, std.Json, web.Wire)
 pub struct ServerMeta {
     pub greeting: str = "SQLite WAL · pure Blood"
-    pub build_tag: str = "blood 0.0.26"
+    pub build_tag: str = "blood 0.0.27"
     pub contract_hash: str = ""
     pub total: i64 = 0i64
 }
