@@ -703,3 +703,43 @@ test "web.host.dispatch handles a single App without Mounts" {
     assert n > web.internal.BWOP_HEADER_LEN
     let _ = web.host.dispatch(App.new("counter", c_draw, c_on), web.internal.HOST_CLOSE, h, 1u32, empty, mut scratch)
 }
+
+@derive(Default)
+priv struct BareState { pub n: i32 = 0 }
+priv enum BareMsg { Bump, Chain }
+priv fn bare_mount(mut s: BareState, _env: Env, mut c: Cmds<BareMsg>) {
+    s.n = 10
+    c.send(.Chain)
+    c.focus(Id.root().child("box"))
+}
+priv fn bare_on(mut s: BareState, move m: BareMsg, mut c: Cmds<BareMsg>) {
+    match move m {
+        .Bump => { s.n += 1; c.send(.Chain) },
+        .Chain => { s.n += 5 },
+    }
+}
+priv fn bare_draw(s: BareState, mut v: View<BareMsg>) {
+    v.span { v => v.text("n=${s.n}") }
+}
+
+test "web.host.dispatch_bare runs on_mount, drains Cmds.send, and emits Cmds.focus" {
+    let empty: [u8; 0] = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let app = App.new("bare", bare_draw, bare_on).on_mount(bare_mount)
+    let h = web.host.dispatch_bare(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let ow = WireOut.new()
+    ow.str("bare"); ow.u8(0u8); ow.bytes(empty)
+    assert web.host.dispatch_bare(app, web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut scratch) == 1u64
+    let n = web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut scratch)
+    assert n > web.internal.BWOP_HEADER_LEN
+    let patch = scratch[0u64..n].to_vec()
+    let text = std.text.from_utf8_lossy(patch)
+    assert text.contains("n=15")
+    // Trailing OP_CMD_FOCUS is emitted inside the ops body (last 9 bytes of body: opcode + u64).
+    let r = WireIn.new(patch)
+    let _magic = r.u32()?; let _ver = r.u16()?; let _fl = r.u16()?
+    let _ep = r.u32()?; let _cnt = r.u32()?; let body_len = r.u32()?.to_u64()
+    let body_end = web.internal.BWOP_HEADER_LEN + body_len
+    assert patch[body_end - 9u64] == web.internal.OP_CMD_FOCUS
+    let _ = web.host.dispatch_bare(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut scratch)
+}

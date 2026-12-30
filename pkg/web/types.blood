@@ -148,7 +148,6 @@ pub enum Boot { Eager, Visible, Idle, Interact, Manual }
 pub struct MountOptions {
     pub key: view str = ""
     pub boot: Boot = .Eager
-    pub replay: bool = true
     pub tag: view str = "div"
     pub class: view str = ""
     pub src: view str = ""
@@ -302,7 +301,6 @@ pub trait Route {
 @derive(Copy)
 pub struct NavigateOptions {
     pub replace: bool = false
-    pub keep_scroll: bool = false
 }
 
 @derive(Copy, Eq, Show)
