@@ -6,9 +6,11 @@
 //   js/blood-motion.min.js  Lazy motion chunk
 //   js/blood-net.min.js     Lazy net/SSE/timer/route/shortcut chunk
 //   js/blood-core.min.js    Core BWOP v4 runtime (lazy-imports *.min.js chunks)
-//   js/blood-boot.min.js    Single-request boot + core bundle (lazy-imports *.min.js chunks)
+//   js/blood-boot.min.js             Single-request boot + core bundle (dev/HMR + lazy *.min.js)
+//   js/blood-boot-prod.min.js        Production boot + core (no HMR swap, TRAP_NAMES, or emitTrace)
+//   js/blood-boot-slots-pure.min.js  Pure web.slots boot (prod minus VDOM ops & net/motion/cap glue)
 // With --all, also rebuilds blood-{worker,canvas2d,gpu,audio,worklet}.min.js.
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 
 const all = process.argv.includes("--all");
@@ -22,13 +24,35 @@ const lazyPlugin = {
   },
 };
 
-async function buildOne(entry, outfile, keepLazy = false) {
+function flagsPlugin(flags) {
+  return {
+    name: "bw-flags",
+    setup(build) {
+      build.onLoad({ filter: /blood-core\.js$/ }, (args) => {
+        let src = readFileSync(args.path, "utf8");
+        for (const [k, v] of Object.entries(flags)) {
+          const needle = `const ${k} = true;`;
+          if (!src.includes(needle)) {
+            throw new Error(`build-js: missing flag declaration "${needle}" in ${args.path}`);
+          }
+          src = src.replace(needle, `const ${k} = ${v};`);
+        }
+        return { contents: src, loader: "js" };
+      });
+    },
+  };
+}
+
+async function buildOne(entry, outfile, keepLazy = false, flags = undefined) {
+  const plugins = [];
+  if (flags) plugins.push(flagsPlugin(flags));
+  if (keepLazy || flags?.BW_EXT === false) plugins.push(lazyPlugin);
   const res = await Bun.build({
     entrypoints: [entry],
     target: "browser",
     format: "esm",
     minify: true,
-    plugins: keepLazy ? [lazyPlugin] : [],
+    plugins,
   });
   if (!res.success) {
     for (const log of res.logs) console.error(log);
@@ -38,19 +62,28 @@ async function buildOne(entry, outfile, keepLazy = false) {
   if (keepLazy && (!code.includes("./blood-motion.min.js") || !code.includes("./blood-net.min.js"))) {
     throw new Error(`${outfile}: expected external lazy imports for blood-motion.min.js and blood-net.min.js`);
   }
+  if (!keepLazy && flags?.BW_EXT === false && (code.includes("blood-motion") || code.includes("blood-net"))) {
+    throw new Error(`${outfile}: unexpected lazy motion/net import retained`);
+  }
   if (!code.endsWith("\n")) code += "\n";
   writeFileSync(outfile, code, "utf8");
   const buf = Buffer.from(code, "utf8");
   const gz = gzipSync(buf, { level: 9 }).byteLength;
   const br = brotliCompressSync(buf, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } }).byteLength;
-  console.log(`${outfile.padEnd(26)} raw=${String(buf.byteLength).padStart(6)}  gz9=${String(gz).padStart(5)}  br11=${String(br).padStart(5)}`);
+  console.log(`${outfile.padEnd(33)} raw=${String(buf.byteLength).padStart(6)}  gz9=${String(gz).padStart(5)}  br11=${String(br).padStart(5)}`);
 }
+
+const FULL = { BW_DEV: true, BW_VDOM: true, BW_EXT: true };
+const PROD = { BW_DEV: false, BW_VDOM: true, BW_EXT: true };
+const SLOTS_PURE = { BW_DEV: false, BW_VDOM: false, BW_EXT: false };
 
 await buildOne("js/blood-tap.js", "js/blood-tap.min.js");
 await buildOne("js/blood-motion.js", "js/blood-motion.min.js");
 await buildOne("js/blood-net.js", "js/blood-net.min.js");
-await buildOne("js/blood-core.js", "js/blood-core.min.js", true);
-await buildOne("js/blood-boot.js", "js/blood-boot.min.js", true);
+await buildOne("js/blood-core.js", "js/blood-core.min.js", true, FULL);
+await buildOne("js/blood-boot.js", "js/blood-boot.min.js", true, FULL);
+await buildOne("js/blood-boot.js", "js/blood-boot-prod.min.js", true, PROD);
+await buildOne("js/blood-boot.js", "js/blood-boot-slots-pure.min.js", false, SLOTS_PURE);
 
 if (all) {
   for (const name of ["worker", "canvas2d", "gpu", "audio", "worklet"]) {

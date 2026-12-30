@@ -1,0 +1,142 @@
+/// Tests for v4.3 size-floor helpers: `OpBuffer.set_text_i64` / `set_text_u64`,
+/// direct-header `OpBuffer.write_into`, and `web.host.dispatch_prod`.
+namespace web
+
+priv fn assert_i64_parity(n: i64) {
+    let a = OpBuffer.new()
+    let b = OpBuffer.new()
+    a.set_text_i64(7u32, n)
+    b.set_text(7u32, "${n}")
+    assert a.encode() == b.encode()
+    assert a.utf16_len == b.utf16_len
+    assert a.flags == b.flags
+}
+
+priv fn assert_u64_parity(n: u64) {
+    let a = OpBuffer.new()
+    let b = OpBuffer.new()
+    a.set_text_u64(9u32, n)
+    b.set_text(9u32, "${n}")
+    assert a.encode() == b.encode()
+    assert a.utf16_len == b.utf16_len
+    assert a.flags == b.flags
+}
+
+test "OpBuffer.set_text_i64 matches string interpolation on boundaries and powers of 10" {
+    let fixed: [i64; 9] = [
+        0i64, -1i64, 1i64, -9i64, 9i64,
+        std.i64.MIN, std.i64.MIN + 1i64,
+        std.i64.MAX - 1i64, std.i64.MAX,
+    ]
+    for i in 0..fixed.len() { assert_i64_parity(fixed[i]) }
+    let p: i64 = 1i64
+    for _k in 0..18u64 {
+        assert_i64_parity(p)
+        assert_i64_parity(p - 1i64)
+        assert_i64_parity(-p)
+        assert_i64_parity(-(p - 1i64))
+        p = p * 10i64
+    }
+    assert_i64_parity(p)
+    assert_i64_parity(p - 1i64)
+    assert_i64_parity(-p)
+}
+
+test "OpBuffer.set_text_u64 matches string interpolation on boundaries and powers of 10" {
+    let fixed: [u64; 5] = [0u64, 1u64, 9u64, std.u64.MAX - 1u64, std.u64.MAX]
+    for i in 0..fixed.len() { assert_u64_parity(fixed[i]) }
+    let p: u64 = 1u64
+    for _k in 0..19u64 {
+        assert_u64_parity(p)
+        assert_u64_parity(p - 1u64)
+        p = p * 10u64
+    }
+    assert_u64_parity(p)
+    assert_u64_parity(p - 1u64)
+}
+
+test "OpBuffer.set_text_i64/u64 preserve UTF-16 offsets after non-ASCII text and write_into matches encode" {
+    let a = OpBuffer.new()
+    let b = OpBuffer.new()
+    a.clear(42u32)
+    b.clear(42u32)
+    a.set_text(1u32, "héllo 🦀")
+    b.set_text(1u32, "héllo 🦀")
+    a.set_text_i64(2u32, std.i64.MIN)
+    b.set_text(2u32, "${std.i64.MIN}")
+    a.set_text_u64(3u32, std.u64.MAX)
+    b.set_text(3u32, "${std.u64.MAX}")
+    a.cmd_cap(1u8, "#c", [1u8, 2u8, 3u8])
+    b.cmd_cap(1u8, "#c", [1u8, 2u8, 3u8])
+    let enc = b.encode()
+    assert a.encode() == enc
+
+    let short = Vec.filled<u8>(enc.len() - 1u64, 0u8)
+    assert a.write_into(mut short) == enc.len()
+    let full = Vec.filled<u8>(enc.len() + 8u64, 0xaau8)
+    let n = a.write_into(mut full)
+    assert n == enc.len()
+    assert full.view_of()[0u64..n] == enc.view_of()
+    assert full[n] == 0xaau8
+}
+
+test "tape: OpBuffer.set_text_i64 and set_text_u64 match interpolation" (_seed: u64, mut t: std.Tape) {
+    let u = t.pick_any()
+    assert_u64_parity(u)
+    let s = t.int_span(std.i64.MIN, std.i64.MAX)
+    assert_i64_parity(s)
+    // Also exercise multi-op offset accumulation (including >127-byte varint offsets).
+    let a = OpBuffer.new()
+    let b = OpBuffer.new()
+    let pad = t.utf8(24u64)
+    a.set_text(1u32, pad)
+    b.set_text(1u32, pad)
+    for _i in 0..8u64 {
+        let v = t.int_span(std.i64.MIN, std.i64.MAX)
+        a.set_text_i64(2u32, v)
+        b.set_text(2u32, "${v}")
+        let w = t.pick_any()
+        a.set_text_u64(3u32, w)
+        b.set_text(3u32, "${w}")
+    }
+    assert a.encode() == b.encode()
+}
+
+@derive(Copy, Eq, Show, Default, Wire)
+priv struct ProdState {
+    pub n: i64 = 0i64
+}
+
+@derive(Copy, Eq, Show)
+priv enum ProdMsg { Inc }
+
+priv fn prod_init(move _p: ProdState) -> ProdState { ProdState { n: 5i64 } }
+priv fn prod_on(mut s: ProdState, move _m: ProdMsg, mut _c: Cmds<ProdMsg>) { s.n += 1i64 }
+priv fn prod_draw(s: ProdState, mut v: View<ProdMsg>) {
+    v.button("inc", "${s.n}", .Inc)
+}
+
+test "web.host.dispatch_prod mounts, commits, and skips HMR snapshot/restore and opt-in motion" {
+    let app = App.from("prod", prod_init, prod_draw, prod_on)
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(512u64, 0u8)
+    let h = web.host.dispatch_prod(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    assert h != 0u64
+
+    let wo = WireOut.new()
+    wo.str("prod"); wo.u8(0u8); wo.bytes(empty)
+    let open_in = wo.into_vec()
+    assert web.host.dispatch_prod(app, web.internal.HOST_OPEN, h, 1u32, open_in, mut out) == 1u64
+    assert out[0u64] == 1u8
+
+    let cn = web.host.dispatch_prod(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut out)
+    assert cn > web.internal.BWOP_HEADER_LEN
+
+    // HMR ops and default-off motion ops are no-ops.
+    assert web.host.dispatch_prod(app, web.internal.HOST_SNAPSHOT, h, 1u32, empty, mut out) == 0u64
+    assert web.host.dispatch_prod(app, web.internal.HOST_RESTORE, h, 1u32, open_in, mut out) == 0u64
+    assert web.host.dispatch_prod(app, web.internal.HOST_FRAME, h, 1u32, empty, mut out) == 0u64
+    assert web.host.dispatch_prod(app, web.internal.HOST_LAYOUT, h, 1u32, empty, mut out) == 0u64
+
+    assert web.host.dispatch_prod(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut out) == 0u64
+}

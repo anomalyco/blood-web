@@ -124,15 +124,29 @@ pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
     }
 }
 
+/// Finalizes SSR output into `c.ssr.out` (idempotent). Native targets stream directly through
+/// `SsrSink`; `wasm32` renders the recorded `Tree` via `render_tree_html` so client islands that
+/// never call SSR link neither `SsrSink` nor `render_tree_html`, while `wasm32` SSR still works.
+pub fn ViewCore.flush_ssr(mut c: ViewCore) {
+    if std.os.target() is .Wasm {
+        if c.tree.first_root != NO_NODE {
+            render_tree_html(c.tree, mut c.ssr.out)
+            c.tree.first_root = NO_NODE
+        }
+    } else {
+        SsrSink.flush_open(mut c.ssr)
+    }
+}
+
 pub fn ViewCore.into_ssr_bytes(move c: ViewCore) -> Vec<u8> {
-    SsrSink.flush_open(mut c.ssr)
+    ViewCore.flush_ssr(mut c)
     let ViewCore { ssr, .. } = c
     let SsrSink { out, .. } = ssr
     std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn ViewCore.into_ssr_html(move c: ViewCore) -> str {
-    SsrSink.flush_open(mut c.ssr)
+    ViewCore.flush_ssr(mut c)
     let ViewCore { ssr, .. } = c
     let SsrSink { out, .. } = ssr
     std.bytes.Bytes.into_str_lossy(move out)
@@ -173,6 +187,13 @@ pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payl
 pub fn ViewCore.is_route(c: ViewCore) -> bool { c.mode is .Route }
 pub fn ViewCore.is_ssr(c: ViewCore) -> bool { c.mode is .Ssr }
 
+/// Whether to stream directly into `SsrSink`. Constant-folded to `false` on `wasm32` so
+/// freestanding client islands never link `SsrSink` (while `wasm32` SSR records `c.tree` and
+/// flushes it through `render_tree_html` in `ViewCore.flush_ssr`).
+priv fn use_ssr_sink(c: ViewCore) -> bool {
+    if std.os.target() is .Wasm { false } else { c.mode is .Ssr }
+}
+
 pub fn ViewCore.scope_id(c: ViewCore) -> Id {
     let n = c.scope_stack.len()
     if n == 0u64 { Id.root() } else { c.scope_stack[n - 1u64].id }
@@ -202,7 +223,7 @@ pub fn ViewCore.next_handler_id(mut c: ViewCore, ev_code: u8) -> u64 {
 pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
     let has_key = !a.key.is_empty()
     let key_id: u64 = if has_key { c.push_scope(a.key).raw() } else { 0u64 }
-    if c.is_ssr() {
+    if use_ssr_sink(c) {
         SsrSink.open_el(mut c.ssr, tag, a)
         return has_key
     }
@@ -241,7 +262,7 @@ pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
 
 @inline(never)
 pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
-    if c.is_ssr() {
+    if use_ssr_sink(c) {
         SsrSink.close_el(mut c.ssr)
     } else if !c.is_route() && !c.open_stack.is_empty() {
         let _ = c.open_stack.pop() ?? 0u32
@@ -251,7 +272,7 @@ pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
 
 @inline(never)
 pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
-    if c.is_ssr() { SsrSink.push_text(mut c.ssr, s); return }
+    if use_ssr_sink(c) { SsrSink.push_text(mut c.ssr, s); return }
     if c.is_route() { return }
     let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
     let sp = Tree.intern(mut c.tree, s)
@@ -259,7 +280,7 @@ pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
 }
 
 pub fn ViewCore.push_raw_html(mut c: ViewCore, s: str) {
-    if c.is_ssr() { SsrSink.push_raw_str(mut c.ssr, s); return }
+    if use_ssr_sink(c) { SsrSink.push_raw_str(mut c.ssr, s); return }
     if c.is_route() { return }
     let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
     let sp = Tree.intern(mut c.tree, s)
@@ -267,7 +288,7 @@ pub fn ViewCore.push_raw_html(mut c: ViewCore, s: str) {
 }
 
 pub fn ViewCore.push_raw_bytes(mut c: ViewCore, html: [u8]) {
-    if c.is_ssr() { SsrSink.push_raw_bytes(mut c.ssr, html); return }
+    if use_ssr_sink(c) { SsrSink.push_raw_bytes(mut c.ssr, html); return }
     if c.is_route() { return }
     let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
     let sp = Tree.intern_bytes(mut c.tree, html)
@@ -278,7 +299,7 @@ pub fn ViewCore.push_raw_bytes(mut c: ViewCore, html: [u8]) {
 @inline(never)
 pub fn ViewCore.set_attr_known(mut c: ViewCore, name: str, val: str) {
     if c.is_route() { return }
-    if c.is_ssr() { SsrSink.set_attr(mut c.ssr, name, val); return }
+    if use_ssr_sink(c) { SsrSink.set_attr(mut c.ssr, name, val); return }
     if c.open_stack.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     Tree.set_attr(mut c.tree, idx, name, val)
@@ -287,7 +308,7 @@ pub fn ViewCore.set_attr_known(mut c: ViewCore, name: str, val: str) {
 @inline(never)
 pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
     if c.is_route() { return }
-    if !c.is_ssr() && c.open_stack.is_empty() { return }
+    if !use_ssr_sink(c) && c.open_stack.is_empty() { return }
     if !is_safe_attr_name(name) {
         c.faults.push(Fault { what: "unsafe attr: ${name}", path: "", part: "" })
         return
@@ -296,27 +317,27 @@ pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
         c.faults.push(Fault { what: "unsafe url in ${name}", path: "", part: "" })
         return
     }
-    if c.is_ssr() { SsrSink.set_attr(mut c.ssr, name, val); return }
+    if use_ssr_sink(c) { SsrSink.set_attr(mut c.ssr, name, val); return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     Tree.set_attr(mut c.tree, idx, name, val)
 }
 
 pub fn ViewCore.add_class(mut c: ViewCore, cls: str) {
-    if c.is_ssr() { SsrSink.add_class(mut c.ssr, cls); return }
+    if use_ssr_sink(c) { SsrSink.add_class(mut c.ssr, cls); return }
     if c.is_route() || c.open_stack.is_empty() || cls.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     Tree.add_class(mut c.tree, idx, cls)
 }
 
 pub fn ViewCore.set_str_prop(mut c: ViewCore, name: str, val: str) {
-    if c.is_ssr() { SsrSink.set_str_prop(mut c.ssr, name, val); return }
+    if use_ssr_sink(c) { SsrSink.set_str_prop(mut c.ssr, name, val); return }
     if c.is_route() || c.open_stack.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     Tree.set_str_prop(mut c.tree, idx, name, val)
 }
 
 pub fn ViewCore.set_bool_prop(mut c: ViewCore, name: str, val: bool) {
-    if c.is_ssr() { SsrSink.set_bool_prop(mut c.ssr, name, val); return }
+    if use_ssr_sink(c) { SsrSink.set_bool_prop(mut c.ssr, name, val); return }
     if c.is_route() || c.open_stack.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     Tree.set_bool_prop(mut c.tree, idx, name, val)

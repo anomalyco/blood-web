@@ -29,6 +29,7 @@ pub struct ElementSlot {
 }
 
 pub fn ElementSlot.root() -> ElementSlot { ElementSlot { off: 0u32 } }
+pub fn ElementSlot.from_offset(off: u32) -> ElementSlot { ElementSlot { off } }
 pub fn ElementSlot.offset(s: ElementSlot) -> u32 { s.off }
 
 /// Typed offset of a dynamic `Text` node slot inside a `Template`.
@@ -37,6 +38,7 @@ pub struct TextSlot {
     priv off: u32
 }
 
+pub fn TextSlot.from_offset(off: u32) -> TextSlot { TextSlot { off } }
 pub fn TextSlot.offset(s: TextSlot) -> u32 { s.off }
 
 /// Typed offset of a dynamic child-container element slot inside a `Template`.
@@ -45,6 +47,7 @@ pub struct ChildSlot {
     priv off: u32
 }
 
+pub fn ChildSlot.from_offset(off: u32) -> ChildSlot { ChildSlot { off } }
 pub fn ChildSlot.offset(s: ChildSlot) -> u32 { s.off }
 
 /// Pre-allocated event binding passed to `Template.spawn`.
@@ -71,6 +74,14 @@ pub fn Instance.child(i: Instance, s: ChildSlot) -> u32 { i.base + s.off }
 
 pub fn Instance.set_text(i: Instance, s: TextSlot, val: str, mut ops: web.OpBuffer) {
     ops.set_text(i.base + s.off, val)
+}
+
+pub fn Instance.set_text_i64(i: Instance, s: TextSlot, val: i64, mut ops: web.OpBuffer) {
+    ops.set_text_i64(i.base + s.off, val)
+}
+
+pub fn Instance.set_text_u64(i: Instance, s: TextSlot, val: u64, mut ops: web.OpBuffer) {
+    ops.set_text_u64(i.base + s.off, val)
 }
 
 pub fn Instance.set_attr(i: Instance, s: ElementSlot, name: str, val: str, mut ops: web.OpBuffer) {
@@ -165,13 +176,13 @@ pub fn sync_text(mut prev: str, next: str, inst: Instance, s: TextSlot, mut ops:
 pub fn sync_text_i64(mut prev: i64, next: i64, inst: Instance, s: TextSlot, mut ops: web.OpBuffer) {
     if prev == next { return }
     prev = next
-    inst.set_text(s, "${next}", mut ops)
+    inst.set_text_i64(s, next, mut ops)
 }
 
 pub fn sync_text_u64(mut prev: u64, next: u64, inst: Instance, s: TextSlot, mut ops: web.OpBuffer) {
     if prev == next { return }
     prev = next
-    inst.set_text(s, "${next}", mut ops)
+    inst.set_text_u64(s, next, mut ops)
 }
 
 pub fn sync_attr(mut prev: str, next: str, inst: Instance, s: ElementSlot, name: str, mut ops: web.OpBuffer) {
@@ -326,10 +337,8 @@ pub fn Template.Builder.close(mut b: Template.Builder) {
     }
 }
 
-/// Appends an escaped static attribute to the currently open start tag.
-/// Unsafe attribute names (`on*`, `srcdoc`) and unsafe URLs are ignored.
-pub fn Template.Builder.attr(mut b: Template.Builder, name: str, val: str) {
-    if !b.in_open_tag || !is_safe_attr(name, val) { return }
+priv fn push_known_attr(mut b: Template.Builder, name: str, val: str) {
+    if !b.in_open_tag { return }
     b.lit.push_byte(' ')
     b.lit.push_str(name)
     b.lit.push_str("=\"")
@@ -337,14 +346,21 @@ pub fn Template.Builder.attr(mut b: Template.Builder, name: str, val: str) {
     b.lit.push_byte('"')
 }
 
-/// Appends an escaped static `class` attribute to the currently open start tag.
-pub fn Template.Builder.class(mut b: Template.Builder, val: str) {
-    b.attr("class", val)
+/// Appends an escaped static attribute to the currently open start tag.
+/// Unsafe attribute names (`on*`, `srcdoc`) and unsafe URLs are ignored.
+pub fn Template.Builder.attr(mut b: Template.Builder, name: str, val: str) {
+    if !b.in_open_tag || !is_safe_attr(name, val) { return }
+    push_known_attr(mut b, name, val)
 }
 
-/// Appends an escaped static `id` attribute to the currently open start tag.
+/// Appends an escaped static `class` attribute (skips `is_safe_attr` / URL validation).
+pub fn Template.Builder.class(mut b: Template.Builder, val: str) {
+    push_known_attr(mut b, "class", val)
+}
+
+/// Appends an escaped static `id` attribute (skips `is_safe_attr` / URL validation).
 pub fn Template.Builder.id(mut b: Template.Builder, val: str) {
-    b.attr("id", val)
+    push_known_attr(mut b, "id", val)
 }
 
 /// Appends a static boolean attribute (no value) to the currently open start tag.
@@ -432,6 +448,16 @@ pub fn Template.Builder.finish(move b: Template.Builder) -> Template {
         paths: move paths,
         parts: move parts,
     }
+}
+
+/// Builds a `Template` from **trusted** single-root static HTML and precomputed `childNodes`
+/// paths with zero runtime escaping, attribute/URL checks, or UTF-8 re-validation (so
+/// `Template.Builder` and `from_utf8_lossy` are not linked). Never pass untrusted markup.
+/// Entry `i` in `paths` resolves descendant slot `i + 1` (`0` is the root). Pass `false` for `leaf`
+/// when dynamic children attach inside a descendant `ChildSlot`.
+pub fn Template.trusted_static(id: u32, html: str, move paths: Vec<Vec<u32>>, leaf: bool = true) -> Template {
+    let slot_count = paths.len().to_u32()
+    Template { id, html: html.clone(), slot_count, leaf, paths: move paths, parts: [] }
 }
 
 /// Total contiguous DOM IDs consumed by one instance of this template (`1 + slot_count`).
@@ -534,6 +560,7 @@ pub fn Template.spawn<Msg>(
 /// Renders the template to static HTML with `texts` spliced into `text_slot` positions in
 /// declaration order (0-based, escaped; missing entries render empty).
 pub fn Template.render_html(t: Template, texts: [str]) -> str {
+    if t.parts.is_empty() { return t.html.clone() }
     let out = std.bytes.Bytes.with_capacity(t.html.len() + 32u64)
     let ti: u64 = 0u64
     for i in 0..t.parts.len() {

@@ -49,7 +49,8 @@ pub const OP_SPAWN_SLOTS: u8 = 36u8
 pub const OP_BIND_EVENT: u8 = 37u8
 pub const OP_CMD_CAP: u8 = 38u8
 pub const OP_ADOPT_SLOTS: u8 = 39u8
-// 40..41 intentionally left open for concurrent slot/motion opcodes.
+pub const OP_CMD_LOAD: u8 = 40u8
+pub const OP_CMD_RELOAD: u8 = 41u8
 pub const OP_CMD_VISIBLE_SUB: u8 = 42u8
 pub const OP_CMD_ONLINE_SUB: u8 = 43u8
 pub const OP_CMD_FETCH_TIMEOUT: u8 = 44u8

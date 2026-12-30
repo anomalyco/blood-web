@@ -27,6 +27,7 @@ export async function bootIsland(root) {
       rtCache.set(src, p);
     }
     const [rt] = await Promise.all([p, preloadFeatures(feat)]);
+    if (root.isConnected === false) return null;
     const handle = mountIsland(root, rt, nextId++, name, props);
     getRegistry().push(handle);
     return handle;
@@ -38,6 +39,102 @@ export async function bootIsland(root) {
   }
 }
 
+function isInside(root, node) {
+  if (!root || !node) return false;
+  if (typeof root.contains === "function") return root.contains(node);
+  for (let cur = node; cur; cur = cur.parentNode) {
+    if (cur === root) return true;
+  }
+  return false;
+}
+
+function captureTarget(root, el) {
+  if (!el || !isInside(root, el)) return null;
+  const path = [];
+  let cur = el;
+  while (cur && cur !== root) {
+    const par = cur.parentNode;
+    const kids = par?.childNodes;
+    if (!kids) return { el, path: null, tag: el.tagName || "" };
+    let idx = -1;
+    for (let i = 0; i < kids.length; i++) {
+      if (kids[i] === cur) { idx = i; break; }
+    }
+    if (idx < 0) return { el, path: null, tag: el.tagName || "" };
+    path.push(idx);
+    cur = par;
+  }
+  path.reverse();
+  return { el, path, tag: el.tagName || "" };
+}
+
+function resolveTarget(root, snap) {
+  if (!snap) return null;
+  if (snap.el && snap.el.isConnected !== false && isInside(root, snap.el)) return snap.el;
+  if (!snap.path) return null;
+  let cur = root;
+  for (let i = 0; i < snap.path.length; i++) {
+    cur = cur?.childNodes?.[snap.path[i]];
+    if (!cur) return null;
+  }
+  if (snap.tag && cur.tagName !== snap.tag) return null;
+  return cur;
+}
+
+// 0 = ignore (let browser handle), 1 = capture, 2 = capture + preventDefault (action-less owned form submit).
+function classifyClick(root, ev) {
+  if (!ev || ev.__bwReplayed || ev.defaultPrevented) return 0;
+  if (ev.button != null && ev.button !== 0) return 0;
+  if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return 0;
+  const t = ev.target;
+  if (!t || !isInside(root, t)) return 0;
+  let submitEl = null;
+  for (let cur = t; cur; cur = cur.parentNode) {
+    const tag = cur.tagName ? String(cur.tagName).toUpperCase() : "";
+    if (tag === "A" && (cur.hasAttribute?.("href") || cur.getAttribute?.("href") != null)) return 0;
+    if (!submitEl && (tag === "BUTTON" || tag === "INPUT")) {
+      const type = String(cur.getAttribute?.("type") ?? "").toLowerCase();
+      if ((tag === "BUTTON" && (type === "" || type === "submit")) ||
+          (tag === "INPUT" && (type === "submit" || type === "image"))) {
+        submitEl = cur;
+      }
+    }
+    if (tag === "FORM" && submitEl) {
+      // Progressive-enhancement forms with an explicit action submit natively once; do not replay.
+      const act = cur.getAttribute?.("action");
+      if (act != null && act !== "") return 0;
+      // Island-owned form without an action: suppress the premature GET reload until hydrated.
+      return 2;
+    }
+    if (cur === root) break;
+  }
+  // Do not replay a submit button owned by a <form> outside this island.
+  if (submitEl?.form && !isInside(root, submitEl.form)) return 0;
+  return 1;
+}
+
+function makeReplayEvent(type, init) {
+  let ev;
+  if (type === "click" && typeof MouseEvent === "function") {
+    ev = new MouseEvent("click", {
+      bubbles: true, cancelable: true,
+      button: init.button, clientX: init.clientX, clientY: init.clientY,
+    });
+  } else if (type === "focusin" && typeof FocusEvent === "function") {
+    ev = new FocusEvent("focusin", { bubbles: true, cancelable: false });
+  } else if (typeof Event === "function") {
+    ev = new Event(type, { bubbles: true, cancelable: type === "click" });
+    if (type === "click") {
+      ev.button = init.button;
+      ev.clientX = init.clientX;
+      ev.clientY = init.clientY;
+    }
+  } else {
+    ev = { type, bubbles: true, cancelable: type === "click", ...init };
+  }
+  ev.__bwReplayed = true;
+  return ev;
+}
 /// Schedules `start(root)` according to `data-bw-boot` (`eager`, `visible`, `idle`, `interact`, `manual`).
 /// Returns a Promise for `eager` (or unsupported-API fallback) starts so `bootAll` can await them in parallel.
 export function scheduleBoot(root, start = bootIsland) {
@@ -65,12 +162,86 @@ export function scheduleBoot(root, start = bootIsland) {
     return start(root);
   }
   if (mode === "interact") {
-    const evs = ["pointerenter", "focusin", "click"];
-    const trigger = () => {
-      for (const ev of evs) root.removeEventListener(ev, trigger);
-      start(root);
+    let started = false;
+    let pendingClick = null;
+    let pendingFocus = null;
+    const isHydrated = () => root.getAttribute?.("data-bw-hydrated") === "1";
+    const cleanup = () => {
+      root.removeEventListener("pointerenter", onPointer);
+      root.removeEventListener("focusin", onFocus);
+      root.removeEventListener("click", onClick);
     };
-    for (const ev of evs) root.addEventListener(ev, trigger, { once: true, passive: true });
+    const replay = (handle) => {
+      const fc = pendingFocus;
+      const ck = pendingClick;
+      pendingFocus = null;
+      pendingClick = null;
+      cleanup();
+      if (handle === null || handle === false) return;
+      if (root.isConnected === false) return;
+      if (handle && typeof handle.unmount === "function" && !isHydrated()) return;
+      if (fc && typeof document !== "undefined") {
+        const ft = resolveTarget(root, fc);
+        const active = document.activeElement;
+        if (ft && typeof ft.dispatchEvent === "function" &&
+            (active === ft || (ft !== fc.el && active === fc.el))) {
+          ft.dispatchEvent(makeReplayEvent("focusin"));
+        }
+      }
+      if (ck) {
+        const ct = resolveTarget(root, ck.snap);
+        if (ct && typeof ct.dispatchEvent === "function") {
+          ct.dispatchEvent(makeReplayEvent("click", ck.init));
+        }
+      }
+    };
+    const begin = () => {
+      if (started) return;
+      started = true;
+      root.removeEventListener("pointerenter", onPointer);
+      let p;
+      try {
+        p = start(root);
+      } catch {
+        pendingClick = null;
+        pendingFocus = null;
+        cleanup();
+        return;
+      }
+      Promise.resolve(p).then(replay, () => {
+        pendingClick = null;
+        pendingFocus = null;
+        cleanup();
+      });
+    };
+    const onPointer = () => begin();
+    const onFocus = (ev) => {
+      if (ev && !ev.__bwReplayed && !isHydrated()) {
+        const snap = captureTarget(root, ev.target);
+        if (snap) pendingFocus = snap;
+      }
+      if (!ev?.__bwReplayed) begin();
+    };
+    const onClick = (ev) => {
+      if (ev && !isHydrated()) {
+        const kind = classifyClick(root, ev);
+        if (kind > 0) {
+          if (kind === 2) ev.preventDefault?.();
+          const snap = captureTarget(root, ev.target);
+          if (snap) {
+            pendingClick = {
+              snap,
+              init: { button: ev.button || 0, clientX: ev.clientX || 0, clientY: ev.clientY || 0 },
+            };
+          }
+        }
+      }
+      if (!ev?.__bwReplayed) begin();
+    };
+    root.addEventListener("pointerenter", onPointer, { once: true, passive: true });
+    root.addEventListener("focusin", onFocus, { passive: true });
+    // Non-passive so an action-less island-owned <form> submit can call preventDefault() until hydrated.
+    root.addEventListener("click", onClick);
     return null;
   }
   return start(root);

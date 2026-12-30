@@ -165,6 +165,8 @@ priv fn ssr_parent_sel(s: SsrSink) -> (u32, u32) {
 
 @inline(never)
 pub fn SsrSink.flush_open(mut s: SsrSink) {
+    // On wasm32, SSR buffers into `ViewCore.tree`; callers must use `ViewCore.flush_ssr`.
+    assert !(std.os.target() is .Wasm)
     if !s.tag_open { return }
     s.tag_open = false
     s.class_end = 0u64
@@ -528,7 +530,7 @@ pub fn page_bytes(head: Head, body: (mut View<()>) -> ()) -> Vec<u8> {
     let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
     write_page_head(head, mut v.core.ssr.out)
     body(mut v)
-    v.core.ssr.flush_open()
+    ViewCore.flush_ssr(mut v.core)
     v.core.ssr.out.push_str("</body></html>")
     let View { core, routed: _ } = v
     ViewCore.into_ssr_bytes(move core)
@@ -655,7 +657,7 @@ pub fn render_page(head: Head, body: (mut View<()>) -> ()) -> RenderedPage {
     write_page_head(head, mut v.core.ssr.out)
     let body_start = v.core.ssr.out.len()
     body(mut v)
-    v.core.ssr.flush_open()
+    ViewCore.flush_ssr(mut v.core)
     v.core.ssr.out.push_str("</body></html>")
     let View { core, routed: _ } = v
     let html = ViewCore.into_ssr_html(move core)

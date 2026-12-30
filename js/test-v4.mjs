@@ -1400,11 +1400,14 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.equal(ioList[0].disconnected, true);
     assert.deepEqual(started, ["e1", "e2", "idle", "vis"]);
 
-    // Interact fires once and removes all 3 listeners.
+    // Interact starts once, keeps focusin/click capture while booting, and removes all 3 on settle.
     assert.equal(rInt.listeners.size, 3);
     rInt.listeners.get("focusin")();
-    assert.equal(rInt.listeners.size, 0);
+    assert.equal(rInt.listeners.has("pointerenter"), false);
     assert.deepEqual(started, ["e1", "e2", "idle", "vis", "int"]);
+    resolvers.int();
+    await Promise.resolve();
+    assert.equal(rInt.listeners.size, 0);
 
     // Manual never auto-starts.
     assert.equal(started.includes("man"), false);
@@ -1416,7 +1419,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-// 16. blood-core: delegated hover (pointerover/pointerout) ignores internal descendant transitions.
+// 15. blood-core: delegated hover (pointerover/pointerout) ignores internal descendant transitions.
 {
   const origDoc = globalThis.document;
   const te = new TextEncoder();
@@ -1561,7 +1564,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     inst.unmount();
     assert.equal(root.listeners.size, 0);
 
-    // 17. OP_SET_PATH (45) set/clear/restore_initial + rAF idle stop & lastTs reset on wake.
+    // 16. OP_SET_PATH (45) set/clear/restore_initial + rAF idle stop & lastTs reset on wake.
     const origRaf = globalThis.requestAnimationFrame;
     const origCaf = globalThis.cancelAnimationFrame;
     let nextRaf = 1;
@@ -1659,4 +1662,626 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (17/17 groups passed)");
+// 17. Slim production boot bundles: blood-boot-prod.min.js and blood-boot-slots-pure.min.js.
+{
+  const { existsSync, readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { dirname, join } = await import("node:path");
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const prodCode = readFileSync(join(dir, "blood-boot-prod.min.js"), "utf8");
+  const pureCode = readFileSync(join(dir, "blood-boot-slots-pure.min.js"), "utf8");
+
+  for (const tok of ["integer_overflow", "bw:trace", "hmr-swap"]) {
+    assert.equal(prodCode.includes(tok), false, `prod bundle must strip ${tok}`);
+    assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
+  }
+  assert.equal(prodCode.includes("./blood-motion.min.js"), true);
+  assert.equal(prodCode.includes("./blood-net.min.js"), true);
+  for (const tok of ["blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet"]) {
+    assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
+  }
+
+  // Minimal DOM + HTML parser sufficient for counter / slots-counter mount, adopt, and clicks.
+  class SNode {
+    constructor(tag, nodeType = 1, text = "") {
+      this.tagName = tag ? tag.toUpperCase() : "";
+      this.nodeType = nodeType;
+      this.nodeValue = text;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.className = "";
+      this._content = tag && tag.toLowerCase() === "template" ? new SNode("#frag", 11) : null;
+    }
+    get content() { return this._content; }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] || null) : null;
+    }
+    set textContent(v) {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      if (v !== "") this.appendChild(new SNode("", 3, String(v)));
+    }
+    set innerHTML(html) {
+      const target = this._content || this;
+      target.childNodes = [];
+      const stack = [target];
+      const re = /<\/([a-zA-Z0-9]+)>|<([a-zA-Z0-9]+)([^>]*)>|([^<]+)/g;
+      let m;
+      while ((m = re.exec(html))) {
+        if (m[1]) {
+          if (stack.length > 1) stack.pop();
+        } else if (m[2]) {
+          const el = new SNode(m[2], 1);
+          const ar = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+          let am;
+          while ((am = ar.exec(m[3] || ""))) el.setAttribute(am[1], am[2]);
+          stack[stack.length - 1].appendChild(el);
+          stack.push(el);
+        } else if (m[4]) {
+          stack[stack.length - 1].appendChild(new SNode("", 3, m[4]));
+        }
+      }
+    }
+    appendChild(ch) {
+      if (ch.nodeType === 11) {
+        const kids = ch.childNodes.slice();
+        ch.childNodes = [];
+        for (const k of kids) this.appendChild(k);
+        return ch;
+      }
+      if (ch.parentNode) ch.parentNode.removeChild(ch);
+      ch.parentNode = this;
+      this.childNodes.push(ch);
+      return ch;
+    }
+    insertBefore(ch, ref) {
+      if (!ref) return this.appendChild(ch);
+      const i = this.childNodes.indexOf(ref);
+      if (i < 0) return this.appendChild(ch);
+      if (ch.parentNode) ch.parentNode.removeChild(ch);
+      ch.parentNode = this;
+      this.childNodes.splice(i, 0, ch);
+      return ch;
+    }
+    removeChild(ch) {
+      const i = this.childNodes.indexOf(ch);
+      if (i >= 0) { this.childNodes.splice(i, 1); ch.parentNode = null; }
+      return ch;
+    }
+    cloneNode(deep) {
+      const c = new SNode(this.tagName, this.nodeType, this.nodeValue);
+      c.className = this.className;
+      for (const [k, v] of this.attrs) c.attrs.set(k, v);
+      if (deep) for (const k of this.childNodes) c.appendChild(k.cloneNode(true));
+      return c;
+    }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === "class") this.className = String(v); }
+    removeAttribute(k) { this.attrs.delete(k); if (k === "class") this.className = ""; }
+    hasAttribute(k) { return this.attrs.has(k); }
+    addEventListener(n, fn) {
+      const arr = this.listeners.get(n) || [];
+      arr.push(fn);
+      this.listeners.set(n, arr);
+    }
+    removeEventListener(n, fn) {
+      const arr = this.listeners.get(n) || [];
+      this.listeners.set(n, arr.filter((f) => f !== fn));
+    }
+    dispatch(name, target) {
+      for (const fn of this.listeners.get(name) || []) fn({ target, button: 0, clientX: 0, clientY: 0 });
+    }
+  }
+
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+  const origWarn = console.warn;
+  const warns = [];
+  const wasmMap = new Map();
+  const slotsWasm = join(dir, "..", "target", "slots-counter.wasm");
+  const counterWasm = join(dir, "..", "target", "counter.wasm");
+  if (existsSync(slotsWasm)) wasmMap.set("/slots-counter.wasm", readFileSync(slotsWasm));
+  if (existsSync(counterWasm)) wasmMap.set("/counter.wasm", readFileSync(counterWasm));
+
+  globalThis.window = { __bwTrace: true, dispatchEvent() { throw new Error("prod must not emit bw:trace"); } };
+  globalThis.document = {
+    readyState: "complete",
+    querySelectorAll: () => [],
+    createElement: (t) => new SNode(t, 1),
+    createTextNode: (s) => new SNode("", 3, s),
+    createDocumentFragment: () => new SNode("#frag", 11),
+  };
+  globalThis.fetch = async (url) => {
+    const key = url.split("?")[0];
+    const buf = wasmMap.get(key);
+    if (!buf) return { ok: false, status: 404 };
+    const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    return { ok: true, status: 200, headers: new Map([["content-type", "application/octet-stream"]]), arrayBuffer: async () => ab };
+  };
+  console.warn = (...a) => warns.push(a.join(" "));
+
+  try {
+    const prod = await import("./blood-boot-prod.min.js");
+    const pure = await import("./blood-boot-slots-pure.min.js");
+    assert.equal(typeof prod.bootIsland, "function");
+    assert.equal(typeof pure.bootIsland, "function");
+
+    if (wasmMap.has("/slots-counter.wasm")) {
+      const mod = await WebAssembly.compile(wasmMap.get("/slots-counter.wasm"));
+      assert.equal(WebAssembly.Module.imports(mod).length, 0);
+
+      // (a) Fresh mount via OP_SPAWN_SLOTS + increment/decrement (incl. negative).
+      const r1 = new SNode("div", 1);
+      r1.setAttribute("data-bw-island", "slots-counter");
+      r1.setAttribute("data-bw-src", "/slots-counter.wasm?fresh");
+      const h1 = await pure.bootIsland(r1);
+      assert.ok(h1);
+      assert.equal(h1.swap, undefined);
+      assert.equal(r1.getAttribute("data-bw-hydrated"), "1");
+      const div1 = r1.childNodes[0];
+      const [dec1, span1, inc1] = div1.childNodes;
+      assert.equal(span1.childNodes[0].nodeValue, "0");
+      r1.dispatch("click", inc1);
+      assert.equal(span1.childNodes[0].nodeValue, "1");
+      r1.dispatch("click", inc1);
+      assert.equal(span1.childNodes[0].nodeValue, "2");
+      r1.dispatch("click", dec1);
+      r1.dispatch("click", dec1);
+      r1.dispatch("click", dec1);
+      assert.equal(span1.childNodes[0].nodeValue, "-1");
+      h1.unmount();
+      assert.equal(r1.getAttribute("data-bw-hydrated"), null);
+
+      // (b) In-place SSR adoption via OP_ADOPT_SLOTS (39) preserves exact node identity.
+      const r2 = new SNode("div", 1);
+      r2.setAttribute("data-bw-island", "slots-counter");
+      r2.setAttribute("data-bw-src", "/slots-counter.wasm?adopt");
+      r2.innerHTML = '<div class="counter"><button class="counter__btn" aria-label="Decrement">-</button><span class="counter__val">0</span><button class="counter__btn" aria-label="Increment">+</button></div>';
+      const origDiv = r2.childNodes[0];
+      const [origDec, origSpan, origInc] = origDiv.childNodes;
+      const origText = origSpan.childNodes[0];
+      const h2 = await pure.bootIsland(r2);
+      assert.ok(h2);
+      assert.equal(warns.length, 0);
+      assert.equal(r2.childNodes[0], origDiv);
+      assert.equal(origDiv.childNodes[0], origDec);
+      assert.equal(origDiv.childNodes[1], origSpan);
+      assert.equal(origDiv.childNodes[2], origInc);
+      assert.equal(origSpan.childNodes[0], origText);
+      r2.dispatch("click", origInc);
+      assert.equal(origText.nodeValue, "1");
+      r2.dispatch("click", origDec);
+      r2.dispatch("click", origDec);
+      assert.equal(origText.nodeValue, "-1");
+      h2.unmount();
+
+      // (c) SSR mismatch cleanly falls back to remount.
+      const r3 = new SNode("div", 1);
+      r3.setAttribute("data-bw-island", "slots-counter");
+      r3.setAttribute("data-bw-src", "/slots-counter.wasm?mismatch");
+      r3.innerHTML = "<p>stale</p>";
+      const h3 = await pure.bootIsland(r3);
+      assert.ok(h3);
+      assert.equal(warns.length, 1);
+      assert.equal(r3.childNodes[0].tagName, "DIV");
+      assert.equal(r3.childNodes[0].childNodes[1].childNodes[0].nodeValue, "0");
+      h3.unmount();
+    }
+
+    if (wasmMap.has("/counter.wasm")) {
+      const rc = new SNode("div", 1);
+      rc.setAttribute("data-bw-island", "counter");
+      rc.setAttribute("data-bw-src", "/counter.wasm?prod");
+      const hc = await prod.bootIsland(rc);
+      assert.ok(hc);
+      assert.equal(hc.swap, undefined);
+      assert.equal(rc.getAttribute("data-bw-hydrated"), "1");
+      const [decC, spanC, incC] = rc.childNodes[0].childNodes;
+      assert.equal(spanC.childNodes[0].nodeValue, "0");
+      rc.dispatch("click", incC);
+      assert.equal(spanC.childNodes[0].nodeValue, "1");
+      rc.dispatch("click", decC);
+      rc.dispatch("click", decC);
+      assert.equal(spanC.childNodes[0].nodeValue, "-1");
+      hc.unmount();
+    }
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
+    console.warn = origWarn;
+  }
+}
+
+// 18. blood-core: OP_CMD_LOAD (40) enforces URL safety and OP_CMD_RELOAD (41) calls location.reload.
+{
+  const te = new TextEncoder();
+  const mkFrame = (build) => {
+    const ops = []; let arena = ""; let count = 0;
+    const u8 = (v) => ops.push(v & 255);
+    const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+    const str = (s) => { const off = arena.length; arena += s; v32(off); v32(s.length); };
+    build({ op(c) { count++; u8(c); }, str });
+    const sb = te.encode(arena);
+    const out = new Uint8Array(24 + ops.length + sb.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true);
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, sb.length, true);
+    out.set(ops, 24);
+    out.set(sb, 24 + ops.length);
+    return out;
+  };
+  const safeUrls = [
+    "/", "/items/1?a=2#top", "  /trimmed ", "./next", "../up",
+    "?page=2", "#frag", "items/42", "https://example.com/ok", "HTTP://127.0.0.1:8080/ok",
+  ];
+  const unsafeUrls = [
+    "", "   ", "javascript:alert(1)", "JaVaScRiPt:alert(1)", "  javascript:alert(1)",
+    "java\tscript:alert(1)", "java\nscript:alert(1)", "\x00/ok", "/ok\r\n", "/ok\x7f",
+    "data:text/html,<script>", "vbscript:msgbox(1)", "blob:https://example.com/1",
+    "file:///etc/passwd", "mailto:a@example.com", "tel:+15550100", "http ://example.com",
+    "//evil.example/x", "/\\evil.example/x", "\\\\evil.example/x", "\\evil.example",
+  ];
+  const patch = mkFrame((e) => {
+    for (const u of safeUrls) { e.op(40); e.str(u); }
+    for (const u of unsafeUrls) { e.op(40); e.str(u); }
+    e.op(41);
+    e.op(41);
+  });
+  const origLoc = globalThis.location;
+  const assigned = [];
+  let reloads = 0;
+  globalThis.location = {
+    pathname: "/", search: "", hash: "",
+    assign(u) { assigned.push(u); },
+    reload() { reloads++; },
+  };
+  try {
+    const root = {
+      childNodes: [],
+      attrs: new Map(),
+      setAttribute(k, v) { this.attrs.set(k, v); },
+      removeAttribute(k) { this.attrs.delete(k); },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const rt = {
+      wasmBytes: 0,
+      call(op) { return op === 3 ? patch : new Uint8Array(0); },
+    };
+    mountIsland(root, rt, 1, "nav", new Uint8Array(0));
+    assert.deepEqual(assigned, safeUrls.map((u) => u.trim()));
+    assert.equal(reloads, 2);
+  } finally {
+    if (origLoc === undefined) delete globalThis.location;
+    else globalThis.location = origLoc;
+  }
+}
+
+// 19. blood-boot: .Interact replays waking/in-flight click & focusin safely without double-firing.
+{
+  const { scheduleBoot } = await import("./blood-boot.js");
+  class Node {
+    constructor(tag, attrs = {}) {
+      this.tagName = tag.toUpperCase();
+      this.attrs = new Map(Object.entries(attrs));
+      this.childNodes = [];
+      this.parentNode = null;
+      this.isConnected = true;
+      this.listeners = new Map();
+      this.form = null;
+    }
+    appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    hasAttribute(k) { return this.attrs.has(k); }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(n, fn) {
+      let set = this.listeners.get(n);
+      if (!set) { set = new Set(); this.listeners.set(n, set); }
+      set.add(fn);
+    }
+    removeEventListener(n, fn) {
+      const set = this.listeners.get(n);
+      if (set) { set.delete(fn); if (set.size === 0) this.listeners.delete(n); }
+    }
+    dispatchEvent(ev) {
+      if (!ev.target) {
+        try { Object.defineProperty(ev, "target", { value: this, configurable: true }); } catch {}
+      }
+      for (let cur = this; cur; cur = ev.bubbles ? cur.parentNode : null) {
+        const set = cur.listeners.get(ev.type);
+        if (set) for (const fn of [...set]) fn(ev);
+      }
+      return !ev.defaultPrevented;
+    }
+  }
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  const mkClick = (extra = {}) => {
+    const ev = {
+      type: "click", bubbles: true, cancelable: true,
+      button: 0, clientX: 12, clientY: 34, defaultPrevented: false,
+      metaKey: false, ctrlKey: false, shiftKey: false, altKey: false,
+      preventDefault() { this.defaultPrevented = true; },
+      ...extra,
+    };
+    return ev;
+  };
+  const mkDeferred = () => {
+    let resolve, reject;
+    const p = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { p, resolve, reject };
+  };
+
+  // 16a. Click wakes island and replays once on adopted target with coordinates + __bwReplayed flag.
+  {
+    const root = new Node("div", { "data-bw-boot": "interact" });
+    const btn = root.appendChild(new Node("button"));
+    const d = mkDeferred();
+    const seen = [];
+    let starts = 0;
+    scheduleBoot(root, () => {
+      starts++;
+      return d.p.then(() => {
+        root.setAttribute("data-bw-hydrated", "1");
+        root.addEventListener("click", (e) => seen.push(e));
+        return { unmount() { root.removeAttribute("data-bw-hydrated"); } };
+      });
+    });
+    btn.dispatchEvent(mkClick({ clientX: 7, clientY: 9 }));
+    assert.equal(starts, 1);
+    assert.equal(seen.length, 0);
+    d.resolve();
+    await flush();
+    assert.equal(starts, 1);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].target, btn);
+    assert.equal(seen[0].__bwReplayed, true);
+    assert.equal(seen[0].clientX, 7);
+    assert.equal(seen[0].clientY, 9);
+    // Only the hydrated island's own click listener remains.
+    assert.equal(root.listeners.size, 1);
+    assert.equal(root.listeners.get("click").size, 1);
+  }
+
+  // 16b. pointerenter wakes; click(s) during in-flight hydration replay once (latest target), no double-fire.
+  {
+    const root = new Node("div", { "data-bw-boot": "interact" });
+    const b1 = root.appendChild(new Node("button"));
+    const b2 = root.appendChild(new Node("button"));
+    const d = mkDeferred();
+    const seen = [];
+    let starts = 0;
+    scheduleBoot(root, () => {
+      starts++;
+      return d.p.then(() => {
+        root.setAttribute("data-bw-hydrated", "1");
+        root.addEventListener("click", (e) => seen.push(e.target));
+        return { unmount() { root.removeAttribute("data-bw-hydrated"); } };
+      });
+    });
+    root.dispatchEvent({ type: "pointerenter", bubbles: false });
+    assert.equal(starts, 1);
+    b1.dispatchEvent(mkClick());
+    b2.dispatchEvent(mkClick());
+    assert.equal(starts, 1);
+    d.resolve();
+    await flush();
+    assert.deepEqual(seen, [b2]);
+  }
+
+  // 16c. Click arriving after data-bw-hydrated="1" (before settle microtask) is not replayed twice.
+  {
+    const root = new Node("div", { "data-bw-boot": "interact" });
+    const btn = root.appendChild(new Node("button"));
+    const d = mkDeferred();
+    const seen = [];
+    scheduleBoot(root, () => d.p);
+    root.dispatchEvent({ type: "pointerenter", bubbles: false });
+    root.setAttribute("data-bw-hydrated", "1");
+    root.addEventListener("click", (e) => seen.push(!!e.__bwReplayed));
+    btn.dispatchEvent(mkClick());
+    d.resolve({ unmount() { root.removeAttribute("data-bw-hydrated"); } });
+    await flush();
+    assert.deepEqual(seen, [false]);
+  }
+
+  // 16d. Replayed event never loops into another boot.
+  {
+    const root = new Node("div", { "data-bw-boot": "interact" });
+    const btn = root.appendChild(new Node("button"));
+    let starts = 0;
+    scheduleBoot(root, () => { starts++; return Promise.resolve({}); });
+    btn.dispatchEvent(mkClick({ __bwReplayed: true }));
+    assert.equal(starts, 0);
+  }
+
+  // 16e. Skips native <a href>, modifier clicks, non-primary button, defaultPrevented, and native <form action>.
+  {
+    const root = new Node("div", { "data-bw-boot": "interact" });
+    const link = root.appendChild(new Node("a", { href: "/docs" }));
+    const linkSpan = link.appendChild(new Node("span"));
+    const btn = root.appendChild(new Node("button"));
+    const nativeForm = root.appendChild(new Node("form", { action: "/todos" }));
+    const nativeSubmit = nativeForm.appendChild(new Node("button", { type: "submit" }));
+    const outerForm = new Node("form", { action: "/outer" });
+    const outerSubmit = root.appendChild(new Node("button"));
+    outerSubmit.form = outerForm;
+    const d = mkDeferred();
+    const seen = [];
+    scheduleBoot(root, () => d.p.then(() => {
+      root.setAttribute("data-bw-hydrated", "1");
+      root.addEventListener("click", (e) => seen.push(e.target));
+      return {};
+    }));
+    const evs = [
+      [linkSpan, mkClick()],
+      [btn, mkClick({ metaKey: true })],
+      [btn, mkClick({ ctrlKey: true })],
+      [btn, mkClick({ shiftKey: true })],
+      [btn, mkClick({ altKey: true })],
+      [btn, mkClick({ button: 1 })],
+      [btn, mkClick({ defaultPrevented: true })],
+      [nativeSubmit, mkClick()],
+      [outerSubmit, mkClick()],
+    ];
+    for (const [el, ev] of evs) el.dispatchEvent(ev);
+    assert.equal(evs[7][1].defaultPrevented, false);
+    d.resolve();
+    await flush();
+    assert.equal(seen.length, 0);
+  }
+
+  // 16f. Action-less island-owned <form> submit calls preventDefault and replays once; type="button" replays without preventDefault.
+  {
+    const root = new Node("div", { "data-bw-boot": "interact" });
+    const form = root.appendChild(new Node("form"));
+    const submit = form.appendChild(new Node("button"));
+    const d = mkDeferred();
+    const seen = [];
+    scheduleBoot(root, () => d.p.then(() => {
+      root.setAttribute("data-bw-hydrated", "1");
+      root.addEventListener("click", (e) => seen.push(e.target));
+      return {};
+    }));
+    const ev = mkClick();
+    submit.dispatchEvent(ev);
+    assert.equal(ev.defaultPrevented, true);
+    d.resolve();
+    await flush();
+    assert.deepEqual(seen, [submit]);
+
+    const root2 = new Node("div", { "data-bw-boot": "interact" });
+    const form2 = root2.appendChild(new Node("form", { action: "/todos" }));
+    const plain = form2.appendChild(new Node("button", { type: "button" }));
+    const d2 = mkDeferred();
+    const seen2 = [];
+    scheduleBoot(root2, () => d2.p.then(() => {
+      root2.setAttribute("data-bw-hydrated", "1");
+      root2.addEventListener("click", (e) => seen2.push(e.target));
+      return {};
+    }));
+    const ev2 = mkClick();
+    plain.dispatchEvent(ev2);
+    assert.equal(ev2.defaultPrevented, false);
+    d2.resolve();
+    await flush();
+    assert.deepEqual(seen2, [plain]);
+  }
+
+  // 16g. Disconnected/remounted target uses index-path fallback when tag matches, skips on tag mismatch.
+  {
+    const root = new Node("div", { "data-bw-boot": "interact" });
+    const oldWrap = root.appendChild(new Node("div"));
+    const oldBtn = oldWrap.appendChild(new Node("button"));
+    const d = mkDeferred();
+    const seen = [];
+    let newBtn;
+    scheduleBoot(root, () => d.p.then(() => {
+      oldWrap.isConnected = false; oldBtn.isConnected = false; oldWrap.parentNode = null;
+      root.childNodes = [];
+      const nw = root.appendChild(new Node("div"));
+      newBtn = nw.appendChild(new Node("button"));
+      root.setAttribute("data-bw-hydrated", "1");
+      root.addEventListener("click", (e) => seen.push(e.target));
+      return {};
+    }));
+    oldBtn.dispatchEvent(mkClick());
+    d.resolve();
+    await flush();
+    assert.deepEqual(seen, [newBtn]);
+
+    const root2 = new Node("div", { "data-bw-boot": "interact" });
+    const ob2 = root2.appendChild(new Node("button"));
+    const d2 = mkDeferred();
+    const seen2 = [];
+    scheduleBoot(root2, () => d2.p.then(() => {
+      ob2.isConnected = false; ob2.parentNode = null;
+      root2.childNodes = [];
+      root2.appendChild(new Node("span"));
+      root2.setAttribute("data-bw-hydrated", "1");
+      root2.addEventListener("click", (e) => seen2.push(e.target));
+      return {};
+    }));
+    ob2.dispatchEvent(mkClick());
+    d2.resolve();
+    await flush();
+    assert.equal(seen2.length, 0);
+  }
+
+  // 16h. focusin replays only if target is still focused.
+  {
+    const origDoc = globalThis.document;
+    try {
+      const root = new Node("div", { "data-bw-boot": "interact" });
+      const inp = root.appendChild(new Node("input"));
+      globalThis.document = { activeElement: inp };
+      const d = mkDeferred();
+      const seen = [];
+      scheduleBoot(root, () => d.p.then(() => {
+        root.setAttribute("data-bw-hydrated", "1");
+        root.addEventListener("focusin", (e) => seen.push([e.target, !!e.__bwReplayed]));
+        return {};
+      }));
+      inp.dispatchEvent({ type: "focusin", bubbles: true });
+      d.resolve();
+      await flush();
+      assert.deepEqual(seen, [[inp, true]]);
+
+      const root2 = new Node("div", { "data-bw-boot": "interact" });
+      const inp2 = root2.appendChild(new Node("input"));
+      globalThis.document = { activeElement: inp2 };
+      const d2 = mkDeferred();
+      const seen2 = [];
+      scheduleBoot(root2, () => d2.p.then(() => {
+        root2.setAttribute("data-bw-hydrated", "1");
+        root2.addEventListener("focusin", (e) => seen2.push(e.target));
+        return {};
+      }));
+      inp2.dispatchEvent({ type: "focusin", bubbles: true });
+      globalThis.document.activeElement = null;
+      d2.resolve();
+      await flush();
+      assert.equal(seen2.length, 0);
+    } finally {
+      if (origDoc === undefined) delete globalThis.document;
+      else globalThis.document = origDoc;
+    }
+  }
+
+  // 16i. Failed boot (null / reject), detached root, and unmounted handle cancel replay and clean up listeners.
+  for (const mode of ["null", "reject", "detached", "unmounted"]) {
+    const root = new Node("div", { "data-bw-boot": "interact" });
+    const btn = root.appendChild(new Node("button"));
+    const d = mkDeferred();
+    let replayed = 0;
+    const spy = (e) => { if (e.__bwReplayed) replayed++; };
+    scheduleBoot(root, () => d.p.then(() => {
+      if (mode === "null") return null;
+      if (mode === "reject") throw new Error("boom");
+      if (mode === "detached") { root.isConnected = false; return {}; }
+      // unmounted: handle has unmount() and data-bw-hydrated was removed.
+      return { unmount() {} };
+    }));
+    btn.dispatchEvent(mkClick());
+    root.addEventListener("click", spy);
+    d.resolve();
+    await flush();
+    assert.equal(replayed, 0, `expected no replay for ${mode}`);
+    root.removeEventListener("click", spy);
+    assert.equal(root.listeners.size, 0, `expected listeners cleaned up for ${mode}`);
+  }
+}
+
+console.log("ok: test-v4.mjs (20/20 groups passed)");
