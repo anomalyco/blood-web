@@ -236,7 +236,7 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
         if move st_opt is .Some(st) {
             if app.mount_fn is .Some(mf) {
                 let cmds = Cmds.new<M>()
-                let env = Env { motion: if reduced { .Reduced } else { .Full } }
+                let env = decode_env(mut r, reduced)
                 mf(mut st, env, mut cmds)
                 let Cmds { queued, host, .. } = cmds
                 bare_take_focus(mut e.pending_focus, host)

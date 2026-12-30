@@ -328,10 +328,92 @@ pub fn View.bind<M>(mut v: View<M>, move prop: Prop, n: Num) {
     ViewCore.add_binding(mut v.core, move prop, n)
 }
 
+priv fn prop_key_tag(p: Prop) -> u64 {
+    match p {
+        .X(_) => 1u64,
+        .Y(_) => 2u64,
+        .Scale => 3u64,
+        .Opacity => 4u64,
+        .Blur => 5u64,
+        .Collapse => 6u64,
+        .Width(_) => 7u64,
+        .Height(_) => 8u64,
+        .Style(name, _) => wire_hash(9u64, name),
+    }
+}
+
+priv fn prop_rest_value(p: Prop) -> f32 {
+    match p {
+        .Scale | .Opacity | .Collapse => 1.0,
+        _ => 0.0,
+    }
+}
+
+priv fn animate_flag(mut c: ViewCore, id_raw: u64) -> Local<bool> {
+    let id = Id.from_bits(id_raw)
+    let schema = Wire.schema<bool>()
+    if Store.get_local_bytes(mut c.store, id_raw, schema) is .Some(bytes) {
+        if (try { decode_raw<bool>(bytes)? }) is .Ok(val) {
+            return Local { id, value: val }
+        }
+    }
+    if !ViewCore.is_route(c) {
+        Store.set_local_bytes(mut c.store, id_raw, schema, encode_raw<bool>(false))
+    }
+    Local { id, value: false }
+}
+
+/// Animates `prop` on the currently open element with a spring keyed uniquely by
+/// `(scope, ordinal, prop)` so sibling and same-element calls never collide.
+///
+/// Supports `When.Always`, `When.Press` (`pointerdown`/`pointerup`/`pointercancel`; releasing
+/// outside the element awaits pointer-leave/capture in v4.2), and `When.Focus`
+/// (`focusin`/`focusout`). `.Press` and `.Focus` settle back to `o.from` (or the property's
+/// identity: `1.0` for `Scale`/`Opacity`/`Collapse`, `0.0` otherwise).
+///
+/// `When.Hover` is not yet supported because `pointerover`/`pointerout` are not delegated in v4
+/// (planned for v4.2 `on_hover`); passing `.Hover` records a `Fault` and emits no binding.
 pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptions = AnimateOptions {}) {
-    if !(o.when is .Always) { return }
-    let n = v.spring("anim", to, MoveOptions { token: o.token, lane: o.lane, from: o.from })
-    v.bind(move prop, n)
+    if o.when is .Hover {
+        if !ViewCore.is_route(v.core) {
+            v.core.faults.push(Fault {
+                what: "View.animate: When.Hover is unsupported until v4.2 on_hover (no pointerover/pointerout delegation)",
+                path: "",
+                part: "",
+            })
+        }
+        return
+    }
+    if ViewCore.is_ssr(v.core) {
+        v.core.feat_mask = v.core.feat_mask | FEAT_MOTION
+        return
+    }
+    // Advance the scope ordinal in both Render and Route passes so handler IDs stay aligned.
+    let slot = ViewCore.next_handler_id(mut v.core, 0u8)
+    let raw = wire_mix(wire_hash(slot, "anim"), prop_key_tag(prop))
+    let sid = if raw == 0u64 { 1u64 } else { raw }
+    if o.when is .Always {
+        if ViewCore.is_route(v.core) { return }
+        let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
+        Store.touch_spring(mut v.core.store, sid, to, sp, o.lane, o.from, false, 0.0, false)
+        v.bind(move prop, Num.spring(sid))
+        return
+    }
+    let loc = animate_flag(mut v.core, sid)
+    if o.when is .Press {
+        v.on_local(POINTER_DOWN, loc) { a, _e => a = true }
+        v.on_local(POINTER_UP, loc) { a, _e => a = false }
+        v.on_local(POINTER_CANCEL, loc) { a, _e => a = false }
+    } else {
+        v.on_local(FOCUS_IN, loc) { a, _e => a = true }
+        v.on_local(FOCUS_OUT, loc) { a, _e => a = false }
+    }
+    if ViewCore.is_route(v.core) { return }
+    let rest = o.from ?? prop_rest_value(prop)
+    let target = if loc.value { to } else { rest }
+    let sp = if loc.value { o.token.enter } else { o.token.exit }
+    Store.touch_spring(mut v.core.store, sid, target, sp, o.lane, .Some(rest), false, 0.0, false)
+    v.bind(move prop, Num.spring(sid))
 }
 
 /// Mounts `body` inside a keyed wrapper while `on` is true or its exit spring is still settling.

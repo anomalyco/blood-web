@@ -87,6 +87,25 @@ class Writer {
   done() { return this.buf.subarray(0, this.p); }
 }
 
+function writeEnv(w) {
+  const now = BigInt(Math.trunc(Date.now()));
+  const dark = typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? 1 : 0)
+    : 1;
+  const loc = typeof location !== "undefined" ? location : null;
+  const seed = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(seed);
+  }
+  const sdv = new DataView(seed.buffer);
+  return w.u64(now).u8(dark)
+    .str(loc?.pathname || "/")
+    .str(loc?.search || "")
+    .str(loc?.hash || "")
+    .u64(sdv.getBigUint64(0, true))
+    .u64(sdv.getBigUint64(8, true));
+}
+
 const FORM_VAL_RE = /^(INPUT|TEXTAREA|SELECT|OPTION)$/i;
 const CAP_NAMES = ["", "canvas2d", "gpu", "audio"];
 
@@ -305,8 +324,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     }
     if (evCode === 10 || evCode === 11) return encodeKeyPayload(e);
     if (evCode === 12 || evCode === 13) {
-      const composing = !!(e.isComposing || el._bwComposing);
-      return new Writer(64).str(String(el.value ?? "")).u8(el.checked ? 1 : 0).u8(composing ? 1 : 0).done();
+      // The edited control, which is not `el` when the handler sits on an ancestor.
+      const t = e.target || el;
+      const composing = !!(e.isComposing || t._bwComposing);
+      return new Writer(64).str(String(t.value ?? "")).u8(t.checked ? 1 : 0).u8(composing ? 1 : 0).done();
     }
     if (evCode === 36) {
       const fd = new FormData(el, e.submitter || undefined);
@@ -349,33 +370,60 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     return stopped;
   }
 
+  function bubble(evCode, name, e, target) {
+    let cur = target;
+    const stopAt = root.parentNode;
+    while (cur && cur !== stopAt) {
+      const h = cur.__bh;
+      if (h !== undefined && nodes[h] === cur) {
+        if (fireOn(cur, evCode, name, e)) return;
+      }
+      if (cur === root) return;
+      cur = cur.parentNode;
+    }
+  }
+
+  // Firefox repeats the committed text in one more `input` after `compositionend`, which already sent it.
+  function isRepeatedCommit(e) {
+    const t = e.target;
+    if (!t) return false;
+    if (e._bwRepeat) return true;
+    const committed = t._bwCommitted ?? null;
+    t._bwCommitted = null;
+    if (committed === null || e.isComposing || t._bwComposing) return false;
+    if (!e.inputType?.includes("Composition") || committed !== String(t.value ?? "")) return false;
+    e._bwRepeat = true; // An enclosing island's root sees the same event next.
+    return true;
+  }
+
   function ensureDelegated(evCode) {
     if (attached.has(evCode)) return;
     const name = EV_NAMES[evCode];
     if (!name) return;
     const fn = (e) => {
-      let cur = e.target;
-      const stopAt = root.parentNode;
-      while (cur && cur !== stopAt) {
-        const h = cur.__bh;
-        if (h !== undefined && nodes[h] === cur) {
-          if (fireOn(cur, evCode, name, e)) return;
-        }
-        if (cur === root) return;
-        cur = cur.parentNode;
-      }
+      if (evCode === 12 && isRepeatedCommit(e)) return;
+      bubble(evCode, name, e, e.target);
     };
     root.addEventListener(name, fn);
     attached.set(evCode, [name, fn]);
     if (evCode === 12 && !compAttached) {
       compAttached = true;
-      onCompStart = (e) => { if (e.target) e.target._bwComposing = true; };
+      onCompStart = (e) => {
+        if (!e.target) return;
+        e.target._bwComposing = true;
+        e.target._bwCommitted = null;
+        e.target._bwHeld = null;
+      };
       onCompEnd = (e) => {
         const el = e.target;
         if (!el) return;
         el._bwComposing = false;
-        const h = el.__bh;
-        if (h !== undefined && nodes[h] === el) fireOn(el, 12, "input", { isComposing: false });
+        bubble(12, "input", { target: el, isComposing: false, stopPropagation: () => e.stopPropagation?.() }, el);
+        const held = el._bwHeld ?? null;
+        el._bwHeld = null;
+        if (held !== null && el.value !== held) el.value = held;
+        // Read after dispatch, so a value the app wrote back still counts as the committed one.
+        el._bwCommitted = String(el.value ?? "");
       };
       root.addEventListener("compositionstart", onCompStart);
       root.addEventListener("compositionend", onCompEnd);
@@ -408,8 +456,14 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       applyPatch(patch, "frame", true);
       return true;
     },
-    sendFetch(reqId, ok, status, body) {
-      const inner = new Writer(8 + body.byteLength).u8(ok).u16(status).bytes(body).done();
+    sendFetch(reqId, ok, status, body, headers) {
+      const iw = new Writer(12 + body.byteLength).u8(ok).u16(status).bytes(body);
+      if (Array.isArray(headers) && headers.length > 0) {
+        const n = Math.min(headers.length, 64);
+        iw.u16(n);
+        for (let i = 0; i < n; i++) iw.str(headers[i][0]).str(headers[i][1]);
+      }
+      const inner = iw.done();
       const msg = new Writer(16 + inner.byteLength).u8(2).u64(reqId).bytes(inner).done();
       const patch = rt.call(ABI.EVENT, islandId, msg, `FETCH:${reqId}`);
       if (patch.byteLength) applyPatch(patch, `fetch:${reqId}`);
@@ -439,6 +493,14 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       const msg = new Writer(16 + id.length + pl.byteLength).u8(8).str(id).bytes(pl).done();
       const patch = rt.call(ABI.EVENT, islandId, msg, `SHORTCUT:${id}`);
       if (patch.byteLength) applyPatch(patch, `shortcut:${id}`);
+    },
+    sendVisible(on) {
+      const patch = rt.call(ABI.EVENT, islandId, new Uint8Array([9, on ? 1 : 0]), "VISIBLE");
+      if (patch.byteLength) applyPatch(patch, "visible");
+    },
+    sendOnline(on) {
+      const patch = rt.call(ABI.EVENT, islandId, new Uint8Array([10, on ? 1 : 0]), "ONLINE");
+      if (patch.byteLength) applyPatch(patch, "online");
     },
   };
 
@@ -505,6 +567,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     let adopted = 0;
     let created = 0;
     let mismatch = false;
+    let adoptCursors = null;
     let restoreMeta = null;
     let lastTplId = -1;
     let lastTpl = null;
@@ -584,7 +647,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 10: { // SET_PROP_STR
           const el = nodes[r.u32()], name = r.str();
           let val = r.str();
-          if (el && !(name === "value" && el._bwComposing) && el[name] !== val) {
+          if (el && name === "value") {
+            // Writing now would break the composition, but WASM won't resend it: hold it for `compositionend`.
+            el._bwHeld = el._bwComposing ? val : null;
+            if (el._bwComposing) break;
+          }
+          if (el && el[name] !== val) {
             // Detach V8 SlicedString so non-form JS properties do not pin the frame arena.
             if (val.length >= 13 && strLen > 1024 && !(name === "value" && FORM_VAL_RE.test(el.tagName || ""))) {
               val = td.decode(te.encode(val));
@@ -687,6 +755,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 24: { const keyId = r.u64(); pushCmd(() => keys.get(keyId)?.focus?.()); break; }
         case 25: { const url = r.str(), rep = r.u8() === 1; pushCmd(() => withNet(curGen, (n) => n.navigate(url, rep))); break; }
         case 26: { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setRouteSub(on))); break; }
+        case 42: { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setVisibleSub(on))); break; }
+        case 43: { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setOnlineSub(on))); break; }
+        case 44: { const reqId = r.u64(), ms = r.u32(); pushCmd(() => withNet(curGen, (n) => n.setFetchTimeout(reqId, ms))); break; }
         case 27: { // CLEAR_ROOT
           nodes = [root];
           root.__bh = 0;
@@ -745,7 +816,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           const id = r.u32(), html = r.str();
           const t = document.createElement("template");
           t.innerHTML = html;
-          templates.set(id, { proto: t.content ? t.content.firstChild : t.firstChild, steps: null, refs: null, leaf: false });
+          templates.set(id, {
+            proto: t.content ? t.content.firstChild : t.firstChild,
+            steps: null, refs: null, leaf: false,
+            noTbody: html.includes("<table") && !/<tbody\b/i.test(html),
+          });
           lastTplId = -1;
           break;
         }
@@ -879,6 +954,146 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           });
           break;
         }
+        case 39: { // ADOPT_SLOTS (markerless in-place SSR adoption; same wire layout as SPAWN_SLOTS)
+          const id = r.u32(), attach = r.u32(), base = r.u32();
+          const nt = r.u8();
+          const textMap = nt ? new Map() : null;
+          for (let j = 0; j < nt; j++) { const off = r.u8(); textMap.set(off, r.str()); }
+          const nb = r.u8();
+          const binds = nb ? new Array(nb * 3) : null;
+          for (let j = 0; j < nb; j++) {
+            binds[j * 3] = r.u8(); binds[j * 3 + 1] = r.u8(); binds[j * 3 + 2] = r.u32();
+          }
+          if (mismatch || attach === 0) { mismatch = true; break; }
+          const entry = id === lastTplId ? lastTpl : (lastTplId = id, lastTpl = templates.get(id));
+          const proto = entry?.proto;
+          let par = nodes[attach - 1];
+          if (!proto || !par) { mismatch = true; break; }
+          // Unwrap implicit <tbody> when adopting <tr> rows directly into a <table> ChildSlot.
+          if (par.tagName === "TABLE" && proto.tagName === "TR") {
+            const fc = par.childNodes?.[0];
+            if (fc && fc.nodeType === 1 && fc.tagName === "TBODY") par = fc;
+          }
+          if (!adoptCursors) adoptCursors = new Map();
+          const ci = adoptCursors.get(par) || 0;
+          const live = par.childNodes?.[ci];
+          if (!live || live.nodeType !== 1 || live.tagName.toLowerCase() !== proto.tagName.toLowerCase()) {
+            mismatch = true; break;
+          }
+          const stepChild = (cur, idx, pcur) => {
+            if (!cur) return null;
+            if (cur.tagName === "TABLE") {
+              const fc = cur.childNodes?.[0], pfc = pcur?.childNodes?.[0];
+              if (fc && fc.nodeType === 1 && fc.tagName === "TBODY" &&
+                  (entry.noTbody || (pfc && pfc.nodeType === 1 && pfc.tagName === "TR"))) {
+                cur = fc;
+              }
+            }
+            return cur.childNodes?.[idx] || null;
+          };
+          const steps = entry.steps;
+          const sc = steps ? steps.length : 0;
+          const refs = entry.refs || (entry.refs = [null]);
+          const pRefs = new Array(sc + 1);
+          refs[0] = live;
+          pRefs[0] = proto;
+          const hasNextTextSib = (j, st, lastIdx) => {
+            if (!textMap) return false;
+            const rl = st.rel.length;
+            for (let q = j + 1; q < sc; q++) {
+              const sq = steps[q];
+              if (sq.from !== st.from || sq.rel.length !== rl || sq.rel[rl - 1] !== lastIdx + 1) continue;
+              let same = true;
+              for (let m = 0; m < rl - 1; m++) if (sq.rel[m] !== st.rel[m]) { same = false; break; }
+              if (same && textMap.has(q + 1)) return true;
+            }
+            return false;
+          };
+          let ok = true;
+          for (let j = 0; j < sc; j++) {
+            const st = steps[j], rel = st.rel, rl = rel.length;
+            if (rl === 0) { ok = false; break; }
+            let cur = refs[st.from], pcur = pRefs[st.from];
+            for (let k = 0; k < rl - 1; k++) {
+              const nc = stepChild(cur, rel[k], pcur);
+              const np = stepChild(pcur, rel[k], null);
+              if (!nc || nc.nodeType !== 1 || (np && np.nodeType === 1 && nc.tagName.toLowerCase() !== np.tagName.toLowerCase())) {
+                cur = null; break;
+              }
+              cur = nc; pcur = np;
+            }
+            if (!cur) { ok = false; break; }
+            const lastIdx = rel[rl - 1], off = j + 1;
+            const pNode = stepChild(pcur, lastIdx, null);
+            let node = stepChild(cur, lastIdx, pcur);
+            const hasExp = textMap !== null && textMap.has(off);
+            const expText = hasExp ? textMap.get(off) : null;
+            if (hasExp || (pNode && pNode.nodeType === 3)) {
+              if (!hasExp) {
+                if (!node || node.nodeType !== 3) {
+                  const tn = document.createTextNode("");
+                  node ? cur.insertBefore(tn, node) : cur.appendChild(tn);
+                  node = tn;
+                }
+              } else {
+                const nextSib = hasNextTextSib(j, st, lastIdx);
+                let want = expText;
+                // HTML5 parsers strip one leading '\n' right after <textarea>, <pre>, or <listing>.
+                if (lastIdx === 0 && expText.startsWith("\n") && /^(TEXTAREA|PRE|LISTING)$/.test(cur.tagName)) {
+                  const raw = node && node.nodeType === 3 ? node.nodeValue : null;
+                  if (!(raw !== null && (raw === expText || (nextSib && raw.startsWith(expText))))) {
+                    want = expText.slice(1);
+                  }
+                }
+                if (want === "") {
+                  if (!node || node.nodeType !== 3) {
+                    const tn = document.createTextNode(expText);
+                    node ? cur.insertBefore(tn, node) : cur.appendChild(tn);
+                    node = tn;
+                  } else if (node.nodeValue.length > 0) {
+                    if (nextSib && typeof node.splitText === "function") {
+                      node.splitText(0);
+                      if (expText !== "") node.nodeValue = expText;
+                    } else { ok = false; break; }
+                  } else if (expText !== "") {
+                    node.nodeValue = expText;
+                  }
+                } else if (node && node.nodeType === 3 && node.nodeValue === want) {
+                  if (want !== expText) node.nodeValue = expText;
+                } else if (node && node.nodeType === 3 && nextSib && node.nodeValue.length > want.length &&
+                           node.nodeValue.startsWith(want) && typeof node.splitText === "function") {
+                  node.splitText(want.length);
+                  if (want !== expText) node.nodeValue = expText;
+                } else {
+                  ok = false; break;
+                }
+              }
+            } else if (!node || node.nodeType !== 1 || (pNode && pNode.nodeType === 1 && node.tagName.toLowerCase() !== pNode.tagName.toLowerCase())) {
+              ok = false; break;
+            }
+            refs[off] = node;
+            pRefs[off] = pNode;
+          }
+          if (!ok) { mismatch = true; break; }
+          live.__bh = base;
+          nodes[base] = live;
+          for (let j = 0; j < sc; j++) {
+            const nd = refs[j + 1], did = base + 1 + j;
+            nd.__bh = did;
+            nodes[did] = nd;
+          }
+          if (entry.leaf) live.__bspan = sc;
+          for (let j = 0; j < nb; j++) {
+            const el = refs[binds[j * 3]], ev = binds[j * 3 + 1], sl = binds[j * 3 + 2];
+            if (el) {
+              bindOne(el, ev, ev === 36 ? 1 : 0, sl);
+              if (!attached.has(ev)) ensureDelegated(ev);
+            }
+          }
+          adoptCursors.set(par, ci + 1);
+          adopted++;
+          break;
+        }
         default:
           throw new Error(`unknown BWOP opcode ${op}`);
       }
@@ -886,6 +1101,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     flushFrag();
     if (lastTpl !== null) {
       for (const e of templates.values()) if (e.refs) e.refs.fill(null);
+    }
+    if (!mismatch && adoptCursors) {
+      for (const [p, used] of adoptCursors) {
+        if ((p.childNodes?.length || 0) !== used) { mismatch = true; break; }
+      }
     }
 
     if (mismatch) return { ok: false, adopted, created, ops: count, restoreMeta, postCmds };
@@ -905,7 +1125,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   }
 
   // Open + adopt SSR HTML (falling back to clean remount on mismatch).
-  const openIn = new Writer(32 + propBytes.byteLength).str(partName).u8(reduced).bytes(propBytes).done();
+  const openIn = writeEnv(new Writer(96 + propBytes.byteLength).str(partName).u8(reduced).bytes(propBytes)).done();
   rt.call(ABI.OPEN, islandId, openIn, "OPEN");
   const hasSsr = root.childNodes.length > 0;
   let bootRes;
@@ -945,6 +1165,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     const rw = new Writer(36 + propBytes.byteLength + snap.byteLength + liveIds.length * 8)
       .str(partName).u8(reduced).bytes(propBytes).bytes(snap).u32(liveIds.length);
     for (const id of liveIds) rw.u64(id);
+    writeEnv(rw);
     const restoreIn = rw.done();
 
     let restoreOut, commitPatch;

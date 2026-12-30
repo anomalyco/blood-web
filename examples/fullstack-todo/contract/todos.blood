@@ -1,32 +1,29 @@
-/// Shared `caps: []` domain types for the full-stack To-Do showcase.
+/// Shared `caps: []` domain types and `sync.Apply` mutators for the full-stack To-Do showcase.
 /// Compiled identically into the native server and the zero-import `wasm32` island.
 namespace todo
 
-/// Opaque task identifier (no arithmetic). Encodes as a plain JSON integer (`{"id": 1}`).
-/// Positive values are persisted SQLite row IDs; negative values mark optimistic client rows.
+pub const SYNC_SCHEMA: u32 = 1u32
+pub const MAX_TITLE_BYTES: u64 = 280u64
+
+/// 128-bit client-minted task identifier (derived from `sync.EntityId`).
+/// Eliminates temporary negative IDs and spring-key remapping when a create settles.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json, web.Wire)
-@std.Json(transparent)
 pub struct TodoId {
-    priv raw: i64
+    priv hi: u64
+    priv lo: u64
 }
 
-pub fn TodoId.from_raw(raw: i64) -> TodoId { .{ raw } }
-
-/// Validates a persisted SQLite row ID (`> 0`).
-pub fn TodoId.from_db(raw: i64) -> Option<TodoId> {
-    if raw > 0i64 { .Some(.{ raw }) } else { .None }
+pub fn TodoId.new(hi: u64, lo: u64) -> TodoId { .{ hi, lo } }
+pub fn TodoId.from_entity(e: sync.EntityId) -> TodoId { .{ hi: e.hi, lo: e.lo } }
+pub fn TodoId.to_entity(id: TodoId) -> sync.EntityId { sync.EntityId.new(id.hi, id.lo) }
+pub fn TodoId.to_hex(id: TodoId) -> str { id.to_entity().to_hex() }
+pub fn TodoId.from_hex(s: str) -> Option<TodoId> {
+    match try { sync.EntityId.from_hex(s)? } {
+        .Ok(e) => .Some(TodoId.from_entity(e)),
+        .Err(_) => .None,
+    }
 }
-
-/// Allocates a client-only optimistic identifier for an in-flight create (overflow-safe).
-pub fn TodoId.pending(seq: u64) -> TodoId {
-    let max_seq: u64 = 9_000_000_000_000_000_000u64
-    let clamped = if seq == 0u64 { 1u64 } else if seq > max_seq { max_seq } else { seq }
-    .{ raw: 0i64 - clamped.to_i64() }
-}
-
-pub fn TodoId.raw(id: TodoId) -> i64 { id.raw }
-pub fn TodoId.is_pending(id: TodoId) -> bool { id.raw < 0i64 }
-pub fn TodoId.key(id: TodoId) -> str { "t-${id.raw}" }
+pub fn TodoId.key(id: TodoId) -> str { "t-${id.to_hex()}" }
 
 @derive(Copy, Eq, Show, Default, std.Json, web.Wire)
 pub enum Filter {
@@ -37,27 +34,15 @@ pub enum Filter {
 }
 
 pub fn Filter.as_str(f: Filter) -> str {
-    match f {
-        .All => "all",
-        .Active => "active",
-        .Done => "done",
-    }
+    match f { .All => "all", .Active => "active", .Done => "done" }
 }
 
 pub fn Filter.label(f: Filter) -> str {
-    match f {
-        .All => "All",
-        .Active => "Active",
-        .Done => "Done",
-    }
+    match f { .All => "All", .Active => "Active", .Done => "Done" }
 }
 
 pub fn Filter.from_str(s: str) -> Filter {
-    match s {
-        "active" => .Active,
-        "done" => .Done,
-        _ => .All,
-    }
+    match s { "active" => .Active, "done" => .Done, _ => .All }
 }
 
 impl web.Route for Filter {
@@ -70,11 +55,7 @@ impl web.Route for Filter {
         }
     }
     fn href(r: Self) -> str {
-        match r {
-            .All => "/",
-            .Active => "/active",
-            .Done => "/done",
-        }
+        match r { .All => "/", .Active => "/active", .Done => "/done" }
     }
 }
 
@@ -86,38 +67,108 @@ pub struct Todo {
     pub created_at: i64 = 0i64
 }
 
-@derive(Eq, Show, std.Json)
-pub struct NewTodo {
-    pub title: str
+/// Ordered collection of tasks stored inside `sync.Room` and SQLite snapshots.
+@derive(Eq, Show, Default, web.Wire)
+pub struct TodoState {
+    pub items: web.Keyed<TodoId, Todo>
 }
 
-@derive(Eq, Show, std.Json)
-pub struct PatchTodo {
-    pub title: Option<str> = .None
-    pub done: Option<bool> = .None
+pub fn TodoState.from_vec(move list: Vec<Todo>) -> TodoState {
+    let items = web.Keyed.new<TodoId, Todo>()
+    for t in move list {
+        let id = t.id
+        if !items.contains(id) { items.upsert(id, move t) }
+    }
+    TodoState { items: move items }
 }
 
-@derive(Copy, Eq, Show, std.Json)
-pub struct ClearResult {
-    pub removed: i64
+pub fn TodoState.to_vec(s: TodoState) -> Vec<Todo> {
+    let sl = s.items.as_slice()
+    let out: Vec<Todo> = Vec.with_capacity(sl.len())
+    for i in 0..sl.len() { out.push(sl[i].value.clone()) }
+    out
 }
 
-@derive(Copy, Eq, Show, std.Json)
-pub struct DeleteResult {
-    pub id: TodoId
-    pub deleted: bool
+impl std.Json for TodoState {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json<Vec<Todo>>(x.to_vec(), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        TodoState.from_vec(std.Json.from_json<Vec<Todo>>(bytes, mut at)?)
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        TodoState.from_vec(std.Json.from_json_at<Vec<Todo>>(bytes, mut at, depth)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        TodoState.from_vec(std.Json.absent<Vec<Todo>>()?)
+    }
 }
 
-/// Real-time event broadcast over `GET /api/events` (SSE).
-@derive(Eq, Show, std.Json)
-pub enum Event {
+/// Client-submitted optimistic mutation (`Op`).
+@derive(Eq, Show, std.Json, web.Wire)
+pub enum TodoOp {
+    Create { id: TodoId, title: str }
+    SetDone { id: TodoId, done: bool }
+    Rename { id: TodoId, title: str }
+    Delete { id: TodoId }
+    ClearDone
+}
+
+/// Server-authoritative event (`Event != Op`: trimmed titles and server-stamped `created_at`).
+@derive(Eq, Show, std.Json, web.Wire)
+pub enum TodoEvent {
     Created(Todo)
-    Updated(Todo)
-    Deleted(TodoId)
-    Cleared
+    DoneSet { id: TodoId, done: bool }
+    Renamed { id: TodoId, title: str }
+    Deleted { id: TodoId }
+    ClearedDone
 }
 
-/// Lightweight server metadata returned by `GET /api/meta` (fetched via `Cmds.fetch`).
+impl sync.Apply<TodoState> for TodoOp {
+    fn apply(op: Self, mut s: TodoState) {
+        match op {
+            .Create { id, title } => {
+                // Strictly insert-only: never overwrite an existing row.
+                if !s.items.contains(id) {
+                    s.items.upsert(id, Todo { id, title: title.trim(), done: false, created_at: 0i64 })
+                }
+            },
+            .SetDone { id, done } => {
+                let _ = s.items.edit(id) { t => t.done = done }
+            },
+            .Rename { id, title } => {
+                let trimmed = title.trim()
+                if !trimmed.is_empty() {
+                    let _ = s.items.edit(id) { t => t.title = trimmed.clone() }
+                }
+            },
+            .Delete { id } => { let _ = s.items.remove(id) },
+            .ClearDone => { s.items.retain { _k, t => !t.done } },
+        }
+    }
+}
+
+impl sync.Apply<TodoState> for TodoEvent {
+    fn apply(ev: Self, mut s: TodoState) {
+        match ev {
+            .Created(item) => {
+                if !s.items.contains(item.id) {
+                    s.items.upsert(item.id, item.clone())
+                }
+            },
+            .DoneSet { id, done } => {
+                let _ = s.items.edit(id) { t => t.done = done }
+            },
+            .Renamed { id, title } => {
+                let _ = s.items.edit(id) { t => t.title = title.clone() }
+            },
+            .Deleted { id } => { let _ = s.items.remove(id) },
+            .ClearedDone => { s.items.retain { _k, t => !t.done } },
+        }
+    }
+}
+
+/// Lightweight server metadata returned by `GET /api/meta` (fetched via `web.Query`).
 @derive(Eq, Show, Default, std.Json, web.Wire)
 pub struct ServerMeta {
     pub greeting: str = "SQLite WAL · pure Blood"
@@ -130,6 +181,7 @@ pub struct ServerMeta {
 @derive(Eq, Show, Default, web.Wire)
 pub struct InitialProps {
     pub todos: Vec<Todo> = []
+    pub seq: u64 = 0u64
     pub filter: Filter = .All
     pub greeting: str = "SQLite WAL · pure Blood"
     pub nojs: bool = false

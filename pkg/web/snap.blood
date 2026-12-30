@@ -147,14 +147,13 @@ priv fn render_node_html(tree: Tree, idx: u64, selected_val: Option<str>, mut ou
     }
 }
 
-/// Formats a `f32` to at most 2 decimal places for CSS style writes.
-priv fn fmt_f32_2(x: f32) -> str {
+/// Appends `x` formatted to at most 2 decimal places (pure ASCII) directly into `out`.
+priv fn push_f32_2(mut out: std.bytes.Bytes, x: f32) {
     let neg = x < 0.0
     let ax = if neg { 0.0 - x } else { x }
     let scaled: u64 = (ax * 100.0 + 0.5).to_u64()
     let whole = scaled / 100u64
     let frac = scaled % 100u64
-    let out = std.bytes.Bytes.new()
     if neg && scaled > 0u64 { out.push_byte('-') }
     out.push_u64(whole)
     if frac > 0u64 {
@@ -168,17 +167,15 @@ priv fn fmt_f32_2(x: f32) -> str {
             out.push_u64(frac)
         }
     }
-    std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Formats a `f32` to at most 3 decimal places (for smooth scale/opacity).
-priv fn fmt_f32_3(x: f32) -> str {
+/// Appends `x` formatted to 3 decimal places when fractional (pure ASCII) directly into `out`.
+priv fn push_f32_3(mut out: std.bytes.Bytes, x: f32) {
     let neg = x < 0.0
     let ax = if neg { 0.0 - x } else { x }
     let scaled: u64 = (ax * 1000.0 + 0.5).to_u64()
     let whole = scaled / 1000u64
     let frac = scaled % 1000u64
-    let out = std.bytes.Bytes.new()
     if neg && scaled > 0u64 { out.push_byte('-') }
     out.push_u64(whole)
     if frac > 0u64 {
@@ -187,7 +184,6 @@ priv fn fmt_f32_3(x: f32) -> str {
         else if frac < 100u64 { out.push_byte('0'); out.push_u64(frac) }
         else { out.push_u64(frac) }
     }
-    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Serializes `Store` (locals, loads, springs) into a snapshot stream.

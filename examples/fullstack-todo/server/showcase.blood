@@ -225,6 +225,7 @@ priv fn draw_source_panels(mut v: web.View<()>, tabs: [SourceTab], active_id: st
 pub struct ShowcaseOptions {
     pub nojs: bool = false
     pub active_src: str = "ui"
+    pub seq: u64 = 0u64
     pub gzip: bool = false
 }
 
@@ -252,6 +253,7 @@ pub fn render_showcase(
 
     let props = todo.InitialProps {
         todos: todos.clone(),
+        seq: options.seq,
         filter,
         greeting: SERVER_GREETING,
         nojs,

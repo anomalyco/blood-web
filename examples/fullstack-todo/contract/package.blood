@@ -1,9 +1,10 @@
-/// Shared `caps: []` domain types and temporary API bridge for the full-stack To-Do showcase.
+/// Shared `caps: []` domain types, `sync.Apply` mutators, and route constants for the To-Do showcase.
 Package {
     name: "todo"
     src: "."
     caps: []
     deps: [
         Dep { name: "web" }
+        Dep { name: "sync" }
     ]
 }

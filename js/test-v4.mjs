@@ -256,10 +256,15 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   const u64 = (v) => { u32(v); u32(0); };
   const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
   const str = (s) => { const off = arena.length; arena += s; v32(off); v32(s.length); };
-  // 1: div (h=1, click id=10), 2: button (h=2, click id=20, flags=3 prevent|stop), 3: input (h=3, input id=30)
+  const mkValuePatch = (val) => {
+    u8(10); u32(3); v32(0); v32(5); v32(5); v32(val.length);
+    return mkPatch(2, 1, new Uint8Array(bytes.splice(0)), `value${val}`);
+  };
+  const valuePatch = mkValuePatch("NIHON");
+  // 1: div (h=1, click id=10 + input id=11), 2: button (h=2, click id=20, flags=3 prevent|stop), 3: input (h=3, input id=30)
   u8(1); u32(1); str("div"); u64(101);
   u8(8); u32(1); str("class"); str("box");
-  u8(12); u32(1); u16(1); u8(1); u8(0); u64(10);
+  u8(12); u32(1); u16(2); u8(1); u8(0); u64(10); u8(12); u8(0); u64(11);
   u8(1); u32(2); str("button"); u64(0);
   u8(12); u32(2); u16(1); u8(1); u8(3); u64(20);
   u8(4); u32(1); u32(2);
@@ -267,7 +272,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   u8(12); u32(3); u16(1); u8(12); u8(0); u64(30);
   u8(4); u32(1); u32(3);
   u8(4); u32(0); u32(1);
-  const mountPatch = mkPatch(1, 10, new Uint8Array(bytes), arena);
+  const mountPatch = mkPatch(1, 10, new Uint8Array(bytes.splice(0)), arena);
   const rmPatch = mkPatch(2, 1, new Uint8Array([6, 1, 0, 0, 0]));
 
   const events = [];
@@ -278,7 +283,13 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
       if (op === 3) return mountPatch;
       if (op === 2) {
         const dv = new DataView(input.buffer, input.byteOffset, input.byteLength);
-        events.push({ ev: input[5], hid: Number(dv.getBigUint64(6, true)) });
+        const rec = { ev: input[5], hid: Number(dv.getBigUint64(6, true)) };
+        if (rec.ev === 12) { // InputEv: str value, bool checked, bool composing
+          const n = dv.getUint32(18, true);
+          rec.value = new TextDecoder().decode(input.subarray(22, 22 + n));
+          rec.composing = input[23 + n] === 1;
+        }
+        events.push(rec);
         const r = nextReply;
         nextReply = new Uint8Array(0);
         return r;
@@ -304,14 +315,110 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
     assert.equal(stop, true);
     assert.deepEqual(events, [{ ev: 1, hid: 20 }]);
 
-    // Delegated compositionend flushes input handler.
-    inp.value = "日本";
-    root.listeners.get("compositionstart")({ target: inp });
+    // Input handlers on the input and its ancestors both get the edited control's value and composing flag.
+    const fire = (name, props) => root.listeners.get(name)({ target: inp, ...props });
+    const take = () => events.splice(0);
+    const both = (value, composing) => [{ ev: 12, hid: 30, value, composing }, { ev: 12, hid: 11, value, composing }];
+    take();
+    fire("compositionstart");
     assert.equal(inp._bwComposing, true);
-    root.listeners.get("compositionend")({ target: inp });
+    inp.value = "に";
+    fire("input", { isComposing: true, inputType: "insertCompositionText" });
+    assert.deepEqual(take(), both("に", true));
+    inp.value = "日本";
+    fire("compositionend");
     assert.equal(inp._bwComposing, false);
-    assert.equal(events.length, 2);
-    assert.deepEqual(events[1], { ev: 12, hid: 30 });
+    assert.deepEqual(take(), both("日本", false));
+
+    // Firefox's trailing input repeats the commit and is dropped once, even after the app rewrote the value.
+    const trailing = { isComposing: false, inputType: "insertCompositionText" };
+    fire("input", trailing);
+    assert.deepEqual(take(), []);
+    fire("input", trailing);
+    assert.deepEqual(take(), both("日本", false));
+    inp.value = "nihon";
+    fire("compositionstart");
+    nextReply = valuePatch;
+    fire("compositionend");
+    assert.equal(inp.value, "NIHON");
+    assert.deepEqual(take(), [both("nihon", false)[0], both("NIHON", false)[1]]);
+    fire("input", trailing);
+    assert.deepEqual(take(), []);
+
+    // A value write during composition waits for compositionend, when WASM may see no change and send no patch.
+    const composeHeld = () => {
+      fire("compositionstart");
+      inp.value = "nihon";
+      nextReply = valuePatch;
+      fire("input", { isComposing: true, inputType: "insertCompositionText" });
+      assert.equal(inp.value, "nihon");
+      take();
+    };
+    composeHeld();
+    fire("compositionend");
+    assert.equal(inp.value, "NIHON");
+    assert.deepEqual(take(), both("nihon", false));
+    fire("input", trailing);
+    assert.deepEqual(take(), []);
+
+    // A newer write on compositionend replaces the held one, even when the DOM already has that value.
+    for (const newer of ["Nihon", "nihon"]) {
+      composeHeld();
+      nextReply = mkValuePatch(newer);
+      fire("compositionend");
+      assert.equal(inp.value, newer);
+      take();
+      fire("input", trailing);
+      assert.deepEqual(take(), []);
+    }
+
+    // A held write does not leak into the next composition.
+    composeHeld();
+    fire("compositionstart");
+    fire("compositionend");
+    assert.equal(inp.value, "nihon");
+    take();
+    inp.value = "NIHON";
+
+    // A normal edit or a new composition forgets the last commit.
+    fire("compositionstart");
+    fire("compositionend");
+    take();
+    fire("input", { isComposing: false, inputType: "insertText" });
+    assert.deepEqual(take(), both("NIHON", false));
+    assert.equal(inp._bwCommitted, null);
+    fire("compositionend");
+    fire("compositionstart");
+    assert.equal(inp._bwCommitted, null);
+    take();
+    fire("input", trailing);
+    assert.deepEqual(take(), both("NIHON", true));
+    fire("compositionend");
+    take();
+
+    // Elements without `.value` (contenteditable) only match right after their own commit.
+    inp.value = undefined;
+    inp._bwCommitted = undefined;
+    fire("input", trailing);
+    assert.deepEqual(take(), both("", false));
+
+    // A nested island and the island around it both drop the same trailing input.
+    const innerRoot = div.appendChild(new FakeEl("div"));
+    const inner = mountIsland(innerRoot, rt, 2, "inner");
+    const innerInp = innerRoot.childNodes[0].childNodes[1];
+    innerInp.value = "日本";
+    const fireNested = (name, props) => {
+      const e = { target: innerInp, ...props };
+      innerRoot.listeners.get(name)(e);
+      root.listeners.get(name)(e);
+    };
+    fireNested("compositionstart");
+    fireNested("compositionend");
+    assert.deepEqual(take(), [...both("日本", false), both("日本", false)[1]]);
+    fireNested("input", trailing);
+    assert.deepEqual(take(), []);
+    inner.unmount();
+    div.removeChild(innerRoot);
 
     // Remove div: clears descendant __bh handles (no stale dispatch).
     nextReply = rmPatch;
@@ -790,4 +897,523 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   }
 }
 
-console.log("ok: test-v4.mjs (10/10 groups passed)");
+// 11. blood-core: OP_ADOPT_SLOTS (39) markerless in-place SSR adoption & remount fallback.
+{
+  const te = new TextEncoder();
+  class ANode {
+    constructor(tag, type = 1, val = "") {
+      this.tagName = tag.toUpperCase();
+      this.nodeType = type;
+      this.nodeValue = val;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.attrs = new Map();
+      this.listeners = new Map();
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] || null) : null;
+    }
+    appendChild(c) {
+      if (c.nodeType === 11) {
+        const kids = c.childNodes.slice(); c.childNodes = [];
+        for (const k of kids) this.appendChild(k);
+        return c;
+      }
+      c.parentNode = this; this.childNodes.push(c); return c;
+    }
+    insertBefore(c, ref) {
+      if (!ref) return this.appendChild(c);
+      const i = this.childNodes.indexOf(ref);
+      if (i < 0) return this.appendChild(c);
+      c.parentNode = this; this.childNodes.splice(i, 0, c); return c;
+    }
+    removeChild(c) {
+      const i = this.childNodes.indexOf(c);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      c.parentNode = null;
+    }
+    splitText(off) {
+      const head = this.nodeValue.slice(0, off);
+      const tail = this.nodeValue.slice(off);
+      this.nodeValue = head;
+      const next = new ANode("#text", 3, tail);
+      if (this.parentNode) this.parentNode.insertBefore(next, this.nextSibling);
+      return next;
+    }
+    cloneNode(deep) {
+      const n = new ANode(this.tagName, this.nodeType, this.nodeValue);
+      if (deep) for (const k of this.childNodes) n.appendChild(k.cloneNode(true));
+      return n;
+    }
+    set innerHTML(html) {
+      const mk = (tag, ...kids) => { const e = new ANode(tag); for (const k of kids) e.appendChild(k); return e; };
+      const tx = (s) => new ANode("#text", 3, s);
+      let first = null;
+      if (html === "<button> </button>") first = mk("button", tx(" "));
+      else if (html === "<table></table>") first = mk("table");
+      else if (html === "<tr><td> </td></tr>") first = mk("tr", mk("td", tx(" ")));
+      // Simulate HTML5 parser inserting implicit <tbody> inside <template> too:
+      else if (html === "<table><tr><td> </td></tr></table>") first = mk("table", mk("tbody", mk("tr", mk("td", tx(" ")))));
+      else if (html === "<pre> </pre>") first = mk("pre", tx(" "));
+      else if (html === "<textarea> </textarea>") first = mk("textarea", tx(" "));
+      else if (html === "<listing> </listing>") first = mk("listing", tx(" "));
+      else if (html === "<div>  </div>") first = mk("div", tx("  "));
+      else if (html === "<div> <b></b></div>") first = mk("div", tx(" "), mk("b"));
+      this.content = { firstChild: first };
+    }
+    setAttribute(k, v) { this.attrs.set(k, v); }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(n, fn) { this.listeners.set(n, fn); }
+    removeEventListener(n, fn) { if (this.listeners.get(n) === fn) this.listeners.delete(n); }
+    set textContent(v) { this.childNodes = []; this.nodeValue = v; }
+  }
+  const el = (tag, ...kids) => { const n = new ANode(tag); for (const k of kids) n.appendChild(k); return n; };
+  const tx = (s) => new ANode("#text", 3, s);
+  const mkEnc = () => {
+    const ops = []; let arena = ""; let count = 0;
+    const u8 = (v) => ops.push(v & 255);
+    const u32 = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+    const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+    const str = (s) => { const off = arena.length; arena += s; v32(off); v32(s.length); };
+    const defTpl = (id, html, leaf, paths) => {
+      count++; u8(33); u32(id); str(html);
+      count++; u8(35); u32(id); u8(leaf ? 1 : 0); u32(paths.length);
+      for (const p of paths) { u8(p.length); for (const x of p) v32(x); }
+    };
+    const slots = (code, id, attach, base, texts = [], binds = []) => {
+      count++; u8(code); u32(id); u32(attach); u32(base);
+      u8(texts.length); for (const [o, s] of texts) { u8(o); str(s); }
+      u8(binds.length); for (const [o, ev, sl] of binds) { u8(o); u8(ev); u32(sl); }
+    };
+    return {
+      u8, u32, str, defTpl, slots, op(c) { count++; u8(c); },
+      done(epoch = 1) {
+        const sb = te.encode(arena);
+        const out = new Uint8Array(24 + ops.length + sb.length);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, 0x504f5742, true); dv.setUint16(4, 4, true); dv.setUint16(6, 1, true);
+        dv.setUint32(8, epoch, true); dv.setUint32(12, count, true);
+        dv.setUint32(16, ops.length, true); dv.setUint32(20, sb.length, true);
+        out.set(ops, 24); out.set(sb, 24 + ops.length);
+        return out;
+      },
+    };
+  };
+  const origDoc = globalThis.document;
+  const origWarn = console.warn;
+  globalThis.document = {
+    createElement: (t) => new ANode(t, 1),
+    createTextNode: (s) => new ANode("#text", 3, s),
+    createDocumentFragment: () => new ANode("#frag", 11),
+  };
+  const warns = [];
+  console.warn = (...a) => warns.push(a.join(" "));
+  const runAdopt = (root, adoptPatch, remountPatch, onEvent) => {
+    let remounted = false;
+    const rt = {
+      wasmBytes: 0,
+      call(op, _id, input) {
+        if (op === 6) return adoptPatch;
+        if (op === 3) { remounted = true; assert.equal(input[0], 1); return remountPatch; }
+        if (op === 2 && onEvent) return onEvent(input);
+        return new Uint8Array(0);
+      },
+    };
+    const inst = mountIsland(root, rt, 1, "s");
+    return { inst, remounted };
+  };
+  try {
+    // 11a. Basic in-place adoption preserves DOM node identity, binds events, and updates text.
+    {
+      const ssrTxt = tx("5");
+      const ssrBtn = el("button", ssrTxt);
+      const root = el("div", ssrBtn);
+      const e = mkEnc();
+      e.defTpl(1, "<button> </button>", true, [[0]]);
+      e.slots(39, 1, 1, 10, [[1, "5"]], [[0, 1, 7]]);
+      const upd = mkEnc(); upd.op(7); upd.u32(11); upd.str("6");
+      const seen = [];
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0), (inp) => {
+        const dv = new DataView(inp.buffer, inp.byteOffset, inp.byteLength);
+        seen.push(Number(dv.getBigUint64(6, true)));
+        return upd.done(2);
+      });
+      assert.equal(remounted, false);
+      assert.equal(root.childNodes[0], ssrBtn);
+      assert.equal(ssrBtn.childNodes[0], ssrTxt);
+      root.listeners.get("click")({ target: ssrBtn, button: 0, clientX: 0, clientY: 0, preventDefault() {}, stopPropagation() {} });
+      assert.deepEqual(seen, [7]);
+      assert.equal(ssrTxt.nodeValue, "6");
+      inst.unmount();
+    }
+
+    // 11b. Implicit <tbody>: both inside-template and <tr> rows adopted into <table> ChildSlot.
+    {
+      const tdTxt = tx("cell");
+      const ssrTable = el("table", el("tbody", el("tr", el("td", tdTxt))));
+      const root = el("div", ssrTable);
+      const e = mkEnc();
+      e.defTpl(1, "<table><tr><td> </td></tr></table>", true, [[0, 0, 0]]);
+      e.slots(39, 1, 1, 1, [[1, "cell"]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false);
+      assert.equal(root.childNodes[0], ssrTable);
+      assert.equal(tdTxt.__bh, 2);
+      inst.unmount();
+    }
+    {
+      const r1 = el("tr", el("td", tx("a")));
+      const r2 = el("tr", el("td", tx("b")));
+      const ssrTable = el("table", el("tbody", r1, r2));
+      const root = el("div", ssrTable);
+      const e = mkEnc();
+      e.defTpl(1, "<table></table>", false, []);
+      e.defTpl(2, "<tr><td> </td></tr>", true, [[0, 0]]);
+      e.slots(39, 1, 1, 1);
+      e.slots(39, 2, 2, 10, [[1, "a"]]);
+      e.slots(39, 2, 2, 20, [[1, "b"]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false);
+      assert.equal(r1.__bh, 10);
+      assert.equal(r2.__bh, 20);
+      inst.unmount();
+    }
+
+    // 11c. <pre>, <textarea>, <listing> stripped leading newline (including lone "\n").
+    for (const tag of ["pre", "textarea", "listing"]) {
+      const ssrEl = el(tag, tx("hi")); // browser stripped leading '\n'
+      const root = el("div", ssrEl);
+      const e = mkEnc();
+      e.defTpl(1, `<${tag}> </${tag}>`, true, [[0]]);
+      e.slots(39, 1, 1, 1, [[1, "\nhi"]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false, tag);
+      assert.equal(root.childNodes[0], ssrEl);
+      assert.equal(ssrEl.childNodes[0].nodeValue, "\nhi");
+      inst.unmount();
+    }
+    {
+      const ssrPre = el("pre"); // lone "\n" stripped to empty element
+      const root = el("div", ssrPre);
+      const e = mkEnc();
+      e.defTpl(1, "<pre> </pre>", true, [[0]]);
+      e.slots(39, 1, 1, 1, [[1, "\n"]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false);
+      assert.equal(ssrPre.childNodes[0].nodeValue, "\n");
+      inst.unmount();
+    }
+
+    // 11d. Empty and adjacent text slots via UTF-16 splitText (including surrogate pairs).
+    for (const [ssr, a, b] of [["😀ok", "😀", "ok"], ["world", "", "world"], ["hello", "hello", ""], ["", "", ""]]) {
+      const ssrDiv = ssr ? el("div", tx(ssr)) : el("div");
+      const root = el("div", ssrDiv);
+      const e = mkEnc();
+      e.defTpl(1, "<div>  </div>", true, [[0], [1]]);
+      e.slots(39, 1, 1, 1, [[1, a], [2, b]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false, `${a}|${b}`);
+      assert.equal(ssrDiv.childNodes.length, 2);
+      assert.equal(ssrDiv.childNodes[0].nodeValue, a);
+      assert.equal(ssrDiv.childNodes[1].nodeValue, b);
+      assert.equal(ssrDiv.childNodes[0].__bh, 2);
+      assert.equal(ssrDiv.childNodes[1].__bh, 3);
+      inst.unmount();
+    }
+    {
+      // Empty text slot before a sibling element inserts before <b>.
+      const ssrB = el("b");
+      const ssrDiv = el("div", ssrB);
+      const root = el("div", ssrDiv);
+      const e = mkEnc();
+      e.defTpl(1, "<div> <b></b></div>", true, [[0], [1]]);
+      e.slots(39, 1, 1, 1, [[1, ""]]);
+      const { inst, remounted } = runAdopt(root, e.done(1), new Uint8Array(0));
+      assert.equal(remounted, false);
+      assert.equal(ssrDiv.childNodes[0].nodeType, 3);
+      assert.equal(ssrDiv.childNodes[0].nodeValue, "");
+      assert.equal(ssrDiv.childNodes[1], ssrB);
+      inst.unmount();
+    }
+
+    // 11e. Mismatches (tag, text, trailing text, extra sibling, detached attach=0) cleanly remount.
+    const mkRemount = () => {
+      const rm = mkEnc();
+      rm.op(27); // CLEAR_ROOT
+      rm.defTpl(1, "<button> </button>", true, [[0]]);
+      rm.slots(36, 1, 1, 1, [[1, "1"]]);
+      return rm.done(2);
+    };
+    const mkAdoptBtn = (attach = 1) => {
+      const e = mkEnc();
+      e.defTpl(1, "<button> </button>", true, [[0]]);
+      e.slots(39, 1, attach, 1, [[1, "1"]]);
+      return e.done(1);
+    };
+    const badCases = [
+      ["tag", el("div", el("span", tx("1"))), mkAdoptBtn(1)],
+      ["text", el("div", el("button", tx("2"))), mkAdoptBtn(1)],
+      ["trailing-text", el("div", el("button", tx("10"))), mkAdoptBtn(1)],
+      ["extra-sibling", el("div", el("button", tx("1")), el("button", tx("2"))), mkAdoptBtn(1)],
+      ["detached", el("div", el("button", tx("1"))), mkAdoptBtn(0)],
+    ];
+    warns.length = 0;
+    for (const [label, root, patch] of badCases) {
+      const { inst, remounted } = runAdopt(root, patch, mkRemount());
+      assert.equal(remounted, true, label);
+      assert.equal(root.childNodes.length, 1, label);
+      assert.equal(root.childNodes[0].tagName, "BUTTON", label);
+      assert.equal(root.childNodes[0].childNodes[0].nodeValue, "1", label);
+      inst.unmount();
+    }
+    assert.equal(warns.length, badCases.length);
+  } finally {
+    globalThis.document = origDoc;
+    console.warn = origWarn;
+  }
+}
+
+// 12. blood-core: HOST_OPEN encodes real Env host facts and a fresh 128-bit random seed per mount.
+{
+  const origWin = globalThis.window;
+  const origLoc = globalThis.location;
+  globalThis.window = {
+    __bwTrace: false,
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: (q) => ({ matches: q.includes("dark") ? false : false }),
+  };
+  globalThis.location = { origin: "https://example.test", pathname: "/docs", search: "?v=4", hash: "#env" };
+  const td = new TextDecoder();
+  const parseOpen = (buf) => {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let p = 0;
+    const rStr = () => { const n = dv.getUint32(p, true); p += 4; const s = td.decode(buf.subarray(p, p + n)); p += n; return s; };
+    const name = rStr();
+    const reduced = buf[p++];
+    const pLen = dv.getUint32(p, true); p += 4 + pLen;
+    const nowMs = dv.getBigUint64(p, true); p += 8;
+    const dark = buf[p++];
+    const path = rStr(), query = rStr(), hash = rStr();
+    const seedHi = dv.getBigUint64(p, true); p += 8;
+    const seedLo = dv.getBigUint64(p, true); p += 8;
+    return { name, reduced, nowMs, dark, path, query, hash, seedHi, seedLo };
+  };
+  try {
+    const opens = [];
+    const mkRoot = () => ({ childNodes: [], setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {} });
+    const rt = {
+      wasmBytes: 0,
+      call(op, _id, input) { if (op === 1) opens.push(input.slice()); return new Uint8Array(0); },
+    };
+    const t0 = BigInt(Date.now());
+    const i1 = mountIsland(mkRoot(), rt, 1, "a");
+    const i2 = mountIsland(mkRoot(), rt, 2, "a");
+    const o1 = parseOpen(opens[0]);
+    const o2 = parseOpen(opens[1]);
+    assert.equal(o1.dark, 0);
+    assert.equal(o1.path, "/docs");
+    assert.equal(o1.query, "?v=4");
+    assert.equal(o1.hash, "#env");
+    assert.ok(o1.nowMs >= t0);
+    assert.ok(o1.seedHi !== 0n || o1.seedLo !== 0n);
+    assert.ok(o1.seedHi !== o2.seedHi || o1.seedLo !== o2.seedLo, "each mount gets a fresh 128-bit seed");
+    i1.unmount();
+    i2.unmount();
+  } finally {
+    globalThis.window = origWin;
+    globalThis.location = origLoc;
+  }
+}
+
+// 12. blood-net: Response.headers (lowercased + bounded) and Request timeout -> ok=3 (NetError.Timeout).
+{
+  const origFetch = globalThis.fetch;
+  const origSet = globalThis.setTimeout;
+  const origClr = globalThis.clearTimeout;
+  let nextTid = 1;
+  const timers = new Map();
+  globalThis.setTimeout = (fn, ms) => { const id = nextTid++; timers.set(id, { fn, ms }); return id; };
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
+  try {
+    const replies = [];
+    const net = createNet({
+      isMounted: () => true,
+      isCurrentGen: () => true,
+      sendFetch: (id, ok, status, _body, headers) => replies.push({ id, ok, status, headers }),
+    }, () => {});
+
+    // 12a. Headers lowercased & capped at 64 entries / 16 KiB.
+    const many = new Map();
+    many.set("ETag", '"abc"');
+    many.set("X-Huge", "z".repeat(20000)); // skipped (> 16 KiB)
+    for (let i = 0; i < 80; i++) many.set(`X-H-${i}`, "1");
+    globalThis.fetch = async () => ({
+      status: 200,
+      headers: { forEach(cb) { for (const [k, v] of many) cb(v, k); } },
+      arrayBuffer: async () => new ArrayBuffer(0),
+    });
+    await net.runFetch(1n, "GET", "/h", "", new Uint8Array(0), [], 5000);
+    assert.equal(timers.size, 0, "timeout timer cleared after resolve");
+    assert.equal(replies[0].ok, 1);
+    assert.equal(replies[0].headers.length, 64);
+    assert.deepEqual(replies[0].headers[0], ["etag", '"abc"']);
+    assert.equal(replies[0].headers.some(([k]) => k === "x-huge"), false);
+
+    // 12b. Timeout via setFetchTimeout (OP_CMD_FETCH_TIMEOUT path) emits ok=3 (not silent abort).
+    let rejectPending;
+    globalThis.fetch = (_url, init) => new Promise((_res, rej) => {
+      rejectPending = rej;
+      init.signal.addEventListener("abort", () => {
+        const err = new Error("aborted"); err.name = "AbortError"; rej(err);
+      });
+    });
+    const pSlow = net.runFetch(2n, "GET", "/slow", "", new Uint8Array(0), []);
+    net.setFetchTimeout(2n, 1500);
+    assert.equal(timers.size, 1);
+    const [[tid, job]] = [...timers.entries()];
+    assert.equal(job.ms, 1500);
+    timers.delete(tid);
+    job.fn();
+    await pSlow;
+    assert.deepEqual(replies[1], { id: 2n, ok: 3, status: 0, headers: undefined });
+    assert.equal(timers.size, 0);
+
+    // 12c. Explicit abortFetch clears timeout timer and does NOT emit ok=3.
+    const pAbort = net.runFetch(3n, "GET", "/abort", "", new Uint8Array(0), [], 2000);
+    assert.equal(timers.size, 1);
+    net.abortFetch(3n);
+    assert.equal(timers.size, 0);
+    await pAbort;
+    assert.equal(replies.length, 2);
+    void rejectPending;
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.setTimeout = origSet;
+    globalThis.clearTimeout = origClr;
+  }
+}
+
+// 13. blood-net: setVisibleSub and setOnlineSub deliver state and clean up on stopSubs.
+{
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const winL = new Map();
+  const docL = new Map();
+  const doc = {
+    visibilityState: "visible",
+    addEventListener(n, fn) { docL.set(n, fn); },
+    removeEventListener(n, fn) { if (docL.get(n) === fn) docL.delete(n); },
+  };
+  const nav = { onLine: true };
+  globalThis.window = {
+    __bwTrace: false, dispatchEvent() {},
+    addEventListener(n, fn) { winL.set(n, fn); },
+    removeEventListener(n, fn) { if (winL.get(n) === fn) winL.delete(n); },
+  };
+  globalThis.document = doc;
+  Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true });
+  try {
+    const vis = [], onl = [];
+    const net = createNet({
+      isCurrentGen: () => true,
+      sendVisible: (v) => vis.push(v),
+      sendOnline: (v) => onl.push(v),
+    }, () => {});
+    net.setVisibleSub(true);
+    net.setOnlineSub(true);
+    assert.equal(docL.has("visibilitychange"), true);
+    assert.equal(winL.has("online") && winL.has("offline"), true);
+
+    doc.visibilityState = "hidden"; docL.get("visibilitychange")();
+    doc.visibilityState = "visible"; docL.get("visibilitychange")();
+    nav.onLine = false; winL.get("offline")();
+    nav.onLine = true; winL.get("online")();
+    assert.deepEqual(vis, [false, true]);
+    assert.deepEqual(onl, [false, true]);
+
+    net.stopSubs();
+    assert.equal(docL.size, 0);
+    assert.equal(winL.size, 0);
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+    else delete globalThis.navigator;
+  }
+}
+
+// 14. blood-boot: honors eager (parallel), idle, visible, interact, and manual boot modes.
+{
+  const { bootAll } = await import("./blood-boot.js");
+  const origRIC = globalThis.requestIdleCallback;
+  const origIO = globalThis.IntersectionObserver;
+  const idleCbs = [];
+  const ioList = [];
+  globalThis.requestIdleCallback = (fn) => idleCbs.push(fn);
+  globalThis.IntersectionObserver = class {
+    constructor(cb) { this.cb = cb; this.disconnected = false; ioList.push(this); }
+    observe(el) { this.el = el; }
+    disconnect() { this.disconnected = true; }
+  };
+  const mk = (id, mode) => {
+    const listeners = new Map();
+    return {
+      id,
+      listeners,
+      getAttribute(k) { return k === "data-bw-boot" ? mode : (k === "data-bw-island" ? id : null); },
+      addEventListener(n, fn) { listeners.set(n, fn); },
+      removeEventListener(n, fn) { if (listeners.get(n) === fn) listeners.delete(n); },
+    };
+  };
+  try {
+    const e1 = mk("e1", "eager"), e2 = mk("e2", "eager");
+    const rIdle = mk("idle", "idle"), rVis = mk("vis", "visible");
+    const rInt = mk("int", "interact"), rMan = mk("man", "manual");
+    const started = [];
+    const resolvers = {};
+    const start = (root) => {
+      started.push(root.id);
+      return new Promise((res) => { resolvers[root.id] = res; });
+    };
+    const allP = bootAll({ querySelectorAll: () => [e1, e2, rIdle, rVis, rInt, rMan] }, start);
+    // Both eager islands started in parallel before either resolved!
+    assert.deepEqual(started, ["e1", "e2"]);
+    resolvers.e1(); resolvers.e2();
+    await allP;
+
+    // Idle fires on requestIdleCallback.
+    assert.equal(idleCbs.length, 1);
+    idleCbs[0]();
+    assert.deepEqual(started, ["e1", "e2", "idle"]);
+
+    // Visible waits for isIntersecting, then disconnects.
+    assert.equal(ioList.length, 1);
+    ioList[0].cb([{ isIntersecting: false }]);
+    assert.equal(started.length, 3);
+    ioList[0].cb([{ isIntersecting: true }]);
+    assert.equal(ioList[0].disconnected, true);
+    assert.deepEqual(started, ["e1", "e2", "idle", "vis"]);
+
+    // Interact fires once and removes all 3 listeners.
+    assert.equal(rInt.listeners.size, 3);
+    rInt.listeners.get("focusin")();
+    assert.equal(rInt.listeners.size, 0);
+    assert.deepEqual(started, ["e1", "e2", "idle", "vis", "int"]);
+
+    // Manual never auto-starts.
+    assert.equal(started.includes("man"), false);
+  } finally {
+    if (origRIC === undefined) delete globalThis.requestIdleCallback;
+    else globalThis.requestIdleCallback = origRIC;
+    if (origIO === undefined) delete globalThis.IntersectionObserver;
+    else globalThis.IntersectionObserver = origIO;
+  }
+}
+
+console.log("ok: test-v4.mjs (15/15 groups passed)");

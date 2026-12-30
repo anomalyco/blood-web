@@ -5,6 +5,8 @@ Package {
     caps: []
     deps: [
         Dep { name: "web" }
+        Dep { name: "sync" }
+        Dep { name: "web.sync" }
         Dep { name: "motion", source: .Blood }
         Dep { name: "todo" }
     ]

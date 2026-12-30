@@ -2,10 +2,14 @@
 const te = new TextEncoder();
 
 export function createNet(host, emitTrace) {
-  const fetches = new Map(); // reqId (BigInt) -> AbortController
+  const MAX_RESP_HEADERS = 64;
+  const MAX_RESP_HEADER_BYTES = 16384;
+  const fetches = new Map(); // reqId (BigInt) -> { ac, timer, timedOut }
   const streams = new Map(); // key -> { es, timer, closed }
   const timers = new Map();  // key -> timeoutId
   let routeOn = false;
+  let visibleOn = false;
+  let onlineOn = false;
   let shortcuts = [];
   let shortcutGen = 0;
   let keyDownOn = false;
@@ -100,14 +104,79 @@ export function createNet(host, emitTrace) {
     }
   }
 
-  async function runFetch(reqId, method, url, contentType, bodyBytes, extraHeaders) {
+  function onVisibilityChange() {
+    if (!visibleOn || typeof document === "undefined") return;
+    host.sendVisible(document.visibilityState === "visible");
+  }
+
+  function setVisibleSub(on) {
+    if (on === visibleOn) return;
+    visibleOn = on;
+    if (typeof document === "undefined") return;
+    if (on) document.addEventListener("visibilitychange", onVisibilityChange);
+    else document.removeEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  function onOnlineChange() {
+    if (!onlineOn) return;
+    host.sendOnline(typeof navigator !== "undefined" ? !!navigator.onLine : true);
+  }
+
+  function setOnlineSub(on) {
+    if (on === onlineOn) return;
+    onlineOn = on;
+    if (typeof window === "undefined") return;
+    if (on) {
+      window.addEventListener("online", onOnlineChange);
+      window.addEventListener("offline", onOnlineChange);
+    } else {
+      window.removeEventListener("online", onOnlineChange);
+      window.removeEventListener("offline", onOnlineChange);
+    }
+  }
+
+  function clearFetchEntry(entry) {
+    if (entry.timer !== null) { clearTimeout(entry.timer); entry.timer = null; }
+  }
+
+  function setFetchTimeout(reqId, ms) {
+    const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
+    const entry = fetches.get(id);
+    if (!entry || !(ms > 0)) return;
+    clearFetchEntry(entry);
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      entry.timedOut = true;
+      entry.ac.abort();
+    }, ms);
+  }
+
+  function collectHeaders(resp) {
+    const out = [];
+    if (!resp.headers || typeof resp.headers.forEach !== "function") return out;
+    let used = 0;
+    resp.headers.forEach((v, k) => {
+      if (out.length >= MAX_RESP_HEADERS) return;
+      const name = String(k).toLowerCase();
+      const val = String(v);
+      const sz = name.length + val.length;
+      if (used + sz > MAX_RESP_HEADER_BYTES) return;
+      used += sz;
+      out.push([name, val]);
+    });
+    return out;
+  }
+
+  async function runFetch(reqId, method, url, contentType, bodyBytes, extraHeaders, timeoutMs = 0) {
     const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
     const prev = fetches.get(id);
-    if (prev) prev.abort();
-    const ac = new AbortController();
-    fetches.set(id, ac);
+    if (prev) { clearFetchEntry(prev); prev.ac.abort(); }
+    const entry = { ac: new AbortController(), timer: null, timedOut: false };
+    fetches.set(id, entry);
+    if (timeoutMs > 0) setFetchTimeout(id, timeoutMs);
     const release = () => {
-      if (fetches.get(id) === ac) fetches.delete(id);
+      clearFetchEntry(entry);
+      if (fetches.get(id) === entry) fetches.delete(id);
     };
     const isAlive = () => (host.isMounted ? host.isMounted() : true);
     const t0 = performance.now();
@@ -116,13 +185,14 @@ export function createNet(host, emitTrace) {
     if (Array.isArray(extraHeaders)) {
       for (const [k, v] of extraHeaders) headers[k] = v;
     }
-    const init = { method, headers, signal: ac.signal, cache: "no-store" };
+    const init = { method, headers, signal: entry.ac.signal, cache: "no-store" };
     if (bodyBytes && bodyBytes.byteLength > 0 && method !== "GET" && method !== "HEAD") {
       init.body = bodyBytes;
     }
     try {
       const resp = await fetch(url, init);
       const buf = new Uint8Array(await resp.arrayBuffer());
+      const respHeaders = collectHeaders(resp);
       const ms = Math.round(performance.now() - t0);
       release();
       if (!isAlive()) return;
@@ -131,23 +201,33 @@ export function createNet(host, emitTrace) {
         kind: "c.fetch",
         preview: new TextDecoder().decode(buf.subarray(0, 180)),
       }));
-      host.sendFetch(id, 1, resp.status, buf);
+      host.sendFetch(id, 1, resp.status, buf, respHeaders);
     } catch (err) {
+      const timedOut = entry.timedOut;
       release();
       if (!isAlive()) return;
+      if (timedOut) {
+        const ms = Math.round(performance.now() - t0);
+        emitTrace("http", { method, url, status: 0, bytes: 0, ms, kind: "timeout", preview: "timeout" });
+        host.sendFetch(id, 3, 0, new Uint8Array(0));
+        return;
+      }
       if (err?.name === "AbortError") return;
       const ms = Math.round(performance.now() - t0);
       emitTrace("http", { method, url, status: 0, bytes: 0, ms, kind: "error", preview: String(err) });
       host.sendFetch(id, 0, 0, new Uint8Array(0));
+    } finally {
+      clearFetchEntry(entry);
     }
   }
 
   function abortFetch(reqId) {
     const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
-    const ac = fetches.get(id);
-    if (ac) {
+    const entry = fetches.get(id);
+    if (entry) {
       fetches.delete(id);
-      ac.abort();
+      clearFetchEntry(entry);
+      entry.ac.abort();
     }
   }
 
@@ -240,14 +320,16 @@ export function createNet(host, emitTrace) {
     for (const id of timers.values()) clearTimeout(id);
     timers.clear();
     setRouteSub(false);
+    setVisibleSub(false);
+    setOnlineSub(false);
     setShortcuts([], 0);
   }
 
   function stopAll() {
-    for (const ac of fetches.values()) ac.abort();
+    for (const entry of fetches.values()) { clearFetchEntry(entry); entry.ac.abort(); }
     fetches.clear();
     stopSubs();
   }
 
-  return { runFetch, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setShortcuts, stopSubs, stopAll, te };
+  return { runFetch, setFetchTimeout, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setVisibleSub, setOnlineSub, setShortcuts, stopSubs, stopAll, te };
 }

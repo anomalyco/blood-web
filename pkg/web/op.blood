@@ -405,6 +405,25 @@ pub fn OpBuffer.cmd_route_sub(mut b: OpBuffer, active: bool) {
     b.count += 1u32
 }
 
+pub fn OpBuffer.cmd_visible_sub(mut b: OpBuffer, active: bool) {
+    b.body.push_byte(web.internal.OP_CMD_VISIBLE_SUB)
+    b.body.push_byte(if active { 1u8 } else { 0u8 })
+    b.count += 1u32
+}
+
+pub fn OpBuffer.cmd_online_sub(mut b: OpBuffer, active: bool) {
+    b.body.push_byte(web.internal.OP_CMD_ONLINE_SUB)
+    b.body.push_byte(if active { 1u8 } else { 0u8 })
+    b.count += 1u32
+}
+
+pub fn OpBuffer.cmd_fetch_timeout(mut b: OpBuffer, req_id: u64, ms: u32) {
+    b.body.push_byte(web.internal.OP_CMD_FETCH_TIMEOUT)
+    b.body.push_u64_le(req_id)
+    b.body.push_u32_le(ms)
+    b.count += 1u32
+}
+
 pub fn OpBuffer.clear_root(mut b: OpBuffer) {
     b.body.push_byte(web.internal.OP_CLEAR_ROOT)
     b.count += 1u32

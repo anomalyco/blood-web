@@ -1,21 +1,23 @@
 /// Entrypoint for the full-stack Blood To-Do server.
-/// Wires `sql.sqlite.Open` (WAL), `http.SseHub.Memory`, `@derive(http.Api) Todos`,
-/// 0-JS form POST routes, static/WASM assets, and `http.BoundServer`.
+/// Wires `sql.sqlite.Open` (WAL), `http.SseHub.Memory`, `pkg/sync` (`/sync/todos` + `/live`
+/// with 15s `event: ping`), `/api/meta`, 0-JS form POST routes, and `http.BoundServer`.
 namespace todo.server
 
 priv const R_HOME: u32 = 100u32
 priv const R_ACTIVE: u32 = 101u32
 priv const R_DONE: u32 = 102u32
-priv const R_EVENTS: u32 = 103u32
-priv const R_OPENAPI: u32 = 104u32
-priv const R_HEALTH: u32 = 105u32
-priv const R_SOURCE: u32 = 106u32
-priv const R_ASSET: u32 = 107u32
-priv const R_FORM_ADD: u32 = 108u32
-priv const R_FORM_TOGGLE: u32 = 109u32
-priv const R_FORM_DELETE: u32 = 110u32
-priv const R_FORM_CLEAR: u32 = 111u32
-priv const R_FAVICON: u32 = 112u32
+priv const R_SYNC_PUSH: u32 = 103u32
+priv const R_SYNC_PULL: u32 = 104u32
+priv const R_SYNC_LIVE: u32 = 105u32
+priv const R_OPENAPI: u32 = 106u32
+priv const R_HEALTH: u32 = 107u32
+priv const R_SOURCE: u32 = 108u32
+priv const R_ASSET: u32 = 109u32
+priv const R_FORM_ADD: u32 = 110u32
+priv const R_FORM_TOGGLE: u32 = 111u32
+priv const R_FORM_DELETE: u32 = 112u32
+priv const R_FORM_CLEAR: u32 = 113u32
+priv const R_FAVICON: u32 = 114u32
 
 /// Command-line flags for `todo-server`.
 @derive(cli.Command)
@@ -40,6 +42,71 @@ pub struct Args {
     pub no_seed: bool
 }
 
+/// Emits a real `event: ping` SSE frame every 15s (browsers ignore `: keepalive` comments,
+/// so clients need a named event to detect half-open or buffering proxies).
+pub layer PingTicker: http.Ticker needs { http.SseHub } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if http.SseHub.subscriber_count(SSE_TOPIC) > 0u64 {
+            let _ = http.SseHub.publish(SSE_TOPIC, .{ event: "ping", id: "", data: "{}" })
+        }
+        .Continue
+    }
+}
+
+priv fn json_reply(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn server_err_reply(e: sync.ServerError) -> http.Response {
+    match e {
+        .SchemaMismatch { expected, .. } => json_reply(426u16, "{\"expected\":${expected}}"),
+        .Gap { expected, got } => json_reply(409u16, "{\"error\":\"gap\",\"expected\":${expected},\"got\":${got}}"),
+    }
+}
+
+priv fn handle_sync_push(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.SseHub, AppCfg } {
+    let raw = std.text.from_utf8_lossy(req.body_bytes())
+    let .Ok(preq) = try { std.json.decode<sync.PushRequest<todo.TodoOp>>(raw)? } else {
+        return json_reply(400u16, "{\"error\":\"invalid JSON\"}")
+    }
+    let out = sync_push(DEFAULT_USER, preq) catch {
+        sync.ServerError.SchemaMismatch { expected, got } => return server_err_reply(.SchemaMismatch { expected, got }),
+        sync.ServerError.Gap { expected, got } => return server_err_reply(.Gap { expected, got }),
+        _ => {
+            std.sys.Stdio.eprintln("todo-server: sync storage error")
+            return json_reply(500u16, "{\"error\":\"db\"}")
+        },
+    }
+    if out.poke is .Some(pk) { publish_poke(pk) }
+    json_reply(200u16, std.json.encode(out.response))
+}
+
+priv fn handle_sync_pull(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio } {
+    let q = std.text.from_utf8_lossy(req.query())
+    let since = std.num.parse_u64(web.query(q, "since") ?? "0") ?? 0u64
+    let schema = (std.num.parse_u64(web.query(q, "schema") ?? "${todo.SYNC_SCHEMA}") ?? todo.SYNC_SCHEMA.to_u64()).to_u32()
+    let snap_raw = web.query(q, "snapshot") ?? "0"
+    let force_snapshot = snap_raw == "1" || snap_raw == "true"
+    let chex = web.query(q, "client") ?? ""
+    let client = if chex.is_empty() {
+        sync.ClientId.new(0u64, 0u64)
+    } else {
+        sync.ClientId.from_hex(chex) catch { std.Malformed => return json_reply(400u16, "{\"error\":\"bad client\"}") }
+    }
+    let preq = sync.PullRequest { client, schema, since, force_snapshot }
+    let resp = sync_pull(DEFAULT_USER, preq) catch {
+        sync.ServerError.SchemaMismatch { expected, got } => return server_err_reply(.SchemaMismatch { expected, got }),
+        sync.ServerError.Gap { expected, got } => return server_err_reply(.Gap { expected, got }),
+        _ => {
+            std.sys.Stdio.eprintln("todo-server: sync storage error")
+            return json_reply(500u16, "{\"error\":\"db\"}")
+        },
+    }
+    json_reply(200u16, std.json.encode(resp))
+}
+
 priv fn next_target(req: http.Request) -> str {
     let q = std.text.from_utf8_lossy(req.query())
     let pairs = http.Form.parse(q)
@@ -50,9 +117,7 @@ priv fn next_target(req: http.Request) -> str {
 }
 
 priv fn serve_named_asset(req: http.Request, name: str) -> http.Response needs { std.sys.Fs, AppCfg } {
-    if !web.http.is_safe_asset_name(name) {
-        return http.Response.status(400u16)
-    }
+    if !web.http.is_safe_asset_name(name) { return http.Response.status(400u16) }
     let no_store = AppCfg.dev_mode()
     match name {
         "todo.wasm" => web.http.serve_file_request(req, AppCfg.wasm_path(), no_store),
@@ -64,20 +129,17 @@ priv fn serve_named_asset(req: http.Request, name: str) -> http.Response needs {
     }
 }
 
-priv fn parse_todo_id(req: http.Request) -> Option<todo.TodoId> {
-    let raw = std.num.parse_i64(req.param(0u64) ?? "") ?? 0i64
-    todo.TodoId.from_db(raw)
-}
-
 pub layer TodoExchange: http.Exchange needs {
-    Todos, http.App, sql.Db, http.SseHub, AppCfg, std.sys.Fs, std.sys.Clock
+    Todos, http.App, sql.Db, http.SseHub, AppCfg, std.sys.Fs, std.sys.Clock, std.sys.Stdio
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         b.add(.Get, "/", R_HOME)?
         b.add(.Get, "/active", R_ACTIVE)?
         b.add(.Get, "/done", R_DONE)?
-        b.add_stream(.Get, "/api/events", R_EVENTS)?
+        b.add(.Post, todo.SYNC_PATH, R_SYNC_PUSH)?
+        b.add(.Get, todo.SYNC_PATH, R_SYNC_PULL)?
+        b.add_stream(.Get, todo.SYNC_LIVE_PATH, R_SYNC_LIVE)?
         b.add(.Get, "/api/openapi.json", R_OPENAPI)?
         b.add(.Get, "/__health", R_HEALTH)?
         b.add(.Get, "/favicon.ico", R_FAVICON)?
@@ -90,24 +152,16 @@ pub layer TodoExchange: http.Exchange needs {
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if http.unmatched_response(req) is .Some(r) {
-            return .Reply(move r)
-        }
+        if http.unmatched_response(req) is .Some(r) { return .Reply(move r) }
         let rid = meta.route_id
-        if rid == R_HEALTH {
-            return .Reply(http.Response.ok("ok").with_header("Cache-Control", "no-store"))
-        }
-        if rid == R_FAVICON {
-            return .Reply(http.Response.no_content())
-        }
-        if rid == R_EVENTS {
+        if rid == R_HEALTH { return .Reply(http.Response.ok("ok").with_header("Cache-Control", "no-store")) }
+        if rid == R_FAVICON { return .Reply(http.Response.no_content()) }
+        if rid == R_SYNC_PUSH { return .Reply(handle_sync_push(req)) }
+        if rid == R_SYNC_PULL { return .Reply(handle_sync_pull(req)) }
+        if rid == R_SYNC_LIVE {
             let out = web.http.sse_subscribe(meta.conn_id, SSE_TOPIC, 15_000u64)
             if out is .Sse { .. } {
-                let _ = http.SseHub.push_to(meta.conn_id, .{
-                    event: "hello",
-                    id: "0",
-                    data: "{\"contract\":\"${AppCfg.contract_hash()}\"}",
-                })
+                let _ = http.SseHub.push_to(meta.conn_id, .{ event: "ping", id: "", data: "{}" })
             }
             return out
         }
@@ -131,58 +185,65 @@ pub layer TodoExchange: http.Exchange needs {
                 .with_header("Vary", "Accept-Encoding")
                 .with_header("Cache-Control", "no-store"))
         }
-        if rid == R_ASSET {
-            let name = req.param(0u64) ?? ""
-            return .Reply(serve_named_asset(req, name))
-        }
+        if rid == R_ASSET { return .Reply(serve_named_asset(req, req.param(0u64) ?? "")) }
         if rid == R_HOME || rid == R_ACTIVE || rid == R_DONE {
             let filter: todo.Filter = if rid == R_ACTIVE { .Active } else if rid == R_DONE { .Done } else { .All }
             let q = std.text.from_utf8_lossy(req.query())
             let nojs = (web.query(q, "nojs") ?? "") == "1"
             let src = web.query(q, "src") ?? "ui"
             let gzip = web.http.accepts_gzip(req)
-            let items = db_list() ?? []
-            return .Reply(render_showcase(items, filter, .{ nojs, active_src: src, gzip }))
+            let (seq, items) = db_snapshot()
+            return .Reply(render_showcase(items, filter, .{ seq, nojs, active_src: src, gzip }))
         }
-        // 0-JS progressive HTML form POSTs (CSRF-checked).
+        // 0-JS progressive HTML form POSTs (CSRF-checked), routed through the atomic sync log.
         if rid == R_FORM_ADD || rid == R_FORM_TOGGLE || rid == R_FORM_DELETE || rid == R_FORM_CLEAR {
             if !web.http.check_csrf(req, "") {
                 return .Reply(http.Response.text(403u16, "CSRF check failed"))
             }
             let dest = next_target(req)
-            if rid == R_FORM_ADD {
-                let raw = std.text.from_utf8_lossy(req.body_bytes())
-                let pairs = http.Form.parse(raw)
+            let op_opt: Option<todo.TodoOp> = if rid == R_FORM_ADD {
+                let pairs = http.Form.parse(std.text.from_utf8_lossy(req.body_bytes()))
                 let title = http.Form.get_cloned(pairs, "title") ?? ""
-                let res: Result<todo.Todo, Error> = try { db_create(title)? }
-                if res is .Ok(item) { publish_event(.Created(move item)) }
+                let now = std.sys.Clock.wall().ns.to_u64()
+                let id = todo.TodoId.from_entity(sync.EntityId.derive(sync.ClientId.new(0u64, now), AppCfg.next_seq()))
+                .Some(.Create { id, title })
             } else if rid == R_FORM_TOGGLE {
-                if parse_todo_id(req) is .Some(id) {
-                    let res: Result<todo.Todo, Error> = try { db_toggle(id)? }
-                    if res is .Ok(item) { publish_event(.Updated(move item)) }
+                match todo.TodoId.from_hex(req.param(0u64) ?? "") {
+                    .Some(id) => {
+                        let (_seq, items) = db_snapshot()
+                        let cur: Option<bool> = for i in 0..items.len() {
+                            if items[i].id == id { break .Some(items[i].done) }
+                        } else { .None }
+                        match cur { .Some(d) => .Some(.SetDone { id, done: !d }), .None => .None }
+                    },
+                    .None => .None,
                 }
             } else if rid == R_FORM_DELETE {
-                if parse_todo_id(req) is .Some(id) {
-                    if db_delete(id) ?? false { publish_event(.Deleted(id)) }
+                match todo.TodoId.from_hex(req.param(0u64) ?? "") {
+                    .Some(id) => .Some(.Delete { id }),
+                    .None => .None,
                 }
             } else {
-                let _ = db_clear_done() ?? 0i64
-                publish_event(.Cleared)
+                .Some(.ClearDone)
+            }
+            if op_opt is .Some(op) {
+                if (sync_apply_form_op(op) ?? .None) is .Some(pk) { publish_poke(pk) }
             }
             return .Reply(web.http.see_other(dest))
         }
-        // Delegate `@derive(http.Api)` routes.
         let resp = http.App.handle(mut req).with_header("X-Blood-Contract", AppCfg.contract_hash())
         .Reply(move resp)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
     }
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
     provide { std.sys.Host } {
         std.sys.Process.ignore_sigpipe()
-        let args = cli.parse_self<Args>() catch {
-            u => return cli.report(move u),
-        }
+        let args = cli.parse_self<Args>() catch { u => return cli.report(move u) }
         let root_dir = args.root
         let db_path = if args.db.is_empty() { "${root_dir}/target/todos.db" } else { args.db }
         let wasm_path = if args.wasm.is_empty() { "${root_dir}/target/todo.wasm" } else { args.wasm }
@@ -204,8 +265,8 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
         provide {
             AppCfg.Live(config, move seq),
             sql.sqlite.Open(db_path, readers: 2u64, busy_ms: 5000u64),
-            http.Ticker.None,
             http.SseHub.Memory(.{}),
+            PingTicker,
             http.WorkerLane.None,
             http.PipeLane.None,
             SqliteTodos,
@@ -216,6 +277,7 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
             let (srv, handle) = http.BoundServer.bind(.{
                 addr: http.LOOPBACK,
                 port: args.port,
+                tick_ms: .Some(15_000u64),
                 drain_ms: if dev_mode { 200u64 } else { 2000u64 },
             })?
             defer handle.release()

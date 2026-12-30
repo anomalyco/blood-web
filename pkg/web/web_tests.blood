@@ -743,3 +743,51 @@ test "web.host.dispatch_bare runs on_mount, drains Cmds.send, and emits Cmds.foc
     assert patch[body_end - 9u64] == web.internal.OP_CMD_FOCUS
     let _ = web.host.dispatch_bare(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut scratch)
 }
+
+priv fn focus_draw(s: u32, mut v: View<bool>) {
+    v.button("go", "Go $s", false)
+    v.button("quiet", "Quiet", true)
+    v.leaf("textarea", key: "target", label: "Target")
+}
+
+priv fn focus_on(mut s: u32, move quiet: bool, mut c: Cmds<bool>) {
+    s += 1u32
+    if quiet { c.skip_draw() }
+    c.focus(Id.root().child("target"))
+}
+
+priv fn focus_call(bare: bool, op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    let app = App.new("focus", focus_draw, focus_on)
+    if bare { web.host.dispatch_bare(app, op, h, arg, input, mut out) }
+    else { web.host.dispatch(app, op, h, arg, input, mut out) }
+}
+
+test "dispatch and dispatch_bare forward Cmds.focus after DOM ops, even with skip_draw" {
+    let empty: [u8; 0] = []
+    let buf: [u8; 1024] = [0u8; 1024]
+    for bare in [true, false] {
+        let h = focus_call(bare, web.internal.HOST_INIT, 0u64, 0u32, empty, mut buf)
+        let ow = WireOut.new()
+        ow.str("focus"); ow.u8(0u8); ow.bytes(empty)
+        let _ = focus_call(bare, web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut buf)
+        let _ = focus_call(bare, web.internal.HOST_COMMIT, h, 1u32, empty, mut buf)
+        for key in ["go", "quiet"] {
+            let ew = WireOut.new()
+            ew.u8(web.internal.IN_DOM); ew.u32(1u32); ew.u8(EV_CLICK)
+            ew.u64(wire_mix(wire_mix(Id.root().child(key).raw(), 0u64), EV_CLICK.to_u64()))
+            ew.bytes(empty)
+            let n = focus_call(bare, web.internal.HOST_EVENT, h, 1u32, ew.into_vec(), mut buf)
+            assert n > web.internal.BWOP_HEADER_LEN
+            let want_text = if !bare && key == "quiet" { 0u32 } else { 1u32 }
+            assert count_op(buf[0u64..n], web.internal.OP_SET_TEXT) == want_text
+            // The focus op (u8 opcode + u64 key id) is the last one in the body.
+            let head = WireIn.new(buf[16u64..20u64])
+            let ops_len = (head.u32() ?? 0u32).to_u64()
+            let end = web.internal.BWOP_HEADER_LEN + ops_len
+            let tail = WireIn.new(buf[end - 9u64..end])
+            assert (tail.u8() ?? 0u8) == web.internal.OP_CMD_FOCUS
+            assert (tail.u64() ?? 0u64) == Id.root().child("target").raw()
+        }
+        let _ = focus_call(bare, web.internal.HOST_CLOSE, h, 1u32, empty, mut buf)
+    }
+}
