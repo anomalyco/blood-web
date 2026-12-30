@@ -112,7 +112,40 @@ priv struct BareEntry<S> {
     pub store: Store
     pub rec: Reconciler
     pub ops: OpBuffer
+    pub pending_focus: Vec<u64>
     pub last_out: Vec<u8>
+}
+
+priv fn bare_take_focus(mut pending: Vec<u64>, host: [HostCmd]) {
+    for i in 0..host.len() {
+        if host[i].kind == 3u8 { pending.push(host[i].id) }
+    }
+}
+
+priv fn bare_drain<S: std.Storable, M: std.Storable>(
+    on_fn: fn(mut S, move M, mut Cmds<M>) -> (),
+    mut st: S,
+    mut pending_focus: Vec<u64>,
+    move initial: Vec<M>,
+    init_skip: bool,
+) -> bool {
+    let queue = move initial
+    let skip = init_skip
+    let rounds: u32 = 0u32
+    while !queue.is_empty() && rounds < 16u32 {
+        rounds += 1u32
+        let batch = move queue
+        queue = []
+        for msg in move batch {
+            let cmds = Cmds.new<M>()
+            on_fn(mut st, move msg, mut cmds)
+            let Cmds { queued, host, skip: cskip, .. } = cmds
+            if !cskip { skip = false }
+            bare_take_focus(mut pending_focus, host)
+            for qm in move queued { queue.push(move qm) }
+        }
+    }
+    skip
 }
 
 priv fn bare_commit<S, M, P>(mut e: BareEntry<S>, app: App<S, M, P>, state: S, adopt: bool) {
@@ -132,14 +165,20 @@ priv fn bare_commit<S, M, P>(mut e: BareEntry<S>, app: App<S, M, P>, state: S, a
     } else {
         Reconciler.commit_with_memos(mut e.rec, move tree, move memo_subs, mut ops)
     }
+    for i in 0..e.pending_focus.len() {
+        ops.cmd_focus(e.pending_focus[i])
+    }
+    e.pending_focus.clear()
     next_store.hydrated = true
     e.store = move next_store
     e.last_out = ops.encode()
     e.ops = move ops
 }
 
-/// Minimal single-`App` dispatcher without HMR snapshot/restore, motion, or network effects.
-/// Lets `--lto full` drop unused snapshot, motion, and effect code.
+/// Minimal single-`App` dispatcher supporting `init`, `on_mount`, DOM events, `Cmds.send`,
+/// `Cmds.focus`, and `Cmds.skip_draw`. Omits HMR snapshot/restore, motion, subscriptions
+/// (timers/SSE/routes/shortcuts), network (`fetch`/`abort`), `navigate`, and `canvas2d`/`gpu`/`audio`
+/// so `--lto full` can drop unused code.
 pub fn web.host.dispatch_bare<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
     app: App<S, M, P>,
     op: u32,
@@ -164,6 +203,7 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
             store: Store.new(),
             rec: Reconciler.new(),
             ops: OpBuffer.new(),
+            pending_focus: [],
             last_out: [],
         })
     }
@@ -183,7 +223,7 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
     if op == web.internal.HOST_OPEN {
         let r = WireIn.new(input)
         let _name = r.bytes() ?? []
-        let _reduced = r.u8() ?? 0u8
+        let reduced = (r.u8() ?? 0u8) == 1u8
         let pb = r.bytes() ?? []
         let props: P = if pb.is_empty() { Default.default<P>() } else { decode<P>(pb) ?? Default.default<P>() }
         let st_opt: Option<S> = if app.init_fn is .Some(f) {
@@ -193,7 +233,21 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
         } else {
             .None
         }
-        e.state = move st_opt
+        if move st_opt is .Some(st) {
+            if app.mount_fn is .Some(mf) {
+                let cmds = Cmds.new<M>()
+                let env = Env { motion: if reduced { .Reduced } else { .Full } }
+                mf(mut st, env, mut cmds)
+                let Cmds { queued, host, .. } = cmds
+                bare_take_focus(mut e.pending_focus, host)
+                if !queued.is_empty() {
+                    let _ = bare_drain(app.on, mut st, mut e.pending_focus, move queued, false)
+                }
+            }
+            e.state = .Some(move st)
+        } else {
+            e.state = .None
+        }
         e.last_out = [1u8]
     } else if op == web.internal.HOST_ADOPT || op == web.internal.HOST_COMMIT {
         if op == web.internal.HOST_COMMIT && !input.is_empty() && input[0u64] == 1u8 {
@@ -223,14 +277,12 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
                 e.store = move rs
                 e.rec.memos = move rm
                 if !routed.is_empty() || local_dirty {
-                    let on_fn = app.on
-                    let skip = !local_dirty
-                    for msg in move routed {
-                        let cmds = Cmds.new<M>()
-                        on_fn(mut st, move msg, mut cmds)
-                        if !cmds.skip { skip = false }
+                    let skip = bare_drain(app.on, mut st, mut e.pending_focus, move routed, !local_dirty)
+                    if !skip || !e.pending_focus.is_empty() {
+                        bare_commit(mut e, app, st, false)
+                    } else {
+                        e.last_out = []
                     }
-                    if !skip { bare_commit(mut e, app, st, false) } else { e.last_out = [] }
                 } else {
                     e.last_out = []
                 }

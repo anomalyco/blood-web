@@ -7,9 +7,6 @@ namespace web
 pub struct StreamOptions {
     /// Named SSE `event:` frames to subscribe to. Defaults to `["message"]` when empty.
     pub events: Vec<str> = []
-    pub idle: std.time.Duration = std.time.seconds(0)
-    pub pause_hidden: bool = false
-    pub longest_wait: std.time.Duration = std.time.seconds(30)
 }
 
 @derive(Eq, Show)
@@ -34,6 +31,7 @@ priv struct SubCore {
     pub is_ssr: bool
     pub target: SubTarget
     pub payload: Vec<u8>
+    pub prefix: str
     pub sse_decls: Vec<SseDecl>
     pub timer_decls: Vec<TimerDecl>
     pub shortcut_decls: Vec<ShortcutDecl>
@@ -48,6 +46,7 @@ priv fn sub_core_collect(is_ssr: bool) -> SubCore {
         is_ssr,
         target: .None,
         payload: [],
+        prefix: "",
         sse_decls: [],
         timer_decls: [],
         shortcut_decls: [],
@@ -63,6 +62,7 @@ priv fn sub_core_route(move target: SubTarget, move payload: Vec<u8>) -> SubCore
         is_ssr: false,
         target: move target,
         payload: move payload,
+        prefix: "",
         sse_decls: [],
         timer_decls: [],
         shortcut_decls: [],
@@ -122,6 +122,12 @@ priv fn decode_fetch_payload(payload: [u8]) -> Result<Response, NetError> {
     }
 }
 
+/// Appends one length-prefixed segment so any scope path + leaf key is uniquely decodable
+/// (no collisions across root vs nested scopes, empty keys, `: `, `/`, or NUL bytes).
+priv fn scoped_key(prefix: str, seg: str) -> str {
+    "${prefix}${seg.len()}:${seg}"
+}
+
 priv fn duration_ms(wait: std.time.Duration) -> u32 {
     if wait.ns <= 0i64 { 0u32 } else { (wait.ns / 1_000_000i64).to_u32() }
 }
@@ -164,8 +170,9 @@ pub fn Subs.events<M>(
     o: StreamOptions = StreamOptions {},
     f: (move StreamEvent) -> M,
 ) {
+    let full_key = scoped_key(sub.core.prefix, key)
     if sub.core.is_route {
-        let hit = match sub.core.target { .Sse { key: k } => k == key, _ => false }
+        let hit = match sub.core.target { .Sse { key: k } => k == full_key, _ => false }
         if hit {
             let r = WireIn.new(sub.core.payload)
             let tag = r.u8() ?? 0u8
@@ -188,7 +195,7 @@ pub fn Subs.events<M>(
     sub.core.wants_net = true
     if !sub.core.is_ssr {
         let names: Vec<str> = if o.events.is_empty() { ["message"] } else { o.events.clone() }
-        sub.core.sse_decls.push(SseDecl { key: key.clone(), url: url.clone(), events: move names })
+        sub.core.sse_decls.push(SseDecl { key: move full_key, url: url.clone(), events: move names })
     }
 }
 
@@ -212,14 +219,15 @@ pub fn Subs.route<R: Route + Storable, M>(mut sub: Subs<M>, f: (move R) -> M) {
 }
 
 priv fn sub_timer<M>(mut sub: Subs<M>, key: str, wait: std.time.Duration, repeat: bool, move msg: M) {
+    let full_key = scoped_key(sub.core.prefix, key)
     if sub.core.is_route {
-        let hit = match sub.core.target { .Timer { key: k } => k == key, _ => false }
+        let hit = match sub.core.target { .Timer { key: k } => k == full_key, _ => false }
         if hit { sub.routed.push(move msg) }
         return
     }
     sub.core.wants_net = true
     if !sub.core.is_ssr {
-        sub.core.timer_decls.push(TimerDecl { key: key.clone(), ms: duration_ms(wait), repeat })
+        sub.core.timer_decls.push(TimerDecl { key: move full_key, ms: duration_ms(wait), repeat })
     }
 }
 
@@ -258,12 +266,17 @@ pub fn Subs.shortcut<M>(
     }
 }
 
-/// Runs a child feature's subscriptions and lifts any routed child messages into `M`.
-pub fn Subs.scope<M, C>(mut sub: Subs<M>, lift: (move C) -> M, body: (mut Subs<C>) -> ()) {
+/// Runs a child feature's subscriptions under an isolated `key` prefix (length-prefixed so
+/// SSE and timer keys never collide across siblings, nesting depths, or root) and lifts any
+/// routed child messages into `M`.
+pub fn Subs.scope<M, C>(mut sub: Subs<M>, key: str, lift: (move C) -> M, body: (mut Subs<C>) -> ()) {
     let core = std.mem.replace(mut sub.core, sub_core_collect(false))
+    let prev_prefix = std.mem.replace(mut core.prefix, "")
+    core.prefix = scoped_key(prev_prefix, key)
     let child = Subs<C> { core: move core, routed: [], fallback: [] }
     body(mut child)
     let Subs { core: next_core, routed, fallback } = child
+    next_core.prefix = move prev_prefix
     sub.core = move next_core
     for cm in move routed { sub.routed.push(lift(move cm)) }
     if !sub.core.fetch_claimed {

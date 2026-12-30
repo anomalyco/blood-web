@@ -432,6 +432,26 @@ priv fn reconcile_in_flight<S: Storable, M: Storable, P>(
     }
 }
 
+priv fn run_on_mount<S: Storable, M: Storable, P>(
+    app: App<S, M, P>,
+    mut state: S,
+    mut store: Store,
+    mut pending: Vec<HostCmd>,
+    reduced: bool,
+) {
+    if app.mount_fn is .Some(mf) {
+        let cmds = cmds_with_next_req<M>(store.next_req)
+        let env = Env { motion: if reduced { .Reduced } else { .Full } }
+        mf(mut state, env, mut cmds)
+        let Cmds { queued, host, next_req, skip: _ } = cmds
+        store.next_req = next_req
+        record_host_cmds(mut store, mut pending, move host)
+        if !queued.is_empty() {
+            let _ = drain_messages(app, mut state, mut store, mut pending, move queued, true)
+        }
+    }
+}
+
 pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>(
     mut b: Mounts,
     app: App<S, M, P>,
@@ -454,17 +474,7 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
         let store = Store.new()
         store.reduced_motion = reduced
         let pending: Vec<HostCmd> = []
-        if app.mount_fn is .Some(mf) {
-            let cmds = cmds_with_next_req<M>(store.next_req)
-            let env = Env { motion: if reduced { .Reduced } else { .Full } }
-            mf(mut state, env, mut cmds)
-            let Cmds { queued, host, next_req, skip: _ } = cmds
-            store.next_req = next_req
-            record_host_cmds(mut store, mut pending, move host)
-            if !queued.is_empty() {
-                let _ = drain_messages(app, mut state, mut store, mut pending, move queued, true)
-            }
-        }
+        run_on_mount(app, mut state, mut store, mut pending, reduced)
         let entry = MountEntry {
             id: b.arg,
             part_name: app.name.clone(),
@@ -561,6 +571,7 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
                 store.in_flight.clear()
                 let props: P = if fallback_props.is_empty() { Default.default<P>() } else { decode<P>(fallback_props) ?? Default.default<P>() }
                 let .Some(s) = make_initial(app, move props) else { return }
+                run_on_mount(app, mut s, mut store, mut pending, reduced)
                 s
             },
         }

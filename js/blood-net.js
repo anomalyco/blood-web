@@ -3,7 +3,7 @@ const te = new TextEncoder();
 
 export function createNet(host, emitTrace) {
   const fetches = new Map(); // reqId (BigInt) -> AbortController
-  const streams = new Map(); // key -> EventSource
+  const streams = new Map(); // key -> { es, timer, closed }
   const timers = new Map();  // key -> timeoutId
   let routeOn = false;
   let shortcuts = [];
@@ -64,7 +64,7 @@ export function createNet(host, emitTrace) {
 
   function onPopState() {
     if (!routeOn) return;
-    host.sendRoute(location.pathname);
+    host.sendRoute(location.pathname + location.search);
   }
 
   function onDocClick(e) {
@@ -78,10 +78,13 @@ export function createNet(host, emitTrace) {
     const url = new URL(href, location.origin);
     if (url.origin !== location.origin) return;
     if (url.searchParams.get("nojs") === "1") return;
+    const next = url.pathname + url.search;
+    const cur = location.pathname + location.search;
+    if (next === cur && url.hash) return;
     e.preventDefault();
-    if (url.pathname !== location.pathname) {
-      history.pushState(null, "", url.pathname + url.search);
-      host.sendRoute(url.pathname);
+    if (next !== cur) {
+      history.pushState(null, "", next + url.hash);
+      host.sendRoute(next);
     }
   }
 
@@ -152,39 +155,62 @@ export function createNet(host, emitTrace) {
     return Array.from(fetches.keys());
   }
 
+  function closeStreamEntry(entry) {
+    entry.closed = true;
+    if (entry.timer !== null) { clearTimeout(entry.timer); entry.timer = null; }
+    if (entry.es) { entry.es.close(); entry.es = null; }
+  }
+
   function openSse(key, url, events, gen) {
     closeSse(key);
-    const es = new EventSource(url);
+    const names = [...new Set(Array.isArray(events) && events.length > 0 ? events : ["message"])];
+    const entry = { es: null, timer: null, closed: false };
     let retries = 0;
-    const onOpen = () => {
-      if (!host.isCurrentGen(gen)) return;
-      retries = 0;
-      emitTrace("sse", { name: "open", url, data: "connected" });
-      host.sendSse(key, 0, "", "", "");
+    const connect = () => {
+      if (entry.closed || !host.isCurrentGen(gen)) return;
+      const es = new EventSource(url);
+      entry.es = es;
+      es.addEventListener("open", () => {
+        if (entry.closed || !host.isCurrentGen(gen)) return;
+        retries = 0;
+        emitTrace("sse", { name: "open", url, data: "connected" });
+        host.sendSse(key, 0, "", "", "");
+      });
+      for (const name of names) {
+        es.addEventListener(name, (ev) => {
+          if (entry.closed || !host.isCurrentGen(gen)) return;
+          const id = ev.lastEventId || "";
+          const data = typeof ev.data === "string" ? ev.data : "";
+          emitTrace("sse", () => ({ name, id, data: data.slice(0, 200) }));
+          host.sendSse(key, 1, id, name, data);
+        });
+      }
+      es.addEventListener("error", () => {
+        if (entry.closed || !host.isCurrentGen(gen)) return;
+        retries += 1;
+        const closedState = typeof EventSource.CLOSED === "number" ? EventSource.CLOSED : 2;
+        if (es.readyState === closedState) {
+          es.close();
+          if (entry.es === es) entry.es = null;
+          host.sendSse(key, 3, "", "", "", 0);
+          if (entry.closed || !host.isCurrentGen(gen)) return;
+          const delay = Math.min(30000, 1000 * (2 ** Math.min(retries - 1, 5)));
+          entry.timer = setTimeout(() => {
+            entry.timer = null;
+            connect();
+          }, delay);
+        } else {
+          host.sendSse(key, 2, "", "", "", retries);
+        }
+      });
     };
-    const onMsg = (name) => (ev) => {
-      if (!host.isCurrentGen(gen)) return;
-      const id = ev.lastEventId || "";
-      const data = typeof ev.data === "string" ? ev.data : "";
-      emitTrace("sse", () => ({ name, id, data: data.slice(0, 200) }));
-      host.sendSse(key, 1, id, name, data);
-    };
-    es.addEventListener("open", onOpen);
-    const names = Array.isArray(events) && events.length > 0 ? events : ["message"];
-    for (const name of new Set(names)) {
-      es.addEventListener(name, onMsg(name));
-    }
-    es.addEventListener("error", () => {
-      if (!host.isCurrentGen(gen)) return;
-      retries += 1;
-      host.sendSse(key, 2, "", "", "", retries);
-    });
-    streams.set(key, es);
+    streams.set(key, entry);
+    connect();
   }
 
   function closeSse(key) {
-    const es = streams.get(key);
-    if (es) { es.close(); streams.delete(key); }
+    const entry = streams.get(key);
+    if (entry) { streams.delete(key); closeStreamEntry(entry); }
   }
 
   function setTimer(key, ms, gen) {
@@ -202,13 +228,14 @@ export function createNet(host, emitTrace) {
   }
 
   function navigate(url, replace) {
+    const parsed = new URL(url, location.origin);
     if (replace) history.replaceState(null, "", url);
     else history.pushState(null, "", url);
-    host.sendRoute(new URL(url, location.origin).pathname);
+    host.sendRoute(parsed.pathname + parsed.search);
   }
 
   function stopSubs() {
-    for (const es of streams.values()) es.close();
+    for (const entry of streams.values()) closeStreamEntry(entry);
     streams.clear();
     for (const id of timers.values()) clearTimeout(id);
     timers.clear();

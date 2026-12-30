@@ -65,11 +65,19 @@ pub fn web.internal.navigations<M>(c: Cmds<M>) -> Vec<(str, bool)> {
     out
 }
 
+priv fn make_request_id(raw: u64) -> RequestId {
+    RequestId { raw }
+}
+
+pub fn web.internal.request_id(raw: u64) -> RequestId {
+    make_request_id(raw)
+}
+
 pub fn web.internal.fetches<M>(c: Cmds<M>) -> Vec<(RequestId, str)> {
     let out: Vec<(RequestId, str)> = []
     for i in 0..c.host.len() {
         if c.host[i].kind == 1u8 {
-            out.push((RequestId { raw: c.host[i].id }, c.host[i].url.clone()))
+            out.push((make_request_id(c.host[i].id), c.host[i].url.clone()))
         }
     }
     out

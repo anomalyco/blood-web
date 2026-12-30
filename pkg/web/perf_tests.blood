@@ -168,21 +168,34 @@ test "web.internal.U64Map supports key 0, overwrite, rehash, and backward-shift 
     assert m.lookup(1u64) is .None
 }
 
-test "Reconciler drops oversized spare and compacts current after clearing a large tree" {
+test "Reconciler drops oversized buffers within two commits after clearing a large tree" {
     let ids: Vec<u64> = []
     for i in 0..1500u64 { ids.push(i + 1u64) }
     let rec = Reconciler.new()
     let o0 = OpBuffer.new()
     Reconciler.commit(mut rec, build_rows(ids), mut o0)
+    let o0b = OpBuffer.new()
+    Reconciler.commit(mut rec, build_rows(ids), mut o0b)
     assert rec.current.nodes.len() > SPARE_NODE_CAP
+    assert rec.spare.nodes.cap() > SPARE_NODE_CAP
 
-    // Clear down to 1 root node using take_spare() just like host commit.
-    let spare = Reconciler.take_spare(mut rec)
-    let v = view_from_core<()>(ViewCore.new_render_with(Store.new(), move spare, MemoStore.new(), false))
-    v.el("tbody") { _v => () }
-    let View { core, routed: _ } = v
+    // First small commit drops the old oversized current instead of keeping it as spare.
+    let spare1 = Reconciler.take_spare(mut rec)
+    let v1 = view_from_core<()>(ViewCore.new_render_with(Store.new(), move spare1, MemoStore.new(), false))
+    v1.el("tbody") { _v => () }
+    let View { core: c1, routed: _ } = v1
     let o1 = OpBuffer.new()
-    Reconciler.commit(mut rec, core.tree, mut o1)
+    Reconciler.commit(mut rec, c1.tree, mut o1)
+    assert rec.current.nodes.len() == 1u64
+    assert rec.spare.nodes.cap() <= SPARE_NODE_CAP
+
+    // Second small commit renders into the fresh spare and drops the other oversized buffer.
+    let spare2 = Reconciler.take_spare(mut rec)
+    let v2 = view_from_core<()>(ViewCore.new_render_with(Store.new(), move spare2, MemoStore.new(), false))
+    v2.el("tbody") { _v => () }
+    let View { core: c2, routed: _ } = v2
+    let o2 = OpBuffer.new()
+    Reconciler.commit(mut rec, c2.tree, mut o2)
     assert rec.current.nodes.len() == 1u64
     assert rec.current.nodes.cap() <= SPARE_NODE_CAP
     assert rec.spare.nodes.cap() <= SPARE_NODE_CAP

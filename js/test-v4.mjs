@@ -496,4 +496,298 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   }
 }
 
-console.log("ok: test-v4.mjs (7/7 groups passed)");
+// 8. blood-net: SSE CLOSED sends Stopped (tag 3), reopens with bounded exponential backoff,
+//    resets backoff on open, and cancels cleanly on closeSse / stopSubs / sync close.
+{
+  const origSet = globalThis.setTimeout;
+  const origClr = globalThis.clearTimeout;
+  const origES = globalThis.EventSource;
+  let nextTid = 1;
+  const scheduled = new Map();
+  globalThis.setTimeout = (fn, ms) => { const id = nextTid++; scheduled.set(id, { fn, ms }); return id; };
+  globalThis.clearTimeout = (id) => { scheduled.delete(id); };
+  const sources = [];
+  globalThis.EventSource = class {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 2;
+    constructor(url) { this.url = url; this.readyState = 0; this.closed = false; this.listeners = new Map(); sources.push(this); }
+    addEventListener(name, fn) { this.listeners.set(name, fn); }
+    close() { this.closed = true; this.readyState = 2; }
+  };
+  try {
+    const got = [];
+    let closeOnStop = false;
+    let net;
+    net = createNet({
+      isCurrentGen: () => true,
+      sendSse: (key, tag, _id, _name, _data, code) => {
+        got.push({ key, tag, code });
+        if (tag === 3 && closeOnStop) net.closeSse(key);
+      },
+    }, () => {});
+
+    net.openSse("feed", "/events", ["delta"], 1);
+    assert.equal(sources.length, 1);
+
+    // Transient error (CONNECTING) -> Retrying (tag 2), no manual reopen timer.
+    sources[0].readyState = 0;
+    sources[0].listeners.get("error")();
+    assert.deepEqual(got, [{ key: "feed", tag: 2, code: 1 }]);
+    assert.equal(scheduled.size, 0);
+
+    // Fatal error (CLOSED) -> Stopped (tag 3) + exponential backoff (retries=2 -> 2000ms).
+    sources[0].readyState = 2;
+    sources[0].listeners.get("error")();
+    assert.equal(sources[0].closed, true);
+    assert.deepEqual(got[1], { key: "feed", tag: 3, code: 0 });
+    assert.equal(scheduled.size, 1);
+    const [[t1, j1]] = [...scheduled.entries()];
+    assert.equal(j1.ms, 2000);
+
+    // Fire timer -> reopens with same event names.
+    scheduled.delete(t1);
+    j1.fn();
+    assert.equal(sources.length, 2);
+    assert.equal(sources[1].listeners.has("delta"), true);
+
+    // Repeated CLOSED errors cap at 30_000 ms.
+    const delays = [];
+    for (let i = 0; i < 6; i++) {
+      const cur = sources[sources.length - 1];
+      cur.readyState = 2;
+      cur.listeners.get("error")();
+      const [[tid, job]] = [...scheduled.entries()];
+      delays.push(job.ms);
+      scheduled.delete(tid);
+      job.fn();
+    }
+    assert.deepEqual(delays, [4000, 8000, 16000, 30000, 30000, 30000]);
+
+    // Open resets retry counter back to 1000ms on next CLOSED.
+    const latest = sources[sources.length - 1];
+    latest.readyState = 1;
+    latest.listeners.get("open")();
+    latest.readyState = 2;
+    latest.listeners.get("error")();
+    const [[, jReset]] = [...scheduled.entries()];
+    assert.equal(jReset.ms, 1000);
+
+    // stopSubs cancels pending reopen timer and does not reopen.
+    net.stopSubs();
+    assert.equal(scheduled.size, 0);
+
+    // Synchronous closeSse inside sendSse(Stopped) prevents scheduling a reopen timer.
+    closeOnStop = true;
+    net.openSse("feed2", "/events2", [], 1);
+    const s2 = sources[sources.length - 1];
+    s2.readyState = 2;
+    s2.listeners.get("error")();
+    assert.equal(scheduled.size, 0);
+  } finally {
+    globalThis.setTimeout = origSet;
+    globalThis.clearTimeout = origClr;
+    globalThis.EventSource = origES;
+  }
+}
+
+// 9. blood-net: routing sends pathname + search and lets same-page #hash links pass through natively.
+{
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origLoc = globalThis.location;
+  const origHist = globalThis.history;
+  const winL = new Map();
+  const docL = new Map();
+  const pushed = [];
+  const loc = { origin: "https://example.test", pathname: "/items", search: "", hash: "" };
+  globalThis.window = {
+    __bwTrace: false,
+    dispatchEvent() {},
+    addEventListener(n, fn) { winL.set(n, fn); },
+    removeEventListener(n, fn) { if (winL.get(n) === fn) winL.delete(n); },
+  };
+  globalThis.document = {
+    addEventListener(n, fn) { docL.set(n, fn); },
+    removeEventListener(n, fn) { if (docL.get(n) === fn) docL.delete(n); },
+  };
+  globalThis.location = loc;
+  globalThis.history = {
+    pushState(_s, _t, u) {
+      pushed.push({ kind: "push", u });
+      const p = new URL(u, loc.origin);
+      loc.pathname = p.pathname; loc.search = p.search; loc.hash = p.hash;
+    },
+    replaceState(_s, _t, u) {
+      pushed.push({ kind: "replace", u });
+      const p = new URL(u, loc.origin);
+      loc.pathname = p.pathname; loc.search = p.search; loc.hash = p.hash;
+    },
+  };
+  try {
+    const routes = [];
+    const root = { contains: () => true };
+    const net = createNet({
+      root,
+      isCurrentGen: () => true,
+      sendRoute: (p) => routes.push(p),
+    }, () => {});
+    net.setRouteSub(true);
+    const click = (href) => {
+      let prevented = false;
+      const a = { hasAttribute: () => false, getAttribute: (k) => (k === "href" ? href : null), target: "" };
+      docL.get("click")({
+        defaultPrevented: false, button: 0,
+        metaKey: false, ctrlKey: false, shiftKey: false, altKey: false,
+        target: { closest: () => a },
+        preventDefault() { prevented = true; },
+      });
+      return prevented;
+    };
+
+    // Query-only transition: /items -> /items?page=2
+    assert.equal(click("/items?page=2"), true);
+    assert.deepEqual(routes, ["/items?page=2"]);
+    assert.deepEqual(pushed, [{ kind: "push", u: "/items?page=2" }]);
+
+    // Same-page #hash link passes through natively.
+    assert.equal(click("/items?page=2#details"), false);
+    assert.equal(routes.length, 1);
+    assert.equal(pushed.length, 1);
+
+    // Same-page link without hash prevents reload without duplicate push.
+    assert.equal(click("/items?page=2"), true);
+    assert.equal(routes.length, 1);
+
+    // Cross-page link with query + hash preserves hash in URL and sends pathname + search.
+    assert.equal(click("/other?tab=1#top"), true);
+    assert.deepEqual(routes, ["/items?page=2", "/other?tab=1"]);
+    assert.deepEqual(pushed[1], { kind: "push", u: "/other?tab=1#top" });
+
+    // popstate and navigate also preserve search.
+    loc.pathname = "/items"; loc.search = "?page=3";
+    winL.get("popstate")();
+    net.navigate("/items?page=4", true);
+    assert.deepEqual(routes.slice(2), ["/items?page=3", "/items?page=4"]);
+    assert.deepEqual(pushed[2], { kind: "replace", u: "/items?page=4" });
+    net.stopAll();
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    globalThis.location = origLoc;
+    globalThis.history = origHist;
+  }
+}
+
+// 10. blood-core: SSR mismatch carries initial postCmds through and runs them after remount.
+{
+  const te = new TextEncoder();
+  class FakeEl {
+    constructor(tag, type = 1) {
+      this.tagName = tag.toUpperCase();
+      this.nodeType = type;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.focused = false;
+    }
+    appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; }
+    setAttribute(k, v) { this.attrs.set(k, v); }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(n, fn) { this.listeners.set(n, fn); }
+    removeEventListener(n, fn) { if (this.listeners.get(n) === fn) this.listeners.delete(n); }
+    focus() { this.focused = true; }
+    set textContent(_v) { this.childNodes = []; }
+  }
+  const mkEnc = () => {
+    const ops = []; let arena = ""; const bins = []; let count = 0;
+    const u8 = (v) => ops.push(v & 255);
+    const u16 = (v) => { u8(v); u8(v >> 8); };
+    const u32 = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+    const u64 = (v) => { u32(v); u32(0); };
+    const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+    const str = (s) => { const off = arena.length; arena += s; v32(off); v32(s.length); };
+    const bin = (arr) => { const off = bins.length; for (const b of arr) bins.push(b); v32(off); v32(arr.length); };
+    return {
+      u8, u16, u32, u64, str, bin, op(c) { count++; u8(c); },
+      done(epoch = 1) {
+        const sb = te.encode(arena);
+        const out = new Uint8Array(24 + ops.length + sb.length + bins.length);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, 0x504f5742, true);
+        dv.setUint16(4, 4, true);
+        dv.setUint16(6, 1, true);
+        dv.setUint32(8, epoch, true);
+        dv.setUint32(12, count, true);
+        dv.setUint32(16, ops.length, true);
+        dv.setUint32(20, sb.length, true);
+        out.set(ops, 24);
+        out.set(sb, 24 + ops.length);
+        out.set(bins, 24 + ops.length + sb.length);
+        return out;
+      },
+    };
+  };
+  // ADOPT expects <input> (SSR has <span> -> mismatch!) and queues CMD_FOCUS(55), CMD_CAP(audio), CMD_FETCH(1).
+  const adopt = mkEnc();
+  adopt.op(13); adopt.u32(1); adopt.u32(0); adopt.u32(0); adopt.str("input"); adopt.u64(55);
+  adopt.op(24); adopt.u64(55);
+  adopt.op(38); adopt.u8(3); adopt.str(""); adopt.bin([1, 2, 3]);
+  adopt.op(18); adopt.u64(1); adopt.str("GET"); adopt.str("/api/boot"); adopt.str(""); adopt.bin([]); adopt.u16(0);
+  const adoptPatch = adopt.done(1);
+
+  // Remount clears root and creates <input> with key 55 (no postCmds re-emitted).
+  const remount = mkEnc();
+  remount.op(27);
+  remount.op(1); remount.u32(1); remount.str("input"); remount.u64(55);
+  remount.op(4); remount.u32(0); remount.u32(1);
+  const remountPatch = remount.done(2);
+
+  const origDoc = globalThis.document;
+  const origWarn = console.warn;
+  const origFetch = globalThis.fetch;
+  globalThis.document = {
+    createElement: (t) => new FakeEl(t, 1),
+    createTextNode: () => new FakeEl("#text", 3),
+  };
+  const warns = [];
+  console.warn = (...a) => warns.push(a.join(" "));
+  const caps = [];
+  globalThis.window.__bw_caps = { audio: (d) => caps.push([...d]) };
+  const fetched = [];
+  globalThis.fetch = async (url) => {
+    fetched.push(url);
+    return { status: 200, arrayBuffer: async () => new ArrayBuffer(0) };
+  };
+  try {
+    const root = new FakeEl("div");
+    root.appendChild(new FakeEl("span")); // stale SSR node
+    const calls = [];
+    const rt = {
+      wasmBytes: 0,
+      call(op, _id, input) {
+        calls.push({ op, len: input.byteLength });
+        if (op === 6) return adoptPatch;
+        if (op === 3) return remountPatch;
+        return new Uint8Array(0);
+      },
+    };
+    const inst = mountIsland(root, rt, 1, "m");
+    assert.equal(warns.length, 1);
+    assert.equal(root.childNodes[0].tagName, "INPUT");
+    assert.equal(root.childNodes[0].focused, true);
+    assert.deepEqual(caps, [[1, 2, 3]]);
+    // Allow lazy import("./blood-net.js") + runFetch microtasks to settle.
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(fetched, ["/api/boot"]);
+    inst.unmount();
+  } finally {
+    delete globalThis.window.__bw_caps;
+    globalThis.document = origDoc;
+    console.warn = origWarn;
+    globalThis.fetch = origFetch;
+  }
+}
+
+console.log("ok: test-v4.mjs (10/10 groups passed)");

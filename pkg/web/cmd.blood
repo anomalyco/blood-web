@@ -7,8 +7,10 @@ namespace web
 /// Persisted across `std.hot` HMR swaps via `Store.next_req`.
 @derive(Copy, Eq, Ord, Hash, Show, Wire)
 pub struct RequestId {
-    pub raw: u64
+    priv raw: u64
 }
+
+pub fn RequestId.raw(id: RequestId) -> u64 { id.raw }
 
 /// Pure HTTP request description passed to `Cmds.fetch`.
 @derive(Eq, Show, Wire)
@@ -141,13 +143,13 @@ pub fn Cmds.skip_draw<M>(mut c: Cmds<M>) {
 pub fn Cmds.is_skip_draw<M>(c: Cmds<M>) -> bool { c.skip }
 
 /// Runs a child reducer's commands, sharing the monotonic `RequestId` counter and lifting
-/// queued child messages into `M`.
+/// queued child messages into `M`. A child's `skip_draw()` does not propagate to the parent;
+/// the parent decides whether to skip rendering.
 pub fn Cmds.scope<M, C>(mut c: Cmds<M>, lift: (move C) -> M, body: (mut Cmds<C>) -> ()) {
     let child = cmds_with_next_req<C>(c.next_req)
     body(mut child)
-    let Cmds { queued, host, next_req, skip } = child
+    let Cmds { queued, host, next_req, skip: _ } = child
     c.next_req = next_req
-    if skip { c.skip = true }
     for hc in move host { c.host.push(move hc) }
     for cm in move queued { c.queued.push(lift(move cm)) }
 }
