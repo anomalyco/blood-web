@@ -96,6 +96,33 @@ pub fn is_safe_url(raw: str) -> bool {
     true
 }
 
+/// Returns true for non-empty `http:`, `https:`, and non-protocol-relative URLs
+/// free of ASCII control bytes (suitable for full-page `location.assign`).
+/// Matches `local_path` by rejecting `//` and `/\` (and leading `\`).
+priv fn is_safe_load_url(raw: str) -> bool {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    let s = raw.trim()
+    if s.is_empty() { return false }
+    let b0 = s.byte(0u64)
+    if b0 == '\\' { return false }
+    if b0 == '/' {
+        return !(s.len() >= 2u64 && (s.byte(1u64) == '/' || s.byte(1u64) == '\\'))
+    }
+    if !is_safe_url(s) { return false }
+    if b0 == '#' || b0 == '?' || b0 == '.' { return true }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' { return true }
+        if b == ':' {
+            return starts_with_ci(s, "https:") || starts_with_ci(s, "http:")
+        }
+    }
+    true
+}
+
 /// Validates an HTML/SVG attribute name, refusing `on*` handlers and `srcdoc`.
 pub fn is_safe_attr_name(name: str) -> bool {
     let n = name.len()

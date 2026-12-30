@@ -138,10 +138,41 @@ pub fn Cmds.abort<M>(mut c: Cmds<M>, id: RequestId) {
     })
 }
 
+priv const HOST_CMD_LOAD: u8 = 6u8
+priv const HOST_CMD_RELOAD: u8 = 7u8
+
 pub fn Cmds.navigate<M>(mut c: Cmds<M>, url: str, o: NavigateOptions = NavigateOptions {}) {
     c.host.push(HostCmd {
         kind: 4u8, key: "", method: "", url: url.clone(), content_type: "", body: [], id: 0u64, flag: o.replace,
     })
+}
+
+/// Navigates the browser to `url` with a full page load (`location.assign`).
+/// Accepts `http:`, `https:`, and non-protocol-relative URLs without ASCII control bytes;
+/// unsafe URLs (such as `javascript:`, `data:`, `vbscript:`, `//`, or `/\`) are ignored.
+pub fn Cmds.load<M>(mut c: Cmds<M>, url: str) {
+    if !is_safe_load_url(url) { return }
+    c.host.push(HostCmd {
+        kind: HOST_CMD_LOAD, key: "", method: "", url: url.trim().clone(), content_type: "", body: [], id: 0u64, flag: false,
+    })
+}
+
+/// Reloads the current document (`location.reload`).
+pub fn Cmds.reload<M>(mut c: Cmds<M>) {
+    c.host.push(HostCmd {
+        kind: HOST_CMD_RELOAD, key: "", method: "", url: "", content_type: "", body: [], id: 0u64, flag: false,
+    })
+}
+
+priv fn emit_page_nav_cmd(mut ops: OpBuffer, c: HostCmd) {
+    if c.kind == HOST_CMD_LOAD {
+        ops.body.push_byte(web.internal.OP_CMD_LOAD)
+        ops.push_str(c.url)
+        ops.count += 1u32
+    } else if c.kind == HOST_CMD_RELOAD {
+        ops.body.push_byte(web.internal.OP_CMD_RELOAD)
+        ops.count += 1u32
+    }
 }
 
 pub fn Cmds.canvas2d<M>(mut c: Cmds<M>, selector: str, move payload: Vec<u8>) {

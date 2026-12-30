@@ -12,6 +12,8 @@ pub struct TestApp<S, M> {
     priv fetches: Vec<(RequestId, Request)>
     priv aborted: Vec<RequestId>
     priv navigations: Vec<(str, bool)>
+    priv loads: Vec<str>
+    priv reloads: u64
 }
 
 priv fn parse_method(m: str) -> Method {
@@ -56,6 +58,10 @@ priv fn test_app_record<S, M>(mut t: TestApp<S, M>, move pending: Vec<HostCmd>) 
             t.aborted.push(RequestId { raw: hc.id })
         } else if hc.kind == 4u8 {
             t.navigations.push((move hc.url, hc.flag))
+        } else if hc.kind == HOST_CMD_LOAD {
+            t.loads.push(move hc.url)
+        } else if hc.kind == HOST_CMD_RELOAD {
+            t.reloads += 1u64
         }
     }
 }
@@ -139,6 +145,8 @@ pub fn TestApp.new<S: Storable, M: Storable, P: Default>(
         fetches: [],
         aborted: [],
         navigations: [],
+        loads: [],
+        reloads: 0u64,
     }
     if app.mount_fn is .Some(mf) {
         let cmds = cmds_with_next_req<M>(t.store.next_req)
@@ -187,6 +195,16 @@ pub fn TestApp.aborted<S, M>(t: TestApp<S, M>) -> [RequestId] {
 /// All `(url, replace)` calls emitted via `Cmds.navigate`, in order.
 pub fn TestApp.navigations<S, M>(t: TestApp<S, M>) -> [(str, bool)] {
     t.navigations.view_of()
+}
+
+/// All safe URLs emitted via `Cmds.load`, in order.
+pub fn TestApp.loads<S, M>(t: TestApp<S, M>) -> [str] {
+    t.loads.view_of()
+}
+
+/// Number of `Cmds.reload` calls emitted since initialization.
+pub fn TestApp.reloads<S, M>(t: TestApp<S, M>) -> u64 {
+    t.reloads
 }
 
 /// Delivers an HTTP reply for `id` through `App.listen`, matching the real host.
