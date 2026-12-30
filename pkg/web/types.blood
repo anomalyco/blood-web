@@ -138,6 +138,7 @@ pub enum Aria {
 
 /// Tier 1 declarative page actions that run with `blood-tap.js` and zero WASM.
 /// `Copy` sets `data-bw-copied="1"` for 1400 ms after a successful clipboard write (useful for styling icon-only buttons).
+/// `done` replaces the label only on text-only buttons; buttons with child elements or no text keep their content.
 @derive(Eq, Show)
 pub enum Tap {
     Copy { text: str, done: str = "Copied" }
