@@ -35,40 +35,10 @@ priv fn tree_is_oversized(t: Tree, live_nodes: u64, live_strs: u64) -> bool {
         || (t.strs.cap() > SPARE_STR_CAP && t.strs.cap() > live_strs * 4u64)
 }
 
-priv fn compact_tree(move t: Tree) -> Tree {
-    if !tree_is_oversized(t, t.nodes.len(), t.strs.len()) { return t }
-    let Tree { nodes, strs, attrs, handlers, extras, bound_nodes, first_root, last_root, root_count, has_memo } = t
-    let out_strs = std.bytes.Bytes.with_capacity(strs.len())
-    out_strs.push_bytes(strs.view_of())
-    let out_nodes = Vec.with_capacity<Node>(nodes.len())
-    for n in move nodes { out_nodes.push(n) }
-    let out_attrs = Vec.with_capacity<AttrRec>(attrs.len())
-    for a in move attrs { out_attrs.push(a) }
-    let out_handlers = Vec.with_capacity<HandlerSpec>(handlers.len())
-    for h in move handlers { out_handlers.push(h) }
-    let out_extras = Vec.with_capacity<NodeExtra>(extras.len())
-    for e in move extras { out_extras.push(move e) }
-    let out_bound = Vec.with_capacity<u32>(bound_nodes.len())
-    for b in move bound_nodes { out_bound.push(b) }
-    Tree {
-        nodes: move out_nodes,
-        strs: move out_strs,
-        attrs: move out_attrs,
-        handlers: move out_handlers,
-        extras: move out_extras,
-        bound_nodes: move out_bound,
-        first_root,
-        last_root,
-        root_count,
-        has_memo,
-    }
-}
-
 priv fn swap_current(mut r: Reconciler, move next: Tree) {
-    let live = compact_tree(move next)
-    let live_nodes = live.nodes.len()
-    let live_strs = live.strs.len()
-    let old = std.mem.replace(mut r.current, move live)
+    let live_nodes = next.nodes.len()
+    let live_strs = next.strs.len()
+    let old = std.mem.replace(mut r.current, move next)
     if tree_is_oversized(old, live_nodes, live_strs) {
         r.spare = Tree.new()
     } else {
