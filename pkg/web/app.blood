@@ -123,7 +123,7 @@ priv fn make_initial<S, M, P: Default>(
 
 /// Renders an app's SSR HTML inside a wrapper element with `data-bw-island`, `data-bw-props`,
 /// and `data-bw-build` (zero `<!--b:N-->` markers inside).
-pub fn View.mount<M, S: Wire, C, P: Wire + Default + Storable>(
+pub fn View.mount<M, S, C, P: Wire + Default + Storable>(
     mut v: View<M>,
     move app: App<S, C, P>,
     o: MountOptions = MountOptions {},
