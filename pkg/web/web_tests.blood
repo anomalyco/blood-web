@@ -710,8 +710,9 @@ test "web.host.dispatch handles a single App without Mounts" {
     let _ = web.host.dispatch(App.new("counter", c_draw, c_on), web.internal.HOST_CLOSE, h, 1u32, empty, mut scratch)
 }
 
-@derive(Default)
+@derive(Copy, Default)
 priv struct BareState { pub n: i32 = 0 }
+@derive(Copy)
 priv enum BareMsg { Bump, Chain }
 priv fn bare_mount(mut s: BareState, _env: Env, mut c: Cmds<BareMsg>) {
     s.n = 10

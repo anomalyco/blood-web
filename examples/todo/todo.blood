@@ -103,7 +103,7 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: web.Cmds<Msg>) {
         .Remove(id) => {
             for i in 0..s.items.len() {
                 if s.items[i].id == id {
-                    let _ = try { s.items.remove(i)? }
+                    let _removed = try { let _ = s.items.remove(i)?; true } catch { std.NotFound { .. } => false }
                     break
                 }
             }

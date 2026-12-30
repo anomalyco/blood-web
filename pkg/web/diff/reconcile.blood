@@ -67,7 +67,7 @@ pub fn Reconciler.take_spare(mut r: Reconciler) -> Tree {
     t
 }
 
-priv struct DiffCtx {
+priv struct DiffContext {
     next_id: u32
     ns: u8 = web.internal.NS_HTML
     tpls: TplCache
@@ -75,7 +75,7 @@ priv struct DiffCtx {
     subs: Vec<Option<MemoSub>>
 }
 
-priv fn alloc_id(mut ctx: DiffCtx) -> u32 {
+priv fn alloc_id(mut ctx: DiffContext) -> u32 {
     let id = ctx.next_id
     ctx.next_id += 1u32
     id
@@ -106,7 +106,7 @@ priv fn memo_free_siblings(t: Tree, first: u32, mut memos: MemoStore) {
     }
 }
 
-priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffCtx, mut ops: OpBuffer) -> u32 {
+priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffContext, mut ops: OpBuffer) -> u32 {
     let n = tree.nodes[idx]
     if n.kind is .Memo {
         return memo_create_detached(mut tree, idx, use_tpl, mut ctx, mut ops)
@@ -183,7 +183,7 @@ priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
     h
 }
 
-priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffCtx, mut ops: OpBuffer) -> u32 {
+priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffContext, mut ops: OpBuffer) -> u32 {
     let n = tree.nodes[idx]
     let sub_i = n.attr_off
     if sub_i != MEMO_RETAINED && sub_i.to_u64() < ctx.subs.len() {
@@ -213,7 +213,7 @@ priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
     h
 }
 
-priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
+priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffContext, mut ops: OpBuffer) {
     let prev_did = old_t.nodes[oi].dom_id
     let nn = new_t.nodes[ni]
     if nn.attr_off == MEMO_RETAINED {
@@ -257,7 +257,7 @@ priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u
     new_t.nodes[ni].dom_id = did
 }
 
-priv fn emit_create_chain(mut tree: Tree, first: u32, count: u32, parent_dom: u32, before_dom: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
+priv fn emit_create_chain(mut tree: Tree, first: u32, count: u32, parent_dom: u32, before_dom: u32, mut ctx: DiffContext, mut ops: OpBuffer) {
     let use_tpl = ctx.tpls.enabled && count >= 4u32
     let ch = first
     while ch != NO_NODE {
@@ -282,7 +282,7 @@ priv fn island_name(tree: Tree, n: Node) -> StrSpan {
     } else { StrSpan.empty() }
 }
 
-priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, place: HtmlPlace, mut ctx: DiffCtx, mut ops: OpBuffer) {
+priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, place: HtmlPlace, mut ctx: DiffContext, mut ops: OpBuffer) {
     let n = tree.nodes[idx]
     if n.kind is .Memo {
         let sub_i = n.attr_off.to_u64()
@@ -349,7 +349,7 @@ priv fn same_shape(ot: Tree, oi: u64, nt: Tree, ni: u64) -> bool {
     }
 }
 
-priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
+priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffContext, mut ops: OpBuffer) {
     let on = old_t.nodes[oi]
     let nn = new_t.nodes[ni]
     if nn.kind is .Memo {
@@ -536,7 +536,7 @@ priv fn diff_children(
     new_first: u32,
     nlen: u32,
     parent_dom: u32,
-    mut ctx: DiffCtx,
+    mut ctx: DiffContext,
     mut ops: OpBuffer,
 ) {
     if olen == 0u32 {
@@ -726,7 +726,7 @@ pub fn Reconciler.adopt_with_memos(mut r: Reconciler, move next: Tree, move subs
     r.next_dom_id = 1u32
     r.epoch += 1u32
     ops.clear(r.epoch)
-    let ctx = DiffCtx {
+    let ctx = DiffContext {
         next_id: 1u32,
         tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
         memos: MemoStore.new(),
@@ -741,7 +741,7 @@ pub fn Reconciler.adopt_with_memos(mut r: Reconciler, move next: Tree, move subs
         ord += 1u32
         ch = nxt
     }
-    let DiffCtx { next_id, tpls, memos, .. } = ctx
+    let DiffContext { next_id, tpls, memos, .. } = ctx
     r.next_dom_id = next_id
     r.tpls = move tpls
     r.memos = move memos
@@ -764,14 +764,14 @@ pub fn Reconciler.commit_with_memos(mut r: Reconciler, move next: Tree, move sub
             r.next_dom_id = 1u32
             MemoStore.clear(mut r.memos)
         }
-        let ctx = DiffCtx {
+        let ctx = DiffContext {
             next_id: r.next_dom_id,
                 tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
             memos: std.mem.replace(mut r.memos, MemoStore.new()),
             subs: move subs,
         }
         emit_create_chain(mut next, next.first_root, next.root_count, 0u32, 0u32, mut ctx, mut ops)
-        let DiffCtx { next_id, tpls, memos, .. } = ctx
+        let DiffContext { next_id, tpls, memos, .. } = ctx
         r.next_dom_id = next_id
         r.tpls = move tpls
         r.memos = move memos
@@ -780,7 +780,7 @@ pub fn Reconciler.commit_with_memos(mut r: Reconciler, move next: Tree, move sub
         r.force_clear = false
         return
     }
-    let ctx = DiffCtx {
+    let ctx = DiffContext {
         next_id: r.next_dom_id,
         tpls: std.mem.replace(mut r.tpls, TplCache.new(true)),
         memos: std.mem.replace(mut r.memos, MemoStore.new()),
@@ -791,7 +791,7 @@ pub fn Reconciler.commit_with_memos(mut r: Reconciler, move next: Tree, move sub
         mut next, next.first_root, next.root_count,
         0u32, mut ctx, mut ops,
     )
-    let DiffCtx { next_id, tpls, memos, .. } = ctx
+    let DiffContext { next_id, tpls, memos, .. } = ctx
     r.next_dom_id = next_id
     r.tpls = move tpls
     r.memos = move memos

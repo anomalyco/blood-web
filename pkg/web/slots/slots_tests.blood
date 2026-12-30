@@ -470,6 +470,7 @@ test "Branch set, set_instance, set_before, and clear" {
 
 // ── serve() ABI adapter test ────────────────────────────────────────────────
 
+@derive(Copy)
 priv struct CounterState {
     priv count: i64
     priv text_did: u32

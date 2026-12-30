@@ -114,11 +114,17 @@ priv fn build_server(cfg: Config, seq: u64) -> Result<(str, u64), str> needs { s
     .Ok((bin, ms))
 }
 
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    let _removed = try { std.sys.Fs.remove(path)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChild, u16, u64), str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client }
 {
     let pf = "${cfg.server_out_dir}/port.${seq}"
-    let _ = try { std.sys.Fs.remove(pf)? }
+    remove_if_exists(pf)
     let cmd = std.sys.command(bin)
     std.sys.in_dir(mut cmd, cfg.root_dir)
     std.sys.arg(mut cmd, "--port")
@@ -164,7 +170,7 @@ priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChi
                 http.Client.get("http://127.0.0.1:${port}/__health")?
             }
             if r is .Ok(resp) && resp.status == 200u16 {
-                let _ = try { std.sys.Fs.remove(pf)? }
+                remove_if_exists(pf)
                 let swap_ms = (std.perf.now_ns() - t0) / 1_000_000u64
                 return .Ok((move child, port, swap_ms))
             }
@@ -193,7 +199,9 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
         std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.os.Libc
     }
 {
-    let _ = try { std.sys.Fs.make_dir_all(cfg.server_out_dir)? }
+    let _created = try { std.sys.Fs.make_dir_all(cfg.server_out_dir)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
 
     // Initial builds
     let ch = compute_contract_hash(cfg.root_dir)
@@ -310,7 +318,7 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
                             let old_bin = std.mem.replace(mut active_bin, bin)
                             std.sys.Clock.sleep(std.time.millis(120i64))
                             match move old { .Some(oc) => oc.abort(), .None => () }
-                            if !old_bin.is_empty() { let _ = try { std.sys.Fs.remove(old_bin)? } }
+                            if !old_bin.is_empty() { remove_if_exists(old_bin) }
                             emit_dev("swap", std.json.encode(SwapEv {
                                 url: "/__bw_dev/todo.wasm?v=${seq}",
                                 build_id: seq,
@@ -381,7 +389,7 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
                             let old_bin = std.mem.replace(mut active_bin, bin)
                             std.sys.Clock.sleep(std.time.millis(120i64))
                             match move old { .Some(oc) => oc.abort(), .None => () }
-                            if !old_bin.is_empty() { let _ = try { std.sys.Fs.remove(old_bin)? } }
+                            if !old_bin.is_empty() { remove_if_exists(old_bin) }
                             emit_dev("server", std.json.encode(ServerEv {
                                 build_id: seq,
                                 elapsed_ms: sms,
@@ -448,7 +456,7 @@ pub fn run(config: Config)
         std.sys.Stdio.eprintln("[web.dev] supervisor listening on http://127.0.0.1:${port} (demo_edits=${cfg_sup.demo_edits_enabled})")
         scope {
             let t_srv = fork {
-                let _: Option<()> = try {
+                let _ran = try {
                     let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
                         addr: http.LOOPBACK,
                         port,
@@ -463,6 +471,16 @@ pub fn run(config: Config)
                     } {
                         srv.run()?
                     }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("[web.dev] supervisor HTTP server stopped with I/O error")
+                        false
+                    },
+                    _ => {
+                        std.sys.Stdio.eprintln("[web.dev] supervisor HTTP server failed")
+                        false
+                    },
                 }
                 Context.request_stop()
             }

@@ -186,15 +186,24 @@ priv fn add_home_page(mut site: web.build.Site, css_url: str, canonical: str) {
     }
 }
 
-priv fn add_demo_page(mut site: web.build.Site, css_url: str, counter_wasm: str, todo_wasm: str, canonical: str) {
+priv struct DemoPage {
+    pub css_url: str
+    pub counter_wasm: str
+    pub todo_wasm: str
+    pub canonical: str
+}
+
+priv fn add_demo_page(mut site: web.build.Site, page: DemoPage) {
+    let counter_wasm = page.counter_wasm
+    let todo_wasm = page.todo_wasm
     let head = web.Head {
         title: "Demo — blood-web",
         description: "Interactive zero-import Blood WebAssembly islands.",
-        canonical,
+        canonical: page.canonical,
         icons: web.Icons { svg: "/favicon.svg" },
         color_scheme: "dark light",
         theme_color: "#0b0909",
-        styles: [css_url.clone()],
+        styles: [page.css_url.clone()],
         preload: counter_wasm,
         social: site_social(),
         more: base_head_tags(),
@@ -329,7 +338,12 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
     let demo_canon = site.canonical("/demo/")
     let priv_canon = site.canonical("/privacy/")
     add_home_page(mut site, css_url, home_canon)
-    add_demo_page(mut site, css_url, counter_url, todo_url, demo_canon)
+    add_demo_page(mut site, .{
+        css_url: css_url.clone(),
+        counter_wasm: counter_url,
+        todo_wasm: todo_url,
+        canonical: demo_canon,
+    })
     add_privacy_page(mut site, css_url, priv_canon)
     add_not_found_page(mut site, css_url)
 

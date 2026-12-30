@@ -40,11 +40,13 @@ priv struct TplHit {
     pub node_count: u32
 }
 
+@derive(Copy)
 priv struct TplScan {
     hash: u64
     count: u32
 }
 
+@derive(Copy)
 priv struct TplCursor {
     node_i: u64
     attr_i: u64
