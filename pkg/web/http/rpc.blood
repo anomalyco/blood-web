@@ -10,6 +10,7 @@ namespace web.http
 pub struct RpcOptions {
     pub max_body_bytes: u64 = 1_048_576u64
     pub allowed_origin: str = ""
+    pub trust_forwarded_host: bool = false
     pub check_csrf: bool = true
     pub require_content_type: bool = true
 }
@@ -80,7 +81,7 @@ priv fn has_media_type(req: http.Request, expected: str) -> bool {
 priv fn check_rpc_guards(req: http.Request, expected_ct: str, o: RpcOptions) -> Option<http.Response> {
     let safe = is_safe_method(req.method())
     if o.check_csrf && !safe {
-        if !check_csrf(req, o.allowed_origin) {
+        if !check_csrf(req, o.allowed_origin, o.trust_forwarded_host) {
             return .Some(rpc_error_response(403u16, "CSRF check failed"))
         }
     }
@@ -153,8 +154,8 @@ pub fn handle_json<In: std.Json + Storable, Out: std.Json, Err: std.Json>(
 
 /// Validates CSRF, `Content-Type: application/x-blood-wire`, and `max_body_bytes`, then decodes
 /// `In` via `web.decode`. Returns `426` on `WireError.SchemaMismatch` and `400` on other errors.
-/// For untrusted input, `In` should avoid `Vec<T>` of zero-byte types (unbounded loop count on
-/// small payloads) and `std.OrderedMap` (unseeded hash on untrusted keys).
+/// Zero-byte `Vec` and `std.OrderedMap` elements are capped at 4,096 total per `WireIn` decode;
+/// for untrusted input, `In` should still avoid `std.OrderedMap` (unseeded hash on untrusted keys).
 pub fn decode_wire_req<In: web.Wire>(
     req: http.Request,
     o: RpcOptions = RpcOptions {},
@@ -196,8 +197,8 @@ pub fn encode_wire_reply<Out: web.Wire, Err: web.Wire>(reply: RpcReply<Out, Err>
 
 /// Convenience wrapper combining `decode_wire_req` and `encode_wire_reply` for pure handlers.
 /// For handlers with `needs` or `fails`, call `decode_wire_req` and `encode_wire_reply` directly.
-/// For untrusted input, `In` should avoid `Vec<T>` of zero-byte types (unbounded loop count on
-/// small payloads) and `std.OrderedMap` (unseeded hash on untrusted keys).
+/// Zero-byte `Vec` and `std.OrderedMap` elements are capped at 4,096 total per `WireIn` decode;
+/// for untrusted input, `In` should still avoid `std.OrderedMap` (unseeded hash on untrusted keys).
 pub fn handle_wire<In: web.Wire + Storable, Out: web.Wire, Err: web.Wire>(
     req: http.Request,
     o: RpcOptions = RpcOptions {},

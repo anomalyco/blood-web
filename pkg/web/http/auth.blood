@@ -19,6 +19,7 @@ pub struct SessionCookieOptions {
 @derive(Eq, Show)
 pub struct CsrfOptions {
     pub allowed_origin: str = ""
+    pub trust_forwarded_host: bool = false
     pub require_json: bool = false
 }
 
@@ -112,7 +113,7 @@ pub fn check_mutation_csrf(
         _ => {},
     }
     if cred is .Bearer(_) { return true }
-    if !check_csrf(req, o.allowed_origin) { return false }
+    if !check_csrf(req, o.allowed_origin, o.trust_forwarded_host) { return false }
     if o.require_json {
         let ct = req.header("Content-Type") ?? ""
         let semi = ct.find(";") ?? ct.len()
