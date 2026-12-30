@@ -37,6 +37,7 @@ pub fn RpcReply.err<Out, Err>(status: u16, move error: Err) -> RpcReply<Out, Err
 @derive(std.Json)
 priv struct RpcErrorBody {
     pub error: str
+    pub rpc: str
 }
 
 /// Builds a JSON `http.Response` with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
@@ -55,9 +56,11 @@ pub fn wire_response(status: u16, move body: Vec<u8>) -> http.Response {
         .with_header("X-Content-Type-Options", "nosniff")
 }
 
-/// Builds a safely escaped `{"error": ...}` JSON response with `no-store` and `nosniff`.
+/// Builds a safely escaped `{"error": ...,"rpc":"guard"}` JSON response with `no-store` and
+/// `nosniff`. The `"rpc":"guard"` marker tells `web.decode_json` to skip `RpcError.Domain`
+/// decoding and map the response by HTTP status instead.
 pub fn rpc_error_response(status: u16, message: str) -> http.Response {
-    json_response(status, std.json.encode(RpcErrorBody { error: message.clone() }))
+    json_response(status, std.json.encode(RpcErrorBody { error: message.clone(), rpc: "guard" }))
 }
 
 priv fn is_safe_method(m: http.Method) -> bool {
@@ -116,11 +119,22 @@ pub fn decode_json_req<In: std.Json>(
 }
 
 /// Encodes an `RpcReply` as a JSON `http.Response` with `no-store` and `nosniff`.
+/// Returns a `500` guard error if `OkStatus` is outside `200..=299` or `Err` is outside `400..=599`.
 pub fn encode_json_reply<Out: std.Json, Err: std.Json>(reply: RpcReply<Out, Err>) -> http.Response {
     match reply {
         .Ok(v) => json_response(200u16, std.json.encode(v)),
-        .OkStatus(status, v) => json_response(status, std.json.encode(v)),
-        .Err(status, e) => json_response(status, std.json.encode(e)),
+        .OkStatus(status, v) => {
+            if status < 200u16 || status > 299u16 {
+                return rpc_error_response(500u16, "invalid response status")
+            }
+            json_response(status, std.json.encode(v))
+        },
+        .Err(status, e) => {
+            if status < 400u16 || status > 599u16 {
+                return rpc_error_response(500u16, "invalid error status")
+            }
+            json_response(status, std.json.encode(e))
+        },
     }
 }
 
@@ -139,6 +153,8 @@ pub fn handle_json<In: std.Json + Storable, Out: std.Json, Err: std.Json>(
 
 /// Validates CSRF, `Content-Type: application/x-blood-wire`, and `max_body_bytes`, then decodes
 /// `In` via `web.decode`. Returns `426` on `WireError.SchemaMismatch` and `400` on other errors.
+/// For untrusted input, `In` should avoid `Vec<T>` of zero-byte types (unbounded loop count on
+/// small payloads) and `std.OrderedMap` (unseeded hash on untrusted keys).
 pub fn decode_wire_req<In: web.Wire>(
     req: http.Request,
     o: RpcOptions = RpcOptions {},
@@ -156,20 +172,32 @@ pub fn decode_wire_req<In: web.Wire>(
 /// Encodes an `RpcReply` as a `web.Wire` `http.Response` with `no-store` and `nosniff`.
 /// `Ok`/`OkStatus` carry raw `web.encode(out)`; `Err` carries `"bww:<hex>"` plain text so
 /// binary domain errors survive `NetError.Status(u16, str)` while keeping real HTTP status codes.
+/// Returns a `500` guard error if `OkStatus` is outside `200..=299` or `Err` is outside `400..=599`.
 pub fn encode_wire_reply<Out: web.Wire, Err: web.Wire>(reply: RpcReply<Out, Err>) -> http.Response {
     match reply {
         .Ok(v) => wire_response(200u16, web.encode<Out>(v)),
-        .OkStatus(status, v) => wire_response(status, web.encode<Out>(v)),
-        .Err(status, e) =>
+        .OkStatus(status, v) => {
+            if status < 200u16 || status > 299u16 {
+                return rpc_error_response(500u16, "invalid response status")
+            }
+            wire_response(status, web.encode<Out>(v))
+        },
+        .Err(status, e) => {
+            if status < 400u16 || status > 599u16 {
+                return rpc_error_response(500u16, "invalid error status")
+            }
             http.Response.text(status, web.encode_wire_error<Err>(e))
                 .with_content_type("text/plain; charset=utf-8")
                 .with_header("Cache-Control", "no-store")
-                .with_header("X-Content-Type-Options", "nosniff"),
+                .with_header("X-Content-Type-Options", "nosniff")
+        },
     }
 }
 
 /// Convenience wrapper combining `decode_wire_req` and `encode_wire_reply` for pure handlers.
 /// For handlers with `needs` or `fails`, call `decode_wire_req` and `encode_wire_reply` directly.
+/// For untrusted input, `In` should avoid `Vec<T>` of zero-byte types (unbounded loop count on
+/// small payloads) and `std.OrderedMap` (unseeded hash on untrusted keys).
 pub fn handle_wire<In: web.Wire + Storable, Out: web.Wire, Err: web.Wire>(
     req: http.Request,
     o: RpcOptions = RpcOptions {},

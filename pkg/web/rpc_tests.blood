@@ -68,6 +68,13 @@ test "Endpoint builds empty, query, JSON, and Wire requests with options" {
     let with_q = Endpoint.get<Vec<Item>, ItemErr>("/api/items?v=1")
     assert with_q.request_query([("p", "2")]).url == "/api/items?v=1&p=2"
 
+    // Fragment (including any '?' inside it) is stripped before appending query pairs.
+    let with_frag = Endpoint.get<Vec<Item>, ItemErr>("/items#sec?x=1")
+    assert with_frag.request_query([("p", "2")]).url == "/items?p=2"
+    assert with_frag.request_query([]).url == "/items"
+    let with_q_frag = Endpoint.get<Vec<Item>, ItemErr>("/items?v=1#sec")
+    assert with_q_frag.request_query([("p", "2")]).url == "/items?v=1&p=2"
+
     let rj = CREATE_ITEM_JSON.request_json(
         CreateItem { title: "Milk", count: 2u32 },
         RpcOptions { headers: [("X-Trace", "t1")], timeout_ms: 0u32 },
@@ -96,12 +103,22 @@ test "Endpoint builds empty, query, JSON, and Wire requests with options" {
         _ => assert false,
     }
 
-    // Caller-supplied Accept / Content-Type is not duplicated.
+    // Caller-supplied Accept / Content-Type is not duplicated, and content-type casing is normalized.
     let rw_custom = wep.request_wire(
         CreateItem { title: "Tea", count: 1u32 },
-        RpcOptions { headers: [("Accept", "application/octet-stream"), ("Content-Type", "application/x-blood-wire; v=1")] },
+        RpcOptions { headers: [("Accept", "application/octet-stream"), ("content-type", "application/x-blood-wire; v=1")] },
     )
     assert rw_custom.headers.len() == 2u64
+    assert find_header(rw_custom.headers.view_of(), "Content-Type") == .Some("application/x-blood-wire; v=1")
+    assert find_header(rw_custom.headers.view_of(), "content-type") is .None
+
+    let rj_custom = CREATE_ITEM_JSON.request_json(
+        CreateItem { title: "Tea", count: 1u32 },
+        RpcOptions { headers: [("content-type", "application/merge-patch+json")] },
+    )
+    assert rj_custom.headers.len() == 2u64
+    assert find_header(rj_custom.headers.view_of(), "Content-Type") == .Some("application/merge-patch+json")
+    assert find_header(rj_custom.headers.view_of(), "content-type") is .None
 
     // Other HTTP method constructors.
     assert Endpoint.put<CreateItem, Item, ItemErr>("/api/items/1").method == .Put
@@ -158,9 +175,9 @@ test "decode_wire and decode_wire_ok round-trip values, bww: Domain errors, and 
     assert decode_wire_ok<Item>(.Err(.Status(409u16, lossy))) is .Err(.Conflict(_))
 
     // Corrupt bww: or wrong-schema bww: falls back to HTTP status mapping.
-    assert wep.decode_wire(.Err(.Status(400u16, "bww:xyz"))) is .Err(.BadRequest(_))
+    assert wep.decode_wire(.Err(.Status(400u16, "bww:xyz"))) is .Err(.BadRequest(400u16, _))
     let wrong_err = encode_wire_error(OtherWire { flag: false })
-    assert wep.decode_wire(.Err(.Status(422u16, wrong_err))) is .Err(.BadRequest(_))
+    assert wep.decode_wire(.Err(.Status(422u16, wrong_err))) is .Err(.BadRequest(422u16, _))
 
     // 5xx with bww: still maps to Server.
     assert wep.decode_wire(.Err(.Status(503u16, encoded_err))) is .Err(.Server(503u16, _))
@@ -182,14 +199,14 @@ test "RpcError maps HTTP statuses, is_auth, is_retryable, status, and Wire round
     let e503 = decode_json<Item, ItemErr>(.Err(.Status(503u16, "down")))
     let e504 = decode_json<Item, ItemErr>(.Err(.Status(504u16, "gt")))
 
-    assert e400 == .Err(.BadRequest("bad"))
+    assert e400 == .Err(.BadRequest(400u16, "bad"))
     assert e401 == .Err(.Unauthorized("unauth"))
     assert e403 == .Err(.Forbidden("forbid"))
     assert e404 == .Err(.NotFound("gone"))
     assert e409 == .Err(.Conflict("dup"))
-    assert e413 == .Err(.BadRequest("big"))
-    assert e415 == .Err(.BadRequest("ct"))
-    assert e422 == .Err(.BadRequest("val"))
+    assert e413 == .Err(.BadRequest(413u16, "big"))
+    assert e415 == .Err(.BadRequest(415u16, "ct"))
+    assert e422 == .Err(.BadRequest(422u16, "val"))
     assert e426 == .Err(.Net(.Status(426u16, "upgrade")))
     assert e429 == .Err(.RateLimited("slow"))
     assert e500 == .Err(.Server(500u16, "boom"))
@@ -209,12 +226,18 @@ test "RpcError maps HTTP statuses, is_auth, is_retryable, status, and Wire round
     let to: RpcError<ItemErr> = .Net(.Timeout)
     let ab: RpcError<ItemErr> = .Net(.Aborted)
     let dom: RpcError<ItemErr> = .Domain(422u16, ItemErr { code: "bad", field: "title" })
+    let dom401: RpcError<ItemErr> = .Domain(401u16, ItemErr { code: "expired", field: "token" })
+    let dom403: RpcError<ItemErr> = .Domain(403u16, ItemErr { code: "denied", field: "role" })
+    let dom429: RpcError<ItemErr> = .Domain(429u16, ItemErr { code: "quota", field: "user" })
     let st426: RpcError<ItemErr> = .Net(.Status(426u16, "up"))
 
-    assert u.is_auth() && f.is_auth() && !nf.is_auth() && !dom.is_auth()
-    assert rl.is_retryable() && s502.is_retryable() && s503.is_retryable() && s504.is_retryable()
+    assert u.is_auth() && f.is_auth() && dom401.is_auth() && dom403.is_auth()
+    assert !nf.is_auth() && !dom.is_auth() && !dom429.is_auth()
+    assert rl.is_retryable() && dom429.is_retryable()
+    assert s502.is_retryable() && s503.is_retryable() && s504.is_retryable()
     assert off.is_retryable() && to.is_retryable()
-    assert !s500.is_retryable() && !ab.is_retryable() && !u.is_retryable() && !dom.is_retryable()
+    assert !s500.is_retryable() && !ab.is_retryable() && !u.is_retryable()
+    assert !dom.is_retryable() && !dom401.is_retryable() && !dom403.is_retryable()
 
     assert u.status() == .Some(401u16)
     assert f.status() == .Some(403u16)
@@ -225,7 +248,10 @@ test "RpcError maps HTTP statuses, is_auth, is_retryable, status, and Wire round
     assert st426.status() == .Some(426u16)
     assert off.status() is .None
     assert (RpcError<ItemErr>.Conflict("c")).status() == .Some(409u16)
-    assert (RpcError<ItemErr>.BadRequest("b")).status() == .Some(400u16)
+    assert (RpcError<ItemErr>.BadRequest(400u16, "b")).status() == .Some(400u16)
+    assert (RpcError<ItemErr>.BadRequest(413u16, "b")).status() == .Some(413u16)
+    assert (RpcError<ItemErr>.BadRequest(415u16, "b")).status() == .Some(415u16)
+    assert (RpcError<ItemErr>.BadRequest(422u16, "b")).status() == .Some(422u16)
 
     // Wire round-trip for RpcError<ItemErr>.
     let bytes = encode(dom.clone())

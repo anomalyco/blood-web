@@ -36,25 +36,29 @@ pub enum RpcError<E> {
     /// HTTP 429.
     RateLimited(str)
     /// HTTP 400, 413, 415, or 422 when not decoded as `Domain`.
-    BadRequest(str)
+    BadRequest(u16, str)
     /// HTTP 5xx.
     Server(u16, str)
     /// Transport failure (offline, timeout, aborted, decode, or other HTTP status).
     Net(NetError)
 }
 
-/// True for authentication or authorization failures (401 or 403).
+/// True for authentication or authorization failures (401 or 403, including `Domain`).
 pub fn RpcError.is_auth<E>(e: RpcError<E>) -> bool {
     match e {
         .Unauthorized(_) | .Forbidden(_) => true,
+        .Domain(code, _) => code == 401u16 || code == 403u16,
         _ => false,
     }
 }
 
-/// True for transient errors safe to retry (429, 502, 503, 504, offline, or timeout).
+/// True for transient errors (429, 502, 503, 504, offline, or timeout); retry only idempotent
+/// requests, or use an idempotency key, since `Offline`, `Timeout`, 502, and 504 can follow a
+/// committed write.
 pub fn RpcError.is_retryable<E>(e: RpcError<E>) -> bool {
     match e {
         .RateLimited(_) => true,
+        .Domain(code, _) => code == 429u16,
         .Server(code, _) => code == 502u16 || code == 503u16 || code == 504u16,
         .Net(.Offline) | .Net(.Timeout) => true,
         _ => false,
@@ -70,7 +74,7 @@ pub fn RpcError.status<E>(e: RpcError<E>) -> Option<u16> {
         .NotFound(_) => .Some(404u16),
         .Conflict(_) => .Some(409u16),
         .RateLimited(_) => .Some(429u16),
-        .BadRequest(_) => .Some(400u16),
+        .BadRequest(code, _) => .Some(code),
         .Server(code, _) => .Some(code),
         .Net(.Status(code, _)) => .Some(code),
         .Net(_) => .None,
@@ -84,7 +88,7 @@ priv fn map_status_error<E>(code: u16, body: str) -> RpcError<E> {
     if code == 409u16 { return .Conflict(body.clone()) }
     if code == 429u16 { return .RateLimited(body.clone()) }
     if code == 400u16 || code == 413u16 || code == 415u16 || code == 422u16 {
-        return .BadRequest(body.clone())
+        return .BadRequest(code, body.clone())
     }
     if code >= 500u16 && code < 600u16 {
         return .Server(code, body.clone())
@@ -167,7 +171,11 @@ priv fn build_rpc_headers(default_ct: str, default_accept: str, extra: [(str, st
         out.push(("Accept", default_accept.clone()))
     }
     for i in 0..extra.len() {
-        out.push((extra[i].0.clone(), extra[i].1.clone()))
+        if eq_ci(extra[i].0, "content-type") {
+            out.push(("Content-Type", extra[i].1.clone()))
+        } else {
+            out.push((extra[i].0.clone(), extra[i].1.clone()))
+        }
     }
     out
 }
@@ -180,10 +188,12 @@ priv fn accept_for(codec: RpcCodec) -> str {
 }
 
 priv fn encode_query_url(path: str, pairs: [(str, str)]) -> str {
-    if pairs.is_empty() { return path.clone() }
-    let out = std.bytes.Bytes.with_capacity(path.len() + 32u64)
-    out.push_str(path)
-    out.push_byte(if path.contains("?") { '&' } else { '?' })
+    let hash = path.find("#") ?? path.len()
+    let base = path[0u64..hash]
+    if pairs.is_empty() { return base.clone() }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 32u64)
+    out.push_str(base)
+    out.push_byte(if base.contains("?") { '&' } else { '?' })
     for i in 0..pairs.len() {
         if i > 0u64 { out.push_byte('&') }
         push_form_encoded(mut out, pairs[i].0)
@@ -207,7 +217,8 @@ pub fn Endpoint.request_empty<In, Out, Err>(
     }
 }
 
-/// Builds a bodyless `Request` appending form-urlencoded query `pairs` to `ep.path`.
+/// Builds a bodyless `Request` appending form-urlencoded query `pairs` to `ep.path`,
+/// stripping any `#fragment` before checking for `?` and appending pairs.
 pub fn Endpoint.request_query<In, Out, Err>(
     ep: Endpoint<In, Out, Err>,
     pairs: [(str, str)],
@@ -257,10 +268,22 @@ pub fn encode_wire_error<Err: Wire>(err: Err) -> str {
     "${WIRE_ERROR_PREFIX}${hex_encode(encode<Err>(err))}"
 }
 
+@derive(std.Json)
+priv struct GuardEnvelope {
+    pub rpc: str
+}
+
 priv fn decode_json_status<Err: std.Json>(code: u16, body: str) -> RpcError<Err> {
     if code >= 400u16 && code < 500u16 {
-        if try { std.json.decode<Err>(body)? } is .Ok(e) {
-            return .Domain(code, move e)
+        let is_guard = if try { std.json.decode<GuardEnvelope>(body)? } is .Ok(g) {
+            g.rpc == "guard"
+        } else {
+            false
+        }
+        if !is_guard {
+            if try { std.json.decode<Err>(body)? } is .Ok(e) {
+                return .Domain(code, move e)
+            }
         }
     }
     map_status_error<Err>(code, body)
@@ -288,7 +311,9 @@ priv fn decode_wire_ok_body<Out: Wire, Err>(body: [u8]) -> Result<Out, RpcError<
 }
 
 /// Decodes a JSON RPC response, parsing `4xx` bodies as `RpcError.Domain(code, Err)` when valid
-/// and otherwise mapping HTTP status codes to `RpcError` variants.
+/// and otherwise mapping HTTP status codes to `RpcError` variants. JSON objects carrying
+/// `"rpc":"guard"` (emitted by `web.http.rpc_error_response`) skip `Domain` decoding and fall
+/// straight through to standard status mapping.
 pub fn decode_json<Out: std.Json, Err: std.Json>(
     res: Result<Response, NetError>,
 ) -> Result<Out, RpcError<Err>> {

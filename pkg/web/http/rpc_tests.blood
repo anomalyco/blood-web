@@ -16,6 +16,11 @@ priv struct EchoErr {
     pub reason: str
 }
 
+@derive(Eq, Show, std.Json)
+priv struct GenericErr {
+    pub error: str
+}
+
 @derive(Copy, Eq, Show, web.Wire)
 priv struct WrongWire {
     pub n: u64
@@ -87,14 +92,64 @@ priv fn assert_no_store_nosniff(res: http.TestRes) {
     assert res.header("x-content-type-options") == .Some("nosniff")
 }
 
-test "rpc_error_response escapes message and sets security headers" {
+test "rpc_error_response escapes message, marks guard, and sets security headers" {
     let resp = rpc_error_response(400u16, "bad \"quote\" \\ slash")
     assert resp.status == 400u16
     assert resp.content_type == "application/json; charset=utf-8"
     assert resp.header("Cache-Control") == .Some("no-store")
     assert resp.header("X-Content-Type-Options") == .Some("nosniff")
     let raw = std.text.from_utf8_lossy(resp.body.as_bytes())
-    assert raw == "{\"error\":\"bad \\\"quote\\\" \\\\ slash\"}"
+    assert raw == "{\"error\":\"bad \\\"quote\\\" \\\\ slash\",\"rpc\":\"guard\"}"
+
+    // Guard marker prevents decode_json from treating rpc_error_response as Domain
+    // even when Err matches {"error": str}.
+    let csrf = rpc_error_response(403u16, "CSRF check failed")
+    let csrf_body = std.text.from_utf8_lossy(csrf.body.as_bytes())
+    let decoded = web.decode_json<EchoOut, GenericErr>(.Err(.Status(csrf.status, csrf_body.clone())))
+    assert decoded == .Err(.Forbidden(csrf_body))
+
+    // Non-guard {"error": ...} bodies still decode as Domain.
+    let app_err = "{\"error\":\"not allowed\"}"
+    assert web.decode_json<EchoOut, GenericErr>(.Err(.Status(403u16, app_err)))
+        == .Err(.Domain(403u16, GenericErr { error: "not allowed" }))
+    let other_rpc = "{\"error\":\"not allowed\",\"rpc\":\"app\"}"
+    assert web.decode_json<EchoOut, GenericErr>(.Err(.Status(403u16, other_rpc)))
+        == .Err(.Domain(403u16, GenericErr { error: "not allowed" }))
+}
+
+test "encode_json_reply and encode_wire_reply validate RpcReply status ranges" {
+    let out = EchoOut { greeting: "ok" }
+    let err = EchoErr { reason: "nope" }
+    let bad_ok_body = "{\"error\":\"invalid response status\",\"rpc\":\"guard\"}"
+    let bad_err_body = "{\"error\":\"invalid error status\",\"rpc\":\"guard\"}"
+
+    assert encode_json_reply<EchoOut, EchoErr>(.OkStatus(200u16, out.clone())).status == 200u16
+    assert encode_json_reply<EchoOut, EchoErr>(.OkStatus(299u16, out.clone())).status == 299u16
+    let j_ok_lo = encode_json_reply<EchoOut, EchoErr>(.OkStatus(199u16, out.clone()))
+    let j_ok_hi = encode_json_reply<EchoOut, EchoErr>(.OkStatus(300u16, out.clone()))
+    assert j_ok_lo.status == 500u16 && std.text.from_utf8_lossy(j_ok_lo.body.as_bytes()) == bad_ok_body
+    assert j_ok_hi.status == 500u16 && std.text.from_utf8_lossy(j_ok_hi.body.as_bytes()) == bad_ok_body
+
+    assert encode_json_reply<EchoOut, EchoErr>(.Err(400u16, err.clone())).status == 400u16
+    assert encode_json_reply<EchoOut, EchoErr>(.Err(599u16, err.clone())).status == 599u16
+    let j_err_lo = encode_json_reply<EchoOut, EchoErr>(.Err(399u16, err.clone()))
+    let j_err_hi = encode_json_reply<EchoOut, EchoErr>(.Err(600u16, err.clone()))
+    assert j_err_lo.status == 500u16 && std.text.from_utf8_lossy(j_err_lo.body.as_bytes()) == bad_err_body
+    assert j_err_hi.status == 500u16 && std.text.from_utf8_lossy(j_err_hi.body.as_bytes()) == bad_err_body
+
+    assert encode_wire_reply<EchoOut, EchoErr>(.OkStatus(200u16, out.clone())).status == 200u16
+    assert encode_wire_reply<EchoOut, EchoErr>(.OkStatus(299u16, out.clone())).status == 299u16
+    let w_ok_lo = encode_wire_reply<EchoOut, EchoErr>(.OkStatus(199u16, out.clone()))
+    let w_ok_hi = encode_wire_reply<EchoOut, EchoErr>(.OkStatus(300u16, out))
+    assert w_ok_lo.status == 500u16 && std.text.from_utf8_lossy(w_ok_lo.body.as_bytes()) == bad_ok_body
+    assert w_ok_hi.status == 500u16 && std.text.from_utf8_lossy(w_ok_hi.body.as_bytes()) == bad_ok_body
+
+    assert encode_wire_reply<EchoOut, EchoErr>(.Err(400u16, err.clone())).status == 400u16
+    assert encode_wire_reply<EchoOut, EchoErr>(.Err(599u16, err.clone())).status == 599u16
+    let w_err_lo = encode_wire_reply<EchoOut, EchoErr>(.Err(399u16, err.clone()))
+    let w_err_hi = encode_wire_reply<EchoOut, EchoErr>(.Err(600u16, err))
+    assert w_err_lo.status == 500u16 && std.text.from_utf8_lossy(w_err_lo.body.as_bytes()) == bad_err_body
+    assert w_err_hi.status == 500u16 && std.text.from_utf8_lossy(w_err_hi.body.as_bytes()) == bad_err_body
 }
 
 test "JSON RPC enforces CSRF 403, bearer bypass, 415, 413, 400, and round-trips end-to-end" {
