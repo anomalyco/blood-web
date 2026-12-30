@@ -206,10 +206,10 @@ test "server post checks csrf, then the user, then the same validation" {
 
 test "load shows errors, retries, and ignores replies to older attempts" {
     let s = State.open("path=/&user=dax")
-    let r1 = web.RequestId { raw: 1u64 }
-    let r2 = web.RequestId { raw: 2u64 }
-    let r3 = web.RequestId { raw: 3u64 }
-    let r4 = web.RequestId { raw: 4u64 }
+    let r1 = web.internal.request_id(1u64)
+    let r2 = web.internal.request_id(2u64)
+    let r3 = web.internal.request_id(3u64)
+    let r4 = web.internal.request_id(4u64)
     let mc = web.internal.cmds_from<Msg>(1u64)
     on_mount(mut s, web.Env {}, mut mc)
     assert web.internal.host_cmd_count(mc) == 1u64

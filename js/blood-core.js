@@ -418,6 +418,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       const iw = new Writer(64).u8(tag);
       if (tag === 1) iw.str(id).str(name).str(data);
       else if (tag === 2) iw.u32(retry);
+      else if (tag === 3) iw.u16(retry);
       const inner = iw.done();
       const msg = new Writer(16 + key.length + inner.byteLength).u8(4).str(key).bytes(inner).done();
       const patch = rt.call(ABI.EVENT, islandId, msg, `SSE:${key}`);
@@ -887,7 +888,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       for (const e of templates.values()) if (e.refs) e.refs.fill(null);
     }
 
-    if (mismatch) return { ok: false, adopted, created, ops: count, restoreMeta };
+    if (mismatch) return { ok: false, adopted, created, ops: count, restoreMeta, postCmds };
     if (aims) withMotion(curGen, (m) => m.measure(aims));
     else if (motion && !quiet && reason !== "layout" && reason !== "frame") motion.clearAims();
     if (needFrame === true) withMotion(curGen, (m) => m.setNeedFrame(true));
@@ -912,9 +913,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     const adoptPatch = rt.call(ABI.ADOPT, islandId, EMPTY, "ADOPT");
     bootRes = applyPatch(adoptPatch, "adopt");
     if (!bootRes.ok) {
+      const deferred = bootRes.postCmds;
       console.warn("blood-web: SSR mismatch; remounting island", partName);
       const remount = rt.call(ABI.COMMIT, islandId, new Uint8Array([1]), "COMMIT:remount");
       bootRes = applyPatch(remount, "remount");
+      if (deferred) for (const fn of deferred) fn();
     }
   } else {
     const mountPatch = rt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:mount");

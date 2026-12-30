@@ -78,8 +78,13 @@ priv fn net_draw_v2(s: NetStateV2, mut v: View<NetMsg>) {
     v.span { v => v.text("${s.r1}") }
 }
 
+priv fn net_mount_v2(mut s: NetStateV2, _env: Env, mut c: Cmds<NetMsg>) {
+    s.r1 = c.fetch(Request.get("/boot-v2")).raw
+    s.log.push("mounted")
+}
+
 priv fn net_app_v2() -> App<NetStateV2, NetMsg> {
-    App.new("net", net_draw_v2, net_on_v2).listen(net_listen_v2)
+    App.new("net", net_draw_v2, net_on_v2).on_mount(net_mount_v2).listen(net_listen_v2)
 }
 
 priv fn call_net(op: u32, h: u64, input: [u8]) -> Vec<u8> {
@@ -157,16 +162,40 @@ test "Request and RequestId round-trip through Wire and Cmds/Subs.scope compose"
         let b = cc.fetch(Request.get("/b"))
         b_raw = b.raw
         cc.send(7u64)
+        cc.skip_draw()
     }
+    // Child skip_draw() must not leak to the parent.
+    assert !c.is_skip_draw()
     let d = c.fetch(Request.get("/d"))
     assert a.raw == 1u64 && b_raw == 2u64 && d.raw == 3u64
     assert c.queued == ["child:7"]
 
-    let sub = subs_route<str>(.Timer { key: "poll" }, [])
-    sub.scope<str, u64>({ move n => "t:${n}" }) { cs =>
-        cs.after("poll", std.time.seconds(1), 5u64)
+    // Length-prefixed Subs.scope isolates siblings, nested scopes, and delimiter-containing keys.
+    let col = subs_collect<str>(false)
+    col.scope<str, u64>("a", { move n => "a:${n}" }) { cs =>
+        cs.after("b:c", std.time.seconds(1), 1u64)
+        cs.events("feed", "/e1") { move _ev => 10u64 }
     }
-    assert sub.routed == ["t:5"]
+    col.scope<str, u64>("a:b", { move n => "ab:${n}" }) { cs =>
+        cs.after("c", std.time.seconds(1), 2u64)
+        cs.events("feed", "/e2") { move _ev => 20u64 }
+    }
+    col.after("1:a3:b:c", std.time.seconds(1), "root")
+    assert col.core.timer_decls.len() == 3u64
+    assert col.core.timer_decls[0u64].key != col.core.timer_decls[1u64].key
+    assert col.core.timer_decls[0u64].key != col.core.timer_decls[2u64].key
+    assert col.core.sse_decls[0u64].key != col.core.sse_decls[1u64].key
+
+    let k_a = col.core.timer_decls[0u64].key.clone()
+    let sub = subs_route<str>(.Timer { key: k_a }, [])
+    sub.scope<str, u64>("a", { move n => "a:${n}" }) { cs =>
+        cs.after("b:c", std.time.seconds(1), 5u64)
+    }
+    sub.scope<str, u64>("a:b", { move n => "ab:${n}" }) { cs =>
+        cs.after("c", std.time.seconds(1), 6u64)
+    }
+    sub.after("1:a3:b:c", std.time.seconds(1), "root")
+    assert sub.routed == ["a:5"]
 }
 
 test "SSR View.mount emits data-bw-feat=net when App.listen declares subscriptions" {
@@ -212,13 +241,17 @@ test "HMR RESTORE reconciles live RequestIds, delivers missing as Aborted, and k
     let s4 = read_snap_state<NetState>(call_net(web.internal.HOST_SNAPSHOT, h3, empty))?
     assert s4.log == ["abort:1", "abort:2"]
 
-    // Schema mismatch resets state, clears in_flight, and keeps next_req monotonic.
+    // Schema mismatch resets state, clears in_flight, runs on_mount, and keeps next_req monotonic.
     let h4 = web.host.dispatch(net_app_v2(), web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
     let r4 = call_net_v2(web.internal.HOST_RESTORE, h4, restore_input(snap, [1u64], true))
     assert r4[0u64] == 2u8 // reset
+    let c4 = call_net_v2(web.internal.HOST_COMMIT, h4, empty)
+    assert std.text.from_utf8_lossy(c4).contains("/boot-v2")
+    let s4b = read_snap_state<NetStateV2>(call_net_v2(web.internal.HOST_SNAPSHOT, h4, empty))?
+    assert s4b.r1 == 3u64 && s4b.log == ["mounted"]
     let _ = call_net_v2(web.internal.HOST_EVENT, h4, shortcut_event("3"))
     let s5 = read_snap_state<NetStateV2>(call_net_v2(web.internal.HOST_SNAPSHOT, h4, empty))?
-    assert s5.r1 == 3u64
+    assert s5.r1 == 4u64
 
     let _ = call_net(web.internal.HOST_CLOSE, h1, empty)
     let _ = call_net(web.internal.HOST_CLOSE, h2, empty)
@@ -238,7 +271,7 @@ test "listen routes IN_SHORTCUT without calling draw and Subs.every re-arms on I
     // Firing repeating timer "beat" increments ticks and emits OP_CMD_TIMER to re-arm.
     let tw = WireOut.new()
     tw.u8(web.internal.IN_TIMER)
-    tw.str("beat")
+    tw.str(scoped_key("", "beat"))
     let tpatch = call_net(web.internal.HOST_EVENT, h, tw.into_vec())
     assert tpatch.len() > web.internal.BWOP_HEADER_LEN
     assert tpatch[web.internal.BWOP_HEADER_LEN] == web.internal.OP_CMD_TIMER
