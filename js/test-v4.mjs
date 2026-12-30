@@ -2881,7 +2881,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
         if (op === 2) {
           const dv = new DataView(inp.buffer, inp.byteOffset, inp.byteLength);
           const plen = dv.getUint32(14, true);
-          assert.equal(plen, 10);
+          assert.equal(plen, 33);
           seen.push(inp[18 + 9]);
         }
         return new Uint8Array(0);
@@ -2900,4 +2900,304 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (27/27 groups passed)");
+// ── 28. v4.2b lazy blood-host.js, OP_CMD_HOST (47), IN_HOST (11), and capture-phase events ──
+{
+  const { createHost } = await import("./blood-host.js");
+  const { mountIsland, preloadFeatures } = await import("./blood-core.js");
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const mkW = () => {
+    const a = [];
+    const push = (b) => { for (const x of b) a.push(x); };
+    const api = {
+      u8(v) { a.push(v & 255); return api; },
+      u32(v) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); push(b); return api; },
+      i32(v) { const b = new Uint8Array(4); new DataView(b.buffer).setInt32(0, v | 0, true); push(b); return api; },
+      u64(v) { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(v), true); push(b); return api; },
+      f32(v) { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, v, true); push(b); return api; },
+      bytes(b) { api.u32(b.byteLength); push(b); return api; },
+      str(s) { return api.bytes(te.encode(s)); },
+      done() { return new Uint8Array(a); },
+    };
+    return api;
+  };
+  const flush = () => new Promise((r) => queueMicrotask(() => queueMicrotask(r)));
+
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origNav = globalThis.navigator;
+  const origRO = globalThis.ResizeObserver;
+  const origIO = globalThis.IntersectionObserver;
+
+  const winListeners = new Map();
+  const mqlListeners = new Map();
+  const roInstances = [];
+  const ioInstances = [];
+  const scrollCalls = [];
+  const storeMap = new Map();
+  const docAttrs = new Map();
+  const docStyles = new Map();
+  let clipText = null;
+  let clipFail = false;
+  let resolveFonts;
+
+  globalThis.ResizeObserver = class {
+    constructor(cb) { this.cb = cb; this.disconnected = false; roInstances.push(this); }
+    observe(el) { this.el = el; }
+    disconnect() { this.disconnected = true; }
+  };
+  globalThis.IntersectionObserver = class {
+    constructor(cb, opts) { this.cb = cb; this.opts = opts; this.disconnected = false; ioInstances.push(this); }
+    observe(el) { this.el = el; }
+    disconnect() { this.disconnected = true; }
+  };
+  globalThis.window = {
+    innerWidth: 1280, innerHeight: 720, scrollX: 5, scrollY: 40, devicePixelRatio: 2,
+    scrollTo(o) { scrollCalls.push(o); },
+    addEventListener(n, fn) { if (!winListeners.has(n)) winListeners.set(n, new Set()); winListeners.get(n).add(fn); },
+    removeEventListener(n, fn) { winListeners.get(n)?.delete(fn); },
+    matchMedia(q) {
+      return {
+        matches: q.includes("640"),
+        addEventListener(_n, fn) { mqlListeners.set(q, fn); },
+        removeEventListener() { mqlListeners.delete(q); },
+      };
+    },
+    localStorage: {
+      getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+      setItem: (k, v) => storeMap.set(k, String(v)),
+      removeItem: (k) => storeMap.delete(k),
+    },
+    get sessionStorage() { throw new Error("SecurityError"); },
+  };
+  const docEl = {
+    scrollHeight: 2000, clientHeight: 720,
+    setAttribute: (k, v) => docAttrs.set(k, v),
+    removeAttribute: (k) => docAttrs.delete(k),
+    style: {
+      setProperty: (k, v) => docStyles.set(k, v),
+      removeProperty: (k) => docStyles.delete(k),
+    },
+  };
+  const sectionEl = {
+    id: "sec-1", attrs: new Map(), focused: null,
+    hasAttribute(k) { return this.attrs.has(k); },
+    setAttribute(k, v) { this.attrs.set(k, v); },
+    focus(o) { this.focused = o || {}; },
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 300, height: 100 }),
+  };
+  globalThis.document = {
+    title: "",
+    documentElement: docEl,
+    fonts: { ready: new Promise((r) => { resolveFonts = r; }) },
+    querySelector: (s) => (s === "#sec-1" ? sectionEl : null),
+    querySelectorAll: (s) => (s === ".item" ? [sectionEl] : []),
+    createElement: (tag) => ({
+      nodeType: 1, tagName: tag.toUpperCase(), parentNode: null, childNodes: [],
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); },
+    }),
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { clipboard: { writeText: async (t) => { if (clipFail) throw new Error("denied"); clipText = t; } } },
+  });
+
+  try {
+    const calls = [];
+    const dlg = {
+      open: false,
+      showModal() { this.open = true; calls.push("showModal"); },
+      show() { this.open = true; calls.push("show"); },
+      close(rv) { this.open = false; calls.push(`close:${rv ?? ""}`); },
+      showPopover() { calls.push("showPop"); },
+      hidePopover() { calls.push("hidePop"); },
+      togglePopover() { calls.push("togglePop"); },
+      scrollIntoView(o) { calls.push(["siv", o]); },
+      setPointerCapture(id) { calls.push(`cap:${id}`); },
+      releasePointerCapture(id) { calls.push(`rel:${id}`); },
+      getBoundingClientRect: () => ({ left: 1, top: 2, width: 3, height: 4 }),
+    };
+    const sent = [];
+    let gen = 1;
+    const hx = createHost({
+      root: { querySelector: () => dlg, querySelectorAll: () => [dlg] },
+      isMounted: () => true,
+      isCurrentGen: (g) => g === gen,
+      nodeByKey: (k) => (k === 42n ? dlg : null),
+      sendHost: (kind, key, pl) => sent.push({ kind, key, pl: pl.slice() }),
+    });
+
+    // Dialog (idempotent showModal when already open), popover, scroll, focus, pointer capture.
+    hx.exec(3, mkW().u64(42n).u8(0).str("").done(), 1);
+    hx.exec(3, mkW().u64(42n).u8(0).str("").done(), 1);
+    hx.exec(3, mkW().u64(42n).u8(2).str("ok").done(), 1);
+    hx.exec(4, mkW().u64(42n).u8(0).done(), 1);
+    hx.exec(4, mkW().u64(42n).u8(1).done(), 1);
+    hx.exec(4, mkW().u64(42n).u8(2).done(), 1);
+    hx.exec(5, mkW().u8(0).u64(42n).u8(1).u8(3).u8(1).done(), 1);
+    hx.exec(6, mkW().f32(0).f32(250).u8(0).done(), 1);
+    hx.exec(7, mkW().u8(3).str("#sec-1").u8(3).done(), 1);
+    hx.exec(8, mkW().u8(0).u64(42n).i32(-5).u8(1).done(), 1);
+    hx.exec(8, mkW().u8(0).u64(42n).i32(-5).u8(0).done(), 1);
+    assert.deepEqual(calls, [
+      "showModal", "close:ok", "showPop", "hidePop", "togglePop",
+      ["siv", { block: "center", inline: "nearest", behavior: "smooth" }],
+      "cap:-5", "rel:-5",
+    ]);
+    assert.deepEqual(scrollCalls, [{ left: 0, top: 250, behavior: "instant" }]);
+    assert.equal(sectionEl.attrs.get("tabindex"), "-1");
+    assert.deepEqual(sectionEl.focused, { preventScroll: true });
+
+    // Doc attrs (reject on* and srcdoc), doc styles, title.
+    hx.exec(9, mkW().str("data-color-scheme").u8(1).str("dark").done(), 1);
+    hx.exec(9, mkW().str("onload").u8(1).str("x").done(), 1);
+    hx.exec(9, mkW().str("srcdoc").u8(1).str("x").done(), 1);
+    hx.exec(10, mkW().str("--gap").str("8px").done(), 1);
+    hx.exec(11, mkW().str("Title").done(), 1);
+    assert.equal(docAttrs.get("data-color-scheme"), "dark");
+    assert.equal(docAttrs.has("onload"), false);
+    assert.equal(docAttrs.has("srcdoc"), false);
+    assert.equal(docStyles.get("--gap"), "8px");
+    assert.equal(globalThis.document.title, "Title");
+    hx.exec(9, mkW().str("data-color-scheme").u8(0).str("").done(), 1);
+    hx.exec(10, mkW().str("--gap").str("").done(), 1);
+    assert.equal(docAttrs.has("data-color-scheme"), false);
+    assert.equal(docStyles.has("--gap"), false);
+
+    // Measure, viewport, measure_all, storage (incl. throwing sessionStorage), clipboard, clock.
+    hx.exec(12, mkW().str("m").u8(0).u64(42n).done(), 1);
+    hx.exec(13, mkW().str("vp").done(), 1);
+    hx.exec(14, mkW().str("ma").str(".item").u8(1).done(), 1);
+    hx.exec(16, mkW().u8(0).str("theme").str("dark").done(), 1);
+    hx.exec(15, mkW().u8(0).str("theme").done(), 1);
+    hx.exec(15, mkW().u8(1).str("blocked").done(), 1);
+    hx.exec(18, mkW().str("cp1").str("copied!").done(), 1);
+    hx.exec(19, mkW().str("ck").done(), 1);
+    await flush();
+    await flush();
+    assert.equal(clipText, "copied!");
+    assert.equal(sent.find((x) => x.kind === 32 && x.key === "m").pl[0], 1);
+    assert.equal(sent.find((x) => x.kind === 33).pl.byteLength, 24);
+    assert.equal(new DataView(sent.find((x) => x.kind === 34).pl.buffer).getUint32(0, true), 1);
+    const stOk = sent.find((x) => x.kind === 35 && x.key === "theme").pl;
+    assert.equal(stOk[0], 1);
+    assert.equal(td.decode(stOk.subarray(5)), "dark");
+    assert.equal(sent.find((x) => x.kind === 35 && x.key === "blocked").pl[0], 0);
+    assert.equal(sent.find((x) => x.kind === 36 && x.key === "cp1").pl[0], 1);
+    assert.equal(sent.find((x) => x.kind === 37).pl.byteLength, 15);
+    clipFail = true;
+    hx.exec(18, mkW().str("cp2").str("nope").done(), 1);
+    await flush();
+    await flush();
+    assert.equal(sent.find((x) => x.kind === 36 && x.key === "cp2").pl[0], 0);
+
+    // Declarative subs: resize, intersect, media (initial + change), fonts, window key/scroll/resize.
+    hx.exec(1, mkW().u8(1).str("r").bytes(mkW().u8(0).u64(42n).done()).done(), 1);
+    hx.exec(1, mkW().u8(2).str("i").bytes(mkW().u8(0).u64(42n).f32(0.5).str("10px").done()).done(), 1);
+    hx.exec(1, mkW().u8(3).str("mq").bytes(mkW().str("(min-width: 640px)").done()).done(), 1);
+    hx.exec(1, mkW().u8(4).str("fn").bytes(new Uint8Array(0)).done(), 1);
+    hx.exec(1, mkW().u8(8).str("wk").bytes(new Uint8Array([0])).done(), 1);
+    resolveFonts();
+    await flush();
+    roInstances[0].cb([{ contentRect: { width: 500, height: 200 } }]);
+    ioInstances[0].cb([{ isIntersecting: true, intersectionRatio: 0.75 }]);
+    mqlListeners.get("(min-width: 640px)")({ matches: false });
+    for (const fn of winListeners.get("keydown")) {
+      fn({ key: "Escape", target: { nodeType: 1, tagName: "INPUT", closest: (s) => s.includes("dialog") } });
+    }
+    assert.deepEqual(sent.filter((x) => x.kind === 3).map((x) => x.pl[0]), [1, 0]);
+    assert.equal(sent.some((x) => x.kind === 4), true);
+    assert.equal(new DataView(sent.find((x) => x.kind === 1).pl.buffer).getFloat32(0, true), 500);
+    assert.equal(sent.find((x) => x.kind === 2).pl[0], 1);
+    const wkPl = sent.find((x) => x.kind === 8).pl;
+    assert.equal(wkPl[wkPl.length - 1], 7); // editable | control | dialog
+
+    // stopSubs disconnects observers and removes listeners.
+    hx.stopSubs();
+    assert.equal(roInstances[0].disconnected, true);
+    assert.equal(ioInstances[0].disconnected, true);
+    assert.equal(mqlListeners.size, 0);
+    assert.equal(winListeners.get("keydown").size, 0);
+
+    // Core integration: OP_CMD_HOST (47) + capture-phase non-bubbling close/toggle/scroll + contextmenu.
+    await preloadFeatures("host");
+    const sb = te.encode("dialog");
+    const titleBin = mkW().str("ViaCore").done();
+    const ops = [
+      1, 1, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 1 "dialog"
+      12, 1, 0, 0, 0, 4, 0,
+        38, 0, 1, 0, 0, 0, 0, 0, 0, 0, // close
+        39, 0, 2, 0, 0, 0, 0, 0, 0, 0, // toggle
+        40, 0, 3, 0, 0, 0, 0, 0, 0, 0, // scroll
+        41, 1, 4, 0, 0, 0, 0, 0, 0, 0, // contextmenu (prevent=1)
+      4, 0, 0, 0, 0, 1, 0, 0, 0, // APPEND 0 1
+      47, 11, 0, titleBin.byteLength, // OP_CMD_HOST HC_TITLE
+    ];
+    const frame = new Uint8Array(24 + ops.length + sb.length + titleBin.byteLength);
+    const fdv = new DataView(frame.buffer);
+    fdv.setUint32(0, 0x504f5742, true);
+    fdv.setUint16(4, 4, true);
+    fdv.setUint16(6, 5, true); // UTF16 | HAS_BIN
+    fdv.setUint32(8, 1, true);
+    fdv.setUint32(12, 4, true);
+    fdv.setUint32(16, ops.length, true);
+    fdv.setUint32(20, sb.length, true);
+    frame.set(ops, 24);
+    frame.set(sb, 24 + ops.length);
+    frame.set(titleBin, 24 + ops.length + sb.length);
+
+    const evs = [];
+    const rootListeners = new Map();
+    const root = {
+      childNodes: [],
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); },
+      setAttribute() {}, removeAttribute() {},
+      addEventListener(k, fn, cap) { rootListeners.set(k, { fn, cap: !!cap }); },
+      removeEventListener(k, _fn, cap) {
+        assert.equal(!!cap, rootListeners.get(k).cap);
+        rootListeners.delete(k);
+      },
+    };
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op, _id, inp) {
+        if (op === 3) return frame;
+        if (op === 2) evs.push(inp.slice());
+        return new Uint8Array(0);
+      },
+    }, 1, "host-core");
+    assert.equal(globalThis.document.title, "ViaCore");
+    assert.equal(rootListeners.get("close").cap, true);
+    assert.equal(rootListeners.get("toggle").cap, true);
+    assert.equal(rootListeners.get("scroll").cap, true);
+    assert.equal(rootListeners.get("contextmenu").cap, false);
+
+    const el = root.childNodes[0];
+    el.returnValue = "done";
+    el.scrollTop = 12; el.scrollLeft = 3; el.scrollHeight = 400; el.clientHeight = 100;
+    // Non-bubbling close on a child must NOT trigger parent's close handler.
+    rootListeners.get("close").fn({ target: { parentNode: el } });
+    assert.equal(evs.length, 0);
+    rootListeners.get("close").fn({ target: el });
+    rootListeners.get("toggle").fn({ target: el, newState: "open" });
+    rootListeners.get("scroll").fn({ target: el });
+    let prevented = false;
+    rootListeners.get("contextmenu").fn({ target: el, button: 2, clientX: 5, clientY: 6, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(evs.length, 4);
+    assert.equal(td.decode(evs[0].subarray(22)), "done");
+    assert.equal(evs[1][18], 1);
+    assert.equal(new DataView(evs[2].buffer).getFloat32(18, true), 12);
+    inst.unmount();
+    assert.equal(rootListeners.size, 0);
+  } finally {
+    if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+    if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
+    if (origNav === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNav });
+    if (origRO === undefined) delete globalThis.ResizeObserver; else globalThis.ResizeObserver = origRO;
+    if (origIO === undefined) delete globalThis.IntersectionObserver; else globalThis.IntersectionObserver = origIO;
+  }
+}
+
+console.log("ok: test-v4.mjs (28/28 groups passed)");

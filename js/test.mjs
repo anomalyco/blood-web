@@ -98,12 +98,15 @@ if (existsSync(dist)) {
   assert(manifest.boot_runtime && demo.includes(manifest.boot_runtime), "/demo must load hashed blood-boot runtime");
   const motionUrl = manifest.assets["blood-motion.js"];
   const netUrl = manifest.assets["blood-net.js"];
+  const hostUrl = manifest.assets["blood-host.js"];
   assert(motionUrl && /^\/assets\/blood-motion\.[0-9a-f]{12}\.js$/.test(motionUrl), `hashed blood-motion asset missing: ${motionUrl}`);
   assert(netUrl && /^\/assets\/blood-net\.[0-9a-f]{12}\.js$/.test(netUrl), `hashed blood-net asset missing: ${netUrl}`);
+  assert(hostUrl && /^\/assets\/blood-host\.[0-9a-f]{12}\.js$/.test(hostUrl), `hashed blood-host asset missing: ${hostUrl}`);
   const bootCode = readFileSync(join(dist, manifest.boot_runtime.replace(/^\/+/, "")), "utf8");
   assert(bootCode.includes(`./${motionUrl.split("/").pop()}`), "blood-boot must import hashed blood-motion chunk");
   assert(bootCode.includes(`./${netUrl.split("/").pop()}`), "blood-boot must import hashed blood-net chunk");
-  assert(!bootCode.includes("./blood-motion.min.js") && !bootCode.includes("./blood-net.min.js"), "blood-boot must not keep unhashed lazy imports");
+  assert(bootCode.includes(`./${hostUrl.split("/").pop()}`), "blood-boot must import hashed blood-host chunk");
+  assert(!bootCode.includes("./blood-motion.min.js") && !bootCode.includes("./blood-net.min.js") && !bootCode.includes("./blood-host.min.js"), "blood-boot must not keep unhashed lazy imports");
   assert(!home.includes(".wasm"), "/ must ship 0 KB WASM");
   assert(home.includes("application/ld+json"), "/ must include JSON-LD");
   assert(demo.includes("data-bw-island=\"counter\"") && demo.includes("data-bw-island=\"todo-mini\""), "/demo must have both islands");

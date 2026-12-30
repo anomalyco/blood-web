@@ -17,7 +17,7 @@ const all = process.argv.includes("--all");
 const lazyPlugin = {
   name: "bw-lazy-chunks",
   setup(build) {
-    build.onResolve({ filter: /^\.\/blood-(motion|net)\.js$/ }, (args) => ({
+    build.onResolve({ filter: /^\.\/blood-(motion|net|host)\.js$/ }, (args) => ({
       path: args.path.replace(/\.js$/, ".min.js"),
       external: true,
     }));
@@ -69,11 +69,11 @@ async function buildOne(entry, outfile, keepLazy = false, flags = undefined, boo
     throw new Error(`build-js failed for ${entry}`);
   }
   let code = await res.outputs[0].text();
-  if (keepLazy && (!code.includes("./blood-motion.min.js") || !code.includes("./blood-net.min.js"))) {
-    throw new Error(`${outfile}: expected external lazy imports for blood-motion.min.js and blood-net.min.js`);
+  if (keepLazy && (!code.includes("./blood-motion.min.js") || !code.includes("./blood-net.min.js") || !code.includes("./blood-host.min.js"))) {
+    throw new Error(`${outfile}: expected external lazy imports for blood-motion.min.js, blood-net.min.js, and blood-host.min.js`);
   }
-  if (!keepLazy && flags?.BW_EXT === false && (code.includes("blood-motion") || code.includes("blood-net"))) {
-    throw new Error(`${outfile}: unexpected lazy motion/net import retained`);
+  if (!keepLazy && flags?.BW_EXT === false && (code.includes("blood-motion") || code.includes("blood-net") || code.includes("blood-host"))) {
+    throw new Error(`${outfile}: unexpected lazy motion/net/host import retained`);
   }
   if (bootFlags?.BW_REPLAY === false && code.includes("__bwReplayed")) {
     throw new Error(`${outfile}: unexpected interact replay helper retained`);
@@ -93,6 +93,7 @@ const SLOTS_PURE = { BW_DEV: false, BW_VDOM: false, BW_EXT: false };
 await buildOne("js/blood-tap.js", "js/blood-tap.min.js");
 await buildOne("js/blood-motion.js", "js/blood-motion.min.js");
 await buildOne("js/blood-net.js", "js/blood-net.min.js");
+await buildOne("js/blood-host.js", "js/blood-host.min.js");
 await buildOne("js/blood-core.js", "js/blood-core.min.js", true, FULL);
 await buildOne("js/blood-boot.js", "js/blood-boot.min.js", true, FULL, { BW_REPLAY: true });
 await buildOne("js/blood-boot.js", "js/blood-boot-prod.min.js", true, PROD, { BW_REPLAY: true });

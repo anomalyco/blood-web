@@ -511,6 +511,13 @@ pub fn OpBuffer.cmd_cap(mut b: OpBuffer, kind: u8, selector: str, payload: [u8])
     b.count += 1u32
 }
 
+pub fn OpBuffer.cmd_host(mut b: OpBuffer, sub_op: u8, payload: [u8]) {
+    b.body.push_byte(web.internal.OP_CMD_HOST)
+    b.body.push_byte(sub_op)
+    b.push_bin(payload)
+    b.count += 1u32
+}
+
 pub fn OpBuffer.def_template(mut b: OpBuffer, tpl_id: u32, html: str) {
     b.body.push_byte(web.internal.OP_DEF_TEMPLATE)
     b.body.push_u32_le(tpl_id)

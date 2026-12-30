@@ -66,6 +66,13 @@ priv struct ShortcutDecl {
     pub flags: u8
 }
 
+@derive(Eq, Show)
+priv struct HostSubDecl {
+    pub kind: u8
+    pub key: str
+    pub spec: Vec<u8>
+}
+
 priv struct HostCmd {
     pub kind: u8 // 1=fetch, 2=abort, 3=focus, 4=navigate
     pub key: str
@@ -90,6 +97,7 @@ priv struct Store {
     pub active_sse: Vec<SseDecl>
     pub active_timers: Vec<TimerDecl>
     pub active_shortcuts: Vec<ShortcutDecl>
+    pub active_host_subs: Vec<HostSubDecl>
     pub active_route: bool
     pub active_visible: bool
     pub active_online: bool
@@ -111,6 +119,7 @@ pub fn Store.new() -> Store {
         active_sse: [],
         active_timers: [],
         active_shortcuts: [],
+        active_host_subs: [],
         active_route: false,
         active_visible: false,
         active_online: false,

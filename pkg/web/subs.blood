@@ -26,6 +26,7 @@ priv enum SubTarget {
     Route
     Visible { on: bool }
     Online { on: bool }
+    Host { kind: u8, key: str }
 }
 
 priv struct SubCore {
@@ -37,10 +38,12 @@ priv struct SubCore {
     pub sse_decls: Vec<SseDecl>
     pub timer_decls: Vec<TimerDecl>
     pub shortcut_decls: Vec<ShortcutDecl>
+    pub host_decls: Vec<HostSubDecl>
     pub wants_route: bool
     pub wants_visible: bool
     pub wants_online: bool
     pub wants_net: bool
+    pub wants_host: bool
     pub fetch_claimed: bool
 }
 
@@ -54,10 +57,12 @@ priv fn sub_core_collect(is_ssr: bool) -> SubCore {
         sse_decls: [],
         timer_decls: [],
         shortcut_decls: [],
+        host_decls: [],
         wants_route: false,
         wants_visible: false,
         wants_online: false,
         wants_net: false,
+        wants_host: false,
         fetch_claimed: false,
     }
 }
@@ -72,10 +77,12 @@ priv fn sub_core_route(move target: SubTarget, move payload: Vec<u8>) -> SubCore
         sse_decls: [],
         timer_decls: [],
         shortcut_decls: [],
+        host_decls: [],
         wants_route: false,
         wants_visible: false,
         wants_online: false,
         wants_net: false,
+        wants_host: false,
         fetch_claimed: false,
     }
 }

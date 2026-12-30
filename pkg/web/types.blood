@@ -438,30 +438,50 @@ pub fn PointerKind.from_code(b: u8) -> PointerKind {
     }
 }
 
+/// Pointer/mouse event payload. `x`/`y` are viewport (`clientX`/`clientY`);
+/// `local_x`/`local_y` and `width`/`height` are relative to the bound element's bounding rect.
 @derive(Copy, Eq, Show)
 pub struct PointerEvent {
     pub button: u8 = 0u8
     pub x: f32 = 0.0
     pub y: f32 = 0.0
     pub kind: PointerKind = .Mouse
+    pub buttons: u16 = 0u16
+    pub pointer_id: i32 = 0i32
+    pub local_x: f32 = 0.0
+    pub local_y: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
 }
 
 impl Wire for PointerEvent {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.PointerEvent:v2") }
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.PointerEvent:v3") }
     fn put(x: Self, mut out: WireOut) {
-        out.u8(x.button)
-        out.f32(x.x)
-        out.f32(x.y)
-        out.u8(x.kind.code())
+        out.u8(x.button); out.f32(x.x); out.f32(x.y); out.u8(x.kind.code())
+        let m: u8 = (if x.shift { 1u8 } else { 0u8 }) | (if x.ctrl { 2u8 } else { 0u8 })
+            | (if x.alt { 4u8 } else { 0u8 }) | (if x.meta { 8u8 } else { 0u8 })
+        out.u16(x.buttons); out.i32(x.pointer_id); out.u8(m)
+        out.f32(x.local_x); out.f32(x.local_y); out.f32(x.width); out.f32(x.height)
     }
     fn take(mut src: WireIn) -> Self fails { WireError } {
         if src.remaining() == 0u64 { return PointerEvent {} }
         let button = src.u8()?
         if src.remaining() < 8u64 { return PointerEvent { button } }
-        let x = src.f32()?
-        let y = src.f32()?
+        let x = src.f32()?; let y = src.f32()?
         let kind = if src.remaining() > 0u64 { PointerKind.from_code(src.u8()?) } else { PointerKind.Mouse }
-        PointerEvent { button, x, y, kind }
+        if src.remaining() < 7u64 { return PointerEvent { button, x, y, kind } }
+        let buttons = src.u16()?; let pointer_id = src.i32()?; let m = src.u8()?
+        let (local_x, local_y, width, height): (f32, f32, f32, f32) = if src.remaining() >= 16u64 {
+            (src.f32()?, src.f32()?, src.f32()?, src.f32()?)
+        } else { (0.0, 0.0, 0.0, 0.0) }
+        PointerEvent {
+            button, x, y, kind, buttons, pointer_id, local_x, local_y, width, height,
+            shift: (m & 1u8) != 0u8, ctrl: (m & 2u8) != 0u8, alt: (m & 4u8) != 0u8, meta: (m & 8u8) != 0u8,
+        }
     }
 }
 

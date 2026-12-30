@@ -123,7 +123,7 @@ priv fn make_initial<S, M, P: Default>(
 
 /// Renders an app's SSR HTML inside a wrapper element with `data-bw-island`, `data-bw-props`,
 /// and `data-bw-build` (zero `<!--b:N-->` markers inside).
-pub fn View.mount<M, S: Wire, C, P: Wire + Default + Storable>(
+pub fn View.mount<M, S, C, P: Wire + Default + Storable>(
     mut v: View<M>,
     move app: App<S, C, P>,
     o: MountOptions = MountOptions {},
@@ -163,13 +163,11 @@ pub fn View.mount<M, S: Wire, C, P: Wire + Default + Storable>(
             let sub = subs_collect<C>(true)
             lf(state, mut sub)
             if sub.core.wants_net { fm = fm | FEAT_NET }
+            if sub.core.wants_host { fm = fm | FEAT_HOST }
         }
-        if fm == (FEAT_MOTION | FEAT_NET) {
-            ViewCore.set_attr(mut v.core, "data-bw-feat", "motion,net")
-        } else if fm == FEAT_MOTION {
-            ViewCore.set_attr(mut v.core, "data-bw-feat", "motion")
-        } else if fm == FEAT_NET {
-            ViewCore.set_attr(mut v.core, "data-bw-feat", "net")
+        let feat = format_feat_mask(fm)
+        if !feat.is_empty() {
+            ViewCore.set_attr(mut v.core, "data-bw-feat", feat)
         }
         ViewCore.push_raw_bytes(mut v.core, inner.core.ssr.out.view_of())
     }
@@ -320,6 +318,7 @@ priv fn run_commit_with_state<S, M, P>(
     }
     emit_effects(mut next_store, aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
     emit_extra_effects(mut next_store, sc.wants_visible, sc.wants_online, cmds, mut ops)
+    emit_host_subs(mut next_store, sc.host_decls, mut ops)
     if app.tick_fn is .Some(_) {
         entry.has_tick = true
         entry.tick_active = true
@@ -409,6 +408,11 @@ priv fn run_event<S: Storable, M: Storable, P>(
     } else if kind == web.internal.IN_ONLINE {
         let on = (r.u8() ?? 0u8) == 1u8
         routed = route_subs(app, state, .Online { on }, [])
+    } else if kind == web.internal.IN_HOST {
+        let hk = r.u8() ?? 0u8
+        let key = r.str() ?? ""
+        let pl = r.bytes() ?? []
+        routed = route_subs(app, state, .Host { kind: hk, key }, move pl)
     } else {
         let _ = std.hot.try_box_put<S>(entry.state_box, move state)
         return []
@@ -435,6 +439,7 @@ priv fn run_event<S: Storable, M: Storable, P>(
         let no_aims: [AimReq; 0] = []
         emit_effects(mut entry.store, no_aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
         emit_extra_effects(mut entry.store, sc.wants_visible, sc.wants_online, cmds, mut ops)
+        emit_host_subs(mut entry.store, sc.host_decls, mut ops)
         if wake_tick {
             entry.tick_active = true
             if !Store.any_moving(entry.store) { ops.need_frame(true) }

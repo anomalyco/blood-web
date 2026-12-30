@@ -6,6 +6,7 @@ priv const SNAP_MAGIC: u32 = 0x4e53_5742u32 // "BWSN" LE
 priv const SNAP_VERSION: u32 = 2u32
 priv const FEAT_MOTION: u8 = 1u8
 priv const FEAT_NET: u8 = 2u8
+priv const FEAT_HOST: u8 = 4u8
 
 @derive(Copy, Eq, Show)
 priv enum PassMode {

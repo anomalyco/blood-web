@@ -122,8 +122,8 @@ priv fn serve_named_asset(req: http.Request, name: str) -> http.Response needs {
     match name {
         "todo.wasm" => web.http.serve_file_request(req, AppCfg.wasm_path(), no_store),
         "app.css" | "inspector.js" => web.http.serve_file_request(req, "${AppCfg.public_dir()}/${name}", no_store),
-        "blood-tap.js" | "blood-boot.js" | "blood-core.js" | "blood-motion.js" | "blood-net.js"
-        | "blood-tap.min.js" | "blood-boot.min.js" | "blood-core.min.js" | "blood-motion.min.js" | "blood-net.min.js" =>
+        "blood-tap.js" | "blood-boot.js" | "blood-core.js" | "blood-motion.js" | "blood-net.js" | "blood-host.js"
+        | "blood-tap.min.js" | "blood-boot.min.js" | "blood-core.min.js" | "blood-motion.min.js" | "blood-net.min.js" | "blood-host.min.js" =>
             web.http.serve_file_request(req, "${AppCfg.js_dir()}/${name}", no_store),
         _ => http.Response.status(404u16),
     }
