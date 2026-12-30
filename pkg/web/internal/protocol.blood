@@ -48,6 +48,10 @@ pub const OP_DEF_SLOTS: u8 = 35u8
 pub const OP_SPAWN_SLOTS: u8 = 36u8
 pub const OP_BIND_EVENT: u8 = 37u8
 pub const OP_CMD_CAP: u8 = 38u8
+// 39..41 intentionally left open for concurrent slot/motion opcodes.
+pub const OP_CMD_VISIBLE_SUB: u8 = 42u8
+pub const OP_CMD_ONLINE_SUB: u8 = 43u8
+pub const OP_CMD_FETCH_TIMEOUT: u8 = 44u8
 
 pub const CAP_CANVAS2D: u8 = 1u8
 pub const CAP_GPU: u8 = 2u8
@@ -73,3 +77,5 @@ pub const IN_SSE: u8 = 4u8
 pub const IN_TIMER: u8 = 5u8
 pub const IN_ROUTE: u8 = 6u8
 pub const IN_SHORTCUT: u8 = 8u8
+pub const IN_VISIBLE: u8 = 9u8
+pub const IN_ONLINE: u8 = 10u8

@@ -165,7 +165,12 @@ pub struct Env {
     pub path: str = "/"
     pub query: str = ""
     pub hash: str = ""
+    /// Fresh 128-bit random seed `(hi, lo)` supplied by the host (`crypto.getRandomValues`)
+    /// on every `HOST_OPEN` and `HOST_RESTORE` schema reset. Zero in SSR and default `Env {}`.
+    pub seed: (u64, u64) = web.internal.zero_seed()
 }
+
+pub fn web.internal.zero_seed() -> (u64, u64) { (0u64, 0u64) }
 
 @derive(Eq, Show)
 pub struct Fault {
@@ -332,6 +337,16 @@ pub struct Response {
     pub status: u16 = 200u16
     pub headers: Vec<(str, str)> = []
     pub body: Vec<u8> = []
+}
+
+/// Case-insensitive lookup for the first response header matching `name`.
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    for i in 0..r.headers.len() {
+        if eq_ci(r.headers[i].0, name) {
+            return .Some(r.headers[i].1.clone())
+        }
+    }
+    .None
 }
 
 pub fn Response.text(r: Response) -> str {

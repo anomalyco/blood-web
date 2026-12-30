@@ -27,7 +27,7 @@ priv fn draw_request(mut t: std.Tape) -> Request {
         3u64 => .Json(t.ascii(16u64)),
         _ => .Form(Form.from_urlencoded(t.ascii(16u64))),
     }
-    let req = Request { method, url: t.ascii(20u64), body: move body, headers: [] }
+    let req = Request { method, url: t.ascii(20u64), body: move body, headers: [], timeout_ms: if t.bool() { t.pick(60000u64).to_u32() } else { 0u32 } }
     let nh = t.pick(4u64)
     for _i in 0..nh {
         req = req.with_header(t.ascii(8u64), t.ascii(8u64))
@@ -308,5 +308,32 @@ test "tape: TestApp randomized multi-Query interleaving, restore, and reset" (_s
         if !st.b.is_previous() {
             if st.b.value() is .Some(v) { assert v == st.b_want }
         }
+    }
+}
+
+test "tape: malformed Env and fetch-header payloads never trap" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(96u64)
+    let r = WireIn.new(raw)
+    let env = decode_env(mut r, t.bool())
+    assert !env.path.is_empty()
+
+    let res = decode_fetch_payload(raw)
+    if res is .Ok(resp) {
+        assert resp.headers.len() <= MAX_RESP_HEADERS
+        let total = 0u64
+        for i in 0..resp.headers.len() {
+            total += resp.headers[i].0.len() + resp.headers[i].1.len()
+        }
+        assert total <= MAX_RESP_HEADER_BYTES
+    }
+
+    // Valid prefix (ok=1, status=200, empty body) + arbitrary trailing header bytes.
+    let w = WireOut.new()
+    let empty: [u8; 0] = []
+    w.u8(1u8); w.u16(200u16); w.bytes(empty)
+    w.raw(t.bytes(64u64))
+    let res2 = decode_fetch_payload(w.into_vec())
+    if res2 is .Ok(resp2) {
+        assert resp2.headers.len() <= MAX_RESP_HEADERS
     }
 }

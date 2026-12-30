@@ -27,7 +27,7 @@ priv fn parse_method(m: str) -> Method {
 }
 
 priv fn host_cmd_to_request(move hc: HostCmd) -> (RequestId, Request) {
-    let HostCmd { method, url, content_type, body, headers, id, .. } = hc
+    let HostCmd { method, url, content_type, body, headers, timeout_ms, id, .. } = hc
     let parsed_body: Body = if body.is_empty() && content_type.is_empty() {
         .None
     } else if content_type == "application/json" {
@@ -44,6 +44,7 @@ priv fn host_cmd_to_request(move hc: HostCmd) -> (RequestId, Request) {
         url: move url,
         body: move parsed_body,
         headers: move headers,
+        timeout_ms,
     })
 }
 
@@ -98,7 +99,19 @@ priv fn encode_fetch_result(res: Result<Response, NetError>) -> Vec<u8> {
     let w = WireOut.new()
     let empty: [u8; 0] = []
     match res {
-        .Ok(resp) => { w.u8(1u8); w.u16(resp.status); w.bytes(resp.body) },
+        .Ok(resp) => {
+            w.u8(1u8)
+            w.u16(resp.status)
+            w.bytes(resp.body)
+            if !resp.headers.is_empty() {
+                let nh = if resp.headers.len() > 65535u64 { 65535u64 } else { resp.headers.len() }
+                w.u16(nh.to_u16())
+                for i in 0..nh {
+                    w.str(resp.headers[i].0)
+                    w.str(resp.headers[i].1)
+                }
+            }
+        },
         .Err(.Status(code, msg)) => { w.u8(1u8); w.u16(code); w.bytes(std.bytes.of_str(msg)) },
         .Err(.Aborted) => { w.u8(2u8); w.u16(0u16); w.bytes(empty) },
         .Err(.Timeout) => { w.u8(3u8); w.u16(0u16); w.bytes(empty) },
@@ -246,6 +259,16 @@ pub fn TestApp.shortcut<S: Storable, M: Storable>(
 /// Fires a route-change event through `App.listen`.
 pub fn TestApp.emit_route<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) {
     test_app_route(mut t, .Route, std.bytes.of_str(path))
+}
+
+/// Fires a page-visibility event (`Subs.visible`) through `App.listen`.
+pub fn TestApp.emit_visible<S: Storable, M: Storable>(mut t: TestApp<S, M>, visible: bool) {
+    test_app_route(mut t, .Visible { on: visible }, [])
+}
+
+/// Fires a connectivity event (`Subs.online`) through `App.listen`.
+pub fn TestApp.emit_online<S: Storable, M: Storable>(mut t: TestApp<S, M>, online: bool) {
+    test_app_route(mut t, .Online { on: online }, [])
 }
 
 /// Simulates HMR `HOST_RESTORE` live-request reconciliation: any in-flight `RequestId`

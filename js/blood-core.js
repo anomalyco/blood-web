@@ -87,6 +87,25 @@ class Writer {
   done() { return this.buf.subarray(0, this.p); }
 }
 
+function writeEnv(w) {
+  const now = BigInt(Math.trunc(Date.now()));
+  const dark = typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? 1 : 0)
+    : 1;
+  const loc = typeof location !== "undefined" ? location : null;
+  const seed = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(seed);
+  }
+  const sdv = new DataView(seed.buffer);
+  return w.u64(now).u8(dark)
+    .str(loc?.pathname || "/")
+    .str(loc?.search || "")
+    .str(loc?.hash || "")
+    .u64(sdv.getBigUint64(0, true))
+    .u64(sdv.getBigUint64(8, true));
+}
+
 const FORM_VAL_RE = /^(INPUT|TEXTAREA|SELECT|OPTION)$/i;
 const CAP_NAMES = ["", "canvas2d", "gpu", "audio"];
 
@@ -408,8 +427,14 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       applyPatch(patch, "frame", true);
       return true;
     },
-    sendFetch(reqId, ok, status, body) {
-      const inner = new Writer(8 + body.byteLength).u8(ok).u16(status).bytes(body).done();
+    sendFetch(reqId, ok, status, body, headers) {
+      const iw = new Writer(12 + body.byteLength).u8(ok).u16(status).bytes(body);
+      if (Array.isArray(headers) && headers.length > 0) {
+        const n = Math.min(headers.length, 64);
+        iw.u16(n);
+        for (let i = 0; i < n; i++) iw.str(headers[i][0]).str(headers[i][1]);
+      }
+      const inner = iw.done();
       const msg = new Writer(16 + inner.byteLength).u8(2).u64(reqId).bytes(inner).done();
       const patch = rt.call(ABI.EVENT, islandId, msg, `FETCH:${reqId}`);
       if (patch.byteLength) applyPatch(patch, `fetch:${reqId}`);
@@ -439,6 +464,14 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       const msg = new Writer(16 + id.length + pl.byteLength).u8(8).str(id).bytes(pl).done();
       const patch = rt.call(ABI.EVENT, islandId, msg, `SHORTCUT:${id}`);
       if (patch.byteLength) applyPatch(patch, `shortcut:${id}`);
+    },
+    sendVisible(on) {
+      const patch = rt.call(ABI.EVENT, islandId, new Uint8Array([9, on ? 1 : 0]), "VISIBLE");
+      if (patch.byteLength) applyPatch(patch, "visible");
+    },
+    sendOnline(on) {
+      const patch = rt.call(ABI.EVENT, islandId, new Uint8Array([10, on ? 1 : 0]), "ONLINE");
+      if (patch.byteLength) applyPatch(patch, "online");
     },
   };
 
@@ -687,6 +720,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 24: { const keyId = r.u64(); pushCmd(() => keys.get(keyId)?.focus?.()); break; }
         case 25: { const url = r.str(), rep = r.u8() === 1; pushCmd(() => withNet(curGen, (n) => n.navigate(url, rep))); break; }
         case 26: { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setRouteSub(on))); break; }
+        case 42: { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setVisibleSub(on))); break; }
+        case 43: { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setOnlineSub(on))); break; }
+        case 44: { const reqId = r.u64(), ms = r.u32(); pushCmd(() => withNet(curGen, (n) => n.setFetchTimeout(reqId, ms))); break; }
         case 27: { // CLEAR_ROOT
           nodes = [root];
           root.__bh = 0;
@@ -905,7 +941,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   }
 
   // Open + adopt SSR HTML (falling back to clean remount on mismatch).
-  const openIn = new Writer(32 + propBytes.byteLength).str(partName).u8(reduced).bytes(propBytes).done();
+  const openIn = writeEnv(new Writer(96 + propBytes.byteLength).str(partName).u8(reduced).bytes(propBytes)).done();
   rt.call(ABI.OPEN, islandId, openIn, "OPEN");
   const hasSsr = root.childNodes.length > 0;
   let bootRes;
@@ -945,6 +981,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     const rw = new Writer(36 + propBytes.byteLength + snap.byteLength + liveIds.length * 8)
       .str(partName).u8(reduced).bytes(propBytes).bytes(snap).u32(liveIds.length);
     for (const id of liveIds) rw.u64(id);
+    writeEnv(rw);
     const restoreIn = rw.done();
 
     let restoreOut, commitPatch;
