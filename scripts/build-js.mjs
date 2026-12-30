@@ -31,7 +31,11 @@ function flagsPlugin(flags) {
       build.onLoad({ filter: /blood-core\.js$/ }, (args) => {
         let src = readFileSync(args.path, "utf8");
         for (const [k, v] of Object.entries(flags)) {
-          src = src.replace(`const ${k} = true;`, `const ${k} = ${v};`);
+          const needle = `const ${k} = true;`;
+          if (!src.includes(needle)) {
+            throw new Error(`build-js: missing flag declaration "${needle}" in ${args.path}`);
+          }
+          src = src.replace(needle, `const ${k} = ${v};`);
         }
         return { contents: src, loader: "js" };
       });
