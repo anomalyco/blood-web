@@ -50,7 +50,7 @@ Measured Dec 29, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.26`, `--opt z --lto f
 | `crud.wasm` (`web.abi.serve`, routes, auth, forms, 1k rows) | 211,237 B | 84,414 B | **70,555 B** | **68,533 B** |
 | `todo.release.wasm` (full-stack To-Do showcase) | 274,069 B | 110,137 B | **90,916 B** | **86,655 B** |
 
-`web.abi.serve_lite` is for single-`Part` production islands that do not need HMR snapshot/restore, springs, or `net`/SSE/timer/shortcut effects. For tiny standalone islands (~16 KiB Brotli) or large flat keyed lists, use `pkg/web/slots` (`web.slots.serve`).
+`web.abi.serve_lite` is for single-`Part` production islands that do not need HMR snapshot/restore, springs, or `net`/SSE/timer/route/shortcut effects. In its reducers only `Cmds.focus` and `Cmds.skip_draw` take effect; other `Cmds.*` calls and `Part.on_mount` are ignored, so use `web.abi.serve` for those. For tiny standalone islands (~16 KiB Brotli) or large flat keyed lists, use `pkg/web/slots` (`web.slots.serve`).
 
 `examples/landing` shows all three tiers on one site:
 

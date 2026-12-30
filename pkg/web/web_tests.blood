@@ -675,3 +675,48 @@ test "direct SSR matches render_tree_html for add_class, attr overwrite, void ta
     render_tree_html(tv.core.tree, mut tb)
     assert direct == std.text.from_utf8_lossy(tb.view_of())
 }
+
+priv fn focus_draw(s: u32, mut v: View<bool>) {
+    v.button("go", "Go $s", false)
+    v.button("quiet", "Quiet", true)
+    v.leaf("textarea", key: "target", label: "Target")
+}
+
+priv fn focus_on(mut s: u32, move quiet: bool, mut c: Cmds<bool>) {
+    s += 1u32
+    if quiet { c.skip_draw() }
+    c.focus(Id.root().child("target"))
+}
+
+test "serve_lite forwards Cmds.focus after DOM ops, even with skip_draw" {
+    let part: Part<u32, bool, Empty> = Part.new("focus", focus_draw, focus_on)
+    let empty: [u8; 0] = []
+    let buf: [u8; 1024] = [0u8; 1024]
+    let h = web.abi.serve_lite(part, ABI_INIT, 0u64, 0u32, empty, mut buf)
+    let ow = WireOut.new()
+    ow.str("focus")
+    ow.u8(0u8)
+    ow.bytes(empty)
+    let _ = web.abi.serve_lite(part, ABI_OPEN, h, 1u32, ow.into_vec(), mut buf)
+    let _ = web.abi.serve_lite(part, ABI_COMMIT, h, 1u32, empty, mut buf)
+
+    for key in ["go", "quiet"] {
+        let ew = WireOut.new()
+        ew.u8(IN_DOM)
+        ew.u32(1u32)
+        ew.u8(EV_CLICK)
+        ew.u64(wire_mix(wire_mix(Id.root().child(key).raw(), 0u64), EV_CLICK.to_u64()))
+        ew.bytes(empty)
+        let n = web.abi.serve_lite(part, ABI_EVENT, h, 1u32, ew.into_vec(), mut buf)
+        assert n > BWOP_HEADER_LEN
+        assert count_op(buf[0u64..n], OP_SET_TEXT) == 1u32
+
+        // The focus op (u8 opcode + u64 key id) is the last one in the body.
+        let head = WireIn.new(buf[16u64..20u64])
+        let ops_len = (head.u32() ?? 0u32).to_u64()
+        let tail = WireIn.new(buf[BWOP_HEADER_LEN + ops_len - 9u64..BWOP_HEADER_LEN + ops_len])
+        assert (tail.u8() ?? 0u8) == OP_CMD_FOCUS
+        assert (tail.u64() ?? 0u64) == Id.root().child("target").raw()
+    }
+    let _ = web.abi.serve_lite(part, ABI_CLOSE, h, 1u32, empty, mut buf)
+}

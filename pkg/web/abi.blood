@@ -86,6 +86,8 @@ pub fn serve(
 /// HMR `SNAPSHOT`/`RESTORE`, springs/motion, or `net`/SSE/timer/route/shortcut effects.
 /// Supports `INIT`, `OPEN`, `ADOPT`, `COMMIT`, `EVENT` (`IN_DOM`), `READ`, and `CLOSE`
 /// while letting `--lto full` drop unused snapshot, motion, and effect code.
+/// From `on`, only `Cmds.focus` and `Cmds.skip_draw` take effect; every other `Cmds.*` call
+/// and `Part.on_mount` are ignored, so use `serve` for those.
 pub struct LiteEntry<S> {
     pub state: Option<S>
     pub store: web.Store
@@ -94,7 +96,7 @@ pub struct LiteEntry<S> {
     pub last_out: Vec<u8>
 }
 
-priv fn lite_commit<S, M, P>(mut e: LiteEntry<S>, part: web.Part<S, M, P>, state: S, adopt: bool) {
+priv fn lite_commit<S, M, P>(mut e: LiteEntry<S>, part: web.Part<S, M, P>, state: S, adopt: bool, focus: [u64]) {
     let store = std.mem.replace(mut e.store, web.Store.new())
     let spare = e.rec.take_spare()
     let memos = std.mem.replace(mut e.rec.memos, web.MemoStore.new())
@@ -111,6 +113,7 @@ priv fn lite_commit<S, M, P>(mut e: LiteEntry<S>, part: web.Part<S, M, P>, state
     } else {
         e.rec.commit_with_memos(move tree, move memo_subs, mut ops)
     }
+    for id in focus { ops.cmd_focus(id) }
     next_store.hydrated = true
     e.store = move next_store
     e.last_out = ops.encode()
@@ -167,7 +170,7 @@ pub fn serve_lite<S: std.Storable, M: std.Storable, P: web.Wire + Default + std.
             e.rec.force_clear = true
         }
         if std.mem.replace(mut e.state, .None) is .Some(st) {
-            lite_commit(mut e, part, st, op == web.ABI_ADOPT)
+            lite_commit(mut e, part, st, op == web.ABI_ADOPT, [])
             e.state = .Some(move st)
         }
     } else if op == web.ABI_EVENT {
@@ -192,12 +195,16 @@ pub fn serve_lite<S: std.Storable, M: std.Storable, P: web.Wire + Default + std.
                 if !routed.is_empty() || local_dirty {
                     let on_fn = part.on
                     let skip = !local_dirty
+                    let focus: Vec<u64> = []
                     for msg in move routed {
                         let cmds = web.Cmds.new<M>()
                         on_fn(mut st, move msg, mut cmds)
                         if !cmds.skip { skip = false }
+                        for hc in cmds.host {
+                            if hc.kind == 3u8 { focus.push(hc.id) }
+                        }
                     }
-                    if !skip { lite_commit(mut e, part, st, false) } else { e.last_out = [] }
+                    if !skip || !focus.is_empty() { lite_commit(mut e, part, st, false, focus) } else { e.last_out = [] }
                 } else {
                     e.last_out = []
                 }
