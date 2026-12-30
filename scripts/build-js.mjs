@@ -8,7 +8,7 @@
 //   js/blood-core.min.js    Core BWOP v4 runtime (lazy-imports *.min.js chunks)
 //   js/blood-boot.min.js             Single-request boot + core bundle (dev/HMR + lazy *.min.js)
 //   js/blood-boot-prod.min.js        Production boot + core (no HMR swap, TRAP_NAMES, or emitTrace)
-//   js/blood-boot-slots-pure.min.js  Pure web.slots boot (prod minus VDOM ops & net/motion/cap glue)
+//   js/blood-boot-slots-pure.min.js  Pure web.slots boot (prod minus VDOM ops, net/motion/cap glue & interact replay)
 // With --all, also rebuilds blood-{worker,canvas2d,gpu,audio,worklet}.min.js.
 import { readFileSync, writeFileSync } from "node:fs";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
@@ -24,34 +24,44 @@ const lazyPlugin = {
   },
 };
 
-function flagsPlugin(flags) {
+function stripFlagDecls(path, flags) {
+  let src = readFileSync(path, "utf8");
+  for (const k of Object.keys(flags)) {
+    const needle = `const ${k} = true;`;
+    if (!src.includes(needle)) {
+      throw new Error(`build-js: missing flag declaration "${needle}" in ${path}`);
+    }
+    src = src.replace(needle, "");
+  }
+  return { contents: src, loader: "js" };
+}
+
+function flagsPlugin(coreFlags, bootFlags) {
   return {
     name: "bw-flags",
     setup(build) {
-      build.onLoad({ filter: /blood-core\.js$/ }, (args) => {
-        let src = readFileSync(args.path, "utf8");
-        for (const [k, v] of Object.entries(flags)) {
-          const needle = `const ${k} = true;`;
-          if (!src.includes(needle)) {
-            throw new Error(`build-js: missing flag declaration "${needle}" in ${args.path}`);
-          }
-          src = src.replace(needle, `const ${k} = ${v};`);
-        }
-        return { contents: src, loader: "js" };
-      });
+      if (coreFlags) {
+        build.onLoad({ filter: /blood-core\.js$/ }, (args) => stripFlagDecls(args.path, coreFlags));
+      }
+      if (bootFlags) {
+        build.onLoad({ filter: /blood-boot\.js$/ }, (args) => stripFlagDecls(args.path, bootFlags));
+      }
     },
   };
 }
 
-async function buildOne(entry, outfile, keepLazy = false, flags = undefined) {
+async function buildOne(entry, outfile, keepLazy = false, flags = undefined, bootFlags = undefined) {
   const plugins = [];
-  if (flags) plugins.push(flagsPlugin(flags));
+  if (flags || bootFlags) plugins.push(flagsPlugin(flags, bootFlags));
   if (keepLazy || flags?.BW_EXT === false) plugins.push(lazyPlugin);
+  const define = {};
+  for (const [k, v] of Object.entries({ ...flags, ...bootFlags })) define[k] = String(v);
   const res = await Bun.build({
     entrypoints: [entry],
     target: "browser",
     format: "esm",
     minify: true,
+    define,
     plugins,
   });
   if (!res.success) {
@@ -64,6 +74,9 @@ async function buildOne(entry, outfile, keepLazy = false, flags = undefined) {
   }
   if (!keepLazy && flags?.BW_EXT === false && (code.includes("blood-motion") || code.includes("blood-net"))) {
     throw new Error(`${outfile}: unexpected lazy motion/net import retained`);
+  }
+  if (bootFlags?.BW_REPLAY === false && code.includes("__bwReplayed")) {
+    throw new Error(`${outfile}: unexpected interact replay helper retained`);
   }
   if (!code.endsWith("\n")) code += "\n";
   writeFileSync(outfile, code, "utf8");
@@ -81,9 +94,9 @@ await buildOne("js/blood-tap.js", "js/blood-tap.min.js");
 await buildOne("js/blood-motion.js", "js/blood-motion.min.js");
 await buildOne("js/blood-net.js", "js/blood-net.min.js");
 await buildOne("js/blood-core.js", "js/blood-core.min.js", true, FULL);
-await buildOne("js/blood-boot.js", "js/blood-boot.min.js", true, FULL);
-await buildOne("js/blood-boot.js", "js/blood-boot-prod.min.js", true, PROD);
-await buildOne("js/blood-boot.js", "js/blood-boot-slots-pure.min.js", false, SLOTS_PURE);
+await buildOne("js/blood-boot.js", "js/blood-boot.min.js", true, FULL, { BW_REPLAY: true });
+await buildOne("js/blood-boot.js", "js/blood-boot-prod.min.js", true, PROD, { BW_REPLAY: true });
+await buildOne("js/blood-boot.js", "js/blood-boot-slots-pure.min.js", false, SLOTS_PURE, { BW_REPLAY: false });
 
 if (all) {
   for (const name of ["worker", "canvas2d", "gpu", "audio", "worklet"]) {

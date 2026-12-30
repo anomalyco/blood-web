@@ -298,6 +298,8 @@ pub fn Subs.every<M>(mut sub: Subs<M>, key: str, wait: std.time.Duration, move m
 /// Subscribes to a global `window` keyboard shortcut while declared.
 /// `key` is a DOM `KeyboardEvent.key` (e.g. `"/"`, `"Escape"`, `"k"` — single characters
 /// match case-insensitively). Modifiers and behavior are configured via `ShortcutOptions`.
+/// Unlike `KEY_DOWN`, matching and `preventDefault()` run synchronously in JS per key; pass
+/// `ignore_inputs: false` to intercept keys such as `ArrowDown`/`ArrowUp` without moving the caret.
 pub fn Subs.shortcut<M>(
     mut sub: Subs<M>,
     key: str,

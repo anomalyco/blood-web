@@ -1,8 +1,24 @@
 // blood-boot.js — discovers `[data-bw-island]` roots and hydrates zero-import WASM islands.
 import { loadWasmInstance, mountIsland, hexToBytes, preloadFeatures } from "./blood-core.js";
 
+// Compile-time feature flag rewritten by scripts/build-js.mjs (false in blood-boot-slots-pure.min.js,
+// where `data-bw-boot="interact"` still wakes on first pointerenter/focusin/click without replaying it).
+const BW_REPLAY = true;
+
 const rtCache = new Map();
 let nextId = 1;
+
+function getRuntime(src, noStore) {
+  let p = rtCache.get(src);
+  if (!p) {
+    p = loadWasmInstance(src, { noStore }).catch((err) => {
+      if (rtCache.get(src) === p) rtCache.delete(src);
+      throw err;
+    });
+    rtCache.set(src, p);
+  }
+  return p;
+}
 
 function getRegistry() {
   if (typeof window === "undefined") return [];
@@ -21,14 +37,22 @@ export async function bootIsland(root) {
   const props = hexToBytes(root.getAttribute("data-bw-props") || "");
   const feat = root.getAttribute("data-bw-feat") || "";
   try {
-    let p = rtCache.get(src);
-    if (!p) {
-      p = loadWasmInstance(src, { noStore: root.hasAttribute("data-bw-dev") });
-      rtCache.set(src, p);
+    const noStore = root.hasAttribute("data-bw-dev");
+    let p = getRuntime(src, noStore);
+    let [rt] = await Promise.all([p, preloadFeatures(feat)]);
+    if (rt.retired) {
+      if (rtCache.get(src) === p) rtCache.delete(src);
+      p = getRuntime(src, noStore);
+      rt = await p;
     }
-    const [rt] = await Promise.all([p, preloadFeatures(feat)]);
     if (root.isConnected === false) return null;
-    const handle = mountIsland(root, rt, nextId++, name, props);
+    let handle;
+    try {
+      handle = mountIsland(root, rt, nextId++, name, props);
+    } catch (err) {
+      if (rt.retired && rtCache.get(src) === p) rtCache.delete(src);
+      throw err;
+    }
     getRegistry().push(handle);
     return handle;
   } catch (err) {
@@ -161,7 +185,20 @@ export function scheduleBoot(root, start = bootIsland) {
     }
     return start(root);
   }
-  if (mode === "interact") {
+  if (!BW_REPLAY && mode === "interact") {
+    const wake = () => {
+      root.removeEventListener("pointerenter", wake);
+      root.removeEventListener("focusin", wake);
+      root.removeEventListener("click", wake);
+      start(root);
+    };
+    const opt = { once: true, passive: true };
+    root.addEventListener("pointerenter", wake, opt);
+    root.addEventListener("focusin", wake, opt);
+    root.addEventListener("click", wake, opt);
+    return null;
+  }
+  if (BW_REPLAY && mode === "interact") {
     let started = false;
     let pendingClick = null;
     let pendingFocus = null;

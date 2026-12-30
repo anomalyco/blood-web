@@ -1677,7 +1677,8 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
   assert.equal(prodCode.includes("./blood-motion.min.js"), true);
   assert.equal(prodCode.includes("./blood-net.min.js"), true);
-  for (const tok of ["blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet"]) {
+  assert.equal(prodCode.includes("__bwReplayed"), true, "prod bundle must keep interact replay");
+  for (const tok of ["blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet", "__bwReplayed"]) {
     assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
   }
 
@@ -2284,4 +2285,254 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (20/20 groups passed)");
+// 21. createRuntime retires the Wasm instance on any export trap and blocks all re-entry.
+{
+  const { createRuntime } = await import("./blood-core.js");
+  const makeEx = ({ trapOnOp = -1, trapOnFree = false, trapPtrThrows = false } = {}) => {
+    const memory = new WebAssembly.Memory({ initial: 2 });
+    const dv = new DataView(memory.buffer, 64, 16);
+    dv.setUint32(0, 255, true); // unhandled_fail
+    dv.setInt32(4, 42, true);
+    let bump = 256;
+    const calls = { alloc: 0, free: 0, bw: 0, trapPtr: 0 };
+    const ex = {
+      memory,
+      blood_alloc(cap) {
+        calls.alloc++;
+        const p = bump;
+        bump += (cap + 15) & ~15;
+        return p;
+      },
+      blood_free() {
+        calls.free++;
+        if (trapOnFree) throw new WebAssembly.RuntimeError("free trap");
+      },
+      bw_call(op) {
+        calls.bw++;
+        if (op === 0) return 1n; // INIT
+        if (op === trapOnOp) throw new WebAssembly.RuntimeError("unreachable");
+        return 0n;
+      },
+      __blood_last_trap_ptr() {
+        calls.trapPtr++;
+        if (trapPtrThrows) throw new WebAssembly.RuntimeError("trap ptr failed");
+        return 64;
+      },
+    };
+    return { ex, calls };
+  };
+
+  // 21a. Trap in bw_call sets retired, reads __blood_last_trap_ptr, and blocks subsequent calls (including CLOSE & big input).
+  {
+    const { ex, calls } = makeEx({ trapOnOp: 2 });
+    const rt = createRuntime(ex, 0);
+    assert.equal(rt.retired, false);
+    assert.throws(() => rt.call(2, 1, new Uint8Array([1]), "EVENT"), /unhandled_fail \(expr=42\)/);
+    assert.equal(rt.retired, true);
+    assert.equal(calls.trapPtr, 1);
+    const snap = { ...calls };
+    assert.throws(() => rt.call(2, 1, new Uint8Array(4096), "EVENT"), /retired after trap/);
+    assert.throws(() => rt.call(9, 1, new Uint8Array(0), "CLOSE"), /retired after trap/);
+    assert.deepEqual(calls, snap, "no export (bw_call, blood_alloc, blood_free) may be called after retirement");
+  }
+
+  // 21b. Throwing __blood_last_trap_ptr does not mask the original trap error.
+  {
+    const { ex } = makeEx({ trapOnOp: 2, trapPtrThrows: true });
+    const rt = createRuntime(ex, 0);
+    assert.throws(() => rt.call(2, 1, new Uint8Array(0), "EVENT"), /unreachable/);
+    assert.equal(rt.retired, true);
+  }
+
+  // 21c. Trap in blood_free during buffer growth retires without calling blood_alloc or bw_call.
+  {
+    const { ex, calls } = makeEx({ trapOnFree: true });
+    const rt = createRuntime(ex, 0);
+    const beforeAlloc = calls.alloc;
+    const beforeBw = calls.bw;
+    assert.throws(() => rt.call(2, 1, new Uint8Array(4096), "EVENT"), /unhandled_fail|free trap/);
+    assert.equal(rt.retired, true);
+    assert.equal(calls.alloc, beforeAlloc);
+    assert.equal(calls.bw, beforeBw);
+  }
+}
+
+// 22. blood-boot.js rtCache evicts rejected loads and retired runtimes so subsequent bootIsland recreates cleanly.
+{
+  const { bootIsland } = await import("./blood-boot.js");
+  const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const origFetch = globalThis.fetch;
+  const origInst = WebAssembly.instantiate;
+  const origErr = console.error;
+  console.error = () => {};
+  const mkRoot = (src) => {
+    const attrs = new Map([["data-bw-island", "demo"], ["data-bw-src", src]]);
+    return {
+      isConnected: true,
+      firstChild: null,
+      childNodes: [],
+      getAttribute: (k) => attrs.get(k) ?? null,
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      hasAttribute: (k) => attrs.has(k),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+  };
+  const mkExports = (trapOnOpen) => {
+    const memory = new WebAssembly.Memory({ initial: 2 });
+    let bump = 256;
+    let trapNextClose = false;
+    return {
+      memory,
+      setTrapNextClose() { trapNextClose = true; },
+      blood_alloc(cap) { const p = bump; bump += (cap + 15) & ~15; return p; },
+      blood_free() {},
+      bw_call(op) {
+        if (op === 0) return 1n;
+        if (op === 1 && trapOnOpen) throw new WebAssembly.RuntimeError("open trap");
+        if (op === 9 && trapNextClose) throw new WebAssembly.RuntimeError("close trap");
+        return 0n;
+      },
+    };
+  };
+  try {
+    // 22a. Rejected fetch is evicted so retry succeeds.
+    let fetches = 0;
+    let insts = 0;
+    globalThis.fetch = async () => {
+      fetches++;
+      if (fetches === 1) return { ok: false, status: 503 };
+      return { ok: true, status: 200, headers: { get: () => "" }, arrayBuffer: async () => EMPTY_WASM.buffer.slice(0) };
+    };
+    WebAssembly.instantiate = async () => { insts++; return { exports: mkExports(false) }; };
+    const rFail = mkRoot("/rt-cache-reject.wasm");
+    assert.equal(await bootIsland(rFail), null);
+    const hOk = await bootIsland(mkRoot("/rt-cache-reject.wasm"));
+    assert.ok(hOk, "retry after rejected load must succeed");
+    assert.equal(fetches, 2);
+    assert.equal(insts, 1);
+
+    // 22b. Runtime that traps during mount (OPEN) is evicted; next bootIsland gets a fresh instance.
+    let mInsts = 0;
+    globalThis.fetch = async () => ({
+      ok: true, status: 200, headers: { get: () => "" }, arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+    });
+    WebAssembly.instantiate = async () => {
+      mInsts++;
+      return { exports: mkExports(mInsts === 1) };
+    };
+    assert.equal(await bootIsland(mkRoot("/rt-cache-trap-open.wasm")), null);
+    const hAfterOpenTrap = await bootIsland(mkRoot("/rt-cache-trap-open.wasm"));
+    assert.ok(hAfterOpenTrap, "bootIsland after mount trap must recreate instance");
+    assert.equal(mInsts, 2);
+
+    // 22c. Runtime that traps after mount (e.g. during unmount CLOSE) is evicted on next bootIsland.
+    let lInsts = 0;
+    const created = [];
+    WebAssembly.instantiate = async () => {
+      lInsts++;
+      const ex = mkExports(false);
+      created.push(ex);
+      return { exports: ex };
+    };
+    const h1 = await bootIsland(mkRoot("/rt-cache-trap-late.wasm"));
+    assert.ok(h1);
+    created[0].setTrapNextClose();
+    h1.unmount(); // traps inside rt.call(ABI.CLOSE) -> marks rt.retired = true
+    const h2 = await bootIsland(mkRoot("/rt-cache-trap-late.wasm"));
+    assert.ok(h2);
+    assert.equal(lInsts, 2, "retired cached runtime must be replaced with a fresh instance");
+  } finally {
+    globalThis.fetch = origFetch;
+    WebAssembly.instantiate = origInst;
+    console.error = origErr;
+  }
+}
+
+// 23. blood-boot-slots-pure.min.js (BW_REPLAY: false) wakes once on interact without replaying.
+{
+  const pure = await import("./blood-boot-slots-pure.min.js");
+  const listeners = new Map();
+  const root = {
+    getAttribute: (k) => (k === "data-bw-boot" ? "interact" : null),
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      const s = listeners.get(type);
+      if (s) { s.delete(fn); if (s.size === 0) listeners.delete(type); }
+    },
+  };
+  let starts = 0;
+  let replayed = 0;
+  const target = {
+    parentNode: root,
+    dispatchEvent() { replayed++; },
+  };
+  pure.scheduleBoot(root, () => { starts++; return Promise.resolve({}); });
+  assert.equal(starts, 0);
+  const clickFns = [...(listeners.get("click") || [])];
+  assert.equal(clickFns.length, 1);
+  clickFns[0]({ type: "click", button: 0, target });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(starts, 1);
+  assert.equal(replayed, 0);
+  assert.equal(listeners.size, 0, "all interact wake listeners must be removed after first wake");
+}
+
+// 24. blood-tap.js sets and clears data-bw-copied="1" on copy buttons.
+{
+  const origDoc = globalThis.document;
+  const origNav = globalThis.navigator;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let clickHandler = null;
+  let copiedText = null;
+  let timerFn = null;
+  let timerMs = 0;
+  try {
+    globalThis.document = {
+      addEventListener(type, fn) { if (type === "click") clickHandler = fn; },
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { clipboard: { writeText: async (t) => { copiedText = t; } } },
+    });
+    globalThis.setTimeout = (fn, ms) => { timerFn = fn; timerMs = ms; return 1; };
+    globalThis.clearTimeout = () => {};
+    await import(`./blood-tap.js?t=${Date.now()}`);
+    assert.equal(typeof clickHandler, "function");
+
+    const attrs = new Map([["data-bw-tap", "copy"], ["data-bw-copy", "hello"], ["data-bw-done", "Done"]]);
+    const el = {
+      textContent: "Copy",
+      dataset: {},
+      getAttribute: (k) => attrs.get(k) ?? null,
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      closest: () => el,
+    };
+    clickHandler({ target: el });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(copiedText, "hello");
+    assert.equal(el.textContent, "Done");
+    assert.equal(el.getAttribute("data-bw-copied"), "1");
+    assert.equal(timerMs, 1400);
+    timerFn();
+    assert.equal(el.textContent, "Copy");
+    assert.equal(el.getAttribute("data-bw-copied"), null);
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+    if (origNav === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNav });
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+}
+
+console.log("ok: test-v4.mjs (24/24 groups passed)");

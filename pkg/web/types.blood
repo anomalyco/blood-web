@@ -102,6 +102,7 @@ pub struct FieldOptions {
     pub kind: FieldKind = .Text
     pub name: view str = ""
     pub class: view str = ""
+    pub role: view str = ""
     pub placeholder: view str = ""
     pub autocomplete: view str = ""
     pub inputmode: view str = ""
@@ -111,6 +112,8 @@ pub struct FieldOptions {
     pub disabled: bool = false
     pub readonly: bool = false
     pub bare: bool = false
+    /// Extra attributes applied via `View.attr` (e.g. `aria-controls`, `aria-activedescendant`).
+    pub attrs: Vec<(str, str)> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -134,6 +137,7 @@ pub enum Aria {
 }
 
 /// Tier 1 declarative page actions that run with `blood-tap.js` and zero WASM.
+/// `Copy` sets `data-bw-copied="1"` for 1400 ms after a successful clipboard write (useful for styling icon-only buttons).
 @derive(Eq, Show)
 pub enum Tap {
     Copy { text: str, done: str = "Copied" }
@@ -360,6 +364,9 @@ pub fn Response.text(r: Response) -> str {
     std.text.from_utf8_lossy(r.body)
 }
 
+/// Decodes the response body as JSON via `std.json.decode`.
+/// Note: for manual JSON parsing in size-sensitive browser Wasm islands, prefer `std.json.Cursor`
+/// over `std.json.Doc.parse`, which eagerly links `f64` parsing even when no float fields are read.
 pub fn Response.json<T: std.Json>(r: Response) -> Result<T, NetError> {
     let raw = std.text.from_utf8_lossy(r.body)
     match try { std.json.decode<T>(raw)? } {
@@ -556,6 +563,9 @@ pub const POINTER_UP: On<PointerEvent> = On { code: 4u8 }
 pub const POINTER_CANCEL: On<PointerEvent> = On { code: 5u8 }
 pub const POINTER_ENTER: On<PointerEvent> = On { code: 6u8 }
 pub const POINTER_LEAVE: On<PointerEvent> = On { code: 7u8 }
+/// Element `keydown` event. `Listen { prevent: true }` runs unconditionally in JS before Wasm
+/// sees the key (so it cannot selectively block e.g. arrow keys while keeping typing); use
+/// `Subs.shortcut` with `ignore_inputs: false` to `preventDefault()` specific keys inside inputs.
 pub const KEY_DOWN: On<KeyEvent> = On { code: 10u8 }
 pub const KEY_UP: On<KeyEvent> = On { code: 11u8 }
 pub const INPUT: On<InputEvent> = On { code: 12u8 }

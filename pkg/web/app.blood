@@ -156,7 +156,7 @@ pub fn View.mount<M, S: Wire, C, P: Wire + Default + Storable>(
         let inner = view_from_core<C>(ViewCore.new_ssr(1024u64))
         let draw_fn = app.draw
         draw_fn(state, mut inner)
-        SsrSink.flush_open(mut inner.core.ssr)
+        ViewCore.flush_ssr(mut inner.core)
         let fm = inner.core.feat_mask
         if app.tick_fn is .Some(_) { fm = fm | FEAT_MOTION }
         if app.listen_fn is .Some(lf) {
@@ -344,7 +344,7 @@ priv fn run_commit<S: Storable, M, P>(
     out
 }
 
-priv fn run_event<S: Wire + Storable, M: Storable, P>(
+priv fn run_event<S: Storable, M: Storable, P>(
     mut entry: MountEntry,
     app: App<S, M, P>,
     input: [u8],

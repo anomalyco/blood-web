@@ -140,3 +140,78 @@ test "web.host.dispatch_prod mounts, commits, and skips HMR snapshot/restore and
 
     assert web.host.dispatch_prod(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut out) == 0u64
 }
+
+@derive(Copy, Eq, Show, Default)
+priv struct NoWireState {
+    pub n: i64 = 0i64
+}
+
+priv fn nw_alpha_init(move _p: ()) -> NoWireState { NoWireState { n: 10i64 } }
+priv fn nw_beta_init(move _p: ()) -> NoWireState { NoWireState { n: 20i64 } }
+priv fn nw_on(mut s: NoWireState, move _m: ProdMsg, mut _c: Cmds<ProdMsg>) { s.n += 1i64 }
+priv fn nw_draw(s: NoWireState, mut v: View<ProdMsg>) {
+    v.span { v => v.text("v=${s.n}") }
+}
+
+priv fn nw_mounts(mut m: Mounts) {
+    m.mount_prod(App.from("alpha", nw_alpha_init, nw_draw, nw_on))
+    m.mount_prod(App.from("beta", nw_beta_init, nw_draw, nw_on))
+}
+
+test "web.host.dispatch_all_prod and Mounts.mount_prod support multiple non-Wire islands" {
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(512u64, 0u8)
+    let h = web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    assert h != 0u64
+
+    let wa = WireOut.new(); wa.str("alpha"); wa.u8(0u8); wa.bytes(empty)
+    let wb = WireOut.new(); wb.str("beta"); wb.u8(0u8); wb.bytes(empty)
+    let open_a = wa.into_vec()
+    let open_b = wb.into_vec()
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_OPEN, h, 1u32, open_a, mut out) == 1u64
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_OPEN, h, 2u32, open_b, mut out) == 1u64
+
+    let na = web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_COMMIT, h, 1u32, empty, mut out)
+    assert na > web.internal.BWOP_HEADER_LEN
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..na]).contains("v=10")
+
+    let nb = web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_COMMIT, h, 2u32, empty, mut out)
+    assert nb > web.internal.BWOP_HEADER_LEN
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..nb]).contains("v=20")
+
+    // HMR ops and default-off motion ops are no-ops.
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_SNAPSHOT, h, 1u32, empty, mut out) == 0u64
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_RESTORE, h, 1u32, open_a, mut out) == 0u64
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_FRAME, h, 1u32, empty, mut out) == 0u64
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_LAYOUT, h, 1u32, empty, mut out) == 0u64
+
+    // Single-island dispatch_prod also accepts non-Wire state.
+    let single = App.from("alpha", nw_alpha_init, nw_draw, nw_on)
+    let hs = web.host.dispatch_prod(single, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    assert web.host.dispatch_prod(single, web.internal.HOST_OPEN, hs, 1u32, open_a, mut out) == 1u64
+    assert web.host.dispatch_prod(single, web.internal.HOST_CLOSE, hs, 1u32, empty, mut out) == 0u64
+
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_CLOSE, h, 1u32, empty, mut out) == 0u64
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_CLOSE, h, 2u32, empty, mut out) == 0u64
+}
+
+test "View.field forwards role and extra ARIA attrs" {
+    let v = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v.field(
+        "q",
+        "Search",
+        "hi",
+        role: "combobox",
+        attrs: [
+            ("aria-controls", "results"),
+            ("aria-activedescendant", "row-2"),
+            ("aria-expanded", "true"),
+        ],
+    ) { move _s => () }
+    let View { core, routed: _ } = v
+    let html = ViewCore.into_ssr_html(move core)
+    assert html.contains("role=\"combobox\"")
+    assert html.contains("aria-controls=\"results\"")
+    assert html.contains("aria-activedescendant=\"row-2\"")
+    assert html.contains("aria-expanded=\"true\"")
+}

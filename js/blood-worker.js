@@ -558,9 +558,23 @@ async function runFetchAction(action, env, ctx, bodyText, runtime) {
   return formatBody(r.status, r.body, Date.now());
 }
 
+// Instances whose export threw (trapped) are retired and must never be re-entered
+// (including blood_free or bw_http_close in finally blocks).
+const retiredExports = new WeakSet();
+
+function callWasm(ex, fn) {
+  if (retiredExports.has(ex)) throw new Error("blood-worker: WASM instance retired after trap");
+  try {
+    return fn();
+  } catch (err) {
+    retiredExports.add(ex);
+    throw err;
+  }
+}
+
 function wasmAlloc(ex, cap) {
   if (!Number.isSafeInteger(cap) || cap <= 0) throw new WasmAllocError();
-  const ptr = ex.blood_alloc(cap, 16) >>> 0;
+  const ptr = callWasm(ex, () => ex.blood_alloc(cap, 16) >>> 0);
   if (ptr === 0) throw new WasmAllocError();
   if (!ex.memory || ptr + cap > ex.memory.buffer.byteLength) throw new WasmAllocError();
   return ptr;
@@ -577,7 +591,7 @@ function free(ex, b) {
   if (b && b.ptr) {
     const ptr = b.ptr;
     b.ptr = 0;
-    ex.blood_free(ptr, b.cap);
+    if (!retiredExports.has(ex)) callWasm(ex, () => ex.blood_free(ptr, b.cap));
   }
 }
 
@@ -586,17 +600,18 @@ function callOut(ex, fn) {
   let ptr = 0;
   try {
     ptr = wasmAlloc(ex, cap);
-    let need = fn(ptr, cap) >>> 0;
+    let need = callWasm(ex, () => fn(ptr, cap) >>> 0);
     while (need > cap) {
-      ex.blood_free(ptr, cap);
+      const prev = ptr;
       ptr = 0;
+      callWasm(ex, () => ex.blood_free(prev, cap));
       cap = Math.max(need, cap * 2);
       ptr = wasmAlloc(ex, cap);
-      need = fn(ptr, cap) >>> 0;
+      need = callWasm(ex, () => fn(ptr, cap) >>> 0);
     }
     return new Uint8Array(ex.memory.buffer, ptr, need).slice();
   } finally {
-    if (ptr) ex.blood_free(ptr, cap);
+    if (ptr && !retiredExports.has(ex)) callWasm(ex, () => ex.blood_free(ptr, cap));
   }
 }
 
@@ -606,25 +621,28 @@ function callResume(ex, handle, reqId, status, bodyBytes) {
   let ptr = 0;
   try {
     ptr = wasmAlloc(ex, cap);
-    let need = ex.bw_http_resume(handle, reqId, status, body.ptr, body.len, ptr, cap) >>> 0;
+    let need = callWasm(ex, () => ex.bw_http_resume(handle, reqId, status, body.ptr, body.len, ptr, cap) >>> 0);
     while (need > cap) {
-      ex.blood_free(ptr, cap);
+      const prev = ptr;
       ptr = 0;
+      callWasm(ex, () => ex.blood_free(prev, cap));
       cap = Math.max(need, cap * 2);
       ptr = wasmAlloc(ex, cap);
-      need = ex.bw_http_flush
+      need = callWasm(ex, () => (ex.bw_http_flush
         ? ex.bw_http_flush(handle, ptr, cap) >>> 0
-        : ex.bw_http_resume(handle, reqId, status, body.ptr, body.len, ptr, cap) >>> 0;
+        : ex.bw_http_resume(handle, reqId, status, body.ptr, body.len, ptr, cap) >>> 0));
     }
     return new Uint8Array(ex.memory.buffer, ptr, need).slice();
   } finally {
-    if (ptr) ex.blood_free(ptr, cap);
+    if (ptr && !retiredExports.has(ex)) callWasm(ex, () => ex.blood_free(ptr, cap));
     free(ex, body);
   }
 }
 
 function closeHandle(ex, handle) {
-  if (typeof ex.bw_http_close === "function") ex.bw_http_close(handle);
+  if (!retiredExports.has(ex) && typeof ex.bw_http_close === "function") {
+    callWasm(ex, () => ex.bw_http_close(handle));
+  }
 }
 
 // Runs FETCH steps until the handler returns an action the caller has to act on.
@@ -693,7 +711,7 @@ async function invoke(ex, inBuf, env, ctx, bodyText, runtime) {
   if (typeof ex.bw_http_start === "function" && typeof ex.bw_http_resume === "function") {
     let handle;
     try {
-      handle = ex.bw_http_start(inBuf.ptr, inBuf.len);
+      handle = callWasm(ex, () => ex.bw_http_start(inBuf.ptr, inBuf.len));
     } finally {
       free(ex, inBuf);
     }
@@ -792,9 +810,10 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
   const cacheState = { lastGood: new Map(), lastGoodBytes: 0, inflight: new Map(), retryAt: new Map() };
   const runtime = { cacheState, maxFetchBytes };
   const ready = () => {
-    if (ex) return Promise.resolve(ex);
+    if (ex && !retiredExports.has(ex)) return Promise.resolve(ex);
+    if (ex && retiredExports.has(ex)) { ex = null; booting = null; }
     if (!booting) {
-      booting = (async () => {
+      const p = (async () => {
         const mod = await loadModule(wasmModuleOrBytes);
         const imports = WebAssembly.Module.imports(mod);
         if (imports.length !== 0) throw new Error(`blood-worker: expected 0 imports, got ${imports.length}`);
@@ -803,7 +822,11 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
         if (e.__wasm_call_ctors) e.__wasm_call_ctors();
         ex = e;
         return e;
-      })();
+      })().catch((err) => {
+        if (booting === p) booting = null;
+        throw err;
+      });
+      booting = p;
     }
     return booting;
   };
@@ -833,6 +856,7 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
         throw err;
       } finally {
         free(e, inBuf);
+        if (retiredExports.has(e) && ex === e) { ex = null; booting = null; }
       }
     },
   };

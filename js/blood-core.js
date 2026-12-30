@@ -199,48 +199,61 @@ export async function loadWasmInstance(url, opts = {}) {
 }
 
 export function createRuntime(ex, wasmBytes = 0) {
+  let retired = false;
   let inCap = 1024;
-  let inPtr = ex.blood_alloc(inCap, 16) >>> 0;
+  let inPtr = 0;
   let outCap = 16384;
-  let outPtr = ex.blood_alloc(outCap, 16) >>> 0;
+  let outPtr = 0;
+
+  function retiredError(label) {
+    return new Error(BW_DEV
+      ? `blood-web: WASM instance retired after trap [${label}]`
+      : "blood-web: WASM instance retired after trap");
+  }
 
   function guard(label, fn) {
-    if (BW_DEV) {
-      try { return fn(); } catch (err) {
-        if (typeof ex.__blood_last_trap_ptr === "function" && ex.memory) {
-          const ptr = ex.__blood_last_trap_ptr() >>> 0;
-          const buf = ex.memory.buffer;
-          if (ptr && ptr + 16 <= buf.byteLength) {
-            const dv = new DataView(buf, ptr, 16);
-            const kind = dv.getUint32(0, true);
-            const exprId = dv.getInt32(4, true);
-            const name = kind === 255 ? "unhandled_fail" : (TRAP_NAMES[kind] || `trap_${kind}`);
-            throw new Error(`WASM trap [${label}] ${name} (expr=${exprId})`, { cause: err });
-          }
+    if (retired) throw retiredError(label);
+    try {
+      return fn();
+    } catch (err) {
+      retired = true;
+      if (BW_DEV && typeof ex.__blood_last_trap_ptr === "function" && ex.memory) {
+        let ptr = 0;
+        try { ptr = ex.__blood_last_trap_ptr() >>> 0; } catch {}
+        const buf = ex.memory.buffer;
+        if (ptr && ptr + 16 <= buf.byteLength) {
+          const dv = new DataView(buf, ptr, 16);
+          const kind = dv.getUint32(0, true);
+          const exprId = dv.getInt32(4, true);
+          const name = kind === 255 ? "unhandled_fail" : (TRAP_NAMES[kind] || `trap_${kind}`);
+          throw new Error(`WASM trap [${label}] ${name} (expr=${exprId})`, { cause: err });
         }
-        throw err;
       }
+      throw err;
     }
-    return fn();
   }
+
+  inPtr = guard("ALLOC", () => ex.blood_alloc(inCap, 16) >>> 0);
+  outPtr = guard("ALLOC", () => ex.blood_alloc(outCap, 16) >>> 0);
 
   function ensureIn(n) {
     if (n <= inCap) return;
-    if (inPtr) ex.blood_free(inPtr, inCap);
+    if (inPtr) { const p = inPtr; inPtr = 0; guard("FREE", () => ex.blood_free(p, inCap)); }
     inCap = Math.max(n, inCap * 2);
-    inPtr = ex.blood_alloc(inCap, 16) >>> 0;
+    inPtr = guard("ALLOC", () => ex.blood_alloc(inCap, 16) >>> 0);
   }
 
   function ensureOut(n) {
     if (n <= outCap) return;
-    if (outPtr) ex.blood_free(outPtr, outCap);
+    if (outPtr) { const p = outPtr; outPtr = 0; guard("FREE", () => ex.blood_free(p, outCap)); }
     outCap = Math.max(n, outCap * 2);
-    outPtr = ex.blood_alloc(outCap, 16) >>> 0;
+    outPtr = guard("ALLOC", () => ex.blood_alloc(outCap, 16) >>> 0);
   }
 
   const h = guard("INIT", () => ex.bw_call(ABI.INIT, 0n, 0, 0, 0, 0, 0));
 
   function call(op, arg, input = EMPTY, label = `op_${op}`, copy = false) {
+    if (retired) throw retiredError(label);
     ensureIn(input.byteLength);
     if (input.byteLength > 0) new Uint8Array(ex.memory.buffer, inPtr, input.byteLength).set(input);
     let need = Number(guard(label, () => ex.bw_call(op, h, arg, inPtr, input.byteLength, outPtr, outCap)));
@@ -253,7 +266,7 @@ export function createRuntime(ex, wasmBytes = 0) {
     return copy ? view.slice() : view;
   }
 
-  return { ex, h, wasmBytes, call };
+  return { ex, h, wasmBytes, call, get retired() { return retired; } };
 }
 
 export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY) {

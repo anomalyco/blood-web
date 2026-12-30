@@ -71,7 +71,7 @@ pub struct Site {
     /// Tier 1 declarative runtime (`blood-tap.min.js`, falling back to `blood-tap.js`).
     pub tap_file: str
     /// Tier 2 single-request boot+core bundle (`blood-boot.min.js`). Sibling
-    /// `blood-motion.min.js` and `blood-net.min.js` are content-hashed into `assets/` when present
+    /// `blood-motion.min.js` and `blood-net.min.js` are content-hashed into `assets/` when present and referenced
     /// and their relative `import(...)` specifiers inside `blood-boot` are rewritten before hashing.
     pub runtime_file: str
     pub emit_sitemap: bool
@@ -462,14 +462,18 @@ priv fn write_site_into(
             ("blood-net.min.js", "blood-net.js"),
         ]
         let rewrites: Vec<(str, str)> = []
-        for i in 0..sibs.len() {
-            let (src_name, logical) = sibs[i]
-            let src = sibling_path(s.runtime_file, src_name)
-            if std.sys.Fs.exists(src)? {
-                let bytes = std.sys.Fs.read(src)?
-                lazy_js_total.add(ByteSize.of(bytes))
-                let (_u, hashed_leaf) = push_asset(mut s, logical, move bytes, true)
-                rewrites.push((src_name.clone(), hashed_leaf))
+        let boot_utf8: Result<str, std.Malformed> = try { std.text.from_utf8_slice(raw_boot)? }
+        if boot_utf8 is .Ok(boot_text) {
+            for i in 0..sibs.len() {
+                let (src_name, logical) = sibs[i]
+                let referenced = boot_text.contains("\"./${src_name}\"") || boot_text.contains("'./${src_name}'")
+                let src = sibling_path(s.runtime_file, src_name)
+                if referenced && std.sys.Fs.exists(src)? {
+                    let bytes = std.sys.Fs.read(src)?
+                    lazy_js_total.add(ByteSize.of(bytes))
+                    let (_u, hashed_leaf) = push_asset(mut s, logical, move bytes, true)
+                    rewrites.push((src_name.clone(), hashed_leaf))
+                }
             }
         }
         // Rewrite relative lazy imports before hashing blood-boot so a lazy chunk change
@@ -611,7 +615,7 @@ priv fn write_site_into(
 
 /// Builds the complete static site into `s.out_dir`.
 /// Emits `blood-tap.<hash>.js` only when a page uses `data-bw-tap`, and `blood-boot.<hash>.js`
-/// (plus content-hashed `blood-motion.<hash>.js` / `blood-net.<hash>.js` when present) only when
+/// (plus content-hashed `blood-motion.<hash>.js` / `blood-net.<hash>.js` when present and referenced) only when
 /// a page mounts a `data-bw-island`.
 pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
     let flavor = std.path.host_flavor()

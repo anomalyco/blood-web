@@ -100,7 +100,9 @@ priv fn dispatch_end(h: u64, move m: Mounts, mut out: [u8]) -> u64 {
     n
 }
 
-priv fn mount_no_hmr<S: Wire + std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
+/// Registers an `App` inside `web.host.dispatch_all_prod` (or `dispatch_prod`) without HMR
+/// `HOST_SNAPSHOT`/`HOST_RESTORE`, so `S` does not need `Wire` and snapshot code is dropped under `--lto full`.
+pub fn Mounts.mount_prod<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
     mut b: Mounts,
     app: App<S, M, P>,
 ) {
@@ -195,7 +197,7 @@ pub fn web.host.dispatch<S: Wire + std.Storable, M: std.Storable, P: Wire + Defa
 /// Production single-`App` dispatcher that omits HMR `HOST_SNAPSHOT`/`HOST_RESTORE`
 /// (dropping `State`'s `Wire` codec and tree/store snapshot code under `--lto full`)
 /// and keeps `HOST_FRAME`/`HOST_LAYOUT` spring stepping opt-in via the trailing `motion` flag (`true`).
-pub fn web.host.dispatch_prod<S: Wire + std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
+pub fn web.host.dispatch_prod<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
     app: App<S, M, P>,
     op: u32,
     h: u64,
@@ -207,7 +209,7 @@ pub fn web.host.dispatch_prod<S: Wire + std.Storable, M: std.Storable, P: Wire +
     match dispatch_begin(op, h, arg, input, mut out, motion) {
         .Done(n) => n,
         .Run(m) => {
-            mount_no_hmr(mut m, app)
+            m.mount_prod(app)
             dispatch_end(h, move m, mut out)
         },
     }
@@ -223,6 +225,26 @@ pub fn web.host.dispatch_all(
     mut out: [u8],
 ) -> u64 {
     match dispatch_begin(op, h, arg, input, mut out, true) {
+        .Done(n) => n,
+        .Run(m) => {
+            mounts(mut m)
+            dispatch_end(h, move m, mut out)
+        },
+    }
+}
+
+/// Production multi-`App` dispatcher for islands registered with `Mounts.mount_prod`.
+/// Keeps `HOST_FRAME`/`HOST_LAYOUT` spring stepping opt-in via the trailing `motion` flag (`true`).
+pub fn web.host.dispatch_all_prod(
+    mounts: fn(mut Mounts) -> (),
+    op: u32,
+    h: u64,
+    arg: u32,
+    input: [u8],
+    mut out: [u8],
+    motion: bool = false,
+) -> u64 {
+    match dispatch_begin(op, h, arg, input, mut out, motion) {
         .Done(n) => n,
         .Run(m) => {
             mounts(mut m)

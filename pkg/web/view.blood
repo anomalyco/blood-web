@@ -2,6 +2,8 @@
 /// plus `web.page` for full-document SSR HTML.
 namespace web
 
+/// Builder passed to `draw` and element closures. Note that `return` inside an element closure
+/// (such as `v.div { v => ... }`) exits only that closure, not the enclosing `draw` or page function.
 pub struct View<M> {
     priv core: ViewCore
     priv routed: Vec<M>
@@ -117,6 +119,7 @@ pub fn View.field<M>(
     let had_key = ViewCore.open_el(mut v.core, tag, Attrs {
         key,
         class: o.class,
+        role: o.role,
         label,
         disabled: o.disabled,
     })
@@ -140,6 +143,9 @@ pub fn View.field<M>(
         if o.required { ViewCore.set_attr_known(mut v.core, "required", "") }
         if o.readonly { ViewCore.set_attr_known(mut v.core, "readonly", "") }
         if !o.error.is_empty() { ViewCore.set_attr_known(mut v.core, "aria-invalid", "true") }
+        for i in 0..o.attrs.len() {
+            ViewCore.set_attr(mut v.core, o.attrs[i].0, o.attrs[i].1)
+        }
         ViewCore.set_str_prop(mut v.core, "value", value)
     }
     if ViewCore.register_handler(mut v.core, EV_INPUT, 0u8) {

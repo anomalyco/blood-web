@@ -388,9 +388,13 @@ test "Site.build writes to real host paths with spaces and keeps manifest paths 
         assert man_text.contains("\"file\":\"docs/start/index.html\"")
         assert rep.warnings.is_empty()
 
-        // On POSIX (e.g. umask 022 -> 0644, umask 002 -> 0664), generated and copied files must
-        // not be created as 0600 (384) and must keep 0644 (420) read/write bits.
+        // On POSIX, generated and copied files must use 0o666 (438) masked by the process umask
+        // (e.g. 0644 under umask 022, 0664 under 002, 0600 under 077), not hardcoded 0600.
         if flavor is .Posix {
+            let probe_path = std.path.join_in(flavor, root, "umask-probe")
+            let probe = std.sys.AtomicFile.create(probe_path, 438u32)?
+            std.sys.AtomicFile.commit(move probe)?
+            let expected = (std.sys.Fs.stat(probe_path)?).mode & 511u16
             let css_rel = css_url[1u64..css_url.len()].clone()
             let css_path = std.path.join_in(flavor, out_base, css_rel)
             let checked: [str; 8] = [
@@ -406,8 +410,7 @@ test "Site.build writes to real host paths with spaces and keeps manifest paths 
             for i in 0..checked.len() {
                 let st = std.sys.Fs.stat(checked[i])?
                 let perm = st.mode & 511u16
-                assert perm != 384u16
-                assert (perm & 420u16) == 420u16
+                assert perm == expected
             }
         }
     }

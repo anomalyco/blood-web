@@ -298,3 +298,33 @@ test "tape: render_headers never emits CR, NUL, or injected header lines" (_seed
         assert nl_count == 2u64
     }
 }
+
+test "Site.build skips unreferenced sibling lazy JS chunks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/blood-boot-slots-pure.min.js", "export const boot=1;")?
+        std.sys.write_text("js/blood-boot-motion-only.min.js", "export const load=()=>import('./blood-motion.min.js');")?
+        std.sys.write_text("js/blood-motion.min.js", "export const m=1;")?
+        std.sys.write_text("js/blood-net.min.js", "export const n=1;")?
+        let m_hash = content_hash(std.bytes.of_str("export const m=1;"))
+        let n_hash = content_hash(std.bytes.of_str("export const n=1;"))
+
+        let pure = Site.new("dist-pure")
+        pure.runtime_file = "js/blood-boot-slots-pure.min.js"
+        pure.add_page("/", web.Head { title: "Pure" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let rp = pure.build()?
+        assert rp.boot_emitted
+        assert rp.lazy_js.raw == 0u64
+        assert !std.sys.Fs.exists("dist-pure/assets/blood-motion.${m_hash}.js")?
+        assert !std.sys.Fs.exists("dist-pure/assets/blood-net.${n_hash}.js")?
+
+        let partial = Site.new("dist-partial")
+        partial.runtime_file = "js/blood-boot-motion-only.min.js"
+        partial.add_page("/", web.Head { title: "Partial" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let rm = partial.build()?
+        assert rm.boot_emitted
+        assert rm.lazy_js.raw == 17u64
+        assert std.sys.Fs.exists("dist-partial/assets/blood-motion.${m_hash}.js")?
+        assert !std.sys.Fs.exists("dist-partial/assets/blood-net.${n_hash}.js")?
+    }
+}

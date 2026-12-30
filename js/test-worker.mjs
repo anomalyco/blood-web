@@ -389,8 +389,72 @@ async function runSuite(modPath) {
       else globalThis.caches = origCaches;
     }
   }
+
+  // 5. Trap retirement: never call blood_free or bw_http_close after a Wasm export traps,
+  //    and instantiate a fresh Wasm instance on the next request.
+  for (const trapAt of ["start", "resume", "handle"]) {
+    const origInst = WebAssembly.instantiate;
+    let instCount = 0;
+    let freesAfterTrap = 0;
+    let closesAfterTrap = 0;
+    WebAssembly.instantiate = async () => {
+      instCount++;
+      const shouldTrap = instCount === 1;
+      let trapped = false;
+      const base = makeStubExports(() => "REPLY 200\n\nok");
+      const ex = {
+        memory: base.memory,
+        blood_alloc: (cap) => base.blood_alloc(cap),
+        blood_free() {
+          if (trapped) {
+            freesAfterTrap++;
+            throw new WebAssembly.RuntimeError("re-entered blood_free after trap");
+          }
+        },
+      };
+      if (trapAt === "handle") {
+        ex.bw_http_handle = (_ip, _il, outPtr, outCap) => {
+          if (shouldTrap) { trapped = true; throw new WebAssembly.RuntimeError("handle trap"); }
+          const b = te.encode("REPLY 200\n\nok");
+          if (b.byteLength <= outCap) new Uint8Array(ex.memory.buffer, outPtr, b.byteLength).set(b);
+          return b.byteLength;
+        };
+      } else {
+        ex.bw_http_start = (ptr, len) => {
+          if (shouldTrap && trapAt === "start") { trapped = true; throw new WebAssembly.RuntimeError("start trap"); }
+          return base.bw_http_start(ptr, len);
+        };
+        ex.bw_http_resume = (...args) => {
+          if (shouldTrap && trapAt === "resume") { trapped = true; throw new WebAssembly.RuntimeError("resume trap"); }
+          return base.bw_http_resume(...args);
+        };
+        ex.bw_http_close = () => {
+          if (trapped) {
+            closesAfterTrap++;
+            throw new WebAssembly.RuntimeError("re-entered bw_http_close after trap");
+          }
+        };
+      }
+      return { exports: ex };
+    };
+    try {
+      const worker = createWorker(EMPTY_MOD);
+      await assert.rejects(
+        () => worker.fetch(new Request("https://example.test/")),
+        new RegExp(`${trapAt} trap`),
+        `${modPath}: original ${trapAt} trap must propagate`,
+      );
+      assert.equal(freesAfterTrap, 0, `${modPath}: ${trapAt} trap must not call blood_free`);
+      assert.equal(closesAfterTrap, 0, `${modPath}: ${trapAt} trap must not call bw_http_close`);
+      const res = await worker.fetch(new Request("https://example.test/"));
+      assert.equal(await res.text(), "ok");
+      assert.equal(instCount, 2, `${modPath}: ${trapAt} trap must recreate instance on next fetch`);
+    } finally {
+      WebAssembly.instantiate = origInst;
+    }
+  }
 }
 
 await runSuite("./blood-worker.js");
 await runSuite("./blood-worker.min.js");
-console.log("ok: test-worker.mjs (4/4 groups passed on .js and .min.js)");
+console.log("ok: test-worker.mjs (5/5 groups passed on .js and .min.js)");
