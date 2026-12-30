@@ -39,6 +39,7 @@ priv struct SubCore {
     pub shortcut_decls: Vec<ShortcutDecl>
     pub wants_route: bool
     pub wants_net: bool
+    pub fetch_claimed: bool
 }
 
 priv fn sub_core_collect(is_ssr: bool) -> SubCore {
@@ -52,6 +53,7 @@ priv fn sub_core_collect(is_ssr: bool) -> SubCore {
         shortcut_decls: [],
         wants_route: false,
         wants_net: false,
+        fetch_claimed: false,
     }
 }
 
@@ -66,6 +68,7 @@ priv fn sub_core_route(move target: SubTarget, move payload: Vec<u8>) -> SubCore
         shortcut_decls: [],
         wants_route: false,
         wants_net: false,
+        fetch_claimed: false,
     }
 }
 
@@ -73,14 +76,24 @@ priv fn sub_core_route(move target: SubTarget, move payload: Vec<u8>) -> SubCore
 pub struct Subs<M> {
     priv core: SubCore
     priv routed: Vec<M>
+    priv fallback: Vec<M>
 }
 
 priv fn subs_collect<M>(is_ssr: bool) -> Subs<M> {
-    Subs { core: sub_core_collect(is_ssr), routed: [] }
+    Subs { core: sub_core_collect(is_ssr), routed: [], fallback: [] }
 }
 
 priv fn subs_route<M>(move target: SubTarget, move payload: Vec<u8>) -> Subs<M> {
-    Subs { core: sub_core_route(move target, move payload), routed: [] }
+    Subs { core: sub_core_route(move target, move payload), routed: [], fallback: [] }
+}
+
+/// Finalizes a routing pass. Targeted `Subs.response(id, ...)` claims suppress any
+/// catch-all `Subs.responses` messages regardless of registration order.
+priv fn subs_finish_route<M>(move sub: Subs<M>) -> Vec<M> {
+    let Subs { core, routed, fallback } = sub
+    if core.fetch_claimed || fallback.is_empty() { return routed }
+    for m in move fallback { routed.push(move m) }
+    routed
 }
 
 priv fn decode_fetch_payload(payload: [u8]) -> Result<Response, NetError> {
@@ -98,6 +111,12 @@ priv fn decode_fetch_payload(payload: [u8]) -> Result<Response, NetError> {
         .Err(.Aborted)
     } else if ok == 3u8 {
         .Err(.Timeout)
+    } else if ok == 4u8 {
+        .Err(.TooLarge)
+    } else if ok == 5u8 {
+        .Err(.NoContent)
+    } else if ok == 6u8 {
+        .Err(.Decode(std.text.from_utf8_lossy(body)))
     } else {
         .Err(.Offline)
     }
@@ -107,13 +126,28 @@ priv fn duration_ms(wait: std.time.Duration) -> u32 {
     if wait.ns <= 0i64 { 0u32 } else { (wait.ns / 1_000_000i64).to_u32() }
 }
 
+/// Claims the HTTP reply for a single `RequestId`.
+/// Takes precedence over any catch-all `Subs.responses` in the same `listen` pass
+/// (including across `Subs.scope`), regardless of call order.
+pub fn Subs.response<M>(mut sub: Subs<M>, id: RequestId, f: (move Result<Response, NetError>) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Fetch { id: got } && got == id {
+            sub.core.fetch_claimed = true
+            let res = decode_fetch_payload(sub.core.payload)
+            sub.routed.push(f(move res))
+        }
+        return
+    }
+    sub.core.wants_net = true
+}
+
 /// Receives HTTP replies (and synthetic `NetError.Aborted` on lost HMR requests)
-/// for requests started via `Cmds.fetch`.
+/// for requests started via `Cmds.fetch` that were not claimed by `Subs.response`.
 pub fn Subs.responses<M>(mut sub: Subs<M>, f: (RequestId, move Result<Response, NetError>) -> M) {
     if sub.core.is_route {
-        if sub.core.target is .Fetch { id } {
+        if !sub.core.fetch_claimed && sub.core.target is .Fetch { id } {
             let res = decode_fetch_payload(sub.core.payload)
-            sub.routed.push(f(id, move res))
+            sub.fallback.push(f(id, move res))
         }
         return
     }
@@ -227,9 +261,12 @@ pub fn Subs.shortcut<M>(
 /// Runs a child feature's subscriptions and lifts any routed child messages into `M`.
 pub fn Subs.scope<M, C>(mut sub: Subs<M>, lift: (move C) -> M, body: (mut Subs<C>) -> ()) {
     let core = std.mem.replace(mut sub.core, sub_core_collect(false))
-    let child = Subs<C> { core: move core, routed: [] }
+    let child = Subs<C> { core: move core, routed: [], fallback: [] }
     body(mut child)
-    let Subs { core: next_core, routed } = child
+    let Subs { core: next_core, routed, fallback } = child
     sub.core = move next_core
     for cm in move routed { sub.routed.push(lift(move cm)) }
+    if !sub.core.fetch_claimed {
+        for cm in move fallback { sub.fallback.push(lift(move cm)) }
+    }
 }

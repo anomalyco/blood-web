@@ -48,18 +48,20 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
 
 priv fn draw_list(s: State, mut v: web.View<Msg>) {
     draw_toolbar(s, mut v)
-    match s.load {
-        .Pending => draw_loading(mut v),
-        .Ready(total) => draw_rows(s, total, mut v),
-        .Failed(why) => draw_load_error(why, mut v),
+    match s.load.state() {
+        .Initial { .. } => draw_loading(mut v),
+        .Ready { value: total, .. } => draw_rows(s, total, mut v),
+        .Failed { waiting: true, .. } => draw_loading(mut v),
+        .Failed { error: why, .. } => draw_load_error(why.clone(), mut v),
     }
 }
 
 priv fn draw_detail(s: State, id: u64, mut v: web.View<Msg>) {
-    match s.load {
-        .Pending => draw_loading(mut v),
-        .Ready(_) => draw_item(s, id, mut v),
-        .Failed(why) => draw_load_error(why, mut v),
+    match s.load.state() {
+        .Initial { .. } => draw_loading(mut v),
+        .Ready { .. } => draw_item(s, id, mut v),
+        .Failed { waiting: true, .. } => draw_loading(mut v),
+        .Failed { error: why, .. } => draw_load_error(why.clone(), mut v),
     }
 }
 

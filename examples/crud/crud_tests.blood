@@ -221,16 +221,16 @@ test "load shows errors, retries, and ignores replies to older attempts" {
     assert s.items.is_empty() && !s.notice.is_empty()
 
     let _ = send(mut s, .Loaded(r1, .Err(.Offline)))
-    assert s.load is .Failed(_)
+    assert s.load.state() is .Failed { .. }
     assert html(s).contains("Could not reach the server: offline")
 
     let rc = web.internal.cmds_from<Msg>(2u64)
     on(mut s, .Retry, mut rc)
-    assert s.load is .Pending
+    assert s.load.is_waiting()
     assert web.internal.host_cmd_count(rc) == 1u64 && web.internal.fetches(rc) == [(r2, "/api/items")]
     let stale = send(mut s, .Loaded(r1, ok_reply("id=1&title=Stale&priority=1&status=open")))
     assert stale.is_skip_draw()
-    assert s.load is .Pending && s.items.is_empty()
+    assert s.load.is_waiting() && s.items.is_empty()
 
     let _ = send(mut s, .Loaded(r2, .Err(.Status(503u16, "busy"))))
     assert html(s).contains("The server answered 503.")
@@ -238,7 +238,7 @@ test "load shows errors, retries, and ignores replies to older attempts" {
     let rc3 = web.internal.cmds_from<Msg>(3u64)
     on(mut s, .Retry, mut rc3)
     let _ = send(mut s, .Loaded(r3, ok_reply("id=4&title=&priority=1&status=open")))
-    assert s.load is .Failed(_)
+    assert s.load.state() is .Failed { .. }
 
     // Deliver the fourth attempt through `Subs.responses` routing.
     let rc4 = web.internal.cmds_from<Msg>(4u64)
@@ -251,7 +251,7 @@ test "load shows errors, retries, and ignores replies to older attempts" {
     let routed = web.internal.route_fetch<Msg>(r4, fw.into_vec()) { sub => listen(s, mut sub) }
     assert routed.len() == 1u64
     for m in move routed { let _ = send(mut s, move m) }
-    assert s.load == LoadState.Ready(2u64)
+    assert s.load.value() is .Some(n) && n == 2u64
     assert s.items[0u64].status == Status.Doing
     assert s.next_id == 10u64
 }

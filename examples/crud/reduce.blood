@@ -31,15 +31,9 @@ pub fn on_mount(mut s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
     if s.route == Route.Login {
         c.navigate(route_path(s.route), replace: true)
     }
-    if s.load is .Pending {
-        start_load(mut s, mut c)
+    if s.load.state() is .Initial { .. } {
+        s.load.load(web.Request.get("/api/items"), mut c)
     }
-}
-
-priv fn start_load(mut s: State, mut c: web.Cmds<Msg>) {
-    if s.load_req is .Some(prev) { c.abort(prev) }
-    s.load = .Pending
-    s.load_req = .Some(c.fetch(web.Request.get("/api/items")))
 }
 
 pub fn listen(_s: State, mut sub: web.Subs<Msg>) {
@@ -47,40 +41,22 @@ pub fn listen(_s: State, mut sub: web.Subs<Msg>) {
     sub.responses { id, move res => .Loaded(id, move res) }
 }
 
-priv fn finish_load(mut s: State, move res: Result<web.Response, web.NetError>) {
-    match move res {
+priv fn decode_items(res: Result<web.Response, web.NetError>) -> Result<Vec<Item>, str> {
+    match res {
         .Ok(reply) => {
             if reply.status != 200u16 {
-                s.load = .Failed("The server answered ${reply.status}.")
-                return
+                return .Err("The server answered ${reply.status}.")
             }
             let .Some(items) = parse_items(reply.text()) else {
-                s.load = .Failed("The server sent tasks this version cannot read.")
-                return
+                return .Err("The server sent tasks this version cannot read.")
             }
-            let last: u64 = 0u64
-            for i in 0..items.len() {
-                if items[i].id > last { last = items[i].id }
-            }
-            s.next_id = last + 1u64
-            s.load = .Ready(items.len())
-            s.items = move items
+            .Ok(move items)
         },
-        .Err(.Status(code, _)) => {
-            s.load = .Failed("The server answered ${code}.")
-        },
-        .Err(.Offline) => {
-            s.load = .Failed("Could not reach the server: offline")
-        },
-        .Err(.Timeout) => {
-            s.load = .Failed("Could not reach the server: timeout")
-        },
-        .Err(.Aborted) => {
-            s.load = .Failed("Could not reach the server: aborted")
-        },
-        .Err(_) => {
-            s.load = .Failed("Could not reach the server.")
-        },
+        .Err(.Status(code, _)) => .Err("The server answered ${code}."),
+        .Err(.Offline) => .Err("Could not reach the server: offline"),
+        .Err(.Timeout) => .Err("Could not reach the server: timeout"),
+        .Err(.Aborted) => .Err("Could not reach the server: aborted"),
+        .Err(_) => .Err("Could not reach the server."),
     }
 }
 
@@ -186,7 +162,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .Create(form) => {
             if !require_user(mut s, mut c) { return }
-            if !(s.load is .Ready(_)) {
+            if !(s.load.state() is .Ready { .. }) {
                 s.notice = "Tasks are still loading. Try again in a moment."
                 return
             }
@@ -265,12 +241,29 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.notice = "Deleted task ${id}."
         },
         .Retry => {
-            start_load(mut s, mut c)
+            s.load.load(web.Request.get("/api/items"), mut c)
         },
         .Loaded(req, res) => {
-            if s.load_req != .Some(req) { c.skip_draw(); return }
-            s.load_req = .None
-            finish_load(mut s, move res)
+            let loaded_items: Option<Vec<Item>> = .None
+            let handled = s.load.receive_with(req, res) { r =>
+                match decode_items(r) {
+                    .Ok(items) => {
+                        let count = items.len()
+                        loaded_items = .Some(move items)
+                        .Ok(count)
+                    },
+                    .Err(why) => .Err(move why),
+                }
+            }
+            if !handled { c.skip_draw(); return }
+            if loaded_items is .Some(items) {
+                let last: u64 = 0u64
+                for i in 0..items.len() {
+                    if items[i].id > last { last = items[i].id }
+                }
+                s.next_id = last + 1u64
+                s.items = move items
+            }
         },
     }
 }

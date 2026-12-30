@@ -19,15 +19,13 @@ priv fn diff_harness_commit<M>(mut rec: Reconciler, body: (mut View<M>) -> ()) -
 priv fn route_path_impl<M>(path: str, body: (mut Subs<M>) -> ()) -> Vec<M> {
     let sub = subs_route<M>(.Route, std.bytes.of_str(path))
     body(mut sub)
-    let Subs { core: _, routed } = sub
-    routed
+    subs_finish_route(move sub)
 }
 
 priv fn route_fetch_impl<M>(id: RequestId, move payload: Vec<u8>, body: (mut Subs<M>) -> ()) -> Vec<M> {
     let sub = subs_route<M>(.Fetch { id }, move payload)
     body(mut sub)
-    let Subs { core: _, routed } = sub
-    routed
+    subs_finish_route(move sub)
 }
 
 pub fn web.internal.DiffHarness.new() -> web.internal.DiffHarness {

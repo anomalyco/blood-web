@@ -1,0 +1,119 @@
+/// `Query<T, E>` — single-slot typed async query with in-flight dedup, restart-on-change abort,
+/// SSR seeding, and once-on-arrival decoding. Pure, `std.Storable`, and `Wire`.
+namespace web
+
+@derive(Eq, Show, Wire)
+pub struct Query<T, E = NetError> {
+    priv state: Remote<T, E>
+    priv active: Option<RequestId>
+    priv last_req: Option<Request>
+}
+
+impl<T, E> Default for Query<T, E> {
+    fn default() -> Self { Query.idle<T, E>() }
+}
+
+pub fn Query.idle<T, E>() -> Query<T, E> {
+    Query { state: Remote.idle<T, E>(), active: .None, last_req: .None }
+}
+
+/// Creates a `Ready` query from SSR data. Pass `req` so later `refresh()` calls can re-fetch it.
+pub fn Query.seeded<T, E>(move value: T, move req: Option<Request> = .None) -> Query<T, E> {
+    Query { state: Remote.ready<T, E>(move value), active: .None, last_req: move req }
+}
+
+/// Starts `req`, deduplicating if an identical `Request` is already in flight.
+/// If a different `Request` is in flight, aborts it first and keeps the current value visible.
+pub fn Query.load<T: Storable, E: Storable, M>(mut q: Query<T, E>, move req: Request, mut c: Cmds<M>) {
+    if q.active is .Some(old) {
+        if q.last_req is .Some(prev) && prev == req {
+            return
+        }
+        c.abort(old)
+    }
+    let id = c.fetch(req.clone())
+    q.active = .Some(id)
+    q.last_req = .Some(move req)
+    q.state.begin()
+}
+
+/// Re-fires the last `Request` if present and not already in flight.
+pub fn Query.refresh<T: Storable, E: Storable, M>(mut q: Query<T, E>, mut c: Cmds<M>) {
+    if q.active is .Some(_) { return }
+    let .Some(req) = q.last_req else { return }
+    let id = c.fetch(req.clone())
+    q.active = .Some(id)
+    q.state.begin()
+}
+
+/// Aborts the active request (if any) and clears `waiting`, keeping the current value or error.
+pub fn Query.cancel<T: Storable, E: Storable, M>(mut q: Query<T, E>, mut c: Cmds<M>) {
+    if q.active is .Some(id) {
+        c.abort(id)
+        q.active = .None
+    }
+    q.state.stop()
+}
+
+/// Replaces the query value directly and clears `active` so any in-flight stale reply is ignored.
+/// Does not emit an abort command; call `cancel` first if you also want to cancel the wire request.
+pub fn Query.set<T, E>(mut q: Query<T, E>, move value: T) {
+    q.active = .None
+    q.state.succeed(move value)
+}
+
+/// Handles a reply when `id` matches the active request, decoding JSON once.
+/// Borrows `res` so callers can chain `if s.a.receive(id, res) { return }` across queries.
+/// On `.Err(.Aborted)` (such as a fetch lost during HMR `RESTORE`), clears `waiting` without
+/// recording an error and returns `true`. Returns `false` for non-matching or stale IDs.
+pub fn Query.receive<T: std.Json + Storable>(
+    mut q: Query<T, NetError>,
+    id: RequestId,
+    res: Result<Response, NetError>,
+) -> bool {
+    if q.active != .Some(id) { return false }
+    q.active = .None
+    match res {
+        .Ok(resp) => match resp.json<T>() {
+            .Ok(v) => q.state.succeed(move v),
+            .Err(e) => q.state.fail(move e),
+        },
+        .Err(.Aborted) => q.state.stop(),
+        .Err(e) => q.state.fail(e.clone()),
+    }
+    true
+}
+
+/// Like `Query.receive`, using a custom `decode` function for non-JSON payloads or custom `E`.
+/// `.Err(.Aborted)` still clears `waiting` via `stop()` before invoking `decode`.
+pub fn Query.receive_with<T: Storable, E: Storable>(
+    mut q: Query<T, E>,
+    id: RequestId,
+    res: Result<Response, NetError>,
+    decode: (Result<Response, NetError>) -> Result<T, E>,
+) -> bool {
+    if q.active != .Some(id) { return false }
+    q.active = .None
+    if res is .Err(.Aborted) {
+        q.state.stop()
+        return true
+    }
+    match decode(res) {
+        .Ok(v) => q.state.succeed(move v),
+        .Err(e) => q.state.fail(move e),
+    }
+    true
+}
+
+pub fn Query.state<T, E>(q: Query<T, E>) -> view Remote<T, E> from { q } {
+    q.state
+}
+
+pub fn Query.value<T, E>(q: Query<T, E>) -> Option<view T> from { q } {
+    q.state.value()
+}
+
+pub fn Query.is_waiting<T, E>(q: Query<T, E>) -> bool { q.state.is_waiting() }
+pub fn Query.is_loading<T, E>(q: Query<T, E>) -> bool { q.state.is_loading() }
+pub fn Query.is_refreshing<T, E>(q: Query<T, E>) -> bool { q.state.is_refreshing() }
+pub fn Query.active_request<T, E>(q: Query<T, E>) -> Option<RequestId> { q.active }

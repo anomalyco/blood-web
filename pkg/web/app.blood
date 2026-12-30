@@ -241,7 +241,7 @@ priv fn collect_subs<S, M, P>(app: App<S, M, P>, state: S) -> SubCore {
     if app.listen_fn is .Some(lf) {
         let sub = subs_collect<M>(false)
         lf(state, mut sub)
-        let Subs { core, routed: _ } = sub
+        let Subs { core, routed: _, fallback: _ } = sub
         return core
     }
     sub_core_collect(false)
@@ -251,8 +251,7 @@ priv fn route_subs<S, M: Storable, P>(app: App<S, M, P>, state: S, move target: 
     if app.listen_fn is .Some(lf) {
         let sub = subs_route<M>(move target, move payload)
         lf(state, mut sub)
-        let Subs { core: _, routed } = sub
-        return routed
+        return subs_finish_route(move sub)
     }
     []
 }

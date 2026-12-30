@@ -75,12 +75,11 @@ pub struct State {
     pub draft: str
     pub editing: Option<todo.TodoId>
     pub next_op: u64
-    pub greeting: str
+    pub meta: web.Query<todo.ServerMeta, web.NetError>
     pub sse: ConnState
     pub error: str
     pub nojs: bool
     pub pending: Vec<PendingOp>
-    pub meta_req: Option<web.RequestId>
 }
 
 pub enum Msg {
@@ -112,12 +111,14 @@ pub fn init(move p: todo.InitialProps) -> State {
         draft: "",
         editing: .None,
         next_op: 1u64,
-        greeting: move p.greeting,
+        meta: web.Query.seeded<todo.ServerMeta, web.NetError>(
+            todo.ServerMeta { greeting: move p.greeting },
+            .Some(todo.req_meta()),
+        ),
         sse: .Connecting,
         error: "",
         nojs: p.nojs,
         pending: [],
-        meta_req: .None,
     }
 }
 
@@ -129,8 +130,7 @@ priv fn begin_op(mut s: State, req: web.RequestId, move undo: Undo) {
 }
 
 priv fn refresh_meta(mut s: State, mut c: web.Cmds<Msg>) {
-    if s.meta_req is .Some(prev) { c.abort(prev) }
-    s.meta_req = .Some(c.fetch(todo.req_meta()))
+    s.meta.refresh(mut c)
 }
 
 priv fn take_op(mut pending: Vec<PendingOp>, id: u64) -> Option<Undo> {
@@ -345,15 +345,7 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
         },
         .Cleared(op, .Err(msg)) => rollback_op(mut s, op, "Could not clear completed (${msg})"),
         .Http(req, res) => {
-            if s.meta_req == .Some(req) {
-                s.meta_req = .None
-                if res is .Ok(resp) {
-                    if resp.json<todo.ServerMeta>() is .Ok(m) {
-                        s.greeting = move m.greeting
-                    }
-                }
-                return
-            }
+            if s.meta.receive(req, res) { return }
             let found: Option<(u64, u8)> = for i in 0..s.pending.len() {
                 if s.pending[i].req == req {
                     let tag: u8 = match s.pending[i].undo {
@@ -488,7 +480,10 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
 }
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
-    let greeting = s.greeting.clone()
+    let greeting = match s.meta.value() {
+        .Some(meta) => meta.greeting.clone(),
+        .None => "",
+    }
 
     let active_count: u64 = 0u64
     let done_count: u64 = 0u64

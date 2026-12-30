@@ -1,0 +1,370 @@
+/// Tests for `Remote`, `Query`, `Keyed`, `Subs.response`, and `TestApp`.
+namespace web
+
+@derive(Eq, Show, std.Json, Wire)
+priv struct Meta {
+    pub title: str
+    pub count: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum DemoRoute {
+    Home
+    About
+}
+
+impl Route for DemoRoute {
+    fn parse(path: str) -> Option<Self> {
+        if path == "/" { .Some(.Home) }
+        else if path == "/about" { .Some(.About) }
+        else { .None }
+    }
+    fn href(r: Self) -> str {
+        match r { .Home => "/", .About => "/about" }
+    }
+}
+
+@derive(Eq, Show, Default, Wire)
+priv struct DemoState {
+    pub meta: Query<Meta, NetError>
+    pub search: Query<Vec<str>, NetError>
+    pub extra_req: Option<RequestId> = .None
+    pub log: Vec<str> = []
+    pub ticks: u32 = 0u32
+    pub path: str = "/"
+}
+
+priv enum DemoMsg {
+    Search(str)
+    RefreshMeta
+    CancelSearch
+    StartExtra
+    ExtraReply(Result<Response, NetError>)
+    Http(RequestId, Result<Response, NetError>)
+    Stream(StreamEvent)
+    Tick
+    Key
+    Routed(DemoRoute)
+    GoAbout
+}
+
+priv fn demo_mount(mut s: DemoState, _env: Env, mut c: Cmds<DemoMsg>) {
+    s.meta.load(Request.get("/api/meta"), mut c)
+}
+
+priv fn demo_on(mut s: DemoState, move m: DemoMsg, mut c: Cmds<DemoMsg>) {
+    match move m {
+        .Search(q) => s.search.load(Request.get("/api/search?q=${q}"), mut c),
+        .RefreshMeta => s.meta.refresh(mut c),
+        .CancelSearch => s.search.cancel(mut c),
+        .StartExtra => { s.extra_req = .Some(c.fetch(Request.post("/api/extra"))) },
+        .ExtraReply(res) => {
+            s.extra_req = .None
+            match res {
+                .Ok(r) => s.log.push("extra:${r.text()}"),
+                .Err(.Aborted) => s.log.push("extra:aborted"),
+                .Err(_) => s.log.push("extra:err"),
+            }
+        },
+        .Http(id, res) => {
+            if s.meta.receive(id, res) { return }
+            if s.search.receive(id, res) { return }
+            s.log.push("unclaimed:${id.raw}")
+        },
+        .Stream(.Open) => s.log.push("sse:open"),
+        .Stream(.Event { name, data, .. }) => s.log.push("sse:${name}:${data}"),
+        .Stream(.Retrying(n)) => s.log.push("sse:retry:${n}"),
+        .Stream(.Stopped(code)) => s.log.push("sse:stop:${code}"),
+        .Tick => { s.ticks += 1u32 },
+        .Key => s.log.push("key"),
+        .Routed(r) => { s.path = Route.href(r) },
+        .GoAbout => c.navigate("/about"),
+    }
+}
+
+priv fn demo_listen(s: DemoState, mut sub: Subs<DemoMsg>) {
+    // Register catch-all BEFORE targeted Subs.response to verify order independence.
+    sub.responses { id, move res => .Http(id, move res) }
+    if s.extra_req is .Some(id) {
+        sub.response(id) { move res => .ExtraReply(move res) }
+    }
+    sub.events("feed", "/api/events") { move ev => .Stream(move ev) }
+    sub.every("beat", std.time.seconds(1), .Tick)
+    sub.shortcut("k", .Key, meta: true)
+    sub.route<DemoRoute, DemoMsg> { move r => .Routed(r) }
+}
+
+priv fn demo_draw(s: DemoState, mut v: View<DemoMsg>) {
+    v.div { v =>
+        match s.meta.value() {
+            .Some(m) => v.text(m.title),
+            .None => v.text("loading"),
+        }
+    }
+}
+
+priv fn demo_app() -> App<DemoState, DemoMsg> {
+    App.new("demo", demo_draw, demo_on).on_mount(demo_mount).listen(demo_listen)
+}
+
+test "Remote preserves value across refresh, consecutive failures, and stop, and round-trips Wire" {
+    let r: Remote<str, NetError> = Remote.idle<str, NetError>()
+    assert !r.is_waiting() && !r.is_loading() && !r.is_refreshing()
+    assert r.value() is .None && r.error() is .None
+
+    r.begin()
+    assert r.is_waiting() && r.is_loading() && !r.is_refreshing()
+    assert r == Remote.loading<str, NetError>()
+
+    // Stop during initial load returns to idle without error.
+    r.stop()
+    assert !r.is_waiting() && !r.is_loading() && r.error() is .None
+
+    // Initial failure has no prev.
+    r.fail(.Offline)
+    assert r.value() is .None
+    assert r.error() is .Some(_)
+    assert !r.is_waiting()
+
+    // Succeed -> refresh keeps Ready value visible.
+    r.succeed("v1")
+    assert r.value() is .Some(v) && v == "v1"
+    assert r.error() is .None
+    r.begin()
+    assert r.is_waiting() && !r.is_loading() && r.is_refreshing()
+    assert r.value() is .Some(v) && v == "v1"
+
+    // Failed refresh moves Ready.value into Failed.prev.
+    r.fail(.Status(503u16, "busy"))
+    assert !r.is_waiting() && !r.is_refreshing()
+    assert r.value() is .Some(v) && v == "v1"
+    assert r == Remote.failed<str, NetError>(.Status(503u16, "busy"), .Some("v1"))
+
+    // Consecutive failure preserves existing prev.
+    r.begin()
+    assert r.is_waiting() && r.value() is .Some(v) && v == "v1"
+    r.fail(.Timeout)
+    assert !r.is_waiting()
+    assert r.value() is .Some(v) && v == "v1"
+    assert r == Remote.failed<str, NetError>(.Timeout, .Some("v1"))
+
+    // Stop while retrying a Failed state keeps both error and prev.
+    r.begin()
+    r.stop()
+    assert !r.is_waiting() && r == Remote.failed<str, NetError>(.Timeout, .Some("v1"))
+
+    let round = decode<Remote<str, NetError>>(encode(r))?
+    assert round == r
+}
+
+test "Query deduplicates, aborts on change, chains receive, handles Aborted, and refreshes seeded data" {
+    let c = Cmds.new<()>()
+    let q: Query<Meta> = Query.idle<Meta, NetError>()
+    assert q.active_request() is .None && !q.is_waiting()
+
+    // refresh() with no last_req is a no-op.
+    q.refresh(mut c)
+    assert c.host.is_empty()
+
+    // Identical in-flight load deduplicates.
+    q.load(Request.get("/api/meta?v=1"), mut c)
+    let r1 = q.active_request() ?? RequestId { raw: 0u64 }
+    assert r1.raw == 1u64 && q.is_loading()
+    q.load(Request.get("/api/meta?v=1"), mut c)
+    q.refresh(mut c)
+    assert c.host.len() == 1u64 && q.active_request() == .Some(r1)
+
+    // Different load aborts r1 and starts r2.
+    q.load(Request.get("/api/meta?v=2"), mut c)
+    let r2 = q.active_request() ?? RequestId { raw: 0u64 }
+    assert r2.raw == 2u64
+    assert c.host.len() == 3u64 && c.host[1u64].kind == 2u8 && c.host[1u64].id == 1u64
+
+    // Stale r1 reply is ignored without decoding.
+    let bad_json: Result<Response, NetError> = .Ok(Response { status: 200u16, body: std.bytes.of_str("not-json") })
+    assert !q.receive(r1, bad_json)
+    assert q.is_loading() && q.active_request() == .Some(r2)
+
+    // Chaining receive across two queries borrows res.
+    let other: Query<u64> = Query.idle<u64, NetError>()
+    let ok_meta: Result<Response, NetError> = .Ok(Response {
+        status: 200u16,
+        body: std.bytes.of_str("{\"title\":\"hi\",\"count\":3}"),
+    })
+    assert !other.receive(r2, ok_meta)
+    assert q.receive(r2, ok_meta)
+    assert q.active_request() is .None && !q.is_waiting()
+    assert q.value() is .Some(m) && m.title == "hi" && m.count == 3u64
+
+    // Refresh + .Err(.Aborted) (HMR lost fetch) stops waiting and keeps Ready value.
+    q.refresh(mut c)
+    let r3 = q.active_request() ?? RequestId { raw: 0u64 }
+    assert q.is_refreshing()
+    assert q.receive(r3, .Err(.Aborted))
+    assert !q.is_waiting() && q.state() is .Ready { .. }
+    assert q.value() is .Some(m) && m.title == "hi"
+
+    // set() replaces value and clears active so stale reply is ignored.
+    q.refresh(mut c)
+    let r4 = q.active_request() ?? RequestId { raw: 0u64 }
+    q.set(Meta { title: "direct", count: 9u64 })
+    assert q.active_request() is .None && !q.receive(r4, ok_meta)
+    assert q.value() is .Some(m) && m.title == "direct"
+
+    // SSR seeded query with Request supports refresh(); Wire round-trips cleanly.
+    let seeded: Query<Meta> = Query.seeded<Meta, NetError>(Meta { title: "ssr", count: 1u64 }, .Some(Request.get("/api/meta")))
+    assert seeded.value() is .Some(m) && m.title == "ssr"
+    seeded.refresh(mut c)
+    assert seeded.is_refreshing()
+    assert decode<Query<Meta>>(encode(seeded))? == seeded
+    seeded.cancel(mut c)
+    assert !seeded.is_waiting() && seeded.active_request() is .None
+
+    // receive_with supports custom decoders and custom error types, plus .Aborted stop().
+    let cq: Query<u64, str> = Query.idle<u64, str>()
+    cq.load(Request.get("/num"), mut c)
+    let rc = cq.active_request() ?? RequestId { raw: 0u64 }
+    let hit = cq.receive_with(rc, .Ok(Response { status: 200u16, body: std.bytes.of_str("42") })) { res =>
+        match res {
+            .Ok(r) => match std.num.parse_u64(r.text()) ?? 0u64 {
+                0u64 => .Err("bad"),
+                n => .Ok(n),
+            },
+            .Err(_) => .Err("net"),
+        }
+    }
+    assert hit && cq.value() is .Some(n) && n == 42u64
+}
+
+test "Keyed preserves insertion order across upsert, edit, remove, retain, and evict_oldest" {
+    let m: Keyed<u64, str> = Keyed.new<u64, str>()
+    assert m.is_empty() && m.len() == 0u64
+    m.upsert(10u64, "a")
+    m.upsert(20u64, "b")
+    m.upsert(30u64, "c")
+    assert m.len() == 3u64 && m.contains(20u64) && !m.contains(99u64)
+
+    // In-place upsert keeps slot 1.
+    m.upsert(20u64, "B")
+    assert m.as_slice()[1u64].key == 20u64 && m.as_slice()[1u64].value == "B"
+    assert m.get(20u64) is .Some(v) && v == "B"
+    assert m.get_cloned(20u64) == .Some("B")
+    assert m.get(99u64) is .None && m.get_cloned(99u64) is .None
+
+    // edit mutates in place.
+    assert m.edit(20u64) { v => v.push("!") }
+    assert !m.edit(99u64) { v => v.push("?") }
+    assert m.get_cloned(20u64) == .Some("B!")
+
+    // Order-preserving remove.
+    assert m.remove(20u64) == .Some("B!")
+    assert m.remove(20u64) is .None
+    assert m.len() == 2u64 && m.as_slice()[0u64].key == 10u64 && m.as_slice()[1u64].key == 30u64
+
+    // retain + evict_oldest.
+    m.upsert(40u64, "d")
+    m.upsert(50u64, "e")
+    m.retain { k, _v => k != 30u64 }
+    assert m.len() == 3u64 // 10, 40, 50
+    m.evict_oldest(5u64)
+    assert m.len() == 3u64
+    m.evict_oldest(2u64)
+    assert m.len() == 2u64 && m.as_slice()[0u64].key == 40u64 && m.as_slice()[1u64].key == 50u64
+
+    assert decode<Keyed<u64, str>>(encode(m))? == m
+
+    m.evict_oldest(0u64)
+    assert m.is_empty()
+    m.upsert(1u64, "x")
+    m.clear()
+    assert m.is_empty()
+}
+
+test "Subs.response beats catch-all Subs.responses in either order and across Subs.scope" {
+    let target = RequestId { raw: 7u64 }
+    let other = RequestId { raw: 8u64 }
+    let pl = encode_fetch_result(.Ok(Response { status: 200u16, body: std.bytes.of_str("ok") }))
+
+    // Targeted before catch-all.
+    let s1 = subs_route<str>(.Fetch { id: target }, pl.clone())
+    s1.response(target) { move _r => "exact" }
+    s1.responses { id, move _r => "all:${id.raw}" }
+    assert subs_finish_route(move s1) == ["exact"]
+
+    // Catch-all before targeted inside a child scope.
+    let s2 = subs_route<str>(.Fetch { id: target }, pl.clone())
+    s2.responses { id, move _r => "all:${id.raw}" }
+    s2.scope<str, str>({ move m => "child:${m}" }) { cs =>
+        cs.response(target) { move _r => "exact" }
+    }
+    assert subs_finish_route(move s2) == ["child:exact"]
+
+    // Unclaimed RequestId still falls through to catch-all.
+    let s3 = subs_route<str>(.Fetch { id: other }, move pl)
+    s3.response(target) { move _r => "exact" }
+    s3.responses { id, move _r => "all:${id.raw}" }
+    assert subs_finish_route(move s3) == ["all:8"]
+}
+
+test "TestApp drives races, aborts, targeted responses, SSE, timers, shortcuts, routes, and HMR restore" {
+    let app = TestApp.new(demo_app(), ())?
+    assert app.fetches().len() == 1u64
+    assert app.pending_fetches().len() == 1u64
+    let meta_id = app.fetches()[0u64].0
+    assert app.fetches()[0u64].1.url == "/api/meta"
+    assert app.render_html().contains("loading")
+
+    // Interleaved searches: "ab" aborts "a"; late reply to "a" is ignored by Query.
+    app.send(.Search("a"))
+    app.send(.Search("ab"))
+    let sa = app.fetches()[1u64].0
+    let sab = app.fetches()[2u64].0
+    assert app.aborted() == [sa]
+    assert app.pending_fetches().len() == 2u64 // meta_id + sab
+
+    let stale: Vec<str> = ["stale"]
+    app.reply_json(sa, 200u16, stale)
+    assert app.state().search.is_loading()
+
+    let fresh: Vec<str> = ["alpha", "beta"]
+    app.reply_json(sab, 200u16, fresh)
+    assert app.state().search.value() is .Some(xs) && xs.len() == 2u64
+
+    // Targeted Subs.response claims extra_req without hitting catch-all.
+    app.send(.StartExtra)
+    let extra_id = app.fetches()[3u64].0
+    app.reply_text(extra_id, 200u16, "done")
+    assert app.state().log.contains("extra:done")
+    assert !app.state().log.contains("unclaimed:${extra_id.raw}")
+
+    // HMR restore keeps meta_id alive while aborting a second in-flight extra_req.
+    app.send(.StartExtra)
+    app.restore([meta_id])
+    assert app.state().log.contains("extra:aborted")
+    assert app.pending_fetches().len() == 1u64
+
+    app.reply_json(meta_id, 200u16, Meta { title: "Blood", count: 1u64 })
+    assert app.pending_fetches().is_empty()
+    assert app.render_html().contains("Blood")
+
+    // All NetError variants round-trip through reply_error; prev stays visible.
+    app.send(.RefreshMeta)
+    let meta2 = app.fetches()[5u64].0
+    app.reply_error(meta2, .TooLarge)
+    assert app.state().meta.state() is .Failed { error: .TooLarge, .. }
+    assert app.state().meta.value() is .Some(m) && m.title == "Blood"
+
+    // SSE, timer, shortcut, route, and navigate.
+    app.emit_event("feed", .Open)
+    app.emit_event("feed", .Event { id: "1", name: "msg", data: "hi" })
+    app.tick("beat")
+    app.shortcut("k", meta: true)
+    app.emit_route("/about")
+    app.send(.GoAbout)
+    assert app.state().ticks == 1u32
+    assert app.state().path == "/about"
+    assert app.state().log.contains("sse:open")
+    assert app.state().log.contains("sse:msg:hi")
+    assert app.state().log.contains("key")
+    assert app.navigations() == [("/about", false)]
+}

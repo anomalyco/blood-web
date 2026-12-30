@@ -52,14 +52,6 @@ pub enum Sort {
     Priority
 }
 
-@derive(Eq, Show, Default, web.Wire)
-pub enum LoadState {
-    @std.Default(default)
-    Pending
-    Ready(u64)
-    Failed(str)
-}
-
 @derive(Eq, Show, web.Wire)
 pub struct Item {
     pub id: u64
@@ -106,10 +98,8 @@ pub struct State {
     pub user: str = ""
     /// Where to go after signing in.
     pub return_to: Route = .List
-    /// Row count of the last successful load.
-    pub load: LoadState = .Pending
-    /// Latest load attempt. Replies to older ones are ignored.
-    pub load_req: Option<web.RequestId> = .None
+    /// Row count of the last successful load (dedups and ignores stale replies).
+    pub load: web.Query<u64, str> = web.Query.idle<u64, str>()
     /// Oldest first, so creating a task is a push.
     pub items: Vec<Item> = []
     pub next_id: u64 = 1u64
@@ -175,13 +165,16 @@ pub fn State.from_props(move p: Props) -> State {
     let wanted = route_of(p.path)
     let route = gate(wanted, !p.user.is_empty())
     let seed = p.seed
-    let load: LoadState = if seed > 0u64 { .Ready(seed) } else { .Pending }
+    let load: web.Query<u64, str> = if seed > 0u64 {
+        web.Query.seeded<u64, str>(seed, .Some(web.Request.get("/api/items")))
+    } else {
+        web.Query.idle<u64, str>()
+    }
     State {
         route,
         user: move p.user,
         return_to: if route == Route.Login && wanted != Route.Login { wanted } else { Route.List },
         load: move load,
-        load_req: .None,
         items: seed_items(seed),
         next_id: seed + 1u64,
         query: "",
