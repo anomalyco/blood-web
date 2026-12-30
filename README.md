@@ -32,7 +32,7 @@ Measured Dec 29, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.26`, `--opt z --lto f
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
 | `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 1,420 B | 624 B | **493 B** |
-| `blood-boot.min.js` | Tier 2 (single-request boot + core) | 20,035 B | 7,748 B | **6,922 B** |
+| `blood-boot.min.js` | Tier 2 (single-request boot + core) | 20,595 B | 7,920 B | **7,083 B** |
 | `blood-motion.min.js` | Lazy, when an island uses motion | 2,279 B | 1,018 B | **910 B** |
 | `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes | 4,491 B | 1,961 B | **1,737 B** |
 | `blood-canvas2d.min.js` | Optional Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
