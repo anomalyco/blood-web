@@ -5,6 +5,21 @@ const MAGIC = 0x504f5742; // "BWOP"
 const td = new TextDecoder("utf-8", { ignoreBOM: true });
 const te = new TextEncoder();
 const EMPTY = new Uint8Array(0);
+const LOAD_CTRL_RE = /[\x00-\x1f\x7f]/;
+const LOAD_SCHEME_RE = /^([^/?#]*):/;
+
+// Mirrors pkg/web/safe.blood is_safe_load_url: http(s) or non-protocol-relative URLs, no ASCII controls.
+function isSafeLoadUrl(raw) {
+  if (typeof raw !== "string" || LOAD_CTRL_RE.test(raw)) return false;
+  const s = raw.trim();
+  if (!s || s[0] === "\\") return false;
+  if (s[0] === "/") return s.length < 2 || (s[1] !== "/" && s[1] !== "\\");
+  if (s[0] === "#" || s[0] === "?" || s[0] === ".") return true;
+  const m = LOAD_SCHEME_RE.exec(s);
+  if (!m) return true;
+  const sc = m[1].toLowerCase();
+  return sc === "https" || sc === "http";
+}
 
 const ABI = {
   INIT: 0, OPEN: 1, EVENT: 2, COMMIT: 3, FRAME: 4, LAYOUT: 5,
@@ -755,6 +770,18 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 24: { const keyId = r.u64(); pushCmd(() => keys.get(keyId)?.focus?.()); break; }
         case 25: { const url = r.str(), rep = r.u8() === 1; pushCmd(() => withNet(curGen, (n) => n.navigate(url, rep))); break; }
         case 26: { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setRouteSub(on))); break; }
+        case 40: { // CMD_LOAD
+          const url = r.str();
+          if (isSafeLoadUrl(url)) {
+            const target = url.trim();
+            pushCmd(() => { if (typeof location !== "undefined" && typeof location.assign === "function") location.assign(target); });
+          }
+          break;
+        }
+        case 41: { // CMD_RELOAD
+          pushCmd(() => { if (typeof location !== "undefined" && typeof location.reload === "function") location.reload(); });
+          break;
+        }
         case 42: { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setVisibleSub(on))); break; }
         case 43: { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setOnlineSub(on))); break; }
         case 44: { const reqId = r.u64(), ms = r.u32(); pushCmd(() => withNet(curGen, (n) => n.setFetchTimeout(reqId, ms))); break; }

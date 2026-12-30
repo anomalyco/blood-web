@@ -280,6 +280,8 @@ priv fn emit_effects(
             ops.cmd_navigate(c.url, c.flag)
         } else if c.kind == 5u8 {
             ops.cmd_cap(c.id.to_u8(), c.key, c.body)
+        } else if c.kind == HOST_CMD_LOAD || c.kind == HOST_CMD_RELOAD {
+            emit_page_nav_cmd(mut ops, c)
         }
     }
 
