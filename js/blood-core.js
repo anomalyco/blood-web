@@ -305,8 +305,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     }
     if (evCode === 10 || evCode === 11) return encodeKeyPayload(e);
     if (evCode === 12 || evCode === 13) {
-      const composing = !!(e.isComposing || el._bwComposing);
-      return new Writer(64).str(String(el.value ?? "")).u8(el.checked ? 1 : 0).u8(composing ? 1 : 0).done();
+      // The edited control, which is not `el` when the handler sits on an ancestor.
+      const t = e.target || el;
+      const composing = !!(e.isComposing || t._bwComposing);
+      return new Writer(64).str(String(t.value ?? "")).u8(t.checked ? 1 : 0).u8(composing ? 1 : 0).done();
     }
     if (evCode === 36) {
       const fd = new FormData(el, e.submitter || undefined);
@@ -349,33 +351,60 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     return stopped;
   }
 
+  function bubble(evCode, name, e, target) {
+    let cur = target;
+    const stopAt = root.parentNode;
+    while (cur && cur !== stopAt) {
+      const h = cur.__bh;
+      if (h !== undefined && nodes[h] === cur) {
+        if (fireOn(cur, evCode, name, e)) return;
+      }
+      if (cur === root) return;
+      cur = cur.parentNode;
+    }
+  }
+
+  // Firefox repeats the committed text in one more `input` after `compositionend`, which already sent it.
+  function isRepeatedCommit(e) {
+    const t = e.target;
+    if (!t) return false;
+    if (e._bwRepeat) return true;
+    const committed = t._bwCommitted ?? null;
+    t._bwCommitted = null;
+    if (committed === null || e.isComposing || t._bwComposing) return false;
+    if (!e.inputType?.includes("Composition") || committed !== String(t.value ?? "")) return false;
+    e._bwRepeat = true; // An enclosing island's root sees the same event next.
+    return true;
+  }
+
   function ensureDelegated(evCode) {
     if (attached.has(evCode)) return;
     const name = EV_NAMES[evCode];
     if (!name) return;
     const fn = (e) => {
-      let cur = e.target;
-      const stopAt = root.parentNode;
-      while (cur && cur !== stopAt) {
-        const h = cur.__bh;
-        if (h !== undefined && nodes[h] === cur) {
-          if (fireOn(cur, evCode, name, e)) return;
-        }
-        if (cur === root) return;
-        cur = cur.parentNode;
-      }
+      if (evCode === 12 && isRepeatedCommit(e)) return;
+      bubble(evCode, name, e, e.target);
     };
     root.addEventListener(name, fn);
     attached.set(evCode, [name, fn]);
     if (evCode === 12 && !compAttached) {
       compAttached = true;
-      onCompStart = (e) => { if (e.target) e.target._bwComposing = true; };
+      onCompStart = (e) => {
+        if (!e.target) return;
+        e.target._bwComposing = true;
+        e.target._bwCommitted = null;
+        e.target._bwHeld = null;
+      };
       onCompEnd = (e) => {
         const el = e.target;
         if (!el) return;
         el._bwComposing = false;
-        const h = el.__bh;
-        if (h !== undefined && nodes[h] === el) fireOn(el, 12, "input", { isComposing: false });
+        bubble(12, "input", { target: el, isComposing: false, stopPropagation: () => e.stopPropagation?.() }, el);
+        const held = el._bwHeld ?? null;
+        el._bwHeld = null;
+        if (held !== null && el.value !== held) el.value = held;
+        // Read after dispatch, so a value the app wrote back still counts as the committed one.
+        el._bwCommitted = String(el.value ?? "");
       };
       root.addEventListener("compositionstart", onCompStart);
       root.addEventListener("compositionend", onCompEnd);
@@ -586,7 +615,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 10: { // SET_PROP_STR
           const el = nodes[r.u32()], name = r.str();
           let val = r.str();
-          if (el && !(name === "value" && el._bwComposing) && el[name] !== val) {
+          if (el && name === "value") {
+            // Writing now would break the composition, but WASM won't resend it: hold it for `compositionend`.
+            el._bwHeld = el._bwComposing ? val : null;
+            if (el._bwComposing) break;
+          }
+          if (el && el[name] !== val) {
             // Detach V8 SlicedString so non-form JS properties do not pin the frame arena.
             if (val.length >= 13 && strLen > 1024 && !(name === "value" && FORM_VAL_RE.test(el.tagName || ""))) {
               val = td.decode(te.encode(val));

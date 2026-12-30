@@ -248,10 +248,15 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   const u64 = (v) => { u32(v); u32(0); };
   const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
   const str = (s) => { const off = arena.length; arena += s; v32(off); v32(s.length); };
-  // 1: div (h=1, click id=10), 2: button (h=2, click id=20, flags=3 prevent|stop), 3: input (h=3, input id=30)
+  const mkValuePatch = (val) => {
+    u8(10); u32(3); v32(0); v32(5); v32(5); v32(val.length);
+    return mkPatch(2, 1, new Uint8Array(bytes.splice(0)), `value${val}`);
+  };
+  const valuePatch = mkValuePatch("NIHON");
+  // 1: div (h=1, click id=10 + input id=11), 2: button (h=2, click id=20, flags=3 prevent|stop), 3: input (h=3, input id=30)
   u8(1); u32(1); str("div"); u64(101);
   u8(8); u32(1); str("class"); str("box");
-  u8(12); u32(1); u16(1); u8(1); u8(0); u64(10);
+  u8(12); u32(1); u16(2); u8(1); u8(0); u64(10); u8(12); u8(0); u64(11);
   u8(1); u32(2); str("button"); u64(0);
   u8(12); u32(2); u16(1); u8(1); u8(3); u64(20);
   u8(4); u32(1); u32(2);
@@ -259,7 +264,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   u8(12); u32(3); u16(1); u8(12); u8(0); u64(30);
   u8(4); u32(1); u32(3);
   u8(4); u32(0); u32(1);
-  const mountPatch = mkPatch(1, 10, new Uint8Array(bytes), arena);
+  const mountPatch = mkPatch(1, 10, new Uint8Array(bytes.splice(0)), arena);
   const rmPatch = mkPatch(2, 1, new Uint8Array([6, 1, 0, 0, 0]));
 
   const events = [];
@@ -270,7 +275,13 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
       if (op === 3) return mountPatch;
       if (op === 2) {
         const dv = new DataView(input.buffer, input.byteOffset, input.byteLength);
-        events.push({ ev: input[5], hid: Number(dv.getBigUint64(6, true)) });
+        const rec = { ev: input[5], hid: Number(dv.getBigUint64(6, true)) };
+        if (rec.ev === 12) { // InputEv: str value, bool checked, bool composing
+          const n = dv.getUint32(18, true);
+          rec.value = new TextDecoder().decode(input.subarray(22, 22 + n));
+          rec.composing = input[23 + n] === 1;
+        }
+        events.push(rec);
         const r = nextReply;
         nextReply = new Uint8Array(0);
         return r;
@@ -296,14 +307,110 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
     assert.equal(stop, true);
     assert.deepEqual(events, [{ ev: 1, hid: 20 }]);
 
-    // Delegated compositionend flushes input handler.
-    inp.value = "日本";
-    root.listeners.get("compositionstart")({ target: inp });
+    // Input handlers on the input and its ancestors both get the edited control's value and composing flag.
+    const fire = (name, props) => root.listeners.get(name)({ target: inp, ...props });
+    const take = () => events.splice(0);
+    const both = (value, composing) => [{ ev: 12, hid: 30, value, composing }, { ev: 12, hid: 11, value, composing }];
+    take();
+    fire("compositionstart");
     assert.equal(inp._bwComposing, true);
-    root.listeners.get("compositionend")({ target: inp });
+    inp.value = "に";
+    fire("input", { isComposing: true, inputType: "insertCompositionText" });
+    assert.deepEqual(take(), both("に", true));
+    inp.value = "日本";
+    fire("compositionend");
     assert.equal(inp._bwComposing, false);
-    assert.equal(events.length, 2);
-    assert.deepEqual(events[1], { ev: 12, hid: 30 });
+    assert.deepEqual(take(), both("日本", false));
+
+    // Firefox's trailing input repeats the commit and is dropped once, even after the app rewrote the value.
+    const trailing = { isComposing: false, inputType: "insertCompositionText" };
+    fire("input", trailing);
+    assert.deepEqual(take(), []);
+    fire("input", trailing);
+    assert.deepEqual(take(), both("日本", false));
+    inp.value = "nihon";
+    fire("compositionstart");
+    nextReply = valuePatch;
+    fire("compositionend");
+    assert.equal(inp.value, "NIHON");
+    assert.deepEqual(take(), [both("nihon", false)[0], both("NIHON", false)[1]]);
+    fire("input", trailing);
+    assert.deepEqual(take(), []);
+
+    // A value write during composition waits for compositionend, when WASM may see no change and send no patch.
+    const composeHeld = () => {
+      fire("compositionstart");
+      inp.value = "nihon";
+      nextReply = valuePatch;
+      fire("input", { isComposing: true, inputType: "insertCompositionText" });
+      assert.equal(inp.value, "nihon");
+      take();
+    };
+    composeHeld();
+    fire("compositionend");
+    assert.equal(inp.value, "NIHON");
+    assert.deepEqual(take(), both("nihon", false));
+    fire("input", trailing);
+    assert.deepEqual(take(), []);
+
+    // A newer write on compositionend replaces the held one, even when the DOM already has that value.
+    for (const newer of ["Nihon", "nihon"]) {
+      composeHeld();
+      nextReply = mkValuePatch(newer);
+      fire("compositionend");
+      assert.equal(inp.value, newer);
+      take();
+      fire("input", trailing);
+      assert.deepEqual(take(), []);
+    }
+
+    // A held write does not leak into the next composition.
+    composeHeld();
+    fire("compositionstart");
+    fire("compositionend");
+    assert.equal(inp.value, "nihon");
+    take();
+    inp.value = "NIHON";
+
+    // A normal edit or a new composition forgets the last commit.
+    fire("compositionstart");
+    fire("compositionend");
+    take();
+    fire("input", { isComposing: false, inputType: "insertText" });
+    assert.deepEqual(take(), both("NIHON", false));
+    assert.equal(inp._bwCommitted, null);
+    fire("compositionend");
+    fire("compositionstart");
+    assert.equal(inp._bwCommitted, null);
+    take();
+    fire("input", trailing);
+    assert.deepEqual(take(), both("NIHON", true));
+    fire("compositionend");
+    take();
+
+    // Elements without `.value` (contenteditable) only match right after their own commit.
+    inp.value = undefined;
+    inp._bwCommitted = undefined;
+    fire("input", trailing);
+    assert.deepEqual(take(), both("", false));
+
+    // A nested island and the island around it both drop the same trailing input.
+    const innerRoot = div.appendChild(new FakeEl("div"));
+    const inner = mountIsland(innerRoot, rt, 2, "inner");
+    const innerInp = innerRoot.childNodes[0].childNodes[1];
+    innerInp.value = "日本";
+    const fireNested = (name, props) => {
+      const e = { target: innerInp, ...props };
+      innerRoot.listeners.get(name)(e);
+      root.listeners.get(name)(e);
+    };
+    fireNested("compositionstart");
+    fireNested("compositionend");
+    assert.deepEqual(take(), [...both("日本", false), both("日本", false)[1]]);
+    fireNested("input", trailing);
+    assert.deepEqual(take(), []);
+    inner.unmount();
+    div.removeChild(innerRoot);
 
     // Remove div: clears descendant __bh handles (no stale dispatch).
     nextReply = rmPatch;

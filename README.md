@@ -32,7 +32,7 @@ Measured Dec 29, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.26`, `--opt z --lto f
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
 | `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 1,420 B | 624 B | **493 B** |
-| `blood-boot.min.js` | Tier 2 (single-request boot + core) | 20,035 B | 7,748 B | **6,922 B** |
+| `blood-boot.min.js` | Tier 2 (single-request boot + core) | 20,595 B | 7,920 B | **7,083 B** |
 | `blood-motion.min.js` | Lazy, when an island uses motion | 2,279 B | 1,018 B | **910 B** |
 | `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes | 4,491 B | 1,961 B | **1,737 B** |
 | `blood-canvas2d.min.js` | Optional Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
@@ -50,7 +50,7 @@ Measured Dec 29, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.26`, `--opt z --lto f
 | `crud.wasm` (`web.host.dispatch`, routes, auth, forms, 1k rows) | 211,237 B | 84,414 B | **70,555 B** | **68,533 B** |
 | `todo.release.wasm` (full-stack To-Do showcase) | 274,069 B | 110,137 B | **90,916 B** | **86,655 B** |
 
-`web.host.dispatch_bare` is for single-`App` production islands that do not need HMR snapshot/restore, springs, or `net`/SSE/timer/shortcut effects. For tiny standalone islands (~16 KiB Brotli) or large flat keyed lists, use `pkg/web/slots` (`web.slots.dispatch`).
+`web.host.dispatch_bare` is for single-`App` production islands that do not need HMR snapshot/restore, springs, or `net`/SSE/timer/route/shortcut effects. It supports `init`, `App.on_mount`, DOM events, `Cmds.send`, `Cmds.focus`, and `Cmds.skip_draw`; other `Cmds.*` calls are ignored, so use `web.host.dispatch` for those. For tiny standalone islands (~16 KiB Brotli) or large flat keyed lists, use `pkg/web/slots` (`web.slots.dispatch`).
 
 `examples/landing` shows all three tiers on one site:
 
@@ -75,6 +75,32 @@ Measured Dec 29, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.26`, `--opt z --lto f
   - `blood-lang/` — legacy v1 site snapshot (35K LOC), intentionally excluded from `workspace.blood` pending archival or removal; the live site lives in `anomalyco/blood/site/`
 
 More: [landing-page migration guide](docs/migrating-a-landing-page.md) and the historical [original design note](docs/research.md).
+
+## Use it from another repository
+
+Add `pkg/web` as a Git dependency. You don't need to vendor this repository or add a `workspace.blood` (a `.Path` dependency only reaches members of your own workspace). In your package's folder, run this with a full commit SHA from `dev`:
+
+```sh
+blood pkg add github:anomalyco/blood-web@<sha> --path pkg/web
+```
+
+This writes `package.lock` and adds the dependency to `package.blood`. An island that exports `bw_call` also declares it in `ffi`:
+
+```blood
+Package {
+    name: "app"
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "<sha>", path: "pkg/web" } }
+    ]
+}
+```
+
+- **Build:** use the Blood version this commit pins in `workspace.blood`, and the same `blood build ... --target wasm32-unknown-unknown` flags as [below](#build--test). `examples/counter` is a small package to start from.
+- **Update:** to move to another commit, change `rev` and run `blood pkg lock`. To follow `dev` instead, run `blood pkg add https://github.com/anomalyco/blood-web.git --branch dev --path pkg/web`; `package.lock` still pins one commit until you run `blood pkg update web`.
+- **Slots:** for `web.slots`, use `--path pkg/web/slots --name web.slots`.
+- **JS runtime:** the dependency doesn't include `js/`. Copy the `js/*.min.js` files you need from the same commit, and keep `blood-motion.min.js` and `blood-net.min.js` next to `blood-boot.min.js`, which loads them by relative URL.
 
 ## Build & test
 
