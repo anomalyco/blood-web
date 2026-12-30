@@ -297,13 +297,14 @@ pub fn Form.from_urlencoded(raw: str) -> Form {
     f
 }
 
+/// Percent-encodes names and values so `Form.from_urlencoded` reads back the same pairs.
 pub fn Form.to_urlencoded(f: Form) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..f.items.len() {
         if i > 0u64 { out.push_byte('&') }
-        out.push_str(f.items[i].0)
+        push_form_encoded(mut out, f.items[i].0)
         out.push_byte('=')
-        out.push_str(f.items[i].1)
+        push_form_encoded(mut out, f.items[i].1)
     }
     std.text.from_utf8_lossy(out.view_of())
 }
