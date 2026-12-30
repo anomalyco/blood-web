@@ -368,7 +368,7 @@ priv fn route_anim(move st: Store, hid: u64, ev_code: u8) -> (Store, bool, Vec<u
     (store, local_dirty, routed)
 }
 
-test "View.animate wires Press and Focus, aligns handler IDs, and faults on Hover" {
+test "View.animate wires Press, Focus, and Hover and aligns handler IDs" {
     let v0 = view_from_core<u32>(ViewCore.new_render(Store.new(), false))
     draw_anim_triggers(mut v0)
     assert v0.core.store.springs.len() == 3u64
@@ -434,13 +434,13 @@ test "View.animate wires Press and Focus, aligns handler IDs, and faults on Hove
     draw_anim_triggers(mut v5)
     assert v5.core.store.springs[v5.core.store.spring_idx.lookup(focus_id) ?? 99u64].val.to == 0.0
 
-    // Hover is unsupported in v4: records a Fault instead of silently no-oping.
+    // Hover registers pointerenter/pointerleave handlers and binds a spring with zero faults.
     let vh = view_from_core<()>(ViewCore.new_render(Store.new(), false))
     vh.div { v => v.animate(.Scale, 1.05, AnimateOptions { when: .Hover }) }
-    assert vh.core.faults.len() == 1u64
-    assert vh.core.faults[0u64].what.contains("When.Hover")
-    assert vh.core.store.springs.is_empty()
-    assert vh.core.tree.bound_nodes.is_empty()
+    assert vh.core.faults.is_empty()
+    assert vh.core.store.springs.len() == 1u64
+    assert vh.core.store.springs[0u64].val.to == 1.0
+    assert vh.core.tree.bound_nodes.len() == 1u64
 }
 
 // ── 4. Reduced-motion Prop x Lane matrix ─────────────────────────────────────

@@ -3,7 +3,7 @@ namespace web
 
 priv fn is_transform_prop(p: Prop) -> bool {
     match p {
-        .X(_) | .Y(_) | .Scale => true,
+        .X(_) | .Y(_) | .Scale | .Rotate(_) => true,
         _ => false,
     }
 }
@@ -59,6 +59,89 @@ priv fn set_style_f32(mut ops: OpBuffer, dom_id: u32, prop: str, prefix: str, va
     ops.count += 1u32
 }
 
+/// Emits one non-transform `Prop` binding directly into `ops` (shared by springs and `Cell`s).
+priv fn emit_scalar_prop(mut ops: OpBuffer, dom_id: u32, prop: Prop, val: f32) {
+    match prop {
+        .X(_) | .Y(_) | .Scale | .Rotate(_) => (),
+        .Opacity => {
+            let clamped = if val < 0.0 { 0.0 } else if val > 1.0 { 1.0 } else { val }
+            if clamped >= 0.999 {
+                ops.set_style(dom_id, "opacity", "")
+            } else {
+                set_style_f32(mut ops, dom_id, "opacity", "", clamped, true, "")
+            }
+        },
+        .Blur => {
+            let clamped = if val <= 0.08 { 0.0 } else if val > 10.0 { 10.0 } else { val }
+            if clamped == 0.0 {
+                ops.set_style(dom_id, "filter", "")
+            } else {
+                set_style_f32(mut ops, dom_id, "filter", "blur(", clamped, false, "px)")
+            }
+        },
+        .Collapse => {
+            let p = if val < 0.0 { 0.0 } else if val > 1.0 { 1.0 } else { val }
+            ops.set_collapse(dom_id, p)
+        },
+        .Width(u) => {
+            let w = if val < 0.0 { 0.0 } else { val }
+            set_style_f32(mut ops, dom_id, "width", "", w, false, u.suffix())
+        },
+        .Height(u) => set_style_f32(mut ops, dom_id, "height", "", val, false, u.suffix()),
+        .Style(name, u) => set_style_f32(mut ops, dom_id, name, "", val, false, u.suffix()),
+    }
+}
+
+/// Appends one non-identity CSS transform function (pure ASCII) directly into `out`.
+priv fn push_transform_term(mut out: std.bytes.Bytes, prop: Prop, val: f32, mut has_tf: bool) {
+    match prop {
+        .X(u) => {
+            let ax = if val < 0.0 { 0.0 - val } else { val }
+            if ax > 0.02 {
+                if has_tf { out.push_byte(' ') }
+                out.push_str("translateX(")
+                push_f32_2(mut out, val)
+                out.push_str(u.suffix())
+                out.push_byte(')')
+                has_tf = true
+            }
+        },
+        .Y(u) => {
+            let ay = if val < 0.0 { 0.0 - val } else { val }
+            if ay > 0.02 {
+                if has_tf { out.push_byte(' ') }
+                out.push_str("translateY(")
+                push_f32_2(mut out, val)
+                out.push_str(u.suffix())
+                out.push_byte(')')
+                has_tf = true
+            }
+        },
+        .Scale => {
+            let ds = if val < 1.0 { 1.0 - val } else { val - 1.0 }
+            if ds > 0.001 {
+                if has_tf { out.push_byte(' ') }
+                out.push_str("scale(")
+                push_f32_3(mut out, val)
+                out.push_byte(')')
+                has_tf = true
+            }
+        },
+        .Rotate(u) => {
+            let ar = if val < 0.0 { 0.0 - val } else { val }
+            if ar > 0.02 {
+                if has_tf { out.push_byte(' ') }
+                out.push_str("rotate(")
+                push_f32_2(mut out, val)
+                out.push_str(u.suffix())
+                out.push_byte(')')
+                has_tf = true
+            }
+        },
+        _ => (),
+    }
+}
+
 priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_all: bool, mut ops: OpBuffer) {
     let tf_dirty = force_all
     if !tf_dirty {
@@ -82,35 +165,7 @@ priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_al
         if !force_all && !Store.num_is_dirty(store, b.num) { continue }
         let allow_fade = b.prop is .Opacity
         let .Some(val) = eval_num_for_prop(store, b.num, allow_fade) else { continue }
-        match b.prop {
-            .X(_) | .Y(_) | .Scale => (),
-            .Opacity => {
-                let clamped = if val < 0.0 { 0.0 } else if val > 1.0 { 1.0 } else { val }
-                if clamped >= 0.999 {
-                    ops.set_style(n.dom_id, "opacity", "")
-                } else {
-                    set_style_f32(mut ops, n.dom_id, "opacity", "", clamped, true, "")
-                }
-            },
-            .Blur => {
-                let clamped = if val <= 0.08 { 0.0 } else if val > 10.0 { 10.0 } else { val }
-                if clamped == 0.0 {
-                    ops.set_style(n.dom_id, "filter", "")
-                } else {
-                    set_style_f32(mut ops, n.dom_id, "filter", "blur(", clamped, false, "px)")
-                }
-            },
-            .Collapse => {
-                let p = if val < 0.0 { 0.0 } else if val > 1.0 { 1.0 } else { val }
-                ops.set_collapse(n.dom_id, p)
-            },
-            .Width(u) => {
-                let w = if val < 0.0 { 0.0 } else { val }
-                set_style_f32(mut ops, n.dom_id, "width", "", w, false, u.suffix())
-            },
-            .Height(u) => set_style_f32(mut ops, n.dom_id, "height", "", val, false, u.suffix()),
-            .Style(name, u) => set_style_f32(mut ops, n.dom_id, name, "", val, false, u.suffix()),
-        }
+        emit_scalar_prop(mut ops, n.dom_id, b.prop, val)
     }
     if touches_tf {
         ops.body.push_byte(web.internal.OP_SET_STYLE)
@@ -123,41 +178,7 @@ priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_al
             let b = bindings[j]
             if !is_transform_prop(b.prop) { continue }
             let .Some(val) = eval_num_for_prop(store, b.num, false) else { continue }
-            match b.prop {
-                .X(u) => {
-                    let ax = if val < 0.0 { 0.0 - val } else { val }
-                    if ax > 0.02 {
-                        if has_tf { ops.strs.push_byte(' ') }
-                        ops.strs.push_str("translateX(")
-                        push_f32_2(mut ops.strs, val)
-                        ops.strs.push_str(u.suffix())
-                        ops.strs.push_byte(')')
-                        has_tf = true
-                    }
-                },
-                .Y(u) => {
-                    let ay = if val < 0.0 { 0.0 - val } else { val }
-                    if ay > 0.02 {
-                        if has_tf { ops.strs.push_byte(' ') }
-                        ops.strs.push_str("translateY(")
-                        push_f32_2(mut ops.strs, val)
-                        ops.strs.push_str(u.suffix())
-                        ops.strs.push_byte(')')
-                        has_tf = true
-                    }
-                },
-                .Scale => {
-                    let ds = if val < 1.0 { 1.0 - val } else { val - 1.0 }
-                    if ds > 0.001 {
-                        if has_tf { ops.strs.push_byte(' ') }
-                        ops.strs.push_str("scale(")
-                        push_f32_3(mut ops.strs, val)
-                        ops.strs.push_byte(')')
-                        has_tf = true
-                    }
-                },
-                _ => (),
-            }
+            push_transform_term(mut ops.strs, b.prop, val, mut has_tf)
         }
         let len = (ops.strs.len() - start).to_u32()
         if len == 0u32 {
@@ -305,11 +326,13 @@ priv fn apply_layout_measures(mut store: Store, tree: Tree, epoch: u32, input: [
             if !store.springs[j].initialized || (store.reduced_motion && store.springs[j].lane is .Geometry) {
                 let changed = !store.springs[j].initialized || store.springs[j].val.x != val
                 store.springs[j].val = motion.rest(val)
+                store.springs[j].moving_neg = false
                 store.springs[j].initialized = true
                 if changed { Store.mark_spring_dirty(mut store, j) }
-            } else {
-                // Keep both `spring` (forward) and `spring_neg` (reverse) intact;
-                // `active_spring` selects the directional config at step time.
+            } else if store.springs[j].val.to != val {
+                // Latch move direction only when the target changes so a bouncy
+                // spring does not flip between `spring` and `spring_neg` mid-overshoot.
+                store.springs[j].moving_neg = val < store.springs[j].val.x
                 motion.retarget(mut store.springs[j].val, val)
             }
         }
@@ -322,16 +345,19 @@ priv fn apply_layout_measures(mut store: Store, tree: Tree, epoch: u32, input: [
     ops.encode()
 }
 
-/// Selects the directional spring config without clobbering `slot.spring` on reversal.
-/// (Non-`follow` slots keep `spring == spring_neg`.)
+/// Selects the latched directional spring config without clobbering `slot.spring`
+/// on reversal or flipping mid-overshoot. (Non-`follow` slots keep `spring == spring_neg`.)
 priv fn active_spring(slot: SpringSlot) -> motion.Spring {
-    if slot.val.to < slot.val.x { slot.spring_neg } else { slot.spring }
+    if slot.moving_neg { slot.spring_neg } else { slot.spring }
 }
 
-/// Advances all active springs by `dt_s` seconds. Returns empty `Vec` when everything rests.
-/// Emits `OP_NEED_COMMIT` when a presence spring finishes exiting to `0.0` so the DOM unmounts it.
-priv fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) -> Vec<u8> {
-    let dt = if dt_s <= 0.0 { 0.016 } else if dt_s > 0.05 { 0.05 } else { dt_s }
+priv fn clamp_frame_dt(dt_s: f32) -> f32 {
+    if !(dt_s > 0.0) { 0.016 } else if dt_s > 0.05 { 0.05 } else { dt_s }
+}
+
+/// Advances all active springs by a pre-clamped `dt` and appends dirty spring bindings to `ops`.
+/// Returns `(any_was_moving, any_still_moving, exit_finished)`.
+priv fn step_springs_into(mut store: Store, tree: Tree, dt: f32, mut ops: OpBuffer) -> (bool, bool, bool) {
     let any_was_moving = false
     let any_still_moving = false
     let exit_finished = false
@@ -371,10 +397,20 @@ priv fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) 
             }
         }
     }
-    if !any_was_moving { return [] }
+    if any_was_moving {
+        emit_bindings(tree, mut store, mut ops, false)
+    }
+    (any_was_moving, any_still_moving, exit_finished)
+}
+
+/// Advances all active springs by `dt_s` seconds. Returns empty `Vec` when everything rests.
+/// Emits `OP_NEED_COMMIT` when a presence spring finishes exiting to `0.0` so the DOM unmounts it.
+priv fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) -> Vec<u8> {
+    let dt = clamp_frame_dt(dt_s)
     let ops = OpBuffer.new()
     ops.clear(epoch)
-    emit_bindings(tree, mut store, mut ops, false)
+    let (any_was_moving, any_still_moving, exit_finished) = step_springs_into(mut store, tree, dt, mut ops)
+    if !any_was_moving { return [] }
     if exit_finished { ops.need_commit() }
     ops.need_frame(any_still_moving)
     ops.encode()

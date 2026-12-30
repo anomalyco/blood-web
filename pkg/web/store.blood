@@ -17,6 +17,7 @@ priv struct SpringSlot {
     pub lane: Lane
     pub delay_s: f32
     pub is_presence: bool
+    pub moving_neg: bool = false
     pub initialized: bool
     pub dirty: bool
     pub seen: bool
@@ -93,6 +94,7 @@ priv struct Store {
     pub active_visible: bool
     pub active_online: bool
     pub presences: Vec<PresenceList>
+    pub cells_box: u64
     pub hydrated: bool
     pub reduced_motion: bool
     pub reset_notes: Vec<str>
@@ -113,6 +115,7 @@ pub fn Store.new() -> Store {
         active_visible: false,
         active_online: false,
         presences: [],
+        cells_box: 0u64,
         hydrated: false,
         reduced_motion: false,
         reset_notes: [],
@@ -248,8 +251,10 @@ pub fn Store.touch_spring(
             if snap {
                 s.springs[i].val = motion.rest(to)
                 s.springs[i].delay_s = 0.0
+                s.springs[i].moving_neg = false
                 if !was_init || prev_x != to { s.mark_spring_dirty(i) }
             } else if s.springs[i].val.to != to {
+                s.springs[i].moving_neg = to < prev_x
                 motion.retarget(mut s.springs[i].val, to)
                 s.springs[i].delay_s = 0.0
                 if !was_init { s.mark_spring_dirty(i) }
@@ -282,6 +287,7 @@ pub fn Store.touch_spring(
         lane,
         delay_s: d,
         is_presence,
+        moving_neg: !is_follow && !snap && to < start,
         initialized: init,
         dirty: init,
         seen: true,

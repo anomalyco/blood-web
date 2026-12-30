@@ -11,6 +11,8 @@ pub struct App<S, M, P = ()> {
     pub draw: fn(S, mut View<M>) -> ()
     pub on: fn(mut S, move M, mut Cmds<M>) -> ()
     pub listen_fn: Option<fn(S, mut Subs<M>) -> ()>
+    pub tick_fn: Option<fn(mut S, f32, mut Frame) -> bool>
+    priv tick_hooks: Option<TickHooks<S>>
     pub mount_fn: Option<fn(mut S, Env, mut Cmds<M>) -> ()>
     pub migrate_fn: Option<fn(u32, move Vec<u8>) -> Option<S>>
 }
@@ -29,6 +31,8 @@ pub fn App.new<S: Default, M>(
         draw,
         on,
         listen_fn: .None,
+        tick_fn: .None,
+        tick_hooks: .None,
         mount_fn: .None,
         migrate_fn: .None,
     }
@@ -49,6 +53,8 @@ pub fn App.from<S, M, P>(
         draw,
         on,
         listen_fn: .None,
+        tick_fn: .None,
+        tick_hooks: .None,
         mount_fn: .None,
         migrate_fn: .None,
     }
@@ -69,6 +75,18 @@ pub fn App.listen<S, M, P>(
     f: fn(S, mut Subs<M>) -> (),
 ) -> App<S, M, P> {
     p.listen_fn = .Some(f)
+    p
+}
+
+/// Attaches an optional per-frame hook (`dt` in seconds, clamped to `(0, 0.05]`).
+/// Writes straight to bound `Cell` / `PathCell` / `TextCell` channels without calling `draw`.
+/// Return `true` to request another frame, or `false` to pause until the next commit or event.
+pub fn App.tick<S, M, P>(
+    move p: App<S, M, P>,
+    f: fn(mut S, f32, mut Frame) -> bool,
+) -> App<S, M, P> {
+    p.tick_fn = .Some(f)
+    p.tick_hooks = .Some(make_tick_hooks<S>())
     p
 }
 
@@ -140,6 +158,7 @@ pub fn View.mount<M, S: Wire, C, P: Wire + Default + Storable>(
         draw_fn(state, mut inner)
         SsrSink.flush_open(mut inner.core.ssr)
         let fm = inner.core.feat_mask
+        if app.tick_fn is .Some(_) { fm = fm | FEAT_MOTION }
         if app.listen_fn is .Some(lf) {
             let sub = subs_collect<C>(true)
             lf(state, mut sub)
@@ -167,6 +186,8 @@ priv struct MountEntry {
     pub ops: OpBuffer
     pub pending_cmds: Vec<HostCmd>
     pub dirty: bool
+    pub has_tick: bool
+    pub tick_active: bool
     pub restore_status: Option<(u8, str)>
 }
 
@@ -185,6 +206,13 @@ priv fn find_island(t: InstanceTable, id: u32) -> Option<u64> {
         if t.islands[i].id == id { return .Some(i) }
     }
     .None
+}
+
+priv fn island_has_tick(t: InstanceTable, id: u32) -> bool {
+    match find_island(t, id) {
+        .Some(i) => t.islands[i].has_tick,
+        .None => false,
+    }
 }
 
 /// Stack-local dispatcher passed to `mounts(mut m)`. Never stored in `std.hot`.
@@ -263,6 +291,7 @@ priv fn run_commit_with_state<S, M, P>(
     adopt: bool,
 ) -> Vec<u8> {
     let store = std.mem.replace(mut entry.store, Store.new())
+    if app.tick_hooks is .Some(th) { let bf = th.begin; bf(mut store) }
     let spare = Reconciler.take_spare(mut entry.rec)
     let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
     let memo_ok = !adopt && entry.rec.mounted && !entry.rec.force_clear
@@ -285,8 +314,17 @@ priv fn run_commit_with_state<S, M, P>(
     let sc = collect_subs(app, state)
     let cmds = std.mem.replace(mut entry.pending_cmds, [])
     emit_bindings(entry.rec.current, mut next_store, mut ops, true)
+    if app.tick_hooks is .Some(th) {
+        let rf = th.rebuild
+        rf(mut next_store, entry.rec.current, mut ops)
+    }
     emit_effects(mut next_store, aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
     emit_extra_effects(mut next_store, sc.wants_visible, sc.wants_online, cmds, mut ops)
+    if app.tick_fn is .Some(_) {
+        entry.has_tick = true
+        entry.tick_active = true
+        if !Store.any_moving(next_store) { ops.need_frame(true) }
+    }
     next_store.hydrated = true
     entry.store = move next_store
     entry.dirty = false
@@ -381,13 +419,15 @@ priv fn run_event<S: Wire + Storable, M: Storable, P>(
         return []
     }
 
+    let had_msg = !routed.is_empty()
     let all_skip = drain_messages(app, mut state, mut entry.store, mut entry.pending_cmds, move routed, !local_dirty)
-    if all_skip && entry.pending_cmds.is_empty() && !timer_rearm {
+    let wake_tick = had_msg && (app.tick_fn is .Some(_)) && !entry.tick_active
+    if all_skip && entry.pending_cmds.is_empty() && !timer_rearm && !wake_tick {
         let _ = std.hot.try_box_put<S>(entry.state_box, move state)
         return []
     }
     if all_skip && !local_dirty {
-        // Emit pending commands / re-armed repeating timers without re-running `draw`.
+        // Emit pending commands / re-armed repeating timers / tick wake without re-running `draw`.
         let sc = collect_subs(app, state)
         let cmds = std.mem.replace(mut entry.pending_cmds, [])
         let ops = std.mem.replace(mut entry.ops, OpBuffer.new())
@@ -395,6 +435,10 @@ priv fn run_event<S: Wire + Storable, M: Storable, P>(
         let no_aims: [AimReq; 0] = []
         emit_effects(mut entry.store, no_aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
         emit_extra_effects(mut entry.store, sc.wants_visible, sc.wants_online, cmds, mut ops)
+        if wake_tick {
+            entry.tick_active = true
+            if !Store.any_moving(entry.store) { ops.need_frame(true) }
+        }
         let encoded = if ops.is_empty() { [] } else { ops.encode() }
         entry.ops = move ops
         let _ = std.hot.try_box_put<S>(entry.state_box, move state)
@@ -541,6 +585,8 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
             ops: OpBuffer.new(),
             pending_cmds: move pending,
             dirty: true,
+            has_tick: app.tick_fn is .Some(_),
+            tick_active: app.tick_fn is .Some(_),
             restore_status: .None,
         }
         b.table.islands.push(move entry)
@@ -644,6 +690,8 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
             ops: OpBuffer.new(),
             pending_cmds: move pending,
             dirty: true,
+            has_tick: app.tick_fn is .Some(_),
+            tick_active: app.tick_fn is .Some(_),
             restore_status: .Some((status, note.clone())),
         }
         b.table.islands.push(move entry)
@@ -664,7 +712,19 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
         b.table.last_out = run_commit(mut b.table.islands[idx], app, false)
     } else if b.op == web.internal.HOST_EVENT {
         b.table.last_out = run_event(mut b.table.islands[idx], app, b.input)
+    } else if b.op == web.internal.HOST_FRAME {
+        if app.tick_fn is .Some(tf) && app.tick_hooks is .Some(th) {
+            let sbox = b.table.islands[idx].state_box
+            if std.hot.try_box_take<S>(sbox) is .Some(state) {
+                let ff = th.frame
+                let out: Vec<u8> = []
+                ff(mut b.table.islands[idx], mut state, tf, b.input, mut out)
+                b.table.last_out = move out
+                let _ = std.hot.try_box_put<S>(sbox, move state)
+            }
+        }
     } else if b.op == web.internal.HOST_CLOSE {
+        if app.tick_hooks is .Some(th) { let df = th.drop_cells; df(mut b.table.islands[idx].store) }
         let sbox = b.table.islands[idx].state_box
         let _ = std.hot.try_box_drop<S>(sbox)
         let _ = b.table.islands.remove(idx) catch { NotFound => return }

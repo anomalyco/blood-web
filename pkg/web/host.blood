@@ -23,7 +23,7 @@ priv fn dispatch_table(
         return n
     }
 
-    if op == web.internal.HOST_FRAME || op == web.internal.HOST_LAYOUT {
+    if op == web.internal.HOST_LAYOUT || (op == web.internal.HOST_FRAME && !island_has_tick(table, arg)) {
         let found: Option<u64> = .None
         for i in 0..table.islands.len() {
             if table.islands[i].id == arg { found = .Some(i); break }

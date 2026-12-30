@@ -1416,4 +1416,246 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   }
 }
 
-console.log("ok: test-v4.mjs (15/15 groups passed)");
+// 16. blood-core: delegated hover (pointerover/pointerout) ignores internal descendant transitions.
+{
+  const origDoc = globalThis.document;
+  const te = new TextEncoder();
+  const encPatch = (epoch, opsFn) => {
+    const body = [];
+    const strs = [];
+    let u16 = 0, count = 0;
+    const u8 = (v) => body.push(v & 255);
+    const u16le = (v) => { u8(v); u8(v >> 8); };
+    const u32le = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+    const u64le = (v) => { const b = BigInt(v); for (let i = 0; i < 8; i++) u8(Number((b >> BigInt(i * 8)) & 255n)); };
+    const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+    const sref = (s) => {
+      if (!s) { u8(0); u8(0); return; }
+      const b = te.encode(s);
+      const off = u16;
+      for (const x of b) strs.push(x);
+      u16 += s.length;
+      v32(off); v32(s.length);
+    };
+    opsFn({ u8, u16le, u32le, u64le, sref, inc: () => { count++; } });
+    const out = new Uint8Array(24 + body.length + strs.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true);
+    dv.setUint32(8, epoch, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, body.length, true);
+    dv.setUint32(20, strs.length, true);
+    out.set(body, 24);
+    out.set(strs, 24 + body.length);
+    return out;
+  };
+  const mkEl = (tag) => {
+    const attrs = new Map();
+    const styleMap = new Map();
+    const listeners = new Map();
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentNode: null,
+      childNodes: [],
+      get firstChild() { return this.childNodes[0] || null; },
+      nextSibling: null,
+      listeners,
+      style: {
+        getPropertyValue: (k) => styleMap.get(k) ?? "",
+        setProperty: (k, v) => { styleMap.set(k, v); },
+        removeProperty: (k) => { styleMap.delete(k); },
+      },
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => { attrs.set(k, String(v)); },
+      removeAttribute: (k) => { attrs.delete(k); },
+      appendChild(ch) {
+        if (this.childNodes.length) this.childNodes[this.childNodes.length - 1].nextSibling = ch;
+        ch.parentNode = this;
+        ch.nextSibling = null;
+        this.childNodes.push(ch);
+        return ch;
+      },
+      removeChild(ch) {
+        const i = this.childNodes.indexOf(ch);
+        if (i >= 0) this.childNodes.splice(i, 1);
+        ch.parentNode = null;
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+        return false;
+      },
+      addEventListener(n, fn) { listeners.set(n, fn); },
+      removeEventListener(n, fn) { if (listeners.get(n) === fn) listeners.delete(n); },
+    };
+    return el;
+  };
+  globalThis.document = {
+    createElement: (t) => mkEl(t),
+    createTextNode: (s) => ({ nodeType: 3, nodeValue: s, parentNode: null, nextSibling: null }),
+  };
+  try {
+    const root = mkEl("div");
+    const outside = mkEl("div");
+    const events = [];
+    const mountPatch = encPatch(1, (o) => {
+      // 1 = outer (enter 101, leave 102), 2 = inner (enter 201, leave 202), 3 = leaf (no handler)
+      o.u8(1); o.u32le(1); o.sref("div"); o.u64le(0); o.inc();
+      o.u8(1); o.u32le(2); o.sref("span"); o.u64le(0); o.inc();
+      o.u8(1); o.u32le(3); o.sref("b"); o.u64le(0); o.inc();
+      o.u8(4); o.u32le(0); o.u32le(1); o.inc();
+      o.u8(4); o.u32le(1); o.u32le(2); o.inc();
+      o.u8(4); o.u32le(2); o.u32le(3); o.inc();
+      o.u8(12); o.u32le(1); o.u16le(2);
+      o.u8(6); o.u8(0); o.u64le(101);
+      o.u8(7); o.u8(0); o.u64le(102);
+      o.inc();
+      o.u8(12); o.u32le(2); o.u16le(2);
+      o.u8(6); o.u8(0); o.u64le(201);
+      o.u8(7); o.u8(0); o.u64le(202);
+      o.inc();
+    });
+    const rt = {
+      wasmBytes: 0,
+      call(op, _id, input) {
+        if (op === 3) return mountPatch;
+        if (op === 2) {
+          const dv = new DataView(input.buffer, input.byteOffset, input.byteLength);
+          events.push([input[5], dv.getBigUint64(6, true)]);
+        }
+        return new Uint8Array(0);
+      },
+    };
+    const inst = mountIsland(root, rt, 1, "hover");
+    const outer = root.childNodes[0];
+    const inner = outer.childNodes[0];
+    const leaf = inner.childNodes[0];
+    const over = root.listeners.get("pointerover");
+    const out = root.listeners.get("pointerout");
+    assert.equal(typeof over, "function");
+    assert.equal(typeof out, "function");
+
+    // Outside -> leaf: both inner and outer enter.
+    over({ target: leaf, relatedTarget: outside, clientX: 5, clientY: 6 });
+    assert.deepEqual(events, [[6, 201n], [6, 101n]]);
+    events.length = 0;
+
+    // leaf -> inner (internal to both): neither fires.
+    out({ target: leaf, relatedTarget: inner });
+    over({ target: inner, relatedTarget: leaf });
+    assert.deepEqual(events, []);
+
+    // inner -> outer: inner leaves, outer stays hovered.
+    out({ target: inner, relatedTarget: outer });
+    over({ target: outer, relatedTarget: inner });
+    assert.deepEqual(events, [[7, 202n]]);
+    events.length = 0;
+
+    // outer -> null (left viewport): outer leaves.
+    out({ target: outer, relatedTarget: null });
+    assert.deepEqual(events, [[7, 102n]]);
+
+    inst.unmount();
+    assert.equal(root.listeners.size, 0);
+
+    // 17. OP_SET_PATH (45) set/clear/restore_initial + rAF idle stop & lastTs reset on wake.
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCaf = globalThis.cancelAnimationFrame;
+    let nextRaf = 1;
+    const rafs = new Map();
+    globalThis.requestAnimationFrame = (fn) => { const id = nextRaf++; rafs.set(id, fn); return id; };
+    globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };
+    try {
+      const root2 = mkEl("div");
+      const seenDts = [];
+      let frameNo = 0;
+      const pMount = encPatch(1, (o) => {
+        o.u8(1); o.u32le(1); o.sref("path"); o.u64le(0); o.inc();
+        o.u8(8); o.u32le(1); o.sref("d"); o.sref("M1 1Z"); o.inc();
+        o.u8(1); o.u32le(2); o.sref("path"); o.u64le(0); o.inc(); // no initial d
+        o.u8(2); o.u32le(3); o.sref("0"); o.inc();
+        o.u8(4); o.u32le(0); o.u32le(1); o.inc();
+        o.u8(4); o.u32le(0); o.u32le(2); o.inc();
+        o.u8(4); o.u32le(0); o.u32le(3); o.inc();
+        o.u8(12); o.u32le(1); o.u16le(1); o.u8(1); o.u8(0); o.u64le(55); o.inc();
+        o.u8(17); o.u8(1); o.inc(); // NEED_FRAME(true)
+      });
+      const pF1 = encPatch(1, (o) => {
+        o.u8(45); o.u32le(1); o.u8(0); o.sref("M0 0L9 9Z"); o.inc();
+        o.u8(45); o.u32le(2); o.u8(0); o.sref("M2 2Z"); o.inc();
+        o.u8(15); o.u32le(1); o.sref("opacity"); o.sref("0.500"); o.inc();
+        o.u8(7); o.u32le(3); o.sref("1"); o.inc();
+        o.u8(17); o.u8(1); o.inc();
+      });
+      const pF2 = encPatch(1, (o) => {
+        o.u8(45); o.u32le(1); o.u8(1); o.inc(); // clear
+        o.u8(17); o.u8(1); o.inc();
+      });
+      const pF3 = encPatch(1, (o) => {
+        o.u8(45); o.u32le(1); o.u8(2); o.inc(); // restore_initial -> "M1 1Z"
+        o.u8(45); o.u32le(2); o.u8(2); o.inc(); // restore_initial -> removed (null)
+        o.u8(17); o.u8(0); o.inc(); // NEED_FRAME(false) -> stop rAF
+      });
+      const pWake = encPatch(1, (o) => { o.u8(17); o.u8(1); o.inc(); });
+      const pF4 = encPatch(1, (o) => { o.u8(17); o.u8(0); o.inc(); });
+      const rt2 = {
+        wasmBytes: 0,
+        call(op, _id, input) {
+          if (op === 3) return pMount;
+          if (op === 2) return pWake;
+          if (op === 4) {
+            seenDts.push(new DataView(input.buffer, input.byteOffset, input.byteLength).getFloat32(0, true));
+            frameNo++;
+            return [null, pF1, pF2, pF3, pF4][frameNo] || new Uint8Array(0);
+          }
+          return new Uint8Array(0);
+        },
+      };
+      const inst2 = mountIsland(root2, rt2, 2, "path");
+      await new Promise((r) => setTimeout(r, 0)); // allow lazy blood-motion.js import
+      const stepRaf = (ts) => {
+        assert.equal(rafs.size, 1);
+        const [[id, fn]] = [...rafs.entries()];
+        rafs.delete(id);
+        fn(ts);
+      };
+      const path1 = root2.childNodes[0];
+      const path2 = root2.childNodes[1];
+      const txt = root2.childNodes[2];
+
+      stepRaf(100);
+      assert.equal(path1.getAttribute("d"), "M0 0L9 9Z");
+      assert.equal(path2.getAttribute("d"), "M2 2Z");
+      assert.equal(path1.style.getPropertyValue("opacity"), "0.500");
+      assert.equal(txt.nodeValue, "1");
+
+      stepRaf(108);
+      assert.equal(path1.getAttribute("d"), "");
+      assert.ok(Math.abs(seenDts[1] - 0.008) < 1e-4);
+
+      stepRaf(116);
+      assert.equal(path1.getAttribute("d"), "M1 1Z");
+      assert.equal(path2.getAttribute("d"), null);
+      assert.equal(rafs.size, 0, "rAF stops cleanly when NEED_FRAME(false) arrives");
+
+      // Wake 5 seconds later: lastTs must have been reset so dt is 0.016, not 0.064.
+      root2.listeners.get("click")({ target: path1 });
+      stepRaf(5116);
+      assert.ok(Math.abs(seenDts[3] - 0.016) < 1e-4, `expected 0.016, got ${seenDts[3]}`);
+      assert.equal(rafs.size, 0);
+      inst2.unmount();
+    } finally {
+      if (origRaf === undefined) delete globalThis.requestAnimationFrame;
+      else globalThis.requestAnimationFrame = origRaf;
+      if (origCaf === undefined) delete globalThis.cancelAnimationFrame;
+      else globalThis.cancelAnimationFrame = origCaf;
+    }
+  } finally {
+    globalThis.document = origDoc;
+  }
+}
+
+console.log("ok: test-v4.mjs (17/17 groups passed)");

@@ -13,6 +13,7 @@ const ABI = {
 
 const EV_NAMES = {
   1: "click", 2: "pointerdown", 3: "pointermove", 4: "pointerup", 5: "pointercancel",
+  6: "pointerover", 7: "pointerout",
   10: "keydown", 11: "keyup", 12: "input", 13: "change",
   14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick",
 };
@@ -319,7 +320,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   }
 
   function encodeDomPayload(evCode, e, el) {
-    if ((evCode >= 1 && evCode <= 5) || evCode === 37) {
+    if ((evCode >= 1 && evCode <= 7) || evCode === 37) {
       return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).done();
     }
     if (evCode === 10 || evCode === 11) return encodeKeyPayload(e);
@@ -348,6 +349,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   }
 
   function fireOn(cur, evCode, name, e) {
+    // Delegated pointerover/pointerout: ignore internal descendant transitions so they act like pointerenter/pointerleave.
+    if ((evCode === 6 || evCode === 7) && e.relatedTarget && (cur === e.relatedTarget || cur.contains?.(e.relatedTarget))) {
+      return false;
+    }
     let stopped = false;
     if (cur.__bk === evCode) {
       const flags = cur.__bf;
@@ -729,6 +734,20 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         }
         case 16: { // MEASURE_AIM
           (aims || (aims = [])).push({ springId: r.u64(), targetKey: r.u64(), containerKey: r.u64(), edge: r.u8() });
+          break;
+        }
+        case 45: { // SET_PATH (mode: 0=set, 1=clear, 2=restore_initial)
+          const el = nodes[r.u32()], mode = r.u8();
+          const d = mode === 0 ? r.str() : "";
+          if (el) {
+            if (el.__bd === undefined) el.__bd = el.getAttribute?.("d") ?? null;
+            if (mode === 2) {
+              if (el.__bd === null) el.removeAttribute?.("d");
+              else if (el.getAttribute?.("d") !== el.__bd) el.setAttribute("d", el.__bd);
+            } else if (el.getAttribute?.("d") !== d) {
+              el.setAttribute("d", d);
+            }
+          }
           break;
         }
         case 17: { // NEED_FRAME

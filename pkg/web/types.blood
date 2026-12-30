@@ -538,6 +538,8 @@ pub const EV_POINTER_DOWN: u8 = 2u8
 pub const EV_POINTER_MOVE: u8 = 3u8
 pub const EV_POINTER_UP: u8 = 4u8
 pub const EV_POINTER_CANCEL: u8 = 5u8
+pub const EV_POINTER_ENTER: u8 = 6u8
+pub const EV_POINTER_LEAVE: u8 = 7u8
 pub const EV_KEY_DOWN: u8 = 10u8
 pub const EV_KEY_UP: u8 = 11u8
 pub const EV_INPUT: u8 = 12u8
@@ -552,6 +554,8 @@ pub const POINTER_DOWN: On<PointerEvent> = On { code: 2u8 }
 pub const POINTER_MOVE: On<PointerEvent> = On { code: 3u8 }
 pub const POINTER_UP: On<PointerEvent> = On { code: 4u8 }
 pub const POINTER_CANCEL: On<PointerEvent> = On { code: 5u8 }
+pub const POINTER_ENTER: On<PointerEvent> = On { code: 6u8 }
+pub const POINTER_LEAVE: On<PointerEvent> = On { code: 7u8 }
 pub const KEY_DOWN: On<KeyEvent> = On { code: 10u8 }
 pub const KEY_UP: On<KeyEvent> = On { code: 11u8 }
 pub const INPUT: On<InputEvent> = On { code: 12u8 }
@@ -583,6 +587,7 @@ pub enum Prop {
     X(Unit)
     Y(Unit)
     Scale
+    Rotate(Unit)
     Opacity
     Blur
     Collapse

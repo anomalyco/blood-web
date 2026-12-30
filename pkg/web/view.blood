@@ -297,6 +297,17 @@ pub fn View.on_double_click<M>(mut v: View<M>, move msg: M) {
     }
 }
 
+/// Sends `enter` when the pointer enters the open element and `leave` when it leaves,
+/// ignoring internal child-to-child transitions (delegated `pointerover`/`pointerout`).
+pub fn View.on_hover<M>(mut v: View<M>, move enter: M, move leave: M) {
+    if ViewCore.register_handler(mut v.core, EV_POINTER_ENTER, 0u8) {
+        v.routed.push(move enter)
+    }
+    if ViewCore.register_handler(mut v.core, EV_POINTER_LEAVE, 0u8) {
+        v.routed.push(move leave)
+    }
+}
+
 // ── Motion ───────────────────────────────────────────────────────────────────
 
 pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOptions = MoveOptions {}) -> Num {
@@ -328,6 +339,34 @@ pub fn View.bind<M>(mut v: View<M>, move prop: Prop, n: Num) {
     ViewCore.add_binding(mut v.core, move prop, n)
 }
 
+/// Binds a scalar `Cell` output channel to `prop` on the open element (outside `View.memo`).
+/// Multiple transform props (`X`, `Y`, `Scale`, `Rotate`) on the same element coalesce into
+/// one `transform` style write when flushed from `App.tick`.
+pub fn View.bind_cell<M>(mut v: View<M>, move prop: Prop, cell: Cell, lane: Lane = .Geometry) {
+    view_add_cell_bind(mut v.core, cell.raw(), .Prop(move prop), lane)
+}
+
+/// Binds a `PathCell` output channel to the open element's SVG `d` attribute (outside `View.memo`).
+pub fn View.bind_path<M>(mut v: View<M>, cell: PathCell, lane: Lane = .Geometry) {
+    view_add_cell_bind(mut v.core, cell.raw(), .Path, lane)
+}
+
+/// Emits a text node initialized to `initial` and binds it to `cell` (outside `View.memo`).
+pub fn View.bind_text<M>(mut v: View<M>, cell: TextCell, initial: str = "", lane: Lane = .Essential) {
+    view_add_text_cell(mut v.core, cell.raw(), initial, lane)
+}
+
+/// Binds a `TextCell` output channel to a safe attribute `name` on the open element (outside `View.memo`).
+/// Unsafe attribute names record a `Fault`; URL attributes are checked on each write.
+pub fn View.bind_attr<M>(mut v: View<M>, name: str, cell: TextCell, lane: Lane = .Essential) {
+    if cell.is_none() || ViewCore.is_route(v.core) { return }
+    if !is_safe_attr_name(name) {
+        v.core.faults.push(Fault { what: "unsafe attr: ${name}", path: "", part: "" })
+        return
+    }
+    view_add_cell_bind(mut v.core, cell.raw(), .Attr(name.clone()), lane)
+}
+
 priv fn prop_key_tag(p: Prop) -> u64 {
     match p {
         .X(_) => 1u64,
@@ -339,6 +378,7 @@ priv fn prop_key_tag(p: Prop) -> u64 {
         .Width(_) => 7u64,
         .Height(_) => 8u64,
         .Style(name, _) => wire_hash(9u64, name),
+        .Rotate(_) => 10u64,
     }
 }
 
@@ -366,24 +406,11 @@ priv fn animate_flag(mut c: ViewCore, id_raw: u64) -> Local<bool> {
 /// Animates `prop` on the currently open element with a spring keyed uniquely by
 /// `(scope, ordinal, prop)` so sibling and same-element calls never collide.
 ///
-/// Supports `When.Always`, `When.Press` (`pointerdown`/`pointerup`/`pointercancel`; releasing
-/// outside the element awaits pointer-leave/capture in v4.2), and `When.Focus`
-/// (`focusin`/`focusout`). `.Press` and `.Focus` settle back to `o.from` (or the property's
-/// identity: `1.0` for `Scale`/`Opacity`/`Collapse`, `0.0` otherwise).
-///
-/// `When.Hover` is not yet supported because `pointerover`/`pointerout` are not delegated in v4
-/// (planned for v4.2 `on_hover`); passing `.Hover` records a `Fault` and emits no binding.
+/// Supports `When.Always`, `When.Hover` (delegated `pointerover`/`pointerout` ignoring
+/// internal descendant transitions), `When.Press` (`pointerdown`/`pointerup`/`pointercancel`),
+/// and `When.Focus` (`focusin`/`focusout`). Triggered variants settle back to `o.from`
+/// (or the property's identity: `1.0` for `Scale`/`Opacity`/`Collapse`, `0.0` otherwise).
 pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptions = AnimateOptions {}) {
-    if o.when is .Hover {
-        if !ViewCore.is_route(v.core) {
-            v.core.faults.push(Fault {
-                what: "View.animate: When.Hover is unsupported until v4.2 on_hover (no pointerover/pointerout delegation)",
-                path: "",
-                part: "",
-            })
-        }
-        return
-    }
     if ViewCore.is_ssr(v.core) {
         v.core.feat_mask = v.core.feat_mask | FEAT_MOTION
         return
@@ -400,7 +427,10 @@ pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptio
         return
     }
     let loc = animate_flag(mut v.core, sid)
-    if o.when is .Press {
+    if o.when is .Hover {
+        v.on_local(POINTER_ENTER, loc) { a, _e => a = true }
+        v.on_local(POINTER_LEAVE, loc) { a, _e => a = false }
+    } else if o.when is .Press {
         v.on_local(POINTER_DOWN, loc) { a, _e => a = true }
         v.on_local(POINTER_UP, loc) { a, _e => a = false }
         v.on_local(POINTER_CANCEL, loc) { a, _e => a = false }

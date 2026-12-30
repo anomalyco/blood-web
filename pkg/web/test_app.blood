@@ -9,6 +9,7 @@ pub struct TestApp<S, M> {
     priv draw_fn: fn(S, mut View<M>) -> ()
     priv on_fn: fn(mut S, move M, mut Cmds<M>) -> ()
     priv listen_fn: Option<fn(S, mut Subs<M>) -> ()>
+    priv tick_fn: Option<fn(mut S, f32, mut Frame) -> bool>
     priv fetches: Vec<(RequestId, Request)>
     priv aborted: Vec<RequestId>
     priv navigations: Vec<(str, bool)>
@@ -130,12 +131,15 @@ pub fn TestApp.new<S: Storable, M: Storable, P: Default>(
     env: Env = Env {},
 ) -> TestApp<S, M> fails { NotFound } {
     let state = make_initial(app, move props).get()?
+    let store = Store.new()
+    store.reduced_motion = env.motion is .Reduced
     let t = TestApp<S, M> {
         state: move state,
-        store: Store.new(),
+        store: move store,
         draw_fn: app.draw,
         on_fn: app.on,
         listen_fn: app.listen_fn,
+        tick_fn: app.tick_fn,
         fetches: [],
         aborted: [],
         navigations: [],
@@ -246,6 +250,23 @@ pub fn TestApp.tick<S: Storable, M: Storable>(mut t: TestApp<S, M>, key: str) {
     test_app_route(mut t, .Timer { key: scoped_key("", key) }, [])
 }
 
+/// Runs one `App.tick` frame with `dt_ms` milliseconds (clamped to `(0, 50]` ms,
+/// matching the real host). Returns `true` if `tick` requested another frame.
+pub fn TestApp.frame<S, M>(mut t: TestApp<S, M>, dt_ms: f32) -> bool {
+    let .Some(tf) = t.tick_fn else { return false }
+    let dt = clamp_frame_dt(dt_ms / 1000.0)
+    let (f, bx_opt) = frame_open(mut t.store)
+    let keep = tf(mut t.state, dt, mut f)
+    let ops = OpBuffer.new()
+    let _ = frame_close(mut t.store, move f, bx_opt, false, mut ops)
+    keep
+}
+
+/// Returns the most recent scalar value written to `cell` during `TestApp.frame`.
+pub fn TestApp.cell_value<S, M>(t: TestApp<S, M>, cell: Cell) -> Option<f32> {
+    store_cells_get_num(t.store, cell.raw())
+}
+
 /// Fires a global keyboard shortcut through `App.listen`.
 pub fn TestApp.shortcut<S: Storable, M: Storable>(
     mut t: TestApp<S, M>,
@@ -300,10 +321,13 @@ pub fn TestApp.reset<S: Storable, M: Storable, P: Default>(
 ) fails { NotFound } {
     let state = make_initial(app, move props).get()?
     t.store.in_flight.clear()
+    store_cells_drop(mut t.store)
+    t.store.reduced_motion = env.motion is .Reduced
     t.state = move state
     t.draw_fn = app.draw
     t.on_fn = app.on
     t.listen_fn = app.listen_fn
+    t.tick_fn = app.tick_fn
     if app.mount_fn is .Some(mf) {
         let cmds = cmds_with_next_req<M>(t.store.next_req)
         mf(mut t.state, env, mut cmds)
