@@ -62,8 +62,12 @@ function getBus() {
   return b;
 }
 
+function callBus(fn, topic, data) {
+  try { fn(topic, data); } catch (err) { console.error("blood-host: broadcast listener failed", err); }
+}
+
 function emitBus(bus, topic, data) {
-  for (const fn of [...bus.listeners]) fn(topic, data);
+  for (const fn of [...bus.listeners]) callBus(fn, topic, data);
 }
 
 function getRaf() {
@@ -89,8 +93,10 @@ function applyStyle(el, prop, val) {
 
 function applyAttr(el, name, set, val) {
   if (!el) return;
-  if (set) el.setAttribute?.(name, val);
-  else el.removeAttribute?.(name);
+  try {
+    if (set) el.setAttribute?.(name, val);
+    else el.removeAttribute?.(name);
+  } catch {}
 }
 
 class R {
@@ -200,9 +206,10 @@ export function createHost(host) {
   }
 
   function undoWordCut(c) {
-    const first = c.parts[0];
-    if (first && first.parentNode === c.parent && !c.orig.isConnected) c.parent.insertBefore(c.orig, first);
-    for (const part of c.parts) part.remove?.();
+    for (const part of c.parts) {
+      if (part.parentNode) part.remove?.();
+    }
+    if (c.orig.parentNode && (c.orig.nodeValue ?? "") === "") c.orig.nodeValue = c.text;
   }
 
   function restoreWords() {
@@ -237,7 +244,15 @@ export function createHost(host) {
       for (let node = walker.nextNode(); node && total < maxWords; node = walker.nextNode()) {
         const parent = node.parentElement;
         if (!parent || !/\S/.test(node.data)) continue;
-        if (parent.closest?.("script,style,svg,canvas,textarea,input") || (excludeSel && parent.closest?.(excludeSel))) continue;
+        if (parent.closest?.("script,style,svg,canvas,textarea,input")) continue;
+        if (excludeSel) {
+          let excluded = false;
+          try { excluded = Boolean(parent.closest?.(excludeSel)); } catch {
+            defer(gen, 40, key, new Uint8Array(4));
+            return;
+          }
+          if (excluded) continue;
+        }
         range.selectNodeContents(node);
         const box = range.getBoundingClientRect();
         if (box.width < 2 || box.height < 4 || box.bottom < -vh * 0.3 || box.top > vh * 1.5) continue;
@@ -284,8 +299,10 @@ export function createHost(host) {
           words.push(tok);
           parts.push(frag.appendChild(el));
         }
-        parent.replaceChild(frag, node);
-        cuts.push({ orig: node, parent, parts, els, was, words });
+        const text = node.nodeValue ?? node.data ?? "";
+        node.nodeValue = "";
+        parent.insertBefore(frag, node.nextSibling);
+        cuts.push({ orig: node, text, parent, parts, els, was, words });
       }
       for (let i = cuts.length - 1; i >= 0; i--) {
         const c = cuts[i];
@@ -495,24 +512,35 @@ export function createHost(host) {
     } else if (kind === 13) { // HK_BROADCAST
       const topic = r.str();
       const bus = getBus();
-      const fn = (t, d) => { if (t === topic) send(new W(4 + d.length * 3).str(d).done()); };
+      let delivered = false;
+      const fn = (t, d) => {
+        if (t !== topic) return;
+        delivered = true;
+        send(new W(4 + d.length * 3).str(d).done());
+      };
       bus.listeners.add(fn);
       entry.stop = () => bus.listeners.delete(fn);
       if (bus.sticky.has(topic)) {
         const d = bus.sticky.get(topic);
-        queueMicrotask(() => { if (!entry.closed && alive(gen)) fn(topic, d); });
+        queueMicrotask(() => { if (!entry.closed && !delivered && alive(gen)) callBus(fn, topic, d); });
       }
     } else if (kind === 14) { // HK_BROADCAST_ALL
       const bus = getBus();
-      const fn = (t, d) => send(new W(8 + (t.length + d.length) * 3).str(t).str(d).done());
+      let seen = bus.sticky.size ? new Set() : null;
+      const fn = (t, d) => {
+        if (seen) seen.add(t);
+        send(new W(8 + (t.length + d.length) * 3).str(t).str(d).done());
+      };
       bus.listeners.add(fn);
       entry.stop = () => bus.listeners.delete(fn);
-      if (bus.sticky.size) {
+      if (seen) {
         const snap = [...bus.sticky.entries()];
         queueMicrotask(() => {
+          const skip = seen;
+          seen = null;
           for (const [t, d] of snap) {
             if (entry.closed || !alive(gen)) break;
-            fn(t, d);
+            if (!skip.has(t)) callBus(fn, t, d);
           }
         });
       }
@@ -579,8 +607,7 @@ export function createHost(host) {
         const name = r.str(), set = r.u8() === 1, val = r.str();
         const de = typeof document !== "undefined" ? document.documentElement : null;
         if (!de || !isSafeAttrName(name)) break;
-        if (set) de.setAttribute?.(name, val);
-        else de.removeAttribute?.(name);
+        applyAttr(de, name, set, val);
         break;
       }
       case 10: { // HC_DOC_STYLE

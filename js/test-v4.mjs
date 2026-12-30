@@ -3252,14 +3252,24 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
         removeProperty(k) { styles.delete(k); },
         display: "", textIndent: "", transform: "", opacity: "",
       },
-      setAttribute(k, v) { attrs.set(k, String(v)); if (k === "id") el.id = String(v); },
+      setAttribute(k, v) {
+        if (!/^[a-zA-Z_:]/.test(k)) throw new Error("InvalidCharacterError");
+        attrs.set(k, String(v)); if (k === "id") el.id = String(v);
+      },
       getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) {
+        if (!/^[a-zA-Z_:]/.test(k)) throw new Error("InvalidCharacterError");
+        attrs.delete(k);
+      },
+      addEventListener() {},
+      removeEventListener() {},
       appendChild(c) { c.parentNode = el; el.childNodes.push(c); return c; },
       insertBefore(n, ref) {
-        const idx = el.childNodes.indexOf(ref);
-        n.parentNode = el;
-        if (idx >= 0) el.childNodes.splice(idx, 0, n); else el.childNodes.push(n);
+        const idx = ref ? el.childNodes.indexOf(ref) : -1;
+        const kids = n.nodeType === 11 ? n.childNodes.splice(0) : [n];
+        for (const k of kids) k.parentNode = el;
+        if (idx >= 0) el.childNodes.splice(idx, 0, ...kids); else el.childNodes.push(...kids);
         return n;
       },
       replaceChild(frag, old) {
@@ -3277,7 +3287,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
         if (idx >= 0) el.parentNode.childNodes.splice(idx, 1);
         el.parentNode = null;
       },
-      closest() { return null; },
+      closest(sel) { if (sel === "[bad") throw new Error("SyntaxError"); return null; },
       getBoundingClientRect() { return { left: 10, top: 20, width: 40, height: 16, bottom: 36 }; },
     };
     return el;
@@ -3308,6 +3318,10 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   const islandHydrated = mkEl("DIV");
   islandHydrated.setAttribute("data-bw-island", "ready");
   islandHydrated.setAttribute("data-bw-hydrated", "1");
+  const islandSlow = mkEl("DIV");
+  islandSlow.setAttribute("data-bw-island", "slow");
+  islandSlow.setAttribute("data-bw-src", "/s2-slow-boot.wasm");
+  islandSlow.isConnected = true;
   const booted = [];
   let bootShouldFail = false;
 
@@ -3315,6 +3329,13 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   wordHost.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 20, bottom: 20 });
   const origTextNode = {
     nodeType: 3, data: "Hello world", parentElement: wordHost, parentNode: wordHost, isConnected: true,
+    get nodeValue() { return this.data; },
+    set nodeValue(v) { this.data = v == null ? "" : String(v); },
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 && i + 1 < this.parentNode.childNodes.length ? this.parentNode.childNodes[i + 1] : null;
+    },
     remove() {},
   };
   wordHost.childNodes.push(origTextNode);
@@ -3337,7 +3358,9 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     removeEventListener(k, fn) { winListeners.get(k)?.delete(fn); },
     getComputedStyle() { return { visibility: "visible", whiteSpace: "normal" }; },
   };
+  const docEl = mkEl("HTML");
   globalThis.document = {
+    documentElement: docEl,
     head,
     createElement(tag) {
       const e = mkEl(tag);
@@ -3358,7 +3381,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
       return n;
     },
     createDocumentFragment() {
-      return { childNodes: [], appendChild(c) { this.childNodes.push(c); return c; } };
+      return { nodeType: 11, childNodes: [], appendChild(c) { this.childNodes.push(c); return c; } };
     },
     createTreeWalker(root) {
       const list = root === wordHost ? [origTextNode] : [];
@@ -3377,7 +3400,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     getElementById(id) { return byId.get(id) || null; },
     querySelector(sel) { return sel === ".hero" ? wordHost : null; },
     querySelectorAll(sel) {
-      if (sel === "[data-bw-island]") return [islandUnbooted, islandHydrated];
+      if (sel === "[data-bw-island]") return [islandUnbooted, islandHydrated, islandSlow];
       if (sel === ".item") return [docItem];
       return [];
     },
@@ -3446,8 +3469,58 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     hx2.exec(1, mkW().u8(14).str("").bytes(new Uint8Array(0)).done(), 1);
     assert.equal(sent2.length, 0); // delivered via microtask, not sync
     await flush();
-    assert.ok(sent2.some((x) => x.kind === 13 && td.decode(x.pl.subarray(4)) === "dark"));
-    assert.ok(sent2.some((x) => x.kind === 14));
+    // Same-turn sticky broadcast + subscribe must be delivered once (deduped against sticky replay).
+    const t13 = sent2.filter((x) => x.kind === 13);
+    const t14 = sent2.filter((x) => x.kind === 14);
+    assert.equal(t13.length, 1);
+    assert.equal(td.decode(t13[0].pl.subarray(4)), "dark");
+    assert.equal(t14.length, 1);
+
+    // Newer non-sticky broadcast queued before subscribe must not be overwritten by older sticky replay.
+    const sentDedup = [];
+    const hxDedup = createHost({
+      root: mkEl("DIV"), nodeByKey: () => null, isMounted: () => true, isCurrentGen: (g) => g === 1,
+      sendHost(kind, key, pl) { sentDedup.push({ kind, key, pl: pl.slice() }); },
+    });
+    hx.exec(20, mkW().str("theme").str("light").u8(0).done(), 1);
+    hxDedup.exec(1, mkW().u8(13).str("theme").bytes(mkW().str("theme").done()).done(), 1);
+    hxDedup.exec(1, mkW().u8(14).str("").bytes(new Uint8Array(0)).done(), 1);
+    await flush();
+    assert.deepEqual(sentDedup.filter((x) => x.kind === 13).map((x) => td.decode(x.pl.subarray(4))), ["light"]);
+    assert.equal(sentDedup.filter((x) => x.kind === 14).length, 1);
+    hxDedup.stop();
+
+    // Throwing/trapped broadcast listener is isolated (live and sticky replay) and does not block later listeners.
+    {
+      const origErr = console.error;
+      const errs = [];
+      console.error = (...a) => errs.push(a);
+      const good = [];
+      const hxBad = createHost({
+        root: mkEl("DIV"), nodeByKey: () => null, isMounted: () => true, isCurrentGen: (g) => g === 1,
+        sendHost() { throw new Error("listener trap"); },
+      });
+      const hxGood = createHost({
+        root: mkEl("DIV"), nodeByKey: () => null, isMounted: () => true, isCurrentGen: (g) => g === 1,
+        sendHost(kind, key, pl) { good.push({ kind, key, val: td.decode(pl.subarray(4)) }); },
+      });
+      try {
+        hxBad.exec(1, mkW().u8(13).str("theme").bytes(mkW().str("theme").done()).done(), 1);
+        hxGood.exec(1, mkW().u8(13).str("theme").bytes(mkW().str("theme").done()).done(), 1);
+        await flush();
+        assert.deepEqual(good.map((x) => x.val), ["dark"]);
+        assert.equal(errs.length, 1);
+        good.length = 0;
+        hx.exec(20, mkW().str("theme").str("solar").u8(0).done(), 1);
+        await flush();
+        assert.deepEqual(good.map((x) => x.val), ["solar"]);
+        assert.equal(errs.length, 2);
+      } finally {
+        hxBad.stop();
+        hxGood.stop();
+        console.error = origErr;
+      }
+    }
 
     // Closed before sticky replay does not receive
     const sent3 = [];
@@ -3479,6 +3552,61 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     hx.exec(21, mkW().str(trickyName).str("open").str("after-err").done(), 1);
     await flush();
     assert.equal(booted.length, 2);
+
+    // Concurrent boot_island calls share root.__bwBootP so both messages wait until boot finishes.
+    {
+      const { bootIsland } = await import("./blood-boot.js");
+      const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      const origBoot = globalThis.window.__bwBoot;
+      const origFetch = globalThis.fetch;
+      const origInst = WebAssembly.instantiate;
+      let releaseFetch;
+      let fetchCount = 0;
+      globalThis.window.__bwBoot = bootIsland;
+      globalThis.fetch = () => {
+        fetchCount++;
+        return new Promise((res) => {
+          releaseFetch = () => res({
+            ok: true, status: 200, headers: { get: () => "" },
+            arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+          });
+        });
+      };
+      WebAssembly.instantiate = async () => {
+        const memory = new WebAssembly.Memory({ initial: 2 });
+        let bump = 256;
+        return {
+          exports: {
+            memory,
+            blood_alloc(cap) { const p = bump; bump += (cap + 15) & ~15; return p; },
+            blood_free() {},
+            bw_call(op) { return op === 0 ? 1n : 0n; },
+          },
+        };
+      };
+      try {
+        sent2.length = 0;
+        hx.exec(21, mkW().str("slow").str("open").str("m1").done(), 1);
+        hx.exec(21, mkW().str("slow").str("open").str("m2").done(), 1);
+        await flush();
+        assert.equal(fetchCount, 1);
+        assert.equal(islandSlow.__bwBooting, true);
+        assert.ok(islandSlow.__bwBootP);
+        assert.equal(sent2.filter((x) => x.kind === 13 && x.key === "open").length, 0);
+        releaseFetch();
+        await new Promise((r) => setTimeout(r, 0));
+        await flush();
+        assert.equal(islandSlow.getAttribute("data-bw-hydrated"), "1");
+        assert.equal(islandSlow.__bwBooting, false);
+        assert.equal(islandSlow.__bwBootP, null);
+        const got = sent2.filter((x) => x.kind === 13 && x.key === "open").map((x) => td.decode(x.pl.subarray(4)));
+        assert.deepEqual(got, ["m1", "m2"]);
+      } finally {
+        globalThis.window.__bwBoot = origBoot;
+        globalThis.fetch = origFetch;
+        WebAssembly.instantiate = origInst;
+      }
+    }
     hx2.stop();
 
     // 3. DOM style/attr FX & dynamic stylesheets (with JS-side safety checks)
@@ -3503,6 +3631,14 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.equal(docItem.getAttribute("src"), null);
     hx.exec(25, mkW().str(".item").u8(1).str("data-ok").u8(0).str("").done(), 1);
     assert.equal(docItem.getAttribute("data-ok"), null);
+    // Invalid DOM attribute names must not throw in HC_SET_ATTR, HC_SET_ATTR_ALL, or HC_DOC_ATTR.
+    hx.exec(24, mkW().u8(2).str(".item").str("1a").u8(1).str("x").done(), 1);
+    hx.exec(24, mkW().u8(2).str(".item").str("1a").u8(0).str("").done(), 1);
+    hx.exec(25, mkW().str(".item").u8(1).str("1a").u8(1).str("x").done(), 1);
+    hx.exec(9, mkW().str("1a").u8(1).str("x").done(), 1);
+    hx.exec(9, mkW().str("1a").u8(0).str("").done(), 1);
+    assert.equal(localItem.getAttribute("1a"), null);
+    assert.equal(docEl.getAttribute("1a"), null);
 
     hx.exec(26, mkW().str("s1").u8(1).str("//evil.example/a.css").done(), 1);
     hx.exec(26, mkW().str("s1").u8(1).str("javascript:x").done(), 1);
@@ -3519,7 +3655,14 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     hx.exec(26, mkW().str("s1").u8(0).str("").done(), 1);
     assert.equal(byId.has("s1"), false);
 
-    // 4. text_words: split, pose, text, stopSubs keeps, stop restores
+    // 4. text_words: invalid excludeSel, split (keeps original text node in place), pose, text, stopSubs keeps, stop restores
+    hx.exec(27, mkW().str("bad-ex").str("split\n.hero\n[bad\n10\nw").done(), 1);
+    await flush();
+    const twBad = sent.find((x) => x.kind === 40 && x.key === "bad-ex");
+    assert.ok(twBad);
+    assert.equal(new DataView(twBad.pl.buffer).getUint32(0, true), 0);
+    assert.equal(origTextNode.nodeValue, "Hello world");
+
     hx.exec(27, mkW().str("hero").str("split\n.hero\n\n10\nw").done(), 1);
     await flush();
     const tw = sent.find((x) => x.kind === 40 && x.key === "hero");
@@ -3528,18 +3671,29 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.equal(twdv.getUint32(0, true), 2);
     assert.equal(twdv.getUint32(4, true), 0);
     assert.equal(twdv.getFloat32(8, true), 10);
-    assert.equal(wordHost.childNodes.length, 3); // span, " ", span
+    assert.equal(wordHost.childNodes.length, 4); // origTextNode (""), span, " ", span
+    assert.equal(wordHost.childNodes[0], origTextNode);
+    assert.equal(origTextNode.parentNode, wordHost);
+    assert.equal(origTextNode.nodeValue, "");
     hx.exec(27, mkW().str("hero").str("pose\n0,5,10,15,1,1,0.5").done(), 1);
-    assert.equal(wordHost.childNodes[0].style.transform, "translate3d(5px,10px,0) rotate(15deg) scale(1,1)");
-    assert.equal(wordHost.childNodes[0].style.opacity, "0.5");
+    assert.equal(wordHost.childNodes[1].style.transform, "translate3d(5px,10px,0) rotate(15deg) scale(1,1)");
+    assert.equal(wordHost.childNodes[1].style.opacity, "0.5");
     hx.exec(27, mkW().str("hero").str("text\n1\tBlood\thi").done(), 1);
-    assert.equal(wordHost.childNodes[2].textContent, "Blood");
-    assert.equal(wordHost.childNodes[2].className, "w hi");
+    assert.equal(wordHost.childNodes[3].textContent, "Blood");
+    assert.equal(wordHost.childNodes[3].className, "w hi");
     hx.stopSubs();
-    assert.equal(wordHost.childNodes.length, 3); // preserved across stopSubs
+    assert.equal(wordHost.childNodes.length, 4); // preserved across stopSubs
     hx.stop();
     assert.equal(wordHost.childNodes.length, 1);
     assert.equal(wordHost.childNodes[0], origTextNode);
+    assert.equal(origTextNode.nodeValue, "Hello world");
+
+    // If the original text node was updated while split, restore does not overwrite it.
+    hx.exec(27, mkW().str("hero2").str("split\n.hero\n\n10\nw").done(), 1);
+    origTextNode.nodeValue = "Updated";
+    hx.exec(27, mkW().str("hero2").str("restore").done(), 1);
+    assert.equal(wordHost.childNodes.length, 1);
+    assert.equal(origTextNode.nodeValue, "Updated");
 
     // 5. blood-core.js: CMD_CAP (38) two-way callbacks + OP_CMD_EVENT_CTRL (48) DOM & window_key
     await preloadFeatures("host");
@@ -3572,6 +3726,8 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     const ctrlFrame = mkFrame([48, 3], 1); // prevent + stop
     const seen = [];
     let stopChild = true;
+    let emitSyncAudioOnClick = false;
+    const syncAudioFrame = mkFrame([38, 3, 0, 0, 0, 2], 1, new Uint8Array(0), capBin);
     const rootListeners = new Map();
     const coreRoot = mkEl("DIV");
     coreRoot.querySelector = (s) => s === "#gl" ? canvasEl : null;
@@ -3584,7 +3740,9 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
         if (op === 3) return mountFrame;
         if (op === 2) {
           seen.push(inp.slice());
+          if (inp[0] === 1 && inp[6] === 20 && emitSyncAudioOnClick) return syncAudioFrame;
           if (inp[0] === 1 && inp[6] === 20 && stopChild) return ctrlFrame;
+          if (inp[0] === 11 && inp[1] === 38 && emitSyncAudioOnClick) return ctrlFrame;
           if (inp[0] === 11 && inp[1] === 8) return mkFrame([48, 1], 1);
         }
         return new Uint8Array(0);
@@ -3636,12 +3794,69 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     }
     assert.equal(wkPrev, true);
 
+    // Synchronous callback inside postCmds must NOT see the outer activeEv.
+    seen.length = 0; emitSyncAudioOnClick = true; prev = false; stop = false;
+    const prevAudioCap = globalThis.window.__bw_caps.audio;
+    globalThis.window.__bw_caps.audio = (_d, cb) => { cb("x:no audio context"); };
+    rootListeners.get("click")({
+      target: childEl, button: 0,
+      preventDefault() { prev = true; },
+      stopPropagation() { stop = true; },
+    });
+    globalThis.window.__bw_caps.audio = prevAudioCap;
+    emitSyncAudioOnClick = false;
+    assert.equal(prev, false);
+    assert.equal(stop, false);
+    assert.ok(seen.some((b) => b[0] === 11 && b[1] === 38));
+    assert.equal(seen.filter((b) => b[0] === 1).length, 2); // still bubbled to parent
+
+    // CMD_CAP callbacks stay alive across HMR swap, then stop after unmount.
+    const hmrEvents = [];
+    {
+      const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      const origFetch = globalThis.fetch;
+      const origInst = WebAssembly.instantiate;
+      const origScrollTo = globalThis.window.scrollTo;
+      globalThis.window.scrollTo = () => {};
+      globalThis.fetch = async () => ({
+        ok: true, status: 200, headers: { get: () => "" },
+        arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+      });
+      WebAssembly.instantiate = async () => {
+        const memory = new WebAssembly.Memory({ initial: 2 });
+        let bump = 256;
+        return {
+          exports: {
+            memory,
+            blood_alloc(cap) { const p = bump; bump += (cap + 15) & ~15; return p; },
+            blood_free() {},
+            bw_call(op, _h, _id, ptr, len) {
+              if (op === 0) return 1n;
+              if (op === 2) hmrEvents.push(new Uint8Array(memory.buffer, ptr, len).slice());
+              return 0n;
+            },
+          },
+        };
+      };
+      try {
+        await inst.swap("/s2-hmr.wasm");
+      } finally {
+        globalThis.fetch = origFetch;
+        WebAssembly.instantiate = origInst;
+        if (origScrollTo === undefined) delete globalThis.window.scrollTo; else globalThis.window.scrollTo = origScrollTo;
+      }
+    }
+    audioCb("after-hmr");
+    gpuCb(true);
+    assert.ok(hmrEvents.some((b) => b[0] === 11 && b[1] === 38));
+    assert.ok(hmrEvents.some((b) => b[0] === 11 && b[1] === 39));
+
     // After unmount, late audio/gpu callbacks are ignored.
     inst.unmount();
-    const before = seen.length;
+    const before = hmrEvents.length;
     audioCb("late");
     gpuCb(true);
-    assert.equal(seen.length, before);
+    assert.equal(hmrEvents.length, before);
   } finally {
     if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
     if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;

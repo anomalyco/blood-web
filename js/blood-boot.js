@@ -26,7 +26,8 @@ function getRegistry() {
 }
 
 export async function bootIsland(root) {
-  if (!root || root.getAttribute("data-bw-hydrated") === "1" || root.__bwBooting) return null;
+  if (!root || root.getAttribute("data-bw-hydrated") === "1") return null;
+  if (root.__bwBooting) return root.__bwBootP;
   const name = root.getAttribute("data-bw-island");
   const src = root.getAttribute("data-bw-src");
   if (!src) {
@@ -34,33 +35,36 @@ export async function bootIsland(root) {
     return null;
   }
   root.__bwBooting = true;
-  const props = hexToBytes(root.getAttribute("data-bw-props") || "");
-  const feat = root.getAttribute("data-bw-feat") || "";
-  try {
-    const noStore = root.hasAttribute("data-bw-dev");
-    let p = getRuntime(src, noStore);
-    let [rt] = await Promise.all([p, preloadFeatures(feat)]);
-    if (rt.retired) {
-      if (rtCache.get(src) === p) rtCache.delete(src);
-      p = getRuntime(src, noStore);
-      rt = await p;
-    }
-    if (root.isConnected === false) return null;
-    let handle;
+  return (root.__bwBootP = (async () => {
+    const props = hexToBytes(root.getAttribute("data-bw-props") || "");
+    const feat = root.getAttribute("data-bw-feat") || "";
     try {
-      handle = mountIsland(root, rt, nextId++, name, props);
+      const noStore = root.hasAttribute("data-bw-dev");
+      let p = getRuntime(src, noStore);
+      let [rt] = await Promise.all([p, preloadFeatures(feat)]);
+      if (rt.retired) {
+        if (rtCache.get(src) === p) rtCache.delete(src);
+        p = getRuntime(src, noStore);
+        rt = await p;
+      }
+      if (root.isConnected === false) return null;
+      let handle;
+      try {
+        handle = mountIsland(root, rt, nextId++, name, props);
+      } catch (err) {
+        if (rt.retired && rtCache.get(src) === p) rtCache.delete(src);
+        throw err;
+      }
+      getRegistry().push(handle);
+      return handle;
     } catch (err) {
-      if (rt.retired && rtCache.get(src) === p) rtCache.delete(src);
-      throw err;
+      console.error(`blood-boot: failed to hydrate "${name}"`, err);
+      return null;
+    } finally {
+      root.__bwBooting = false;
+      root.__bwBootP = null;
     }
-    getRegistry().push(handle);
-    return handle;
-  } catch (err) {
-    console.error(`blood-boot: failed to hydrate "${name}"`, err);
-    return null;
-  } finally {
-    root.__bwBooting = false;
-  }
+  })());
 }
 
 function isInside(root, node) {

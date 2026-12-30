@@ -1135,11 +1135,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             const fn = typeof window !== "undefined" && window.__bw_caps?.[name];
             if (!fn) return;
             if (kind === 3) {
-              fn(data, (msg) => { if (mounted && curGen === gen) host.sendHost(38, "", te.encode(String(msg ?? ""))); });
+              fn(data, (msg) => { if (mounted) host.sendHost(38, "", te.encode(String(msg ?? ""))); });
             } else {
               const el = sel ? (root.querySelector?.(sel) || document.querySelector?.(sel)) : null;
               if (!el) return;
-              if (kind === 2) fn(el, data, (lost) => { if (mounted && curGen === gen) host.sendHost(39, sel, new Uint8Array([lost ? 1 : 0])); });
+              if (kind === 2) fn(el, data, (lost) => { if (mounted) host.sendHost(39, sel, new Uint8Array([lost ? 1 : 0])); });
               else fn(el, data);
             }
           });
@@ -1304,7 +1304,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       else if (motion && !quiet && reason !== "layout" && reason !== "frame") motion.clearAims();
       if (needFrame === true) withMotion(curGen, (m) => m.setNeedFrame(true));
       else if (needFrame === false && (motion || motionLoading)) withMotion(curGen, (m) => m.setNeedFrame(false));
-      if (postCmds) for (const fn of postCmds) fn();
+      if (postCmds) {
+        const prevEv = activeEv, prevStop = activeStopped;
+        activeEv = null; activeStopped = false;
+        try { for (const fn of postCmds) fn(); }
+        finally { activeEv = prevEv; activeStopped = prevStop; }
+      }
       if (needCommit && curGen === gen) {
         const cp = rt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:exit");
         if (cp.byteLength) applyPatch(cp, "exit-unmount", true);
