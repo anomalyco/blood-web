@@ -115,6 +115,12 @@ priv fn skip_sref(mut r: WireIn) {
 }
 
 priv fn count_op(patch: [u8], want: u8) -> u32 {
+    let removed: Vec<u32> = []
+    scan_ops(patch, want, mut removed)
+}
+
+/// Counts `want` ops and collects every `OP_REMOVE` handle.
+priv fn scan_ops(patch: [u8], want: u8, mut removed: Vec<u32>) -> u32 {
     if patch.len() < web.internal.BWOP_HEADER_LEN { return 0u32 }
     let r = WireIn.new(patch)
     let _magic = r.u32() ?? 0u32
@@ -135,7 +141,8 @@ priv fn count_op(patch: [u8], want: u8) -> u32 {
         else if op == web.internal.OP_CLONE_SEQ { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u64() ?? 0u64 }
         else if op == web.internal.OP_APPEND { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32 }
         else if op == web.internal.OP_INSERT_BEFORE { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32 }
-        else if op == web.internal.OP_REMOVE || op == web.internal.OP_CLEAR_CHILDREN { let _ = r.u32() ?? 0u32 }
+        else if op == web.internal.OP_REMOVE { removed.push(r.u32() ?? 0u32) }
+        else if op == web.internal.OP_CLEAR_CHILDREN { let _ = r.u32() ?? 0u32 }
         else if op == web.internal.OP_SET_ATTR || op == web.internal.OP_SET_PROP_STR || op == web.internal.OP_SET_STYLE {
             let _ = r.u32() ?? 0u32; skip_sref(mut r); skip_sref(mut r)
         }

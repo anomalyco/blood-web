@@ -269,7 +269,16 @@ priv fn emit_create_chain(mut tree: Tree, first: u32, count: u32, parent_dom: u3
     }
 }
 
-priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
+/// `data-bw-island` name of `n`, or empty when `n` is not the root of a nested island.
+priv fn island_name(tree: Tree, n: Node) -> StrSpan {
+    let ao = n.attr_off.to_u64()
+    for i in 0..n.attr_len.to_u64() {
+        let a = tree.attrs[ao + i]
+        if Tree.span_eq_str(tree, a.name, "data-bw-island") { break a.val }
+    } else { StrSpan.empty() }
+}
+
+priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, place: HtmlPlace, mut ctx: DiffCtx, mut ops: OpBuffer) {
     let n = tree.nodes[idx]
     if n.kind is .Memo {
         let sub_i = n.attr_off.to_u64()
@@ -277,7 +286,7 @@ priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mu
             if std.mem.replace(mut ctx.subs[sub_i], .None) is .Some(sub) {
                 let MemoSub { key, rev, tree: st } = sub
                 let ri = st.first_root.to_u64()
-                emit_adopt(mut st, ri, parent_dom, child_idx, mut ctx, mut ops)
+                emit_adopt(mut st, ri, parent_dom, child_idx, place, mut ctx, mut ops)
                 let did = st.nodes[ri].dom_id
                 MemoStore.put(mut ctx.memos, key, rev, move st, did)
                 tree.nodes[idx].dom_id = did
@@ -291,9 +300,14 @@ priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mu
     let thi = tlo + n.text.len.to_u64()
     match n.kind {
         .Text => ops.adopt_text_b(h, parent_dom, child_idx, tree.strs.view_of()[tlo..thi]),
-        .RawHtml => {
+        // Island SSR wraps raw HTML in the same `<span>` that `OP_CREATE_HTML` creates, except
+        // where `HtmlPlace` leaves it bare; only bare text can be adopted.
+        .RawHtml => if !(place is .Wrapped) {
             let empty: [u8; 0] = []
             ops.adopt_text_b(h, parent_dom, child_idx, empty)
+        } else {
+            let tag: [u8; 4] = ['s', 'p', 'a', 'n']
+            ops.adopt_el_b(h, parent_dom, child_idx, tag, 0u64)
         },
         .Elem => {
             ops.adopt_el_b(h, parent_dom, child_idx, tree.strs.view_of()[tlo..thi], n.key_id)
@@ -302,12 +316,16 @@ priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mu
                 let hl = n.handler_len.to_u64()
                 op_set_handlers(mut ops, h, tree.handlers.view_of()[ho..(ho + hl)])
             }
+            if n.first_child == NO_NODE { return }
+            // A nested island hydrates and owns its content, which keeps `dom_id == 0` here.
+            if island_name(tree, n).len > 0u32 { return }
+            let inner = HtmlPlace.inside(place, Tree.span_str(tree, n.text))
             let ch = n.first_child
             let ci_ord: u32 = 0u32
             while ch != NO_NODE {
                 let ci = ch.to_u64()
                 let next = tree.nodes[ci].next_sib
-                emit_adopt(mut tree, ci, h, ci_ord, mut ctx, mut ops)
+                emit_adopt(mut tree, ci, h, ci_ord, inner, mut ctx, mut ops)
                 ci_ord += 1u32
                 ch = next
             }
@@ -321,7 +339,8 @@ priv fn same_shape(ot: Tree, oi: u64, nt: Tree, ni: u64) -> bool {
     let b = nt.nodes[ni]
     if a.kind != b.kind || a.key_id != b.key_id { return false }
     match a.kind {
-        .Elem | .RawHtml => tree_span_eq(ot, a.text, nt, b.text),
+        .Elem => tree_span_eq(ot, a.text, nt, b.text) && tree_span_eq(ot, island_name(ot, a), nt, island_name(nt, b)),
+        .RawHtml => tree_span_eq(ot, a.text, nt, b.text),
         .Text | .Memo => true,
     }
 }
@@ -418,6 +437,9 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
             } else {
                 new_t.nodes[ni].bindings_dirty = false
             }
+
+            // Handle 0 is the island root, so never diff a nested island's unadopted content.
+            if on.first_child != NO_NODE && old_t.nodes[on.first_child.to_u64()].dom_id == 0u32 { return }
 
             // Children (zero-alloc intrusive walk!)
             if on.child_count > 0u32 || nn.child_count > 0u32 {
@@ -708,7 +730,7 @@ pub fn Reconciler.adopt_with_memos(mut r: Reconciler, move next: Tree, move subs
     while ch != NO_NODE {
         let ci = ch.to_u64()
         let nxt = next.nodes[ci].next_sib
-        emit_adopt(mut next, ci, 0u32, ord, mut ctx, mut ops)
+        emit_adopt(mut next, ci, 0u32, ord, .Wrapped, mut ctx, mut ops)
         ord += 1u32
         ch = nxt
     }

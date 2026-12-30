@@ -56,6 +56,9 @@ pub fn View.code<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> 
 pub fn View.label<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("label", a, body) }
 
 pub fn View.text<M>(mut v: View<M>, s: str) { ViewCore.push_text(mut v.core, s) }
+/// Inserts trusted markup. Inside an island it is wrapped in a `<span>`, except in server HTML under
+/// `<svg>`, `<math>`, tables, `<select>`, `<option>`, and raw-text elements, where a `<span>` would
+/// break parsing. Element markup in those places is not adopted, so the island remounts on hydration.
 pub fn View.html<M>(mut v: View<M>, h: Html) { ViewCore.push_raw_html(mut v.core, h.text) }
 pub fn View.class<M>(mut v: View<M>, name: str) { ViewCore.add_class(mut v.core, name) }
 pub fn View.attr<M>(mut v: View<M>, name: str, value: str) { ViewCore.set_attr(mut v.core, name, value) }
