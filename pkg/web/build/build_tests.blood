@@ -520,3 +520,69 @@ test "render_entry and write_entry generate bw_call entries for all modes" {
         assert std.sys.Fs.read_text(p)? == app_src
     }
 }
+test "sitemap honors explicit same-origin Head.canonical, escapes, deduplicates, and skips cross-origin" {
+    provide { std.sys.MemFs } {
+        let site = Site.new("dist")
+        site.origin = "https://example.com/"
+
+        site.add_page("/docs", web.Head { title: "Docs" }) { _v => () }
+        site.add_page("/docs-old", web.Head {
+            title: "Docs alias",
+            canonical: "https://EXAMPLE.COM/docs",
+        }) { _v => () }
+        site.add_page("/guide-alias", web.Head {
+            title: "Guide alias",
+            canonical: "https://example.com/guide?a=1&b=2",
+        }) { _v => () }
+        site.add_page("/rel", web.Head {
+            title: "Relative",
+            canonical: "/canonical-rel",
+        }) { _v => () }
+        site.add_page("/syndicated", web.Head {
+            title: "Syndicated",
+            canonical: "https://other.example/post",
+        }) { _v => () }
+        site.add_page("/spoof", web.Head {
+            title: "Spoof",
+            canonical: "https://example.com.evil/post",
+        }) { _v => () }
+        site.add_page("/port", web.Head {
+            title: "Port",
+            canonical: "https://example.com:8443/post",
+        }) { _v => () }
+        site.add_page("/scheme", web.Head {
+            title: "Scheme",
+            canonical: "http://example.com/post",
+        }) { _v => () }
+        site.add_page("/proto-rel", web.Head {
+            title: "Proto-rel",
+            canonical: "//other.example/post",
+        }) { _v => () }
+        site.add_page("/unsafe", web.Head {
+            title: "Unsafe",
+            canonical: "javascript:alert(1)",
+        }) { _v => () }
+
+        let _ = site.build()?
+        let sm = std.sys.Fs.read_text("dist/sitemap.xml")?
+        let docs_loc = "<loc>https://example.com/docs</loc>"
+        let first = sm.find(docs_loc) ?? sm.len()
+        assert first < sm.len()
+        assert (sm.find_from(docs_loc, first + 1u64) ?? sm.len()) == sm.len()
+        assert !sm.contains("/docs-old")
+        assert sm.contains("<loc>https://example.com/guide?a=1&amp;b=2</loc>")
+        assert !sm.contains("/guide-alias")
+        assert sm.contains("<loc>https://example.com/canonical-rel</loc>")
+        assert !sm.contains("other.example")
+        assert !sm.contains("example.com.evil")
+        assert !sm.contains(":8443")
+        assert !sm.contains("http://example.com")
+        assert !sm.contains("/syndicated")
+        assert !sm.contains("/spoof")
+        assert !sm.contains("/port")
+        assert !sm.contains("/scheme")
+        assert !sm.contains("/proto-rel")
+        assert sm.contains("<loc>https://example.com/unsafe</loc>")
+        assert !sm.contains("javascript:")
+    }
+}

@@ -143,6 +143,7 @@ pub fn View.field<M>(
         if o.required { ViewCore.set_attr_known(mut v.core, "required", "") }
         if o.readonly { ViewCore.set_attr_known(mut v.core, "readonly", "") }
         if !o.error.is_empty() { ViewCore.set_attr_known(mut v.core, "aria-invalid", "true") }
+        if !o.hint.is_none() { ViewCore.set_attr_known(mut v.core, "aria-describedby", "bw-${o.hint.raw()}") }
         for i in 0..o.attrs.len() {
             ViewCore.set_attr(mut v.core, o.attrs[i].0, o.attrs[i].1)
         }

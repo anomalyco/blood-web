@@ -2535,4 +2535,369 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (24/24 groups passed)");
+// 25. blood-core: removing or unmounting a nested web.slots leaf island does not corrupt outer nodes or events.
+{
+  const origDoc = globalThis.document;
+  const te = new TextEncoder();
+  const mkNode = (tag, nodeType = 1, val = null) => {
+    const n = {
+      nodeType,
+      tagName: tag ? tag.toUpperCase() : undefined,
+      nodeValue: val,
+      parentNode: null,
+      childNodes: [],
+      attrs: new Map(),
+      listeners: new Map(),
+      get firstChild() { return this.childNodes[0] || null; },
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.childNodes.indexOf(this);
+        return i >= 0 ? this.parentNode.childNodes[i + 1] || null : null;
+      },
+      set textContent(v) {
+        if (v === "") {
+          for (const c of this.childNodes) c.parentNode = null;
+          this.childNodes = [];
+        }
+      },
+      appendChild(c) {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        this.childNodes.push(c);
+        return c;
+      },
+      removeChild(c) {
+        const i = this.childNodes.indexOf(c);
+        if (i >= 0) { this.childNodes.splice(i, 1); c.parentNode = null; }
+        return c;
+      },
+      cloneNode(deep) {
+        const cp = mkNode(this.tagName, this.nodeType, this.nodeValue);
+        if (deep) for (const c of this.childNodes) cp.appendChild(c.cloneNode(true));
+        return cp;
+      },
+      setAttribute(k, v) { this.attrs.set(k, String(v)); },
+      getAttribute(k) { return this.attrs.get(k) ?? null; },
+      removeAttribute(k) { this.attrs.delete(k); },
+      addEventListener(k, fn) { this.listeners.set(k, fn); },
+      removeEventListener(k, fn) { if (this.listeners.get(k) === fn) this.listeners.delete(k); },
+    };
+    return n;
+  };
+  const mkEnc = () => {
+    const ops = [];
+    let strs = "";
+    let count = 0;
+    const u8 = (v) => ops.push(v & 255);
+    const u16 = (v) => { u8(v); u8(v >> 8); };
+    const u32 = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+    const u64 = (v) => { const b = BigInt(v); u32(Number(b & 0xffffffffn)); u32(Number(b >> 32n)); };
+    const v32 = (v) => { do { let b = v & 127; v >>>= 7; if (v) b |= 128; u8(b); } while (v); };
+    const str = (s) => { const off = strs.length; strs += s; v32(off); v32(s.length); };
+    return {
+      op(c) { count++; u8(c); }, u8, u16, u32, u64, v32, str,
+      done(epoch = 1) {
+        const sb = te.encode(strs);
+        const out = new Uint8Array(24 + ops.length + sb.length);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, 0x504f5742, true);
+        dv.setUint16(4, 4, true);
+        dv.setUint16(6, 1, true);
+        dv.setUint32(8, epoch, true);
+        dv.setUint32(12, count, true);
+        dv.setUint32(16, ops.length, true);
+        dv.setUint32(20, sb.length, true);
+        out.set(ops, 24);
+        out.set(sb, 24 + ops.length);
+        return out;
+      },
+    };
+  };
+  globalThis.document = {
+    createElement(tag) {
+      if (tag === "template") {
+        const t = { content: mkNode("frag", 11) };
+        Object.defineProperty(t, "innerHTML", {
+          set() {
+            // <div><button></button><span> </span></div> -> root + 2 slots (span = 2)
+            const d = mkNode("div");
+            d.appendChild(mkNode("button"));
+            const sp = mkNode("span");
+            sp.appendChild(mkNode(null, 3, " "));
+            d.appendChild(sp);
+            t.content.appendChild(d);
+          },
+        });
+        return t;
+      }
+      return mkNode(tag);
+    },
+    createTextNode(s) { return mkNode(null, 3, s); },
+  };
+  try {
+    for (const mode of ["remove-live", "unmount-then-remove", "clear-children"]) {
+      // Outer island owns nodes: 1=button(A), 2=button(B), 3=text("ok"), 4=div(host), 5=div(innerRoot).
+      const om = mkEnc();
+      om.op(1); om.u32(1); om.str("button"); om.u64(0);
+      om.op(12); om.u32(1); om.u16(1); om.u8(1); om.u8(0); om.u64(101);
+      om.op(4); om.u32(0); om.u32(1);
+      om.op(1); om.u32(2); om.str("button"); om.u64(0);
+      om.op(12); om.u32(2); om.u16(1); om.u8(1); om.u8(0); om.u64(102);
+      om.op(4); om.u32(0); om.u32(2);
+      om.op(2); om.u32(3); om.str("ok");
+      om.op(4); om.u32(0); om.u32(3);
+      om.op(1); om.u32(4); om.str("div"); om.u64(0);
+      om.op(4); om.u32(0); om.u32(4);
+      om.op(1); om.u32(5); om.str("div"); om.u64(0);
+      om.op(4); om.u32(4); om.u32(5);
+
+      const outerClicks = [];
+      let nextOuterPatch = new Uint8Array(0);
+      const outerRoot = mkNode("div");
+      const outer = mountIsland(outerRoot, {
+        wasmBytes: 0,
+        call(op, _id, inp) {
+          if (op === 3) return om.done(1);
+          if (op === 2) {
+            const dv = new DataView(inp.buffer, inp.byteOffset, inp.byteLength);
+            outerClicks.push(dv.getBigUint64(6, true));
+            const p = nextOuterPatch;
+            nextOuterPatch = new Uint8Array(0);
+            return p;
+          }
+          return new Uint8Array(0);
+        },
+      }, 1, "outer");
+
+      const btnA = outerRoot.childNodes[0];
+      const btnB = outerRoot.childNodes[1];
+      const txt = outerRoot.childNodes[2];
+      const innerRoot = outerRoot.childNodes[3].childNodes[0];
+
+      // Inner web.slots island spawns a leaf template at base=1 with 2 descendant slots (1..3 overlap outer!).
+      const im = mkEnc();
+      im.op(33); im.u32(1); im.str("<div><button></button><span> </span></div>");
+      im.op(35); im.u32(1); im.u8(1); im.u32(2);
+      im.u8(1); im.v32(0);
+      im.u8(2); im.v32(1); im.v32(0);
+      im.op(36); im.u32(1); im.u32(1); im.u32(1);
+      im.u8(1); im.u8(2); im.str("inner");
+      im.u8(1); im.u8(1); im.u8(1); im.u32(7);
+      const inner = mountIsland(innerRoot, {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? im.done(1) : new Uint8Array(0); },
+      }, 2, "inner");
+
+      const innerLeaf = innerRoot.childNodes[0];
+      assert.equal(innerLeaf.__bh, 1);
+      assert.equal(innerLeaf.__bspan, 2);
+
+      if (mode === "unmount-then-remove") inner.unmount();
+
+      // Trigger outer patch that removes the container holding the nested slots island, then updates outer text (3).
+      const rm = mkEnc();
+      if (mode === "clear-children") { rm.op(32); rm.u32(4); }
+      else { rm.op(6); rm.u32(4); }
+      rm.op(7); rm.u32(3); rm.str("still-alive");
+      nextOuterPatch = rm.done(2);
+      outerRoot.listeners.get("click")({ target: btnA });
+
+      assert.equal(outerRoot.getAttribute("data-bw-hydrated"), "1", mode);
+      assert.equal(txt.nodeValue, "still-alive", `${mode}: outer text node 3 must survive`);
+      assert.equal(innerLeaf.__bh, 1, `${mode}: outer dropSubtree must not clobber inner __bh`);
+
+      // Both outer buttons (nodes 1 and 2) must still dispatch clicks.
+      outerRoot.listeners.get("click")({ target: btnA });
+      outerRoot.listeners.get("click")({ target: btnB });
+      assert.deepEqual(outerClicks, [101n, 101n, 102n], mode);
+
+      if (mode !== "unmount-then-remove") inner.unmount();
+      outer.unmount();
+    }
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+  }
+}
+
+// 26. blood-core: OP_SET_TEXT uses appendData when growing a non-empty Text node to preserve selection.
+{
+  const origDoc = globalThis.document;
+  const te = new TextEncoder();
+  const mkFrame = (ops, strs, count, epoch) => {
+    const sb = te.encode(strs);
+    const out = new Uint8Array(24 + ops.length + sb.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true);
+    dv.setUint32(8, epoch, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, sb.length, true);
+    out.set(ops, 24);
+    out.set(sb, 24 + ops.length);
+    return out;
+  };
+  const setTextFrame = (id, text, epoch) => {
+    const ops = [7, id, 0, 0, 0, 0, text.length];
+    return mkFrame(ops, text, 1, epoch);
+  };
+  const mkText = (initial, withAppend) => {
+    let val = initial;
+    const node = {
+      nodeType: 3,
+      parentNode: null,
+      sets: [],
+      appends: [],
+      selection: null,
+      get nodeValue() { return val; },
+      set nodeValue(v) { this.sets.push(v); val = v; this.selection = null; },
+    };
+    if (withAppend) {
+      node.appendData = (chunk) => { node.appends.push(chunk); val += chunk; };
+    }
+    return node;
+  };
+  let withAppend = true;
+  globalThis.document = {
+    createElement: (tag) => ({ nodeType: 1, tagName: tag.toUpperCase(), parentNode: null, childNodes: [] }),
+    createTextNode: (s) => mkText(s, withAppend),
+  };
+  try {
+    const mkRoot = () => ({
+      childNodes: [],
+      listeners: new Map(),
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); },
+      setAttribute() {},
+      removeAttribute() {},
+      addEventListener(k, fn) { this.listeners.set(k, fn); },
+      removeEventListener(k) { this.listeners.delete(k); },
+    });
+    // Mount: 1=button (click -> 1), 2=text("")
+    const mountOps = [
+      1, 1, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 1 "button"
+      12, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, // SET_HANDLERS click
+      4, 0, 0, 0, 0, 1, 0, 0, 0, // APPEND 0 1
+      2, 2, 0, 0, 0, 0, 0, // CREATE_TEXT 2 ""
+      4, 0, 0, 0, 0, 2, 0, 0, 0, // APPEND 0 2
+    ];
+    let pending = new Uint8Array(0);
+    const root = mkRoot();
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op) { return op === 3 ? mkFrame(mountOps, "button", 5, 1) : (op === 2 ? pending : new Uint8Array(0)); },
+    }, 1, "stream");
+    const btn = root.childNodes[0];
+    const tn = root.childNodes[1];
+    const step = (text, ep) => { pending = setTextFrame(2, text, ep); root.listeners.get("click")({ target: btn }); };
+
+    // Empty -> non-empty uses nodeValue setter.
+    step("hello", 2);
+    assert.deepEqual(tn.sets, ["hello"]);
+    assert.deepEqual(tn.appends, []);
+
+    // Prefix growth preserves selection via appendData.
+    tn.selection = [0, 5];
+    step("hello world", 3);
+    assert.equal(tn.nodeValue, "hello world");
+    assert.deepEqual(tn.appends, [" world"]);
+    assert.deepEqual(tn.sets, ["hello"]);
+    assert.deepEqual(tn.selection, [0, 5]);
+
+    // Identical text is a no-op.
+    step("hello world", 4);
+    assert.deepEqual(tn.appends, [" world"]);
+    assert.deepEqual(tn.sets, ["hello"]);
+
+    // Shrink and replace fall back to nodeValue setter.
+    step("hello", 5);
+    step("bye", 6);
+    assert.equal(tn.nodeValue, "bye");
+    assert.deepEqual(tn.sets, ["hello", "hello", "bye"]);
+    assert.equal(tn.selection, null);
+    inst.unmount();
+
+    // Fake DOM node without appendData still updates via nodeValue.
+    withAppend = false;
+    const root2 = mkRoot();
+    const inst2 = mountIsland(root2, {
+      wasmBytes: 0,
+      call(op) { return op === 3 ? mkFrame(mountOps, "button", 5, 1) : (op === 2 ? pending : new Uint8Array(0)); },
+    }, 2, "stream2");
+    const btn2 = root2.childNodes[0];
+    const tn2 = root2.childNodes[1];
+    pending = setTextFrame(2, "ab", 2); root2.listeners.get("click")({ target: btn2 });
+    pending = setTextFrame(2, "abcd", 3); root2.listeners.get("click")({ target: btn2 });
+    assert.equal(tn2.nodeValue, "abcd");
+    assert.deepEqual(tn2.sets, ["ab", "abcd"]);
+    inst2.unmount();
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+  }
+}
+
+// 27. blood-core: pointer event payloads encode pointerType (0=mouse, 1=touch, 2=pen, 3=unknown).
+{
+  const origDoc = globalThis.document;
+  const te = new TextEncoder();
+  globalThis.document = {
+    createElement: (tag) => ({ nodeType: 1, tagName: tag.toUpperCase(), parentNode: null, childNodes: [] }),
+  };
+  try {
+    const sb = te.encode("div");
+    const ops = [
+      1, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 1 "div"
+      12, 1, 0, 0, 0, 1, 0, 2, 0, 9, 0, 0, 0, 0, 0, 0, 0, // SET_HANDLERS pointerdown (2)
+      4, 0, 0, 0, 0, 1, 0, 0, 0, // APPEND 0 1
+    ];
+    const frame = new Uint8Array(24 + ops.length + sb.length);
+    const fdv = new DataView(frame.buffer);
+    fdv.setUint32(0, 0x504f5742, true);
+    fdv.setUint16(4, 4, true);
+    fdv.setUint16(6, 1, true);
+    fdv.setUint32(8, 1, true);
+    fdv.setUint32(12, 3, true);
+    fdv.setUint32(16, ops.length, true);
+    fdv.setUint32(20, sb.length, true);
+    frame.set(ops, 24);
+    frame.set(sb, 24 + ops.length);
+
+    const seen = [];
+    const root = {
+      childNodes: [],
+      listeners: new Map(),
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); },
+      setAttribute() {},
+      removeAttribute() {},
+      addEventListener(k, fn) { this.listeners.set(k, fn); },
+      removeEventListener(k) { this.listeners.delete(k); },
+    };
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op, _id, inp) {
+        if (op === 3) return frame;
+        if (op === 2) {
+          const dv = new DataView(inp.buffer, inp.byteOffset, inp.byteLength);
+          const plen = dv.getUint32(14, true);
+          assert.equal(plen, 10);
+          seen.push(inp[18 + 9]);
+        }
+        return new Uint8Array(0);
+      },
+    }, 1, "ptr");
+    const pad = root.childNodes[0];
+    const fire = root.listeners.get("pointerdown");
+    for (const pt of ["mouse", undefined, "touch", "pen", "", "stylus-x"]) {
+      fire({ target: pad, button: 0, clientX: 1, clientY: 2, pointerType: pt });
+    }
+    assert.deepEqual(seen, [0, 0, 1, 2, 3, 3]);
+    inst.unmount();
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+  }
+}
+
+console.log("ok: test-v4.mjs (27/27 groups passed)");

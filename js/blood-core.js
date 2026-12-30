@@ -325,7 +325,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     const span = el.__bspan;
     if (span !== undefined) {
       const b = el.__bh;
-      if (b !== undefined) {
+      if (b !== undefined && nodes[b] === el) {
         const end = b + span;
         for (let i = b; i <= end; i++) nodes[i] = undefined;
         el.__bh = undefined;
@@ -342,8 +342,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       ch = ch.nextSibling;
     }
     const h = el.__bh;
-    if (h !== undefined) {
-      if (nodes[h] === el) nodes[h] = undefined;
+    if (h !== undefined && nodes[h] === el) {
+      nodes[h] = undefined;
       el.__bh = undefined;
     }
     if (BW_VDOM || BW_EXT) {
@@ -363,7 +363,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
   function encodeDomPayload(evCode, e, el) {
     if ((evCode >= 1 && evCode <= 7) || evCode === 37) {
-      return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).done();
+      const pt = e.pointerType;
+      const pk = pt === "touch" ? 1 : pt === "pen" ? 2 : pt === "mouse" || pt === undefined ? 0 : 3;
+      return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).u8(pk).done();
     }
     if (evCode === 10 || evCode === 11) return encodeKeyPayload(e);
     if (evCode === 12 || evCode === 13) {
@@ -670,12 +672,19 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           if (el) {
             el.parentNode?.removeChild(el);
             dropSubtree(el);
+            nodes[h] = undefined;
           }
           break;
         }
         case 7: { // SET_TEXT
           const el = nodes[r.u32()], text = r.str();
-          if (el && el.nodeValue !== text) el.nodeValue = text;
+          if (el) {
+            const old = el.nodeValue;
+            if (old !== text) {
+              if (old && el.appendData && text.startsWith(old)) el.appendData(text.slice(old.length));
+              else el.nodeValue = text;
+            }
+          }
           break;
         }
         case 8: { // SET_ATTR

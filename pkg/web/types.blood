@@ -418,18 +418,41 @@ pub fn Listen.flags(l: Listen) -> u8 {
 }
 
 @derive(Copy, Eq, Show)
+pub enum PointerKind { Mouse, Touch, Pen, Unknown }
+
+pub fn PointerKind.code(k: PointerKind) -> u8 {
+    match k {
+        .Mouse => 0u8,
+        .Touch => 1u8,
+        .Pen => 2u8,
+        .Unknown => 3u8,
+    }
+}
+
+pub fn PointerKind.from_code(b: u8) -> PointerKind {
+    match b {
+        0u8 => .Mouse,
+        1u8 => .Touch,
+        2u8 => .Pen,
+        _ => .Unknown,
+    }
+}
+
+@derive(Copy, Eq, Show)
 pub struct PointerEvent {
     pub button: u8 = 0u8
     pub x: f32 = 0.0
     pub y: f32 = 0.0
+    pub kind: PointerKind = .Mouse
 }
 
 impl Wire for PointerEvent {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.PointerEvent") }
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.PointerEvent:v2") }
     fn put(x: Self, mut out: WireOut) {
         out.u8(x.button)
         out.f32(x.x)
         out.f32(x.y)
+        out.u8(x.kind.code())
     }
     fn take(mut src: WireIn) -> Self fails { WireError } {
         if src.remaining() == 0u64 { return PointerEvent {} }
@@ -437,7 +460,8 @@ impl Wire for PointerEvent {
         if src.remaining() < 8u64 { return PointerEvent { button } }
         let x = src.f32()?
         let y = src.f32()?
-        PointerEvent { button, x, y }
+        let kind = if src.remaining() > 0u64 { PointerKind.from_code(src.u8()?) } else { PointerKind.Mouse }
+        PointerEvent { button, x, y, kind }
     }
 }
 
