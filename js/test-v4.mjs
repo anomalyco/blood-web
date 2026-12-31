@@ -5067,4 +5067,252 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (35/35 groups passed)");
+// 36. blood-tap.js: doc-attr remember restore + aria-pressed + safety, tab query-param restore, and tab arrow keys.
+{
+  const origDoc = globalThis.document;
+  const origCSS = globalThis.CSS;
+  const origLoc = globalThis.location;
+  const origHist = globalThis.history;
+  const origStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+
+  const matchSel = (el, sel) => {
+    const parts = [...sel.matchAll(/\[([a-z0-9-]+)(?:="((?:\\.|[^"\\])*)")?\]/gi)];
+    if (!parts.length) return false;
+    return parts.every(([, k, v]) => {
+      const cur = el.getAttribute(k);
+      if (v === undefined) return cur !== null;
+      return cur === v.replace(/\\(.)/g, "$1");
+    });
+  };
+
+  let focused = null;
+  const mkEl = (initAttrs = {}, extra = {}) => {
+    const attrs = new Map(Object.entries(initAttrs));
+    const el = {
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      ...extra,
+      getAttribute: (k) => attrs.get(k) ?? null,
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      closest: (sel) => (matchSel(el, sel) ? el : null),
+      focus: () => { focused = el; },
+    };
+    return el;
+  };
+
+  let seq = 0;
+  const loadTap = async ({ nodes, href, storage, throwStorage = false }) => {
+    const listeners = new Map();
+    const docEl = mkEl();
+    const replaced = [];
+    focused = null;
+    globalThis.CSS = { escape: (s) => String(s).replace(/["\\]/g, "\\$&") };
+    globalThis.document = {
+      documentElement: docEl,
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      querySelectorAll(sel) { return nodes.filter((n) => matchSel(n, sel)); },
+    };
+    if (href === undefined) {
+      delete globalThis.location;
+    } else {
+      const u = new URL(href);
+      globalThis.location = { href: u.href, search: u.search };
+    }
+    globalThis.history = {
+      replaceState(_s, _t, url) {
+        const next = String(url);
+        replaced.push(next);
+        const u = new URL(next);
+        globalThis.location = { href: u.href, search: u.search };
+      },
+    };
+    if (throwStorage) {
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        get() { throw new Error("SecurityError"); },
+      });
+    } else {
+      const map = storage ?? new Map();
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: (k) => (map.has(k) ? map.get(k) : null),
+          setItem: (k, v) => { map.set(k, String(v)); },
+        },
+      });
+    }
+    await import(`./blood-tap.js?g36=${Date.now()}_${++seq}`);
+    return {
+      docEl,
+      replaced,
+      click: (target) => listeners.get("click")({ target }),
+      keydown: (target, key, mods = {}) => {
+        let prevented = false;
+        listeners.get("keydown")({ target, key, ...mods, preventDefault() { prevented = true; } });
+        return prevented;
+      },
+    };
+  };
+
+  try {
+    // 36a. doc-attr click + aria-pressed + remember persistence + restore across fresh init.
+    const store = new Map([
+      ["bw:data-density", "compact"],
+      ["bw:onclick", "alert(1)"],
+      ["bw:srcdoc", "<p>x</p>"],
+    ]);
+    const mkDocNodes = () => ({
+      dark: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "data-theme", "data-bw-value": "dark", "data-bw-remember": "1" }),
+      light: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "data-theme", "data-bw-value": "light", "data-bw-remember": "1" }),
+      compact: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "data-density", "data-bw-value": "compact" }),
+      cozy: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "data-density", "data-bw-value": "cozy" }),
+      badClick: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "onclick", "data-bw-value": "alert(1)", "data-bw-remember": "1" }),
+      badSrcdoc: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "srcdoc", "data-bw-value": "<p>x</p>", "data-bw-remember": "1" }),
+    });
+
+    const n1 = mkDocNodes();
+    const s1 = await loadTap({ nodes: Object.values(n1), storage: store });
+    assert.equal(s1.docEl.getAttribute("data-theme"), null);
+    assert.equal(s1.docEl.getAttribute("data-density"), null, "non-remembered doc-attr must not restore");
+    assert.equal(s1.docEl.getAttribute("onclick"), null, "unsafe onclick must not restore");
+    assert.equal(s1.docEl.getAttribute("srcdoc"), null, "unsafe srcdoc must not restore");
+
+    s1.click(n1.light);
+    assert.equal(s1.docEl.getAttribute("data-theme"), "light");
+    assert.equal(store.get("bw:data-theme"), "light");
+    assert.equal(n1.light.getAttribute("aria-pressed"), "true");
+    assert.equal(n1.dark.getAttribute("aria-pressed"), "false");
+
+    s1.click(n1.cozy);
+    assert.equal(s1.docEl.getAttribute("data-density"), "cozy");
+    assert.equal(n1.cozy.getAttribute("aria-pressed"), "true");
+    assert.equal(n1.compact.getAttribute("aria-pressed"), "false");
+    assert.equal(store.get("bw:data-density"), "compact", "non-remembered click must not write localStorage");
+
+    store.delete("bw:onclick");
+    s1.click(n1.badClick);
+    s1.click(n1.badSrcdoc);
+    assert.equal(s1.docEl.getAttribute("onclick"), null, "unsafe onclick must not apply on click");
+    assert.equal(s1.docEl.getAttribute("srcdoc"), null, "unsafe srcdoc must not apply on click");
+    assert.equal(store.has("bw:onclick"), false, "unsafe attr must not persist on click");
+    assert.equal(n1.badClick.getAttribute("aria-pressed"), null);
+
+    // Fresh init restores saved "light" and syncs aria-pressed.
+    const n2 = mkDocNodes();
+    const s2 = await loadTap({ nodes: Object.values(n2), storage: store });
+    assert.equal(s2.docEl.getAttribute("data-theme"), "light");
+    assert.equal(n2.light.getAttribute("aria-pressed"), "true");
+    assert.equal(n2.dark.getAttribute("aria-pressed"), "false");
+
+    // Unknown saved value is ignored.
+    const n3 = mkDocNodes();
+    const s3 = await loadTap({ nodes: Object.values(n3), storage: new Map([["bw:data-theme", "unknown"]]) });
+    assert.equal(s3.docEl.getAttribute("data-theme"), null);
+    assert.equal(n3.light.getAttribute("aria-pressed"), null);
+    assert.equal(n3.dark.getAttribute("aria-pressed"), null);
+
+    // Throwing localStorage does not break init or click.
+    const n4 = mkDocNodes();
+    const s4 = await loadTap({ nodes: Object.values(n4), throwStorage: true });
+    assert.equal(s4.docEl.getAttribute("data-theme"), null);
+    s4.click(n4.dark);
+    assert.equal(s4.docEl.getAttribute("data-theme"), "dark");
+    assert.equal(n4.dark.getAttribute("aria-pressed"), "true");
+    assert.equal(n4.light.getAttribute("aria-pressed"), "false");
+
+    // 36b. tab query-param restore on init (matching vs unknown, no replaceState on restore).
+    const mkTabs = () => {
+      const mac = mkEl({ "data-bw-tap": "tab", "data-bw-group": "os", "data-bw-panel": "mac", "data-bw-query": "os", "aria-selected": "true" });
+      const linux = mkEl({ "data-bw-tap": "tab", "data-bw-group": "os", "data-bw-panel": "linux", "data-bw-query": "os", "aria-selected": "false" });
+      const win = mkEl({ "data-bw-tap": "tab", "data-bw-group": "os", "data-bw-panel": "win", "data-bw-query": "os", "aria-selected": "false" });
+      const pMac = mkEl({ "data-bw-panel-group": "os", "data-bw-panel-id": "mac" }, { hidden: false });
+      const pLinux = mkEl({ "data-bw-panel-group": "os", "data-bw-panel-id": "linux" }, { hidden: true });
+      const pWin = mkEl({ "data-bw-panel-group": "os", "data-bw-panel-id": "win" }, { hidden: true });
+      return { mac, linux, win, pMac, pLinux, pWin, all: [mac, linux, win, pMac, pLinux, pWin] };
+    };
+
+    const t1 = mkTabs();
+    const ts1 = await loadTap({ nodes: t1.all, href: "https://example.com/docs?os=linux" });
+    assert.equal(t1.mac.getAttribute("aria-selected"), "false");
+    assert.equal(t1.linux.getAttribute("aria-selected"), "true");
+    assert.equal(t1.win.getAttribute("aria-selected"), "false");
+    assert.equal(t1.pMac.hidden, true);
+    assert.equal(t1.pLinux.hidden, false);
+    assert.equal(t1.pWin.hidden, true);
+    assert.equal(ts1.replaced.length, 0, "init restore must not call history.replaceState");
+
+    const t2 = mkTabs();
+    const ts2 = await loadTap({ nodes: t2.all, href: "https://example.com/docs?os=plan9" });
+    assert.equal(t2.mac.getAttribute("aria-selected"), "true");
+    assert.equal(t2.linux.getAttribute("aria-selected"), "false");
+    assert.equal(t2.pMac.hidden, false);
+    assert.equal(t2.pLinux.hidden, true);
+    assert.equal(ts2.replaced.length, 0);
+
+    // 36c. tab keyboard navigation: ArrowRight/ArrowLeft (wrapping), Home/End, skip disabled, ignore modifiers.
+    const t3 = mkTabs();
+    const bsd = mkEl({ "data-bw-tap": "tab", "data-bw-group": "os", "data-bw-panel": "bsd", "data-bw-query": "os", "aria-selected": "false" });
+    const pBsd = mkEl({ "data-bw-panel-group": "os", "data-bw-panel-id": "bsd" }, { hidden: true });
+    t3.linux.disabled = true;
+    const other = mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "data-theme", "data-bw-value": "dark" });
+    const ts3 = await loadTap({ nodes: [t3.mac, t3.linux, t3.win, bsd, t3.pMac, t3.pLinux, t3.pWin, pBsd, other], href: "https://example.com/docs" });
+
+    // Modifier keys and non-tab targets are ignored.
+    assert.equal(ts3.keydown(t3.mac, "ArrowRight", { ctrlKey: true }), false);
+    assert.equal(ts3.keydown(t3.mac, "ArrowRight", { metaKey: true }), false);
+    assert.equal(ts3.keydown(t3.mac, "ArrowRight", { altKey: true }), false);
+    assert.equal(ts3.keydown(other, "ArrowRight"), false);
+    assert.equal(ts3.keydown(t3.mac, "Tab"), false);
+    assert.equal(focused, null);
+    assert.equal(t3.mac.getAttribute("aria-selected"), "true");
+    assert.equal(ts3.replaced.length, 0);
+
+    // ArrowRight skips disabled linux -> win, updates focus, panel, and query param.
+    assert.equal(ts3.keydown(t3.mac, "ArrowRight"), true);
+    assert.equal(focused, t3.win);
+    assert.equal(t3.win.getAttribute("aria-selected"), "true");
+    assert.equal(t3.mac.getAttribute("aria-selected"), "false");
+    assert.equal(t3.pWin.hidden, false);
+    assert.equal(t3.pMac.hidden, true);
+    assert.equal(ts3.replaced.at(-1), "https://example.com/docs?os=win");
+
+    // ArrowRight -> bsd -> wraps to mac.
+    assert.equal(ts3.keydown(t3.win, "ArrowRight"), true);
+    assert.equal(focused, bsd);
+    assert.equal(bsd.getAttribute("aria-selected"), "true");
+    assert.equal(ts3.keydown(bsd, "ArrowRight"), true);
+    assert.equal(focused, t3.mac);
+    assert.equal(t3.mac.getAttribute("aria-selected"), "true");
+
+    // ArrowLeft wraps mac -> bsd, then win -> skips disabled linux -> mac.
+    assert.equal(ts3.keydown(t3.mac, "ArrowLeft"), true);
+    assert.equal(focused, bsd);
+    assert.equal(ts3.keydown(t3.win, "ArrowLeft"), true);
+    assert.equal(focused, t3.mac);
+
+    // End and Home (also skipping disabled edge tabs).
+    assert.equal(ts3.keydown(t3.mac, "End"), true);
+    assert.equal(focused, bsd);
+    assert.equal(pBsd.hidden, false);
+    assert.equal(ts3.keydown(bsd, "Home"), true);
+    assert.equal(focused, t3.mac);
+
+    t3.mac.disabled = true;
+    bsd.disabled = true;
+    assert.equal(ts3.keydown(t3.win, "Home"), true);
+    assert.equal(focused, t3.win);
+    assert.equal(ts3.keydown(t3.win, "End"), true);
+    assert.equal(focused, t3.win);
+  } finally {
+    if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
+    if (origCSS === undefined) delete globalThis.CSS; else globalThis.CSS = origCSS;
+    if (origLoc === undefined) delete globalThis.location; else globalThis.location = origLoc;
+    if (origHist === undefined) delete globalThis.history; else globalThis.history = origHist;
+    if (origStorageDesc) Object.defineProperty(globalThis, "localStorage", origStorageDesc);
+    else delete globalThis.localStorage;
+  }
+}
+
+console.log("ok: test-v4.mjs (36/36 groups passed)");
