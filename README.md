@@ -44,7 +44,7 @@ Measured Dec 30, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.28`, `--opt z --lto f
 | `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes/timers | 6,809 B | 2,712 B | **2,412 B** |
 | `blood-host.min.js` | Lazy, when an island uses browser hooks/observers | 28,319 B | 10,073 B | **9,052 B** |
 | `blood-canvas2d.min.js` | Optional Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
-| `blood-gpu.min.js` | Optional WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
+| `blood-gpu.min.js` | Optional WebGL2 | 8,906 B | 2,944 B | **2,657 B** |
 | `blood-audio.min.js` | Optional Web Audio | 11,966 B | 4,342 B | **3,966 B** |
 | `blood-worklet.min.js` | Optional `AudioWorklet` | 4,685 B | 1,492 B | **1,327 B** |
 | `blood-worker.min.js` | Cloudflare Worker (never sent to browsers) | 47,587 B | 14,806 B | **13,230 B** |

@@ -1,5 +1,6 @@
 // Fast zero-dependency unit tests for the blood-web v4 JS runtime (blood-net.js, blood-core.js).
 import assert from "node:assert/strict";
+import { applyGpu } from "./blood-gpu.js";
 import { createNet } from "./blood-net.js";
 import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } from "./blood-core.js";
 
@@ -6280,4 +6281,62 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (39/39 groups passed)");
+// 40. blood-gpu.js: texture uploads leave every unit's binding alone, and a re-created id stays bound.
+{
+  const units = new Map();
+  let active = 0, nextTex = 1;
+  const key = (target) => target + ":" + active;
+  const gl = new Proxy({
+    TEXTURE0: 0,
+    isContextLost: () => false,
+    createTexture: () => ({ n: nextTex++, data: null }),
+    deleteTexture(tex) { for (const [k, t] of units) if (t === tex) units.set(k, null); },
+    activeTexture(unit) { active = unit; },
+    bindTexture(target, tex) { units.set(key(target), tex); },
+    getParameter: (name) => units.get(key(name.replace("_BINDING", ""))) ?? null,
+    texImage2D(target, ...a) { units.get(key(target)).data = [...a.at(-1)]; },
+    texImage3D(target, ...a) { units.get(key(target)).data = [...a.at(-1)]; },
+    texSubImage2D(target, ...a) { units.get(key(target)).data = [...a.at(-1)]; },
+  }, { get: (t, k) => k in t ? t[k] : /^[A-Z]/.test(k) ? k : () => null });
+  const canvas = { addEventListener() {}, getContext: () => gl };
+  // Every operand here is below 128, so each varint is one byte.
+  const run = (...ops) => {
+    const code = [], data = [];
+    for (const [op, args, px, tail = []] of ops) {
+      code.push(op, ...args);
+      if (px) { code.push(data.length, px.length); data.push(...px); }
+      code.push(...tail);
+    }
+    const f = new Uint8Array(16 + code.length + data.length), dv = new DataView(f.buffer);
+    dv.setUint32(0, 0x4c475742, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, code.length, true);
+    dv.setUint32(12, data.length, true);
+    f.set(code, 16);
+    f.set(data, 16 + code.length);
+    assert.equal(applyGpu(canvas, f), ops.length);
+  };
+  const create = (id, px) => [7, [id, 1, 1], px, [1, 0]];
+  const update = (id, px) => [8, [id, 1, 1], px];
+  const create3d = (id, px) => [31, [id, 1, 1, 1], px, [1]];
+  const bind = (unit, id) => [20, [unit, id, 0, 0]];
+  const bind3d = (unit, id) => [32, [unit, id, 0, 0]];
+  const shown = (unit, target = "TEXTURE_2D") => units.get(target + ":" + unit)?.data;
+  const red = [255, 0, 0, 255], blue = [0, 0, 255, 255], green = [0, 255, 0, 255];
+
+  run(create(1, red), bind(0, 1), create(2, blue));
+  assert.deepEqual(shown(0), red, "create_texture_rgba keeps the bound texture");
+  run(update(2, green));
+  assert.deepEqual(shown(0), red, "update_texture_rgba keeps the bound texture");
+  run(bind(1, 2));
+  assert.deepEqual(shown(1), green, "the upload reached its own texture");
+  run(create(1, blue));
+  assert.deepEqual([shown(0), shown(1)], [blue, green], "a re-created texture stays bound on its unit");
+
+  run(create3d(1, [1]), bind3d(0, 1), create3d(2, [2]));
+  assert.deepEqual(shown(0, "TEXTURE_3D"), [1], "create_texture_3d_r8 keeps the bound texture");
+  run(bind3d(1, 2), create3d(1, [3]));
+  assert.deepEqual([shown(0, "TEXTURE_3D"), shown(1, "TEXTURE_3D")], [[3], [2]], "a re-created 3D texture stays bound");
+}
+
+console.log("ok: test-v4.mjs (40/40 groups passed)");
