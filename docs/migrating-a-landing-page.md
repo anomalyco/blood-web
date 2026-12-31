@@ -25,7 +25,7 @@ priv fn run_build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
     site.origin = "https://example.com"
     site.public_dir = "public"            // copied recursively (fonts, icons, og.png, images)
     site.tap_file = "js/blood-tap.min.js"
-    site.runtime_file = "js/blood-boot.min.js"
+    site.runtime_file = "js/blood-boot-prod.min.js" // default; use blood-boot.min.js for HMR/trace
     site.header("/fonts/*", "Cache-Control", "public, max-age=31536000, immutable")
 
     // BLAKE3 content-hashed -> /assets/styles.<12hex>.css
