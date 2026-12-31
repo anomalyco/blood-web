@@ -1,18 +1,31 @@
 /// Headless, `std.Storable` accessible combobox (`role="combobox"` + `role="listbox"`).
 ///
 /// Supports built-in zero-allocation case-insensitive ASCII substring filtering (or a
-/// caller-supplied filtered slice with `filter: false`), keyboard navigation that skips
+/// caller-supplied filtered slice with `filter: .External`), keyboard navigation that skips
 /// `disabled` items (`ArrowDown`/`ArrowUp`/`Home`/`End`/`Enter`/`Escape`), IME guards,
 /// and `aria-expanded` / `aria-controls` / `aria-activedescendant` / `aria-selected`.
 namespace web.ui
 
 /// One selectable entry in a `Combobox`.
 @derive(Eq, Show, web.Wire)
-pub struct ComboboxItem {
+pub struct Combobox.Item {
     pub value: str
     pub label: str
     pub hint: str = ""
     pub disabled: bool = false
+}
+
+/// Whether `Combobox` filters `items` locally or renders a caller-filtered slice as-is.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum Combobox.FilterMode {
+    /// Filter `items` by case-insensitive ASCII substring of `query`.
+    Local
+    /// Render `items` unfiltered (for caller-supplied or server-filtered slices).
+    External
+}
+
+impl Default for Combobox.FilterMode {
+    fn default() -> Self { .Local }
 }
 
 /// Combobox state. `active` indexes into the `items` slice passed to `step` and `draw`.
@@ -21,7 +34,7 @@ pub struct ComboboxItem {
 pub struct Combobox {
     pub open: bool = false
     pub query: str = ""
-    pub selected: str = ""
+    pub selected: Option<str> = .None
     pub active: Option<u64> = .None
     /// `true` after the user edits `query`, reset to `false` on selection so reopening shows all
     /// options (with the selected item highlighted) until the user types again.
@@ -30,46 +43,44 @@ pub struct Combobox {
 
 impl Default for Combobox {
     fn default() -> Self {
-        Combobox { open: false, query: "", selected: "", active: .None, filtering: false }
+        Combobox { open: false, query: "", selected: .None, active: .None, filtering: false }
     }
 }
 
 /// Behavior and presentation options for `Combobox`.
-pub struct ComboboxOptions {
+pub struct Combobox.Options {
     pub label: view str = ""
     pub placeholder: view str = ""
     pub empty_text: view str = "No matches"
     pub class: view str = ""
     pub disabled: bool = false
-    /// When `true`, filters `items` by case-insensitive ASCII substring of `query`.
-    /// Set to `false` when passing a caller-filtered slice.
-    pub filter: bool = true
+    pub filter: Combobox.FilterMode = .Local
     pub open_on_focus: bool = true
     pub close_on_select: bool = true
-    pub wrap: bool = true
+    pub wrap: EdgeBehavior = .Wrap
 }
 
 /// Events emitted by `Combobox.draw` and consumed by `Combobox.step`.
 @derive(Eq, Show)
-pub enum ComboboxEvent {
+pub enum Combobox.Event {
     Open
     Close
     Query(str)
-    Key { ev: web.KeyEvent, list: web.Id }
+    Key { event: web.KeyEvent, list: web.Id }
     Highlight(u64)
     Select(str)
 }
 
 /// Outcome produced by stepping or closing a `Combobox`.
 @derive(Eq, Show)
-pub enum ComboboxOutcome {
+pub enum Combobox.Outcome {
     Select(str)
     QueryChanged(str)
     Closed
 }
 
 /// Zero-allocation case-insensitive ASCII substring test.
-pub fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
     let hn = haystack.len()
     let nn = needle.len()
     if nn == 0u64 { return true }
@@ -88,7 +99,7 @@ pub fn contains_ascii_ci(haystack: str, needle: str) -> bool {
     false
 }
 
-priv fn item_matches(it: ComboboxItem, q: str) -> bool {
+priv fn item_matches(it: Combobox.Item, q: str) -> bool {
     if q.is_empty() { return true }
     contains_ascii_ci(it.label, q)
         || contains_ascii_ci(it.value, q)
@@ -97,9 +108,9 @@ priv fn item_matches(it: ComboboxItem, q: str) -> bool {
 
 /// Returns a filtered copy of `items` matching `query` (case-insensitive ASCII substring
 /// across `label`, `value`, and `hint`).
-pub fn filter_combobox_items(items: [ComboboxItem], query: str) -> Vec<ComboboxItem> {
+pub fn Combobox.filter_items(items: [Combobox.Item], query: str) -> Vec<Combobox.Item> {
     let q = query.trim()
-    let out: Vec<ComboboxItem> = []
+    let out: Vec<Combobox.Item> = []
     for i in 0..items.len() {
         if item_matches(items[i], q) {
             out.push(items[i].clone())
@@ -108,7 +119,7 @@ pub fn filter_combobox_items(items: [ComboboxItem], query: str) -> Vec<ComboboxI
     out
 }
 
-priv fn visible_indices(items: [ComboboxItem], query: str, do_filter: bool) -> Vec<u64> {
+priv fn visible_indices(items: [Combobox.Item], query: str, do_filter: bool) -> Vec<u64> {
     let q = if do_filter { query.trim() } else { "" }
     let out: Vec<u64> = []
     for i in 0..items.len() {
@@ -119,7 +130,7 @@ priv fn visible_indices(items: [ComboboxItem], query: str, do_filter: bool) -> V
     out
 }
 
-priv fn first_enabled_in(items: [ComboboxItem], vis: [u64]) -> Option<u64> {
+priv fn first_enabled_in(items: [Combobox.Item], vis: [u64]) -> Option<u64> {
     for i in 0..vis.len() {
         let idx = vis[i]
         if !items[idx].disabled { return .Some(idx) }
@@ -127,7 +138,7 @@ priv fn first_enabled_in(items: [ComboboxItem], vis: [u64]) -> Option<u64> {
     .None
 }
 
-priv fn last_enabled_in(items: [ComboboxItem], vis: [u64]) -> Option<u64> {
+priv fn last_enabled_in(items: [Combobox.Item], vis: [u64]) -> Option<u64> {
     let i = vis.len()
     while i > 0u64 {
         i -= 1u64
@@ -144,9 +155,17 @@ priv fn pos_in(vis: [u64], target: u64) -> Option<u64> {
     .None
 }
 
-priv fn step_enabled_in(items: [ComboboxItem], vis: [u64], cur: Option<u64>, forward: bool, wrap: bool) -> Option<u64> {
+priv fn step_enabled_in(
+    items: [Combobox.Item],
+    vis: [u64],
+    cur: Option<u64>,
+    direction: Direction,
+    wrap: EdgeBehavior,
+) -> Option<u64> {
     let n = vis.len()
     if n == 0u64 { return .None }
+    let forward = direction is .Forward
+    let wraps = wrap is .Wrap
     let .Some(cur_idx) = cur else {
         return if forward { first_enabled_in(items, vis) } else { last_enabled_in(items, vis) }
     }
@@ -157,13 +176,13 @@ priv fn step_enabled_in(items: [ComboboxItem], vis: [u64], cur: Option<u64>, for
         let next_pos: u64 = if forward {
             let raw = start + step
             if raw >= n {
-                if !wrap { return .Some(cur_idx) }
+                if !wraps { return .Some(cur_idx) }
                 raw - n
             } else {
                 raw
             }
         } else if step > start {
-            if !wrap { return .Some(cur_idx) }
+            if !wraps { return .Some(cur_idx) }
             n - (step - start)
         } else {
             start - step
@@ -179,13 +198,17 @@ pub fn Combobox.new() -> Combobox {
 }
 
 /// Opens the listbox and highlights the currently selected enabled item, or the first enabled item.
-pub fn Combobox.open_menu(mut cb: Combobox, items: [ComboboxItem], o: ComboboxOptions = ComboboxOptions {}) {
+pub fn Combobox.open_menu(
+    mut cb: Combobox,
+    items: [Combobox.Item],
+    options: Combobox.Options = Combobox.Options {},
+) {
     cb.open = true
-    let vis = visible_indices(items, cb.query, o.filter && cb.filtering)
-    if !cb.selected.is_empty() {
+    let vis = visible_indices(items, cb.query, (options.filter is .Local) && cb.filtering)
+    if cb.selected is .Some(sel) {
         for i in 0..vis.len() {
             let idx = vis[i]
-            if !items[idx].disabled && items[idx].value == cb.selected {
+            if !items[idx].disabled && items[idx].value == sel {
                 cb.active = .Some(idx)
                 return
             }
@@ -195,7 +218,7 @@ pub fn Combobox.open_menu(mut cb: Combobox, items: [ComboboxItem], o: ComboboxOp
 }
 
 /// Closes the listbox and clears the active highlight.
-pub fn Combobox.close_menu(mut cb: Combobox) -> Option<ComboboxOutcome> {
+pub fn Combobox.close_menu(mut cb: Combobox) -> Option<Combobox.Outcome> {
     let was_open = cb.open
     cb.open = false
     cb.active = .None
@@ -206,22 +229,27 @@ pub fn Combobox.close_menu(mut cb: Combobox) -> Option<ComboboxOutcome> {
 pub fn Combobox.set_query(
     mut cb: Combobox,
     move query: str,
-    items: [ComboboxItem],
-    o: ComboboxOptions = ComboboxOptions {},
-) -> ComboboxOutcome {
+    items: [Combobox.Item],
+    options: Combobox.Options = Combobox.Options {},
+) -> Combobox.Outcome {
     cb.query = move query
     cb.filtering = true
     cb.open = true
-    let vis = visible_indices(items, cb.query, o.filter)
+    let vis = visible_indices(items, cb.query, options.filter is .Local)
     cb.active = first_enabled_in(items, vis)
     .QueryChanged(cb.query.clone())
 }
 
-priv fn select_value(mut cb: Combobox, items: [ComboboxItem], value: str, close_on_select: bool) -> Option<ComboboxOutcome> {
+priv fn select_value(
+    mut cb: Combobox,
+    items: [Combobox.Item],
+    value: str,
+    close_on_select: bool,
+) -> Option<Combobox.Outcome> {
     for i in 0..items.len() {
         if items[i].value == value {
             if items[i].disabled { return .None }
-            cb.selected = items[i].value.clone()
+            cb.selected = .Some(items[i].value.clone())
             cb.query = items[i].label.clone()
             cb.filtering = false
             if close_on_select {
@@ -247,33 +275,33 @@ priv fn scroll_active_into_view<M>(list: web.Id, prev: Option<u64>, next: Option
 /// Advances the combobox state machine for one event.
 pub fn Combobox.step<M>(
     mut cb: Combobox,
-    move ev: ComboboxEvent,
-    items: [ComboboxItem],
+    move event: Combobox.Event,
+    items: [Combobox.Item],
     mut c: web.Cmds<M>,
-    o: ComboboxOptions = ComboboxOptions {},
-) -> Option<ComboboxOutcome> {
-    if o.disabled { return .None }
-    match move ev {
+    options: Combobox.Options = Combobox.Options {},
+) -> Option<Combobox.Outcome> {
+    if options.disabled { return .None }
+    match move event {
         .Open => {
-            if !cb.open { cb.open_menu(items, o) }
+            if !cb.open { cb.open_menu(items, options) }
             .None
         },
         .Close => cb.close_menu(),
-        .Query(q) => .Some(cb.set_query(move q, items, o)),
+        .Query(q) => .Some(cb.set_query(move q, items, options)),
         .Highlight(idx) => {
             if idx < items.len() && !items[idx].disabled {
                 cb.active = .Some(idx)
             }
             .None
         },
-        .Select(val) => select_value(mut cb, items, val, o.close_on_select),
-        .Key { ev: k, list } => {
+        .Select(val) => select_value(mut cb, items, val, options.close_on_select),
+        .Key { event: k, list } => {
             if k.composing || has_nav_mod(k) { return .None }
             if k.key == "Tab" {
                 // Close without prevent_default so focus advances naturally.
                 return cb.close_menu()
             }
-            let vis = visible_indices(items, cb.query, o.filter && cb.filtering)
+            let vis = visible_indices(items, cb.query, (options.filter is .Local) && cb.filtering)
             let prev = cb.active
             if k.key == "ArrowDown" {
                 c.prevent_default()
@@ -281,7 +309,7 @@ pub fn Combobox.step<M>(
                     cb.open = true
                     cb.active = first_enabled_in(items, vis)
                 } else {
-                    cb.active = step_enabled_in(items, vis, cb.active, true, o.wrap)
+                    cb.active = step_enabled_in(items, vis, cb.active, .Forward, options.wrap)
                 }
                 scroll_active_into_view(list, prev, cb.active, mut c)
                 return .None
@@ -292,7 +320,7 @@ pub fn Combobox.step<M>(
                     cb.open = true
                     cb.active = last_enabled_in(items, vis)
                 } else {
-                    cb.active = step_enabled_in(items, vis, cb.active, false, o.wrap)
+                    cb.active = step_enabled_in(items, vis, cb.active, .Backward, options.wrap)
                 }
                 scroll_active_into_view(list, prev, cb.active, mut c)
                 return .None
@@ -314,7 +342,7 @@ pub fn Combobox.step<M>(
                 if pos_in(vis, idx).is_none() || items[idx].disabled { return .None }
                 c.prevent_default()
                 let val = items[idx].value.clone()
-                return select_value(mut cb, items, val, o.close_on_select)
+                return select_value(mut cb, items, val, options.close_on_select)
             }
             if k.key == "Escape" && cb.open {
                 c.prevent_default()
@@ -334,19 +362,19 @@ pub fn Combobox.draw<M: std.Storable>(
     cb: Combobox,
     mut v: web.View<M>,
     key: str,
-    items: [ComboboxItem],
-    o: ComboboxOptions = ComboboxOptions {},
-    send: (move ComboboxEvent) -> M,
+    items: [Combobox.Item],
+    options: Combobox.Options = Combobox.Options {},
+    send: (move Combobox.Event) -> M,
 ) {
-    let vis = visible_indices(items, cb.query, o.filter && cb.filtering)
+    let vis = visible_indices(items, cb.query, (options.filter is .Local) && cb.filtering)
     v.div(key: key, class: "bw-combobox") { v =>
-        if !o.class.is_empty() { v.class(o.class) }
+        if !options.class.is_empty() { v.class(options.class) }
         v.attr("data-state", if cb.open { "open" } else { "closed" })
         let input_id = v.child_id("input")
         let list_id = v.child_id("list")
         let input_dom = dom_id(input_id)
         let list_dom = dom_id(list_id)
-        v.el("input", key: "input", id: input_dom, class: "bw-combobox__input", role: "combobox", label: o.label, disabled: o.disabled) { v =>
+        v.el("input", key: "input", id: input_dom, class: "bw-combobox__input", role: "combobox", label: options.label, disabled: options.disabled) { v =>
             v.attr("type", "text")
             v.attr("autocomplete", "off")
             v.attr("aria-autocomplete", "list")
@@ -354,7 +382,7 @@ pub fn Combobox.draw<M: std.Storable>(
             v.attr("data-bw-keys", "")
             v.aria(.Expanded(cb.open))
             v.aria(.Controls(list_id))
-            if !o.placeholder.is_empty() { v.attr("placeholder", o.placeholder) }
+            if !options.placeholder.is_empty() { v.attr("placeholder", options.placeholder) }
             if cb.open {
                 if cb.active is .Some(act) {
                     if pos_in(vis, act).is_some() {
@@ -371,21 +399,21 @@ pub fn Combobox.draw<M: std.Storable>(
                 if ev.composing || has_nav_mod(ev) || !is_combobox_key(ev.key) {
                     .None
                 } else {
-                    .Some(send(.Key { ev: ev.clone(), list: list_id }))
+                    .Some(send(.Key { event: ev.clone(), list: list_id }))
                 }
             }
-            if o.open_on_focus {
+            if options.open_on_focus {
                 v.on(web.FOCUS_IN) { _ev => .Some(send(.Open)) }
             }
-            if !o.disabled && !cb.open {
+            if !options.disabled && !cb.open {
                 v.on(web.CLICK) { _ev => .Some(send(.Open)) }
             }
             v.on(web.FOCUS_OUT) { _ev => .Some(send(.Close)) }
         }
-        v.ul(key: "list", id: list_dom, class: "bw-combobox__list", role: "listbox", label: o.label, hidden: !cb.open) { v =>
+        v.ul(key: "list", id: list_dom, class: "bw-combobox__list", role: "listbox", label: options.label, hidden: !cb.open) { v =>
             if vis.is_empty() {
                 v.li(class: "bw-combobox__empty", role: "presentation") { v =>
-                    v.text(o.empty_text)
+                    v.text(options.empty_text)
                 }
             } else {
                 for p in 0..vis.len() {
@@ -393,7 +421,7 @@ pub fn Combobox.draw<M: std.Storable>(
                     let it = items[idx]
                     let opt_key = "opt-${idx}"
                     let opt_dom = dom_id(list_id.child(opt_key))
-                    let is_sel = !cb.selected.is_empty() && cb.selected == it.value
+                    let is_sel = if cb.selected is .Some(sel) { sel == it.value } else { false }
                     let is_act = if cb.active is .Some(a) { a == idx } else { false }
                     v.li(key: opt_key, id: opt_dom, class: "bw-combobox__option", role: "option") { v =>
                         v.aria(.Selected(is_sel))

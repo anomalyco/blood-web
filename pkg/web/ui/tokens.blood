@@ -49,6 +49,24 @@ pub fn dom_id(id: web.Id) -> str {
     "bw-${id.raw()}"
 }
 
+/// Keyboard-navigation behavior when stepping past the first or last enabled item.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum EdgeBehavior {
+    Wrap
+    Clamp
+}
+
+impl Default for EdgeBehavior {
+    fn default() -> Self { .Wrap }
+}
+
+/// Stepping direction shared by roving-focus and listbox navigation helpers.
+@derive(Copy, Eq, Show)
+priv enum Direction {
+    Forward
+    Backward
+}
+
 /// True when a key event carries a modifier that should bypass widget navigation
 /// (for example `Alt+ArrowLeft` for browser Back or `Ctrl`/`Meta` shortcuts).
 priv fn has_nav_mod(ev: web.KeyEvent) -> bool {
