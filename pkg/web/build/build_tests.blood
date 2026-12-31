@@ -98,7 +98,7 @@ test "tier 2 emits blood-boot and content-hashes motion and net siblings" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("js")?
         std.sys.write_text("js/blood-tap.min.js", "export const tap=1;")?
-        std.sys.write_text("js/blood-boot.min.js", "import('./blood-motion.min.js');import(\"./blood-net.min.js\");")?
+        std.sys.write_text("js/blood-boot-prod.min.js", "import('./blood-motion.min.js');import(\"./blood-net.min.js\");")?
         std.sys.write_text("js/blood-motion.min.js", "export const m=1;")?
         std.sys.write_text("js/blood-net.min.js", "export const n=1;")?
 

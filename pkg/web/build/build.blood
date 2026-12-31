@@ -8,7 +8,7 @@ pub enum Tier {
     Static
     /// Tier 1 declarative `blood-tap.min.js` (tabs, copy, toggle, doc-attr). 0 B WASM.
     Tap
-    /// Tier 2 `blood-boot.min.js` + one or more hydrated WASM islands.
+    /// Tier 2 `blood-boot-prod.min.js` (or configured `runtime_file`) + one or more hydrated WASM islands.
     Island
 }
 
@@ -72,10 +72,11 @@ pub struct Site {
     /// Tier 1 declarative runtime (`blood-tap.min.js`, falling back to `blood-tap.js` on disk,
     /// then the unhashed embedded `web.runtime` bundle; warns on non-default fallback or miss).
     pub tap_file: str
-    /// Tier 2 single-request boot+core bundle (`blood-boot.min.js`), falling back to the unhashed
-    /// embedded `web.runtime` bundle when absent on disk (pre-hashed names are rejected; warns on
-    /// non-default fallback or miss). Referenced sibling `blood-motion.min.js`, `blood-net.min.js`,
-    /// and `blood-host.min.js` are content-hashed into `assets/` and rewritten before hashing.
+    /// Tier 2 single-request boot+core bundle (defaults to `js/blood-boot-prod.min.js`; set to
+    /// `js/blood-boot.min.js` for HMR swap, trap names, and `bw:trace`), falling back to the
+    /// unhashed embedded `web.runtime` bundle when absent on disk (pre-hashed names are rejected;
+    /// warns on non-default fallback or miss). Referenced sibling `blood-motion.min.js`,
+    /// `blood-net.min.js`, and `blood-host.min.js` are content-hashed and rewritten before hashing.
     pub runtime_file: str
     pub emit_sitemap: bool
     pub emit_robots: bool
@@ -99,7 +100,7 @@ pub fn Site.new(out_dir: str) -> Site {
         public_dir: "",
         clean: false,
         tap_file: "js/blood-tap.min.js",
-        runtime_file: "js/blood-boot.min.js",
+        runtime_file: "js/blood-boot-prod.min.js",
         emit_sitemap: true,
         emit_robots: true,
         emit_cf_headers: true,
@@ -645,7 +646,7 @@ priv fn write_site_into(
 
 /// Builds the complete static site into `s.out_dir`.
 /// Emits `blood-tap.<hash>.js` only when a page uses `data-bw-tap`, and `blood-boot.<hash>.js`
-/// (plus content-hashed `blood-motion.<hash>.js` / `blood-net.<hash>.js` when present and referenced) only when
+/// (plus content-hashed `blood-motion.<hash>.js` / `blood-net.<hash>.js` / `blood-host.<hash>.js` when present and referenced) only when
 /// a page mounts a `data-bw-island`.
 pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
     let flavor = std.path.host_flavor()

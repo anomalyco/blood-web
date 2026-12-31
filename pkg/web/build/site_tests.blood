@@ -174,7 +174,7 @@ test "Site.header groups rules, overrides defaults, and rejects CR/LF injection"
 test "changing a lazy chunk invalidates blood-boot's content hash" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("js")?
-        std.sys.write_text("js/blood-boot.min.js", "export const load=()=>import(\"./blood-motion.min.js\");")?
+        std.sys.write_text("js/blood-boot-prod.min.js", "export const load=()=>import(\"./blood-motion.min.js\");")?
         std.sys.write_text("js/blood-motion.min.js", "export const v=1;")?
 
         let s1 = Site.new("d1")
@@ -194,7 +194,7 @@ test "Report accounts honestly for runtime_js, lazy_js, user_js, wasm, and Head 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("js")?
         std.sys.write_text("js/blood-tap.min.js", "export const tap=1;")?
-        std.sys.write_text("js/blood-boot.min.js", "import(\"./blood-motion.min.js\");")?
+        std.sys.write_text("js/blood-boot-prod.min.js", "import(\"./blood-motion.min.js\");")?
         std.sys.write_text("js/blood-motion.min.js", "export const motion=12345;")?
         std.sys.Fs.make_dir_all("public")?
         std.sys.write_text("public/legacy.js", "console.log('public');")?
@@ -348,6 +348,7 @@ test "render_headers and cloudflare_headers emit a single /*.wasm Content-Type r
 test "Site.build falls back to embedded web.runtime when js files are absent" {
     provide { std.sys.MemFs } {
         let s = Site.new("dist-embed")
+        assert s.runtime_file == "js/blood-boot-prod.min.js"
         s.add_page("/", web.Head { title: "Embed" }) { v =>
             v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) }
             v.div { v => v.attr("data-bw-island", "counter") }
@@ -357,6 +358,7 @@ test "Site.build falls back to embedded web.runtime when js files are absent" {
         assert rep.tap_emitted
         assert rep.boot_emitted
         assert rep.tap_bytes == web.runtime.TAP_LEN
+        assert rep.boot_bytes == web.runtime.BOOT_PROD_HASHED_LEN
         assert rep.lazy_js.raw == web.runtime.MOTION_LEN + web.runtime.NET_LEN + web.runtime.HOST_LEN
 
         let boot_rel = "dist-embed${rep.boot_url}"
@@ -374,6 +376,26 @@ test "Site.build falls back to embedded web.runtime when js files are absent" {
         assert std.sys.Fs.exists("dist-embed/assets/blood-motion.${m_hash}.js")?
         assert std.sys.Fs.exists("dist-embed/assets/blood-net.${n_hash}.js")?
         assert std.sys.Fs.exists("dist-embed/assets/blood-host.${h_hash}.js")?
+
+        // Opting back into js/blood-boot.min.js (HMR/trace) also falls back cleanly with no warning.
+        let full = Site.new("dist-embed-full")
+        full.runtime_file = "js/blood-boot.min.js"
+        full.add_page("/", web.Head { title: "Full" }) { v => v.div { v => v.attr("data-bw-island", "counter") } }
+        let rf = full.build()?
+        assert rf.warnings.is_empty()
+        assert rf.boot_emitted
+        assert rf.boot_bytes == web.runtime.BOOT_HASHED_LEN
+        assert rf.boot_bytes > rep.boot_bytes
+        assert rf.boot_url != rep.boot_url
+
+        // Non-default missing runtime_file path warns when falling back to embedded web.runtime.
+        let custom_boot = Site.new("dist-custom-boot-warn")
+        custom_boot.runtime_file = "vendor/blood-boot-prod.min.js"
+        custom_boot.add_page("/", web.Head { title: "WarnBoot" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let rcb = custom_boot.build()?
+        assert rcb.boot_emitted
+        assert rcb.warnings.len() == 4u64
+        assert rcb.warnings[0u64].contains("vendor/blood-boot-prod.min.js")
 
         // Pure slots boot falls back cleanly with zero lazy chunks.
         let pure = Site.new("dist-embed-pure")

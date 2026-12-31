@@ -5067,7 +5067,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-// ── 36. blood-host: HC_READ_FILES (31), HC_DOWNLOAD (32), HC_SANDBOX_HTML (33) ──
+// ── 38. blood-host: HC_READ_FILES (31), HC_DOWNLOAD (32), HC_SANDBOX_HTML (33) ──
 {
   const { createHost } = await import("./blood-host.js");
   const te = new TextEncoder();
@@ -5417,4 +5417,573 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (36/36 groups passed)");
+// ── 36. blood-host: HK_SOCKET (16), HC_WS_SEND (29), HC_WS_CLOSE (30) ──
+{
+  const { createHost } = await import("./blood-host.js");
+  const origWs = globalThis.WebSocket;
+  const origLoc = globalThis.location;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+
+  const mkW = () => {
+    const out = [];
+    const api = {
+      u8(v) { out.push(v & 255); return api; },
+      u16(v) { out.push(v & 255, (v >>> 8) & 255); return api; },
+      u32(v) { out.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255); return api; },
+      bytes(b) { api.u32(b.byteLength); for (const x of b) out.push(x); return api; },
+      str(s) { return api.bytes(te.encode(s)); },
+      done() { return new Uint8Array(out); },
+    };
+    return api;
+  };
+  const wsSpec = (sockKey, url, opts = {}) => {
+    const protos = opts.protocols || [];
+    const w = mkW().str(sockKey).str(url).u32(protos.length);
+    for (const p of protos) w.str(p);
+    return w
+      .u8(opts.reconnect ? 1 : 0)
+      .u32(opts.minMs ?? 500)
+      .u32(opts.maxMs ?? 10000)
+      .u32(opts.maxQueue ?? 64)
+      .done();
+  };
+  const setSock = (hx, subKey, sockKey, url, opts, gen = 1) => {
+    hx.exec(1, mkW().u8(16).str(subKey).bytes(wsSpec(sockKey, url, opts)).done(), gen);
+  };
+  const sendText = (hx, key, text, gen = 1) => {
+    hx.exec(29, mkW().str(key).u8(0).str(text).done(), gen);
+  };
+  const sendBin = (hx, key, bytes, gen = 1) => {
+    hx.exec(29, mkW().str(key).u8(1).bytes(bytes).done(), gen);
+  };
+  const closeSock = (hx, key, code, reason = "", gen = 1) => {
+    hx.exec(30, mkW().str(key).u16(code).str(reason).done(), gen);
+  };
+  const decodeEv = (pl) => {
+    const dv = new DataView(pl.buffer, pl.byteOffset, pl.byteLength);
+    let p = 0;
+    const u8 = () => pl[p++];
+    const u16 = () => { const v = dv.getUint16(p, true); p += 2; return v; };
+    const u32 = () => { const v = dv.getUint32(p, true); p += 4; return v; };
+    const bytes = () => { const n = u32(); const s = pl.slice(p, p + n); p += n; return s; };
+    const str = () => td.decode(bytes());
+    const tag = u8();
+    if (tag === 0) return { type: "open", protocol: str() };
+    if (tag === 1) return { type: "text", data: str() };
+    if (tag === 2) return { type: "binary", data: [...bytes()] };
+    if (tag === 3) return { type: "error", msg: str() };
+    if (tag === 4) return { type: "closed", code: u16(), reason: str(), clean: u8() === 1 };
+    throw new Error(`unexpected tag ${tag}`);
+  };
+  const flushMicro = () => new Promise((r) => queueMicrotask(r));
+
+  const created = [];
+  class MockWebSocket {
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.binaryType = "blob";
+      this.readyState = 0;
+      this.protocol = "";
+      this.sent = [];
+      this.closes = [];
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      created.push(this);
+    }
+    send(data) {
+      if (this.readyState !== 1) throw new Error("not open");
+      this.sent.push(data);
+    }
+    close(code, reason) {
+      this.closes.push({ code, reason });
+      this.readyState = 3;
+    }
+  }
+
+  let nextTimer = 1;
+  const timers = new Map();
+  globalThis.WebSocket = MockWebSocket;
+  globalThis.location = { href: "https://app.example/room/1" };
+  globalThis.setTimeout = (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; };
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
+
+  try {
+    let curGen = 1;
+    const events = [];
+    const hx = createHost({
+      root: null,
+      nodeByKey: () => null,
+      isMounted: () => true,
+      isCurrentGen: (g) => g === curGen,
+      sendHost(kind, key, pl) {
+        if (kind === 16) events.push({ key, ev: decodeEv(pl) });
+      },
+    });
+
+    // 1. Unsafe URLs rejected without constructing WebSocket or throwing.
+    for (const bad of ["javascript:alert(1)", "//evil.test/ws", "/\\evil.test/ws", "http://app.example/ws", "https://app.example/ws", "data:text/plain,x", "/ws\r\n", ""]) {
+      setSock(hx, "bad", "bad", bad);
+    }
+    // Only the last "bad" remains unclosed before microtask; wait and confirm Error("invalid url").
+    await flushMicro();
+    assert.equal(created.length, 0);
+    assert.deepEqual(events, [{ key: "bad", ev: { type: "error", msg: "invalid url" } }]);
+    events.length = 0;
+    hx.exec(2, mkW().u8(16).str("bad").done(), 1);
+
+    // 2. Same-turn send before HK_SOCKET, relative https -> wss resolution, CONNECTING queue + max_queue cap.
+    sendText(hx, "chat", "pre");
+    setSock(hx, "4:chat", "chat", "/ws?room=1", { protocols: ["v1"], maxQueue: 2 });
+    assert.equal(created.length, 1);
+    const ws1 = created[0];
+    assert.equal(ws1.url, "wss://app.example/ws?room=1");
+    assert.deepEqual(ws1.protocols, ["v1"]);
+    assert.equal(ws1.binaryType, "arraybuffer");
+
+    const srcBuf = new Uint8Array([10, 20, 30]);
+    sendBin(hx, "chat", srcBuf);
+    srcBuf[0] = 99; // Ensure queued binary frame was copied.
+    sendText(hx, "chat", "overflow"); // 3rd frame exceeds maxQueue=2.
+    sendText(hx, "chat", "overflow2"); // Same overflow episode: must not re-emit error.
+    await flushMicro();
+    assert.deepEqual(events, [{ key: "4:chat", ev: { type: "error", msg: "send queue full" } }]);
+    events.length = 0;
+
+    // Open flushes queued frames in order and delivers Open with selected protocol.
+    ws1.readyState = 1;
+    ws1.protocol = "v1";
+    ws1.onopen();
+    assert.equal(ws1.sent.length, 2);
+    assert.equal(ws1.sent[0], "pre");
+    assert.deepEqual([...ws1.sent[1]], [10, 20, 30]);
+    assert.deepEqual(events, [{ key: "4:chat", ev: { type: "open", protocol: "v1" } }]);
+    events.length = 0;
+
+    // Text, Binary, Error, and send while OPEN (flushed on microtask).
+    sendText(hx, "chat", "live");
+    await Promise.resolve();
+    assert.equal(ws1.sent[2], "live");
+    ws1.onmessage({ data: "pong" });
+    ws1.onmessage({ data: new Uint8Array([7, 8, 9]).buffer });
+    ws1.onerror(new Error("net"));
+    assert.deepEqual(events, [
+      { key: "4:chat", ev: { type: "text", data: "pong" } },
+      { key: "4:chat", ev: { type: "binary", data: [7, 8, 9] } },
+      { key: "4:chat", ev: { type: "error", msg: "socket error" } },
+    ]);
+    events.length = 0;
+
+    // 3. Spec change (same subKey) closes old socket and opens new one (http -> ws).
+    globalThis.location = { href: "http://localhost:3000/" };
+    setSock(hx, "4:chat", "chat", "/ws2", { reconnect: true, minMs: 100, maxMs: 350 });
+    assert.deepEqual(ws1.closes, [{ code: 1000, reason: undefined }]);
+    assert.equal(ws1.onmessage, null);
+    assert.equal(created.length, 2);
+    const ws2 = created[1];
+    assert.equal(ws2.url, "ws://localhost:3000/ws2");
+
+    // 4. Exponential backoff reconnect (100 -> 200 -> 350 cap), reset on open, skipped on 1008.
+    ws2.onclose({ code: 1006, reason: "lost", wasClean: false });
+    assert.deepEqual(events, [{ key: "4:chat", ev: { type: "closed", code: 1006, reason: "lost", clean: false } }]);
+    events.length = 0;
+    assert.equal(timers.size, 1);
+    let [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 100);
+    timers.delete(tid); t.fn();
+    assert.equal(created.length, 3);
+
+    created[2].onclose({ code: 1011, reason: "", wasClean: false });
+    [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 200);
+    timers.delete(tid); t.fn();
+    assert.equal(created.length, 4);
+
+    created[3].onclose({ code: 1011, reason: "", wasClean: false });
+    [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 350);
+    timers.delete(tid); t.fn();
+    assert.equal(created.length, 5);
+
+    // Opening resets backoff to minMs (100).
+    created[4].readyState = 1;
+    created[4].onopen();
+    created[4].onclose({ code: 1006, reason: "", wasClean: false });
+    [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 100);
+    timers.delete(tid); t.fn();
+    assert.equal(created.length, 6);
+
+    // 5. HC_WS_CLOSE clamps invalid code -> 1000, truncates reason <= 123 UTF-8 bytes on char boundary, suppresses reconnect.
+    const ws6 = created[5];
+    ws6.readyState = 1;
+    const longReason = "a".repeat(122) + "é"; // 124 UTF-8 bytes -> "a".repeat(122)
+    closeSock(hx, "chat", 1006, longReason);
+    assert.equal(ws6.closes.length, 1);
+    assert.equal(ws6.closes[0].code, 1000);
+    assert.equal(ws6.closes[0].reason, "a".repeat(122));
+    assert.ok(te.encode(ws6.closes[0].reason).byteLength <= 123);
+    ws6.onclose({ code: 1006, reason: "", wasClean: false });
+    assert.equal(timers.size, 0);
+
+    // Valid app close code 4001 is preserved; 1008 does not reconnect.
+    setSock(hx, "4:app", "app", "wss://example.com/s", { reconnect: true, minMs: 50, maxMs: 200 });
+    const ws7 = created[6];
+    ws7.readyState = 1;
+    closeSock(hx, "app", 4001, "done");
+    assert.deepEqual(ws7.closes, [{ code: 4001, reason: "done" }]);
+
+    setSock(hx, "4:pol", "pol", "wss://example.com/p", { reconnect: true, minMs: 50, maxMs: 200 });
+    created[7].onclose({ code: 1008, reason: "policy", wasClean: true });
+    assert.equal(timers.size, 0);
+
+    // 6. Stale pendingWs send without a same-turn HK_SOCKET is discarded on microtask.
+    sendText(hx, "ghost", "stale");
+    await flushMicro();
+    setSock(hx, "5:ghost", "ghost", "wss://example.com/g", { reconnect: true, minMs: 75, maxMs: 200 });
+    const ws9 = created[8];
+    ws9.readyState = 1;
+    ws9.onopen();
+    assert.equal(ws9.sent.length, 0);
+
+    // 7. Same-turn HC_WS_SEND + DEL old + SET new (room A -> room B) delivers only to B.
+    setSock(hx, "4:room", "room", "wss://example.com/room-a");
+    const wsRoomA = created[created.length - 1];
+    wsRoomA.readyState = 1;
+    wsRoomA.onopen();
+    sendText(hx, "room", "hello-b");
+    hx.exec(2, mkW().u8(16).str("4:room").done(), 1);
+    setSock(hx, "4:room", "room", "wss://example.com/room-b");
+    const wsRoomB = created[created.length - 1];
+    await Promise.resolve();
+    assert.equal(wsRoomA.sent.length, 0);
+    assert.equal(wsRoomB.sent.length, 0);
+    wsRoomB.readyState = 1;
+    wsRoomB.onopen();
+    assert.deepEqual(wsRoomB.sent, ["hello-b"]);
+
+    // 8. Same-turn HC_WS_SEND("bye") + HC_WS_CLOSE(4001) sends "bye" before closing.
+    sendText(hx, "room", "bye");
+    closeSock(hx, "room", 4001, "leaving");
+    assert.deepEqual(wsRoomB.sent, ["hello-b", "bye"]);
+    assert.deepEqual(wsRoomB.closes, [{ code: 4001, reason: "leaving" }]);
+    await Promise.resolve();
+    assert.deepEqual(wsRoomB.sent, ["hello-b", "bye"]);
+
+    // 9. reconnect_min_ms floor (100 ms), queuing during reconnect backoff, and overflow reset on open.
+    events.length = 0;
+    setSock(hx, "4:bo", "bo", "wss://example.com/bo", { reconnect: true, minMs: 0, maxMs: 50, maxQueue: 1 });
+    const wsBo1 = created[created.length - 1];
+    wsBo1.onclose({ code: 1006, reason: "", wasClean: false });
+    events.length = 0;
+    assert.equal(timers.size, 1);
+    [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 100);
+    sendText(hx, "bo", "during-backoff");
+    sendText(hx, "bo", "drop-1");
+    sendText(hx, "bo", "drop-2");
+    await flushMicro();
+    assert.deepEqual(events, [{ key: "4:bo", ev: { type: "error", msg: "send queue full" } }]);
+    events.length = 0;
+    timers.delete(tid); t.fn();
+    const wsBo2 = created[created.length - 1];
+    wsBo2.readyState = 1;
+    wsBo2.onopen();
+    assert.deepEqual(wsBo2.sent, ["during-backoff"]);
+    // After draining on open, a subsequent overflow episode emits again.
+    wsBo2.onclose({ code: 1006, reason: "", wasClean: false });
+    events.length = 0;
+    [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 100); // maxMs was also clamped to >= minMs (100).
+    sendText(hx, "bo", "again-1");
+    sendText(hx, "bo", "again-drop");
+    await flushMicro();
+    assert.deepEqual(events, [{ key: "4:bo", ev: { type: "error", msg: "send queue full" } }]);
+    events.length = 0;
+    hx.exec(2, mkW().u8(16).str("4:bo").done(), 1);
+    assert.equal(timers.size, 0);
+
+    // 10. new WebSocket(...) constructor throw reports "connect failed" (not "invalid url").
+    globalThis.WebSocket = class { constructor() { throw new Error("blocked"); } };
+    setSock(hx, "4:err", "err", "wss://example.com/blocked");
+    await flushMicro();
+    assert.deepEqual(events, [{ key: "4:err", ev: { type: "error", msg: "connect failed" } }]);
+    events.length = 0;
+    hx.exec(2, mkW().u8(16).str("4:err").done(), 1);
+    globalThis.WebSocket = MockWebSocket;
+
+    // 11. stopSubs() clears pending reconnect timers, pendingWs, and closes active sockets.
+    ws9.onclose({ code: 1006, reason: "", wasClean: false });
+    assert.equal(timers.size, 1);
+    setSock(hx, "4:live", "live", "wss://example.com/l");
+    const ws10 = created[created.length - 1];
+    ws10.readyState = 1;
+    sendText(hx, "live", "never-sent");
+    hx.stopSubs();
+    await flushMicro();
+    assert.equal(ws10.sent.length, 0);
+    assert.equal(timers.size, 0);
+    assert.deepEqual(ws10.closes, [{ code: 1000, reason: undefined }]);
+    hx.stop();
+  } finally {
+    if (origWs === undefined) delete globalThis.WebSocket; else globalThis.WebSocket = origWs;
+    if (origLoc === undefined) delete globalThis.location; else globalThis.location = origLoc;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+}
+
+// 37. blood-tap.js: doc-attr remember restore + aria-pressed + safety, tab query-param restore, and tab arrow keys.
+{
+  const origDoc = globalThis.document;
+  const origCSS = globalThis.CSS;
+  const origLoc = globalThis.location;
+  const origHist = globalThis.history;
+  const origStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+
+  const matchSel = (el, sel) => {
+    const parts = [...sel.matchAll(/\[([a-z0-9-]+)(?:="((?:\\.|[^"\\])*)")?\]/gi)];
+    if (!parts.length) return false;
+    return parts.every(([, k, v]) => {
+      const cur = el.getAttribute(k);
+      if (v === undefined) return cur !== null;
+      return cur === v.replace(/\\(.)/g, "$1");
+    });
+  };
+
+  let focused = null;
+  const mkEl = (initAttrs = {}, extra = {}) => {
+    const attrs = new Map(Object.entries(initAttrs));
+    const el = {
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      ...extra,
+      getAttribute: (k) => attrs.get(k) ?? null,
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      closest: (sel) => (matchSel(el, sel) ? el : null),
+      focus: () => { focused = el; },
+    };
+    return el;
+  };
+
+  let seq = 0;
+  const loadTap = async ({ nodes, href, storage, throwStorage = false }) => {
+    const listeners = new Map();
+    const docEl = mkEl();
+    const replaced = [];
+    focused = null;
+    globalThis.CSS = { escape: (s) => String(s).replace(/["\\]/g, "\\$&") };
+    globalThis.document = {
+      documentElement: docEl,
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      querySelectorAll(sel) { return nodes.filter((n) => matchSel(n, sel)); },
+    };
+    if (href === undefined) {
+      delete globalThis.location;
+    } else {
+      const u = new URL(href);
+      globalThis.location = { href: u.href, search: u.search };
+    }
+    globalThis.history = {
+      replaceState(_s, _t, url) {
+        const next = String(url);
+        replaced.push(next);
+        const u = new URL(next);
+        globalThis.location = { href: u.href, search: u.search };
+      },
+    };
+    if (throwStorage) {
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        get() { throw new Error("SecurityError"); },
+      });
+    } else {
+      const map = storage ?? new Map();
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: (k) => (map.has(k) ? map.get(k) : null),
+          setItem: (k, v) => { map.set(k, String(v)); },
+        },
+      });
+    }
+    await import(`./blood-tap.js?g36=${Date.now()}_${++seq}`);
+    return {
+      docEl,
+      replaced,
+      click: (target) => listeners.get("click")({ target }),
+      keydown: (target, key, mods = {}) => {
+        let prevented = false;
+        listeners.get("keydown")({ target, key, ...mods, preventDefault() { prevented = true; } });
+        return prevented;
+      },
+    };
+  };
+
+  try {
+    // 36a. doc-attr click + aria-pressed + remember persistence + restore across fresh init.
+    const store = new Map([
+      ["bw:data-density", "compact"],
+      ["bw:onclick", "alert(1)"],
+      ["bw:srcdoc", "<p>x</p>"],
+    ]);
+    const mkDocNodes = () => ({
+      dark: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "data-theme", "data-bw-value": "dark", "data-bw-remember": "1" }),
+      light: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "data-theme", "data-bw-value": "light", "data-bw-remember": "1" }),
+      compact: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "data-density", "data-bw-value": "compact" }),
+      cozy: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "data-density", "data-bw-value": "cozy" }),
+      badClick: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "onclick", "data-bw-value": "alert(1)", "data-bw-remember": "1" }),
+      badSrcdoc: mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "srcdoc", "data-bw-value": "<p>x</p>", "data-bw-remember": "1" }),
+    });
+
+    const n1 = mkDocNodes();
+    const s1 = await loadTap({ nodes: Object.values(n1), storage: store });
+    assert.equal(s1.docEl.getAttribute("data-theme"), null);
+    assert.equal(s1.docEl.getAttribute("data-density"), null, "non-remembered doc-attr must not restore");
+    assert.equal(s1.docEl.getAttribute("onclick"), null, "unsafe onclick must not restore");
+    assert.equal(s1.docEl.getAttribute("srcdoc"), null, "unsafe srcdoc must not restore");
+
+    s1.click(n1.light);
+    assert.equal(s1.docEl.getAttribute("data-theme"), "light");
+    assert.equal(store.get("bw:data-theme"), "light");
+    assert.equal(n1.light.getAttribute("aria-pressed"), "true");
+    assert.equal(n1.dark.getAttribute("aria-pressed"), "false");
+
+    s1.click(n1.cozy);
+    assert.equal(s1.docEl.getAttribute("data-density"), "cozy");
+    assert.equal(n1.cozy.getAttribute("aria-pressed"), "true");
+    assert.equal(n1.compact.getAttribute("aria-pressed"), "false");
+    assert.equal(store.get("bw:data-density"), "compact", "non-remembered click must not write localStorage");
+
+    store.delete("bw:onclick");
+    s1.click(n1.badClick);
+    s1.click(n1.badSrcdoc);
+    assert.equal(s1.docEl.getAttribute("onclick"), null, "unsafe onclick must not apply on click");
+    assert.equal(s1.docEl.getAttribute("srcdoc"), null, "unsafe srcdoc must not apply on click");
+    assert.equal(store.has("bw:onclick"), false, "unsafe attr must not persist on click");
+    assert.equal(n1.badClick.getAttribute("aria-pressed"), null);
+
+    // Fresh init restores saved "light" and syncs aria-pressed.
+    const n2 = mkDocNodes();
+    const s2 = await loadTap({ nodes: Object.values(n2), storage: store });
+    assert.equal(s2.docEl.getAttribute("data-theme"), "light");
+    assert.equal(n2.light.getAttribute("aria-pressed"), "true");
+    assert.equal(n2.dark.getAttribute("aria-pressed"), "false");
+
+    // Unknown saved value is ignored.
+    const n3 = mkDocNodes();
+    const s3 = await loadTap({ nodes: Object.values(n3), storage: new Map([["bw:data-theme", "unknown"]]) });
+    assert.equal(s3.docEl.getAttribute("data-theme"), null);
+    assert.equal(n3.light.getAttribute("aria-pressed"), null);
+    assert.equal(n3.dark.getAttribute("aria-pressed"), null);
+
+    // Throwing localStorage does not break init or click.
+    const n4 = mkDocNodes();
+    const s4 = await loadTap({ nodes: Object.values(n4), throwStorage: true });
+    assert.equal(s4.docEl.getAttribute("data-theme"), null);
+    s4.click(n4.dark);
+    assert.equal(s4.docEl.getAttribute("data-theme"), "dark");
+    assert.equal(n4.dark.getAttribute("aria-pressed"), "true");
+    assert.equal(n4.light.getAttribute("aria-pressed"), "false");
+
+    // 36b. tab query-param restore on init (matching vs unknown, no replaceState on restore).
+    const mkTabs = () => {
+      const mac = mkEl({ "data-bw-tap": "tab", "data-bw-group": "os", "data-bw-panel": "mac", "data-bw-query": "os", "aria-selected": "true" });
+      const linux = mkEl({ "data-bw-tap": "tab", "data-bw-group": "os", "data-bw-panel": "linux", "data-bw-query": "os", "aria-selected": "false" });
+      const win = mkEl({ "data-bw-tap": "tab", "data-bw-group": "os", "data-bw-panel": "win", "data-bw-query": "os", "aria-selected": "false" });
+      const pMac = mkEl({ "data-bw-panel-group": "os", "data-bw-panel-id": "mac" }, { hidden: false });
+      const pLinux = mkEl({ "data-bw-panel-group": "os", "data-bw-panel-id": "linux" }, { hidden: true });
+      const pWin = mkEl({ "data-bw-panel-group": "os", "data-bw-panel-id": "win" }, { hidden: true });
+      return { mac, linux, win, pMac, pLinux, pWin, all: [mac, linux, win, pMac, pLinux, pWin] };
+    };
+
+    const t1 = mkTabs();
+    const ts1 = await loadTap({ nodes: t1.all, href: "https://example.com/docs?os=linux" });
+    assert.equal(t1.mac.getAttribute("aria-selected"), "false");
+    assert.equal(t1.linux.getAttribute("aria-selected"), "true");
+    assert.equal(t1.win.getAttribute("aria-selected"), "false");
+    assert.equal(t1.pMac.hidden, true);
+    assert.equal(t1.pLinux.hidden, false);
+    assert.equal(t1.pWin.hidden, true);
+    assert.equal(ts1.replaced.length, 0, "init restore must not call history.replaceState");
+
+    const t2 = mkTabs();
+    const ts2 = await loadTap({ nodes: t2.all, href: "https://example.com/docs?os=plan9" });
+    assert.equal(t2.mac.getAttribute("aria-selected"), "true");
+    assert.equal(t2.linux.getAttribute("aria-selected"), "false");
+    assert.equal(t2.pMac.hidden, false);
+    assert.equal(t2.pLinux.hidden, true);
+    assert.equal(ts2.replaced.length, 0);
+
+    // 36c. tab keyboard navigation: ArrowRight/ArrowLeft (wrapping), Home/End, skip disabled, ignore modifiers.
+    const t3 = mkTabs();
+    const bsd = mkEl({ "data-bw-tap": "tab", "data-bw-group": "os", "data-bw-panel": "bsd", "data-bw-query": "os", "aria-selected": "false" });
+    const pBsd = mkEl({ "data-bw-panel-group": "os", "data-bw-panel-id": "bsd" }, { hidden: true });
+    t3.linux.disabled = true;
+    const other = mkEl({ "data-bw-tap": "doc-attr", "data-bw-name": "data-theme", "data-bw-value": "dark" });
+    const ts3 = await loadTap({ nodes: [t3.mac, t3.linux, t3.win, bsd, t3.pMac, t3.pLinux, t3.pWin, pBsd, other], href: "https://example.com/docs" });
+
+    // Modifier keys and non-tab targets are ignored.
+    assert.equal(ts3.keydown(t3.mac, "ArrowRight", { ctrlKey: true }), false);
+    assert.equal(ts3.keydown(t3.mac, "ArrowRight", { metaKey: true }), false);
+    assert.equal(ts3.keydown(t3.mac, "ArrowRight", { altKey: true }), false);
+    assert.equal(ts3.keydown(other, "ArrowRight"), false);
+    assert.equal(ts3.keydown(t3.mac, "Tab"), false);
+    assert.equal(focused, null);
+    assert.equal(t3.mac.getAttribute("aria-selected"), "true");
+    assert.equal(ts3.replaced.length, 0);
+
+    // ArrowRight skips disabled linux -> win, updates focus, panel, and query param.
+    assert.equal(ts3.keydown(t3.mac, "ArrowRight"), true);
+    assert.equal(focused, t3.win);
+    assert.equal(t3.win.getAttribute("aria-selected"), "true");
+    assert.equal(t3.mac.getAttribute("aria-selected"), "false");
+    assert.equal(t3.pWin.hidden, false);
+    assert.equal(t3.pMac.hidden, true);
+    assert.equal(ts3.replaced.at(-1), "https://example.com/docs?os=win");
+
+    // ArrowRight -> bsd -> wraps to mac.
+    assert.equal(ts3.keydown(t3.win, "ArrowRight"), true);
+    assert.equal(focused, bsd);
+    assert.equal(bsd.getAttribute("aria-selected"), "true");
+    assert.equal(ts3.keydown(bsd, "ArrowRight"), true);
+    assert.equal(focused, t3.mac);
+    assert.equal(t3.mac.getAttribute("aria-selected"), "true");
+
+    // ArrowLeft wraps mac -> bsd, then win -> skips disabled linux -> mac.
+    assert.equal(ts3.keydown(t3.mac, "ArrowLeft"), true);
+    assert.equal(focused, bsd);
+    assert.equal(ts3.keydown(t3.win, "ArrowLeft"), true);
+    assert.equal(focused, t3.mac);
+
+    // End and Home (also skipping disabled edge tabs).
+    assert.equal(ts3.keydown(t3.mac, "End"), true);
+    assert.equal(focused, bsd);
+    assert.equal(pBsd.hidden, false);
+    assert.equal(ts3.keydown(bsd, "Home"), true);
+    assert.equal(focused, t3.mac);
+
+    t3.mac.disabled = true;
+    bsd.disabled = true;
+    assert.equal(ts3.keydown(t3.win, "Home"), true);
+    assert.equal(focused, t3.win);
+    assert.equal(ts3.keydown(t3.win, "End"), true);
+    assert.equal(focused, t3.win);
+  } finally {
+    if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
+    if (origCSS === undefined) delete globalThis.CSS; else globalThis.CSS = origCSS;
+    if (origLoc === undefined) delete globalThis.location; else globalThis.location = origLoc;
+    if (origHist === undefined) delete globalThis.history; else globalThis.history = origHist;
+    if (origStorageDesc) Object.defineProperty(globalThis, "localStorage", origStorageDesc);
+    else delete globalThis.localStorage;
+  }
+}
+
+console.log("ok: test-v4.mjs (38/38 groups passed)");
