@@ -475,3 +475,29 @@ test "BoundServer flushes head and shell over HTTP/1.1 chunked before body is re
         assert decoded == expected
     }
 }
+
+test "pull_page clamps max_bytes above 64 KiB and stream_head fails closed on whitespace/status" {
+    let big_b = std.bytes.Bytes.with_capacity(300_000u64)
+    for _ in 0..300_000u64 { big_b.push_byte('x') }
+    let big = std.bytes.Bytes.into_str_lossy(move big_b)
+
+    let ps = web.PageStream.new(sample_head())
+    ps.chunk { mut v => v.cls_text("p", "", big) }
+    ps.finish()
+
+    let out = std.bytes.Bytes.new()
+    let step = pull_page(mut ps, mut out, 1_048_576u64)
+    assert step == .More
+    assert out.len() == MAX_STREAM_CHUNK_BYTES
+
+    let h = stream_head(.Island, StreamOptions {
+        status: 999u16,
+        cache_control: "   ",
+        referrer_policy: "\t",
+        csp: " \t ",
+    })
+    assert h.status == 500u16
+    assert h.headers.get("Cache-Control") == .Some("private, no-store")
+    assert h.headers.get("Referrer-Policy") == .Some("same-origin")
+    assert h.headers.get("Content-Security-Policy") == .Some(csp_for(.Island))
+}

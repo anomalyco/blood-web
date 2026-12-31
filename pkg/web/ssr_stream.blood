@@ -4,7 +4,7 @@
 /// Reuses `write_page_head` and `ViewCore` SSR directly so
 /// `page_head(h) ++ render_chunk(body) ++ page_tail(h)` matches `page_bytes(h, body)`
 /// byte-for-byte on both native and `wasm32`, with `caps: []`, zero `unsafe`, and zero FFI.
-/// Emits no inline `<script>` tags, so strict per-tier CSP policies pass unchanged.
+/// Adds no inline `<script>` tags of its own, so strict per-tier CSP policies pass unchanged.
 namespace web
 
 priv const PAGE_TAIL: str = "</body></html>"
@@ -56,6 +56,7 @@ priv fn is_safe_shell_tag(tag: str) -> bool {
     for banned in [
         "html", "head", "body", "iframe", "noembed",
         "noframes", "noscript", "xmp", "plaintext", "template",
+        "select", "option", "optgroup",
     ] {
         if eq_ci(tag, banned) { return false }
     }
@@ -91,7 +92,8 @@ priv fn append_chunk(mut out: std.bytes.Bytes, body: (mut View<()>) -> ()) {
 /// append an initial shell (`chunk` / `open_tag`), drain and flush it over the wire, stream
 /// later sections in order, and finish with `finish` (or `fail` on a mid-stream error).
 /// Unclosed shell wrapper tags opened via `open_tag` are always closed in LIFO order before
-/// `</body></html>`. Contains no bare `fn` pointers.
+/// `</body></html>`. Contains no bare `fn` pointers (`std.Storable`). Producers streaming faster
+/// than a slow client should check `pending_len()` to apply backpressure.
 pub struct PageStream {
     priv buf: std.bytes.Bytes
     priv pos: u64
@@ -127,9 +129,10 @@ pub fn PageStream.new(head: Head) -> PageStream {
 ///
 /// Unsafe tag names, void elements, raw-text elements (`script`, `style`, `textarea`, `title`),
 /// document-root elements (`html`, `head`, `body`), and inert/embedded contexts (`iframe`,
-/// `template`, `noscript`, `noembed`, `noframes`, `xmp`, `plaintext`) are ignored.
-/// Attributes are filtered and escaped with the same rules as `View` (`on*`, `srcdoc`, and
-/// unsafe or control-byte URLs are dropped; `sandbox` is sanitized). No-op once closed.
+/// `template`, `noscript`, `noembed`, `noframes`, `xmp`, `plaintext`), and `select`/`option`/`optgroup`
+/// are ignored. Attributes are deduplicated (case-insensitive, last wins), filtered, and escaped
+/// (`on*`, `srcdoc`, and unsafe or control-byte URLs are dropped; `sandbox` is sanitized).
+/// No-op once closed.
 pub fn PageStream.open_tag(mut s: PageStream, tag: str, attrs: [(str, str)] = []) {
     if s.closed || !is_safe_shell_tag(tag) { return }
     compact_stream(mut s)
@@ -137,7 +140,13 @@ pub fn PageStream.open_tag(mut s: PageStream, tag: str, attrs: [(str, str)] = []
     s.buf.push_str(tag)
     for i in 0..attrs.len() {
         let (k, val) = attrs[i]
-        write_shell_attr(mut s.buf, k, val)
+        let shadowed = for j in (i + 1u64)..attrs.len() {
+            let (k2, _) = attrs[j]
+            if eq_ci(k, k2) { break true }
+        } else { false }
+        if !shadowed {
+            write_shell_attr(mut s.buf, k, val)
+        }
     }
     s.buf.push_byte('>')
     s.open_tags.push(tag.clone())

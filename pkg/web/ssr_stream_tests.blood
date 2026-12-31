@@ -283,3 +283,21 @@ test "PageStream.drain_into slices and compacts large buffers without losing byt
     }
     assert std.bytes.Bytes.into_vec(move collected) == expected
 }
+
+priv fn assert_page_stream_storable<T: std.Storable>() {}
+
+test "PageStream is Storable, deduplicates open_tag attrs last-wins, and rejects select" {
+    assert_page_stream_storable<PageStream>()
+    let s = PageStream.new(Head { title: "T" })
+    s.open_tag("select", [("value", "a")])
+    assert s.open_depth() == 0u64
+    s.open_tag("div", [("class", "first"), ("id", "x"), ("CLASS", "second")])
+    assert s.open_depth() == 1u64
+    s.finish()
+    let out = std.bytes.Bytes.new()
+    let _ = s.drain_into(mut out, 0u64)
+    let html = std.bytes.Bytes.into_str_lossy(move out)
+    assert !html.contains("<select")
+    assert !html.contains("first")
+    assert html.contains("<div id=\"x\" CLASS=\"second\"></div>")
+}
