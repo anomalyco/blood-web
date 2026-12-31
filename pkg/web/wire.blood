@@ -81,11 +81,7 @@ pub struct WireIn {
 }
 
 pub fn WireIn.new(src: [u8]) -> WireIn {
-    let data = Vec.with_capacity<u8>(src.len())
-    for i in 0..src.len() {
-        data.push(src[i])
-    }
-    WireIn { data, pos: 0u64, zero_items: 0u64 }
+    WireIn { data: src.to_vec(), pos: 0u64, zero_items: 0u64 }
 }
 
 pub fn WireIn.from_vec(move data: Vec<u8>) -> WireIn {
@@ -151,12 +147,21 @@ pub fn WireIn.f64(mut src: WireIn) -> f64 fails { WireError } {
 pub fn WireIn.bytes(mut src: WireIn) -> Vec<u8> fails { WireError } {
     let n = src.u32()?.to_u64()
     if src.pos + n > src.data.len() { fail .UnexpectedEof }
-    let out = Vec.with_capacity<u8>(n)
-    for i in 0..n {
-        out.push(src.data[src.pos + i])
-    }
+    let out = src.data[src.pos..src.pos + n].to_vec()
     src.pos += n
     out
+}
+
+/// Like `WireIn.bytes` for the last field of a frame: reuses the frame's own buffer
+/// instead of copying, so large host replies are not held twice.
+priv fn wire_last_bytes(move src: WireIn) -> Vec<u8> fails { WireError } {
+    let n = src.u32()?.to_u64()
+    if n > src.remaining() { fail .UnexpectedEof }
+    let WireIn { data, pos, .. } = src
+    let buf = std.bytes.Bytes.from_vec(move data)
+    buf.truncate(pos + n)
+    buf.consume(pos)
+    buf.into_vec()
 }
 
 pub fn WireIn.str(mut src: WireIn) -> str fails { WireError } {

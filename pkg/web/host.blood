@@ -78,15 +78,12 @@ priv fn dispatch_begin(
         name
     }
 
-    let in_vec = Vec.with_capacity<u8>(input.len())
-    for i in 0..input.len() { in_vec.push(input[i]) }
-
     table.last_out = []
     .Run(Mounts {
         op,
         arg,
         target_name,
-        input: move in_vec,
+        input: input.to_vec(),
         table: move table,
         handled: false,
     })
@@ -190,7 +187,7 @@ pub fn Mounts.mount_prod<S: std.Storable, M: std.Storable, P: Wire + Default + s
     } else if b.op == web.internal.HOST_COMMIT {
         b.table.last_out = run_host_commit(mut b.table.islands[idx], app, b.input)
     } else if b.op == web.internal.HOST_EVENT {
-        b.table.last_out = run_event(mut b.table.islands[idx], app, b.input)
+        b.table.last_out = run_event(mut b.table.islands[idx], app, std.mem.take(mut b.input))
     } else if b.op == web.internal.HOST_FRAME {
         if app.tick_fn is .Some(tf) && app.tick_hooks is .Some(th) {
             let sbox = b.table.islands[idx].state_box
@@ -303,27 +300,27 @@ priv enum InEvent {
     Host { kind: u8, key: str, payload: Vec<u8> }
 }
 
-priv fn decode_dom_event(mut r: WireIn) -> (u8, u64, Vec<u8>) fails { WireError } {
+priv fn decode_dom_event(move r: WireIn) -> (u8, u64, Vec<u8>) fails { WireError } {
     let _epoch = r.u32()?
     let ev_code = r.u8()?
     let handler_id = r.u64()?
-    let payload = r.bytes()?
+    let payload = wire_last_bytes(move r)?
     (ev_code, handler_id, move payload)
 }
 
-priv fn decode_in_event(input: [u8]) -> InEvent fails { WireError } {
-    let r = WireIn.new(input)
+priv fn decode_in_event(move input: Vec<u8>) -> InEvent fails { WireError } {
+    let r = WireIn.from_vec(move input)
     let kind = r.u8()?
     if kind == web.internal.IN_DOM {
-        let (ev_code, handler_id, payload) = decode_dom_event(mut r)?
+        let (ev_code, handler_id, payload) = decode_dom_event(move r)?
         .Dom { ev_code, handler_id, payload: move payload }
     } else if kind == web.internal.IN_FETCH {
         let raw_id = r.u64()?
-        let payload = r.bytes()?
+        let payload = wire_last_bytes(move r)?
         .Fetch { raw_id, payload: move payload }
     } else if kind == web.internal.IN_SSE {
         let key = r.str()?
-        let payload = r.bytes()?
+        let payload = wire_last_bytes(move r)?
         .Sse { key: move key, payload: move payload }
     } else if kind == web.internal.IN_TIMER {
         .Timer { key: r.str()? }
@@ -331,7 +328,7 @@ priv fn decode_in_event(input: [u8]) -> InEvent fails { WireError } {
         .Route { path: r.str()? }
     } else if kind == web.internal.IN_SHORTCUT {
         let id = r.str()?
-        let payload = r.bytes()?
+        let payload = wire_last_bytes(move r)?
         .Shortcut { id: move id, payload: move payload }
     } else if kind == web.internal.IN_VISIBLE {
         .Visible { on: r.bool()? }
@@ -340,7 +337,7 @@ priv fn decode_in_event(input: [u8]) -> InEvent fails { WireError } {
     } else if kind == web.internal.IN_HOST {
         let hk = r.u8()?
         let key = r.str()?
-        let payload = r.bytes()?
+        let payload = wire_last_bytes(move r)?
         .Host { kind: hk, key: move key, payload: move payload }
     } else {
         fail .BadTag
@@ -525,7 +522,7 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
         let r = WireIn.new(input)
         let decoded: Result<(u8, u64, Vec<u8>), WireError> = try {
             if r.u8()? != web.internal.IN_DOM { fail WireError.BadTag }
-            decode_dom_event(mut r)?
+            decode_dom_event(move r)?
         }
         if move decoded is .Ok((ev_code, handler_id, pl)) {
             if std.mem.replace(mut e.state, .None) is .Some(st) {

@@ -59,19 +59,31 @@ pub fn Cmds.read_files<M>(
 // name len (4) + mime len (4) + size (8) + last_modified_ms (8) + bytes len (4).
 priv const MIN_FILE_ENTRY_BYTES: u64 = 28u64
 
+/// Takes one length-prefixed field as a view, without copying it.
+priv fn take_field(mut r: std.bytes.Reader) -> [u8] fails { WireError } {
+    let .Some(n) = r.u32_le() else { fail .UnexpectedEof }
+    let .Some(field) = r.take(n.to_u64()) else { fail .UnexpectedEof }
+    field
+}
+
+priv fn take_str(mut r: std.bytes.Reader) -> str fails { WireError } {
+    let raw = take_field(mut r)?
+    std.bytes.to_str(raw) catch { std.Malformed { .. } => fail .BadUtf8 }
+}
+
 priv fn decode_files_reply(payload: [u8]) -> Result<Vec<FileData>, FileError> fails { WireError } {
-    let r = WireIn.new(payload)
-    let tag = r.u8()?
+    let r = std.bytes.Reader.new(payload)
+    let tag = r.u8() ?? fail .UnexpectedEof
     let res: Result<Vec<FileData>, FileError> = if tag == 0u8 {
-        let count = r.u32()?.to_u64()
+        let count = (r.u32_le() ?? fail .UnexpectedEof).to_u64()
         if count > r.remaining() / MIN_FILE_ENTRY_BYTES { fail .UnexpectedEof }
         let out = Vec.with_capacity<FileData>(count)
         for _i in 0..count {
-            let name = r.str()?
-            let mime = r.str()?
-            let size = r.u64()?
-            let last_modified_ms = r.i64()?
-            let bytes = r.bytes()?
+            let name = take_str(mut r)?
+            let mime = take_str(mut r)?
+            let size = r.u64_le() ?? fail .UnexpectedEof
+            let last_modified_ms = r.i64_le() ?? fail .UnexpectedEof
+            let bytes = take_field(mut r)?.to_vec()
             out.push(FileData {
                 name: move name,
                 mime: move mime,
@@ -84,16 +96,16 @@ priv fn decode_files_reply(payload: [u8]) -> Result<Vec<FileData>, FileError> fa
     } else if tag == 1u8 {
         .Err(.NotFound)
     } else if tag == 2u8 {
-        let name = r.str()?
-        let size = r.u64()?
-        let max = r.u64()?
+        let name = take_str(mut r)?
+        let size = r.u64_le() ?? fail .UnexpectedEof
+        let max = r.u64_le() ?? fail .UnexpectedEof
         .Err(.TooLarge { name: move name, size, max })
     } else if tag == 3u8 {
-        let count = r.u32()?
-        let max = r.u32()?
+        let count = r.u32_le() ?? fail .UnexpectedEof
+        let max = r.u32_le() ?? fail .UnexpectedEof
         .Err(.TooMany { count, max })
     } else if tag == 4u8 {
-        let msg = r.str()?
+        let msg = take_str(mut r)?
         .Err(.ReadFailed(move msg))
     } else {
         fail .BadTag
