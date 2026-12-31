@@ -85,6 +85,252 @@ function formatIntlItem(r, hasIntl, defLocale, defTz) {
   }
   return null;
 }
+const MAX_IDB_NAME = 128;
+const MAX_IDB_KEY = 1024;
+const MAX_IDB_VAL = 16_777_216;
+const MAX_IDB_BATCH = 1024;
+const MAX_IDB_KEYS = 4096;
+const IDB_OK = new Uint8Array([2]);
+const IDB_NONE = new Uint8Array([0]);
+const IDB_INVALID = new Uint8Array([8]);
+const idbCaches = new WeakMap();
+
+function getIdbFactory() {
+  try {
+    const f = typeof globalThis !== "undefined" ? globalThis.indexedDB : null;
+    return f && typeof f.open === "function" ? f : null;
+  } catch { return null; }
+}
+
+function getIdbCache(idb) {
+  let c = idbCaches.get(idb);
+  if (!c) { c = new Map(); idbCaches.set(idb, c); }
+  return c;
+}
+
+function encodeIdbErr(err, aborted = false) {
+  if (err?._bwUnavail) return new Uint8Array([4]);
+  if (err?._bwBlocked) return new Uint8Array([6]);
+  const name = typeof err?.name === "string" ? err.name : "";
+  if (name === "SecurityError") return new Uint8Array([4]);
+  if (name === "QuotaExceededError") return new Uint8Array([5]);
+  if (name === "AbortError") return new Uint8Array([7]);
+  if (name === "DataError") return IDB_INVALID;
+  if (aborted && !err) return new Uint8Array([7]);
+  const raw = (typeof err?.message === "string" && err.message) || name || "indexedDB error";
+  const msg = truncUtf8(raw, 512);
+  return new W(5 + msg.length * 3).u8(9).str(msg).done();
+}
+
+function openIdb(idb, name, store) {
+  const cache = getIdbCache(idb);
+  const hit = cache.get(name);
+  if (hit) return hit;
+  let p, syncFailed = false;
+  const evict = () => { if (cache.get(name) === p) cache.delete(name); };
+  p = new Promise((resolve, reject) => {
+    let settled = false;
+    let req;
+    try {
+      req = idb.open(name, 1);
+    } catch (err) {
+      settled = true;
+      syncFailed = true;
+      reject(err);
+      return;
+    }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(store)) db.createObjectStore(store);
+    };
+    req.onblocked = () => {
+      if (settled) return;
+      settled = true;
+      evict();
+      reject({ _bwBlocked: true });
+    };
+    req.onerror = () => {
+      if (settled) return;
+      settled = true;
+      evict();
+      reject(req.error || new Error("open failed"));
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      if (settled) { try { db?.close?.(); } catch {} return; }
+      settled = true;
+      db.onversionchange = () => {
+        try { db.close(); } catch {}
+        evict();
+      };
+      db.onclose = evict;
+      resolve(db);
+    };
+  });
+  if (!syncFailed) cache.set(name, p);
+  return p;
+}
+
+function idbTakeBytes(r) {
+  if (r.p + 4 > r.b.byteLength) return null;
+  const n = r.u32();
+  if (n > r.b.byteLength - r.p) return null;
+  const s = r.b.subarray(r.p, r.p + n);
+  r.p += n;
+  return s;
+}
+
+function idbTakeStr(r, min, max) {
+  const b = idbTakeBytes(r);
+  if (!b || b.byteLength < min || b.byteLength > max) return null;
+  return td.decode(b);
+}
+
+// Synchronously parses and copies all value bytes out of the caller/Wasm buffer before any await.
+function parseIdbCmd(r) {
+  if (r.p >= r.b.byteLength) return null;
+  const op = r.u8();
+  if (op === 255) return null;
+  const db = idbTakeStr(r, 1, MAX_IDB_NAME);
+  const store = db !== null ? idbTakeStr(r, 1, MAX_IDB_NAME) : null;
+  if (db === null || store === null) return null;
+  let cmd = null;
+  if (op === 0) { // GET
+    const key = idbTakeStr(r, 1, MAX_IDB_KEY);
+    if (key === null || r.p + 4 > r.b.byteLength) return null;
+    const maxBytes = Math.min(r.u32(), MAX_IDB_VAL);
+    cmd = { op, db, store, key, maxBytes };
+  } else if (op === 1) { // PUT
+    const key = idbTakeStr(r, 1, MAX_IDB_KEY);
+    const val = key !== null ? idbTakeBytes(r) : null;
+    if (!val || val.byteLength > MAX_IDB_VAL) return null;
+    cmd = { op, db, store, key, val: val.slice() };
+  } else if (op === 2) { // DELETE
+    const key = idbTakeStr(r, 1, MAX_IDB_KEY);
+    if (key === null) return null;
+    cmd = { op, db, store, key };
+  } else if (op === 3) { // BATCH
+    if (r.p + 4 > r.b.byteLength) return null;
+    const count = r.u32();
+    if (count > MAX_IDB_BATCH) return null;
+    const ops = [];
+    let total = 0;
+    for (let i = 0; i < count; i++) {
+      if (r.p >= r.b.byteLength) return null;
+      const kind = r.u8();
+      const key = idbTakeStr(r, 1, MAX_IDB_KEY);
+      if (key === null) return null;
+      if (kind === 0) {
+        const val = idbTakeBytes(r);
+        if (!val || val.byteLength > MAX_IDB_VAL - total) return null;
+        total += val.byteLength;
+        ops.push([0, key, val.slice()]);
+      } else if (kind === 1) {
+        ops.push([1, key]);
+      } else return null;
+    }
+    cmd = { op, db, store, ops };
+  } else if (op === 4) { // KEYS
+    const prefix = idbTakeStr(r, 0, MAX_IDB_KEY);
+    if (prefix === null || r.p + 4 > r.b.byteLength) return null;
+    const limit = Math.min(r.u32(), MAX_IDB_KEYS);
+    cmd = { op, db, store, prefix, limit };
+  } else if (op === 5) { // CLEAR
+    cmd = { op, db, store };
+  } else return null;
+  return r.p === r.b.byteLength ? cmd : null;
+}
+
+function execIdb(cmd, send) {
+  const idb = getIdbFactory();
+  if (!idb) { send(new Uint8Array([4])); return; }
+  openIdb(idb, cmd.db, cmd.store).then((db) => {
+    if (!db.objectStoreNames.contains(cmd.store)) {
+      send(encodeIdbErr({ name: "NotFoundError", message: "object store not found" }));
+      return;
+    }
+    if (cmd.op === 4 && cmd.limit === 0) {
+      send(new Uint8Array([3, 0, 0, 0, 0]));
+      return;
+    }
+    const mode = cmd.op === 0 || cmd.op === 4 ? "readonly" : "readwrite";
+    let tx, os;
+    try {
+      tx = db.transaction(cmd.store, mode);
+      os = tx.objectStore(cmd.store);
+    } catch (err) {
+      if (err?.name === "InvalidStateError") getIdbCache(idb).delete(cmd.db);
+      send(encodeIdbErr(err));
+      return;
+    }
+    let done = false, firstErr = null;
+    const finish = (pl) => { if (done) return; done = true; send(pl); };
+    tx.onerror = (e) => { if (!firstErr) firstErr = e?.target?.error || tx.error; };
+    tx.onabort = () => finish(encodeIdbErr(firstErr || tx.error, true));
+    try {
+      if (cmd.op === 0) {
+        const req = os.get(cmd.key);
+        req.onerror = () => { if (!firstErr) firstErr = req.error; finish(encodeIdbErr(req.error)); };
+        req.onsuccess = () => {
+          const v = req.result;
+          if (v === undefined) { finish(IDB_NONE); return; }
+          let u8;
+          if (v instanceof Uint8Array) u8 = v;
+          else if (v instanceof ArrayBuffer) u8 = new Uint8Array(v);
+          else if (ArrayBuffer.isView(v)) u8 = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+          else { finish(encodeIdbErr({ message: "unexpected value type" })); return; }
+          if (u8.byteLength > cmd.maxBytes) { finish(IDB_INVALID); return; }
+          finish(new W(5 + u8.byteLength).u8(1).bytes(u8).done());
+        };
+      } else if (cmd.op === 4) {
+        const out = [];
+        const hasRange = typeof IDBKeyRange !== "undefined" && typeof IDBKeyRange.lowerBound === "function";
+        const range = hasRange ? IDBKeyRange.lowerBound(cmd.prefix) : undefined;
+        const req = typeof os.openKeyCursor === "function" ? os.openKeyCursor(range) : os.openCursor(range);
+        const replyKeys = () => {
+          let est = 5;
+          for (const k of out) est += 4 + k.length * 3;
+          const w = new W(est).u8(3).u32(out.length);
+          for (const k of out) w.str(k);
+          finish(w.done());
+        };
+        req.onerror = () => { if (!firstErr) firstErr = req.error; finish(encodeIdbErr(req.error)); };
+        req.onsuccess = () => {
+          const cur = req.result;
+          if (!cur) { replyKeys(); return; }
+          const k = cur.key;
+          if (typeof k !== "string") {
+            if (hasRange) { replyKeys(); return; }
+            cur.continue();
+            return;
+          }
+          if (k.startsWith(cmd.prefix)) {
+            out.push(k);
+            if (out.length >= cmd.limit) { replyKeys(); return; }
+          } else if (hasRange || k > cmd.prefix) {
+            replyKeys();
+            return;
+          }
+          cur.continue();
+        };
+      } else {
+        tx.oncomplete = () => finish(IDB_OK);
+        if (cmd.op === 1) os.put(cmd.val, cmd.key);
+        else if (cmd.op === 2) os.delete(cmd.key);
+        else if (cmd.op === 3) {
+          for (const it of cmd.ops) {
+            if (it[0] === 0) os.put(it[2], it[1]);
+            else os.delete(it[1]);
+          }
+        } else os.clear();
+      }
+    } catch (err) {
+      if (!firstErr) firstErr = err;
+      try { tx.abort(); } catch {}
+      finish(encodeIdbErr(err));
+    }
+  }, (err) => send(encodeIdbErr(err)));
+}
 const WIDGET_SEL = '[role="slider"],[role="spinbutton"],[role="radio"],[role="listbox"],[role="combobox"],[role="menu"],[role="menubar"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="tree"],[role="treeitem"],[role="treegrid"],[role="grid"],[role="gridcell"],[role="img"],[role="application"],[role="scrollbar"],[role="separator"][tabindex],video[controls],audio[controls],svg[role="button"],canvas[role="button"],svg [role="button"],[data-bw-keys]';
 const buses = new WeakMap();
 let activeRafTs = null;
@@ -339,6 +585,7 @@ export function createHost(host) {
   const onceRafs = new Set();
   const fileSeq = new Map();
   let wordState = null;
+  let disposed = false;
 
   function queryAll(sel, isDoc) {
     const scope = isDoc ? (typeof document !== "undefined" ? document : null) : host.root;
@@ -512,7 +759,7 @@ export function createHost(host) {
     }
   }
 
-  const alive = (gen) => (!host.isMounted || host.isMounted()) && host.isCurrentGen(gen);
+  const alive = (gen) => !disposed && (!host.isMounted || host.isMounted()) && host.isCurrentGen(gen);
 
   function flushPendingWs() {
     if (!pendingWsFlush) return;
@@ -1243,6 +1490,19 @@ export function createHost(host) {
         defer(gen, 43, key, w.done());
         break;
       }
+      case 35: { // HC_IDB
+        const rkBytes = idbTakeBytes(r);
+        if (!rkBytes) break;
+        const replyKey = td.decode(rkBytes);
+        const send = (pl) => {
+          if (!replyKey) return;
+          defer(gen, 44, replyKey, pl);
+        };
+        const cmd = parseIdbCmd(r);
+        if (!cmd) { send(IDB_INVALID); break; }
+        execIdb(cmd, send);
+        break;
+      }
       case 29: { // HC_WS_SEND
         const key = r.str(), tag = r.u8();
         const frame = tag === 0 ? r.str() : (tag === 1 ? r.bytes().slice() : null);
@@ -1293,6 +1553,7 @@ export function createHost(host) {
   }
 
   function stop() {
+    disposed = true;
     stopSubs();
     try { restoreWords(); } catch {}
   }

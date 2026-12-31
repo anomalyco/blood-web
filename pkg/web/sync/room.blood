@@ -121,6 +121,11 @@ pub struct Room<S, Op, Event = Op> {
     priv timers: Vec<TimerSlot>
     priv timer_seq: u64
     priv started: bool
+    priv persist_rev: u64
+    priv saved_rev: u64
+    priv has_server_state: bool
+    priv has_local_edits: bool
+    priv restored: bool
 }
 
 impl<S: std.Show, Op: std.Show, Event: std.Show> std.Show for Room<S, Op, Event> {
@@ -172,6 +177,11 @@ pub fn Room.seeded<S, Op, Event>(
         timers: [],
         timer_seq: 1u64,
         started: false,
+        persist_rev: 0u64,
+        saved_rev: 0u64,
+        has_server_state: false,
+        has_local_edits: false,
+        restored: false,
     }
 }
 
@@ -269,12 +279,14 @@ pub fn Room.mount<S: std.Clone, Op: std.Clone + std.Storable + std.Json, Event, 
     mut c: web.Cmds<M>,
 ) -> Vec<sync.Outcome<Op>> {
     if r.started { return [] }
-    let cid = client_id_from_env(env)
-    let base = r.inner.to_snapshot().base
-    let seq = r.inner.base_seq()
-    let gen = r.inner.gen()
-    let cfg = r.config
-    r.inner = sync.Room.seeded<S, Op, Event>(cid, move base, seq, cfg, gen)
+    if !r.restored {
+        let cid = client_id_from_env(env)
+        let base = r.inner.to_snapshot().base
+        let seq = r.inner.base_seq()
+        let gen = r.inner.gen()
+        let cfg = r.config
+        r.inner = sync.Room.seeded<S, Op, Event>(cid, move base, seq, cfg, gen)
+    }
     r.started = true
     let st = r.inner.start()
     apply_step(mut r, move st, mut c)
@@ -282,6 +294,8 @@ pub fn Room.mount<S: std.Clone, Op: std.Clone + std.Storable + std.Json, Event, 
 
 /// Derives a collision-free 128-bit `EntityId` from `(client_id, counter)` with zero `Random` cap.
 pub fn Room.next_entity_id<S, Op, Event>(mut r: Room<S, Op, Event>) -> sync.EntityId {
+    r.has_local_edits = true
+    r.persist_rev = r.persist_rev.saturating_add(1u64)
     r.inner.next_entity_id()
 }
 
@@ -292,6 +306,8 @@ pub fn Room.submit<S: std.Clone + std.Storable, Op: sync.Apply<S> + std.Clone + 
     mut c: web.Cmds<M>,
 ) -> (sync.OpId, Vec<sync.Outcome<Op>>) {
     let (id, st) = r.inner.submit(move op)
+    r.has_local_edits = true
+    r.persist_rev = r.persist_rev.saturating_add(1u64)
     let outs = apply_step(mut r, move st, mut c)
     (id, move outs)
 }
@@ -315,7 +331,12 @@ pub fn Room.step<S: std.Clone + std.Storable + std.Json, Op: sync.Apply<S> + std
             if r.push_req is .Some((a, _)) && a == attempt { r.push_req = .None }
             match move result {
                 .Ok(resp) => match resp.json<sync.PushResponse>() {
-                    .Ok(pr) => r.inner.on_push_ok(attempt, pr),
+                    .Ok(pr) => {
+                        let matched = r.inner.in_flight_push_id() == .Some(attempt)
+                        let s = r.inner.on_push_ok(attempt, pr)
+                        if matched { r.persist_rev = r.persist_rev.saturating_add(1u64) }
+                        s
+                    },
                     .Err(_) => r.inner.on_push_err(attempt, .BadResponse),
                 },
                 // Synthetic Aborted arrives on HMR RESTORE when a fetch was lost: re-pump immediately.
@@ -334,7 +355,23 @@ pub fn Room.step<S: std.Clone + std.Storable + std.Json, Op: sync.Apply<S> + std
             if r.pull_req is .Some((a, _)) && a == attempt { r.pull_req = .None }
             match move result {
                 .Ok(resp) => match resp.json<sync.PullResponse<S, Event>>() {
-                    .Ok(pr) => r.inner.on_pull_ok(attempt, move pr),
+                    .Ok(pr) => {
+                        let matched = r.inner.in_flight_pull_id() == .Some(attempt)
+                        let prev_seq = r.inner.base_seq()
+                        let prev_gen = r.inner.gen()
+                        let prev_pend = r.inner.pending_len()
+                        let s = r.inner.on_pull_ok(attempt, move pr)
+                        if matched {
+                            r.has_server_state = true
+                            if r.inner.base_seq() != prev_seq
+                                || r.inner.gen() != prev_gen
+                                || r.inner.pending_len() != prev_pend
+                            {
+                                r.persist_rev = r.persist_rev.saturating_add(1u64)
+                            }
+                        }
+                        s
+                    },
                     .Err(_) => r.inner.on_pull_err(attempt, .BadResponse),
                 },
                 .Err(.Aborted) => {
@@ -412,6 +449,10 @@ pub fn Room.reset<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
     if r.pull_req is .Some((_, id)) { c.abort(id); r.pull_req = .None }
     r.timers.clear()
     r.started = true
+    r.has_server_state = false
+    r.has_local_edits = false
+    r.restored = false
+    r.persist_rev = r.persist_rev.saturating_add(1u64)
     apply_step(mut r, move st, mut c)
 }
 

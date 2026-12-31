@@ -1,0 +1,311 @@
+/// Durable, versioned offline snapshot codec and IndexedDB helpers for `web.sync.Room`.
+///
+/// Persists only durable room identity and state (`client_id`, `entity_counter`, `gen`, `base_seq`,
+/// `pulled_through`, `pushed_through`, `next_op_id`, `needs_refresh`, `need_snapshot`, confirmed
+/// `base`, and ordered `pending` ops). Intentionally omits `Options.headers` (auth tokens/secrets
+/// never enter IndexedDB), transient HTTP `RequestId`s, in-flight attempts, backoff timers, and
+/// SSE handles.
+///
+/// For race-free offline-first startup, call `Room.load_cmd` in `App.on_mount` and call
+/// `Room.mount` once the `Subs.idb` reply arrives (after calling `Room.restore_bytes` on
+/// `.Ok(.Value(.Some(bytes)))`). If `Room.mount` was already called concurrently, `restore_bytes`
+/// guards against clobbering local edits (`SkippedDirty`) or newer server state (`SkippedStale`),
+/// and otherwise aborts stale pre-restore fetches and immediately flushes restored pending ops.
+namespace web.sync
+
+priv const PERSIST_MAGIC: u32 = 0x5953_5742u32 // "BWSY" LE
+priv const PERSIST_VERSION: u8 = 1u8
+priv const MAX_PERSIST_BYTES: u64 = 16_777_216u64
+priv const MAX_PERSIST_PENDING: u64 = 65_536u64
+// Minimum encoded size of one pending entry: id (8) + acked (1).
+priv const MIN_PENDING_BYTES: u64 = 9u64
+
+/// Options for `Room.save_bytes`, `Room.restore_bytes`, `Room.save_cmd`, and `Room.load_cmd`.
+@derive(Eq, Show)
+pub struct PersistOptions {
+    /// Application schema version for `S` and `Op`. Bump when changing domain semantics or
+    /// encoding to treat older persisted snapshots as a cache miss.
+    pub schema_version: u32 = 1u32
+    /// Room identifier bound into the snapshot header so two rooms can never overwrite each other.
+    /// Defaults to the room's `base_url` when empty.
+    pub room_id: str = ""
+    /// IndexedDB store and byte-limit options forwarded by `Room.save_cmd` and `Room.load_cmd`.
+    pub idb: web.IdbOptions = web.IdbOptions {}
+}
+
+/// Outcome returned by `Room.restore_bytes` when the snapshot decoded cleanly.
+@derive(Copy, Eq, Show)
+pub enum RestoreOutcome {
+    /// Snapshot applied; optimistic view was re-derived and previously in-flight ops are queued.
+    Applied
+    /// Ignored because the room already has local mutations or pending operations.
+    SkippedDirty
+    /// Ignored because the room already holds newer (or equal, with nothing pending) state.
+    SkippedStale
+}
+
+/// Typed failure returned by `Room.restore_bytes` when persisted bytes cannot be trusted.
+/// Callers should treat any error as a cache miss and sync fresh from the server.
+@derive(Copy, Eq, Show)
+pub enum PersistError {
+    /// Missing or mismatched `BWSY` magic header.
+    BadMagic
+    /// Unsupported binary envelope format version.
+    UnsupportedVersion { got: u8 }
+    /// `PersistOptions.schema_version` did not match the snapshot.
+    SchemaVersionMismatch { expected: u32, got: u32 }
+    /// Structural `web.Wire` fingerprint of `S` or `Op` did not match.
+    WireSchemaMismatch
+    /// Snapshot was written for a different `room_id`.
+    RoomMismatch
+    /// Truncated, trailing, oversized, malformed, or invariant-violating payload.
+    Corrupt
+}
+
+priv fn persist_wire_schema<S: web.Wire, Op: web.Wire>() -> u64 {
+    let h = web.wire_hash(web.FNV_OFFSET, "web.sync.persist.v1")
+    web.wire_mix(web.wire_mix(h, web.Wire.schema<S>()), web.Wire.schema<Op>())
+}
+
+priv fn effective_room_id<S, Op, Event>(r: Room<S, Op, Event>, o: PersistOptions) -> str {
+    if o.room_id.is_empty() { r.base_url.clone() } else { o.room_id.clone() }
+}
+
+/// Encodes the room's durable state into a versioned `BWSY` binary snapshot.
+/// Never includes `Options.headers`, HTTP `RequestId`s, timers, backoff state, or SSE handles.
+pub fn Room.save_bytes<S: web.Wire + std.Clone, Op: web.Wire + std.Clone, Event>(
+    r: Room<S, Op, Event>,
+    o: PersistOptions = PersistOptions {},
+) -> Vec<u8> {
+    let rid = effective_room_id(r, o)
+    let s = r.inner.to_snapshot()
+    let out = web.WireOut.with_capacity(96u64 + rid.len() + s.pending.len() * 16u64)
+    out.u32(PERSIST_MAGIC)
+    out.u8(PERSIST_VERSION)
+    out.u32(o.schema_version)
+    out.u64(persist_wire_schema<S, Op>())
+    out.str(rid)
+    out.u64(s.client_id.hi)
+    out.u64(s.client_id.lo)
+    out.u64(s.entity_counter)
+    out.u64(s.gen)
+    out.u64(s.base_seq)
+    out.u64(s.pulled_through)
+    out.u64(s.pushed_through)
+    out.u64(s.next_op_id)
+    out.bool(s.needs_refresh)
+    out.bool(s.need_snapshot)
+    web.Wire.put<S>(s.base, mut out)
+    let np = if s.pending.len() > MAX_PERSIST_PENDING { MAX_PERSIST_PENDING } else { s.pending.len() }
+    out.u32(np.to_u32())
+    for i in 0..np {
+        out.u64(s.pending[i].id.raw)
+        web.Wire.put<Op>(s.pending[i].op, mut out)
+        out.bool(s.pending[i].acked)
+    }
+    out.into_vec()
+}
+
+priv fn decode_snapshot<S: web.Wire, Op: web.Wire>(
+    bytes: [u8],
+    want_room: str,
+    want_schema: u32,
+    cfg: sync.RoomConfig,
+) -> Result<sync.RoomSnapshot<S, Op>, PersistError> {
+    if bytes.len() > MAX_PERSIST_BYTES { return .Err(.Corrupt) }
+    let src = web.WireIn.new(bytes)
+    let .Ok(magic) = try { src.u32()? } else { return .Err(.BadMagic) }
+    if magic != PERSIST_MAGIC { return .Err(.BadMagic) }
+    let .Ok(ver) = try { src.u8()? } else { return .Err(.Corrupt) }
+    if ver != PERSIST_VERSION { return .Err(.UnsupportedVersion { got: ver }) }
+    let .Ok(schema_ver) = try { src.u32()? } else { return .Err(.Corrupt) }
+    if schema_ver != want_schema {
+        return .Err(.SchemaVersionMismatch { expected: want_schema, got: schema_ver })
+    }
+    let .Ok(ws) = try { src.u64()? } else { return .Err(.Corrupt) }
+    if ws != persist_wire_schema<S, Op>() { return .Err(.WireSchemaMismatch) }
+    let .Ok(room_id) = try { src.str()? } else { return .Err(.Corrupt) }
+    if room_id != want_room { return .Err(.RoomMismatch) }
+
+    let .Ok(snap) = try { decode_snapshot_body<S, Op>(mut src, cfg)? } else {
+        return .Err(.Corrupt)
+    }
+    if src.remaining() != 0u64 { return .Err(.Corrupt) }
+    .Ok(move snap)
+}
+
+priv fn decode_snapshot_body<S: web.Wire, Op: web.Wire>(
+    mut src: web.WireIn,
+    cfg: sync.RoomConfig,
+) -> sync.RoomSnapshot<S, Op> fails { web.WireError } {
+    let cid_hi = src.u64()?
+    let cid_lo = src.u64()?
+    let entity_counter = src.u64()?
+    let gen = src.u64()?
+    let base_seq = src.u64()?
+    let pulled_through = src.u64()?
+    let raw_pushed = src.u64()?
+    let raw_next_op = src.u64()?
+    let needs_refresh = src.bool()?
+    let need_snapshot = src.bool()?
+    let base = web.Wire.take<S>(mut src)?
+    let np = src.u32()?.to_u64()
+    if np > MAX_PERSIST_PENDING { fail .BadData }
+    if np > src.remaining() / MIN_PENDING_BYTES { fail .UnexpectedEof }
+
+    let pending = Vec.with_capacity<sync.Pending<Op>>(np)
+    let prev_id: u64 = 0u64
+    for _i in 0..np {
+        let id_raw = src.u64()?
+        if id_raw == 0u64 || id_raw <= prev_id || id_raw == 0xffff_ffff_ffff_ffffu64 {
+            fail .BadData
+        }
+        prev_id = id_raw
+        let op = web.Wire.take<Op>(mut src)?
+        let acked = src.bool()?
+        pending.push(sync.Pending { id: sync.OpId.new(id_raw), op: move op, acked })
+    }
+
+    // Match sync.Room.restore: never let pushed_through lag pulled_through once in-flight clears.
+    let pushed_through = if pulled_through > raw_pushed { pulled_through } else { raw_pushed }
+    if pushed_through == 0xffff_ffff_ffff_ffffu64 { fail .BadData }
+    let max_seen = if prev_id > pushed_through { prev_id } else { pushed_through }
+    let floor = max_seen + 1u64
+    let next_op_id = if raw_next_op < floor { floor } else { raw_next_op }
+
+    sync.RoomSnapshot<S, Op> {
+        client_id: sync.ClientId.new(cid_hi, cid_lo),
+        entity_counter,
+        config: cfg,
+        base: move base,
+        pending: move pending,
+        next_op_id,
+        needs_refresh,
+        gen,
+        base_seq,
+        pulled_through,
+        pushed_through,
+        wanted_seq: base_seq,
+        pull_dirty: true,
+        need_snapshot,
+        next_attempt: 1u64,
+        in_flight_push: .None,
+        in_flight_pull: .None,
+        live_kind: 0u8,
+        live_attempt: 0u64,
+        push_failures: 0u32,
+        pull_failures: 0u32,
+        live_failures: 0u32,
+        push_backoff: false,
+        pull_backoff: false,
+        last_error: .None,
+        pause_kind: 0u8,
+        pause_error: .None,
+        pause_schema: 0u32,
+    }
+}
+
+/// Validates and restores a snapshot produced by `Room.save_bytes`.
+///
+/// Re-derives the optimistic view by replaying `pending` onto the confirmed `base`, resets any
+/// previously in-flight ops back to queued (preserving `client_id` and each `OpId` for idempotent
+/// server deduplication), and guarantees `next_op_id > max(pending OpId, pushed_through)`.
+///
+/// If `Room.mount` has already been called, aborts stale pre-restore HTTP requests and immediately
+/// restarts sync (flushing queued ops and pulling from the restored cursor). If `Room.mount` has
+/// not been called yet, leaves `c` untouched and preserves the restored state when `mount` runs.
+pub fn Room.restore_bytes<
+    S: web.Wire + std.Clone + std.Storable,
+    Op: web.Wire + std.Clone + std.Storable + std.Json + sync.Apply<S>,
+    Event,
+    M,
+>(
+    mut r: Room<S, Op, Event>,
+    bytes: [u8],
+    mut c: web.Cmds<M>,
+    o: PersistOptions = PersistOptions {},
+) -> Result<RestoreOutcome, PersistError> {
+    let want_room = effective_room_id(r, o)
+    let snap = match decode_snapshot<S, Op>(bytes, want_room, o.schema_version, r.config) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+
+    if r.has_local_edits || r.inner.pending_len() > 0u64 {
+        return .Ok(.SkippedDirty)
+    }
+    let cur_gen = r.inner.gen()
+    let cur_seq = r.inner.base_seq()
+    if r.has_server_state {
+        if cur_gen != 0u64 && snap.gen != 0u64 && cur_gen != snap.gen {
+            return .Ok(.SkippedStale)
+        }
+        if cur_seq > snap.base_seq || (cur_seq == snap.base_seq && snap.pending.is_empty()) {
+            return .Ok(.SkippedStale)
+        }
+    } else if snap.pending.is_empty() && cur_gen == snap.gen && cur_seq > snap.base_seq {
+        return .Ok(.SkippedStale)
+    }
+
+    if r.push_req is .Some((_, id)) { c.abort(id); r.push_req = .None }
+    if r.pull_req is .Some((_, id)) { c.abort(id); r.pull_req = .None }
+    r.live_attempt = .None
+    r.timers.clear()
+    r.inner = sync.Room.from_snapshot<S, Op, Event>(move snap)
+    r.restored = true
+    r.saved_rev = r.persist_rev
+    if r.started {
+        let st = r.inner.start()
+        let _ = apply_step(mut r, move st, mut c)
+    }
+    .Ok(.Applied)
+}
+
+/// Issues an IndexedDB read for this room's persisted snapshot.
+/// Receive the reply via `Subs.idb(reply_key, ...)` and pass `.Ok(.Value(.Some(bytes)))` to
+/// `Room.restore_bytes`.
+pub fn Room.load_cmd<S, Op, Event, M>(
+    _r: Room<S, Op, Event>,
+    reply_key: str,
+    db: str,
+    key: str,
+    mut c: web.Cmds<M>,
+    o: PersistOptions = PersistOptions {},
+) {
+    c.idb_get(reply_key, db, key, o.idb)
+}
+
+/// Encodes this room's durable state and queues an IndexedDB `put` under `(db, key)`.
+/// Returns the `persist_rev` captured by this write; pass it to `Room.mark_saved(rev)` once
+/// `Subs.idb(reply_key, ...)` delivers `.Ok(.Ok)`. Pass `""` for `reply_key` to suppress the reply.
+pub fn Room.save_cmd<S: web.Wire + std.Clone, Op: web.Wire + std.Clone, Event, M>(
+    r: Room<S, Op, Event>,
+    reply_key: str,
+    db: str,
+    key: str,
+    mut c: web.Cmds<M>,
+    o: PersistOptions = PersistOptions {},
+) -> u64 {
+    let bytes = r.save_bytes(o)
+    c.idb_put(reply_key, db, key, bytes, o.idb)
+    r.persist_rev
+}
+
+/// Monotonic counter incremented whenever the room's durable state changes (local `submit`,
+/// `next_entity_id`, accepted `PushReply`, state-advancing `PullReply`, or `reset`).
+pub fn Room.persist_rev<S, Op, Event>(r: Room<S, Op, Event>) -> u64 {
+    r.persist_rev
+}
+
+/// Returns `true` when durable state has changed since the last `Room.mark_saved` or `restore_bytes`.
+pub fn Room.is_dirty<S, Op, Event>(r: Room<S, Op, Event>) -> bool {
+    r.persist_rev != r.saved_rev
+}
+
+/// Records that `rev` (returned by `Room.save_cmd` or `Room.persist_rev`) has been durably saved.
+/// Ignores stale or out-of-range revisions so newer edits made while a write was in flight stay dirty.
+pub fn Room.mark_saved<S, Op, Event>(mut r: Room<S, Op, Event>, rev: u64) {
+    if rev > r.saved_rev && rev <= r.persist_rev {
+        r.saved_rev = rev
+    }
+}

@@ -6280,4 +6280,483 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (39/39 groups passed)");
+// ── 40. blood-host: HC_IDB (35) -> HK_IDB_REPLY (44) binary IndexedDB KV ──
+{
+  const { createHost } = await import("./blood-host.js");
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const mkW = () => {
+    const buf = [];
+    const push = (u8) => { for (const b of u8) buf.push(b); };
+    const api = {
+      u8(v) { buf.push(v & 255); return api; },
+      u32(v) { const a = new Uint8Array(4); new DataView(a.buffer).setUint32(0, v >>> 0, true); push(a); return api; },
+      bytes(u8) { api.u32(u8.byteLength); push(u8); return api; },
+      str(s) { return api.bytes(te.encode(s)); },
+      done() { return new Uint8Array(buf); },
+    };
+    return api;
+  };
+  const decodeIdb = (u8) => {
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    let p = 0;
+    const u8r = () => u8[p++];
+    const u32 = () => { const v = dv.getUint32(p, true); p += 4; return v; };
+    const bytes = () => { const n = u32(); const s = u8.slice(p, p + n); p += n; return s; };
+    const str = () => td.decode(bytes());
+    const tag = u8r();
+    let out;
+    if (tag === 0) out = { kind: "none" };
+    else if (tag === 1) out = { kind: "some", bytes: bytes() };
+    else if (tag === 2) out = { kind: "ok" };
+    else if (tag === 3) {
+      const n = u32();
+      const keys = [];
+      for (let i = 0; i < n; i++) keys.push(str());
+      out = { kind: "keys", keys };
+    }
+    else if (tag === 4) out = { kind: "err", err: "Unavailable" };
+    else if (tag === 5) out = { kind: "err", err: "QuotaExceeded" };
+    else if (tag === 6) out = { kind: "err", err: "Blocked" };
+    else if (tag === 7) out = { kind: "err", err: "Aborted" };
+    else if (tag === 8) out = { kind: "err", err: "Invalid" };
+    else if (tag === 9) out = { kind: "err", err: "Failed", msg: str() };
+    else throw new Error(`unexpected HK_IDB_REPLY tag ${tag}`);
+    assert.equal(p, u8.byteLength, "no trailing bytes in HK_IDB_REPLY");
+    return out;
+  };
+  const flush = async (n = 12) => {
+    for (let i = 0; i < n; i++) await Promise.resolve();
+  };
+  const domErr = (name, message = name) => Object.assign(new Error(message), { name });
+
+  // Faithful minimal in-memory fake IndexedDB supporting transactional staging/rollback,
+  // manual tx.oncomplete gating, UTF-16 code-unit cursor ordering, onblocked, and onversionchange.
+  const makeFakeIdb = () => {
+    const backing = new Map(); // dbName -> Map<storeName, Map<string, any>>
+    const state = {
+      openCount: 0,
+      conns: [],
+      holdCommits: false,
+      pendingCommits: [],
+      holdOpen: false,
+      pendingOpens: [],
+      failOpenSync: null,
+      failOpenAsync: null,
+      blockNextOpen: false,
+      blockThenSucceed: false,
+      failPutKey: null, // { key, err }
+      abortNextTx: null,
+    };
+    const cmpUtf16 = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+    const factory = {
+      open(name, _ver) {
+        state.openCount++;
+        if (state.failOpenSync) {
+          const e = state.failOpenSync;
+          state.failOpenSync = null;
+          throw e;
+        }
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+        const run = () => {
+          if (state.failOpenAsync) {
+            req.error = state.failOpenAsync;
+            state.failOpenAsync = null;
+            req.onerror?.({ target: req });
+            return;
+          }
+          const makeConn = () => {
+            let stores = backing.get(name);
+            const isNew = !stores;
+            if (!stores) { stores = new Map(); backing.set(name, stores); }
+            const conn = {
+              name,
+              closed: false,
+              onversionchange: null,
+              onclose: null,
+              objectStoreNames: { contains: (s) => stores.has(s) },
+              createObjectStore(s) {
+                if (!stores.has(s)) stores.set(s, new Map());
+                return {};
+              },
+              close() { conn.closed = true; },
+              transaction(storeName, mode) {
+                if (conn.closed) throw domErr("InvalidStateError", "closed");
+                const real = stores.get(storeName);
+                if (!real) throw domErr("NotFoundError", "missing store");
+                const stage = mode === "readwrite" ? new Map(real) : real;
+                const tx = {
+                  error: null,
+                  oncomplete: null,
+                  onabort: null,
+                  onerror: null,
+                  abort() { doAbort(tx.error || domErr("AbortError")); },
+                  objectStore() { return os; },
+                };
+                let aborted = false, completed = false, pending = 0, scheduled = false;
+                const doAbort = (err) => {
+                  if (aborted || completed) return;
+                  aborted = true;
+                  tx.error = err;
+                  queueMicrotask(() => tx.onabort?.({ target: tx }));
+                };
+                const maybeFinish = () => {
+                  if (aborted || completed || pending > 0 || scheduled) return;
+                  scheduled = true;
+                  const commit = () => {
+                    if (aborted || completed) return;
+                    if (state.abortNextTx) {
+                      const e = state.abortNextTx;
+                      state.abortNextTx = null;
+                      doAbort(e);
+                      return;
+                    }
+                    completed = true;
+                    if (mode === "readwrite") {
+                      real.clear();
+                      for (const [k, v] of stage) real.set(k, v);
+                    }
+                    tx.oncomplete?.({ target: tx });
+                  };
+                  if (mode === "readwrite" && state.holdCommits) {
+                    state.pendingCommits.push(commit);
+                  } else {
+                    queueMicrotask(commit);
+                  }
+                };
+                const enqueue = (fn) => {
+                  const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  pending++;
+                  queueMicrotask(() => {
+                    pending--;
+                    if (aborted) return;
+                    try {
+                      r.result = fn();
+                      r.onsuccess?.({ target: r });
+                    } catch (err) {
+                      r.error = err;
+                      r.onerror?.({ target: r });
+                      tx.onerror?.({ target: r });
+                      doAbort(err);
+                      return;
+                    }
+                    maybeFinish();
+                  });
+                  return r;
+                };
+                const os = {
+                  get(k) { return enqueue(() => stage.get(k)); },
+                  put(v, k) {
+                    return enqueue(() => {
+                      if (state.failPutKey && state.failPutKey.key === k) {
+                        const e = state.failPutKey.err;
+                        state.failPutKey = null;
+                        throw e;
+                      }
+                      stage.set(k, v instanceof Uint8Array ? v.slice() : v);
+                      return k;
+                    });
+                  },
+                  delete(k) { return enqueue(() => { stage.delete(k); return undefined; }); },
+                  clear() { return enqueue(() => { stage.clear(); return undefined; }); },
+                  openKeyCursor(range) {
+                    const r = { result: null, error: null, onsuccess: null, onerror: null };
+                    const keys = [...stage.keys()].sort((a, b) => {
+                      if (typeof a === typeof b) return cmpUtf16(a, b);
+                      return typeof a === "string" ? -1 : 1;
+                    }).filter((k) => {
+                      if (!range) return true;
+                      if (range.lower !== undefined) {
+                        if (typeof k !== "string") return true; // non-strings (e.g. arrays) sort after strings
+                        return range.lowerOpen ? k > range.lower : k >= range.lower;
+                      }
+                      return true;
+                    });
+                    let idx = 0;
+                    const step = () => {
+                      pending++;
+                      queueMicrotask(() => {
+                        pending--;
+                        if (aborted) return;
+                        if (idx >= keys.length) {
+                          r.result = null;
+                          r.onsuccess?.({ target: r });
+                          maybeFinish();
+                          return;
+                        }
+                        const k = keys[idx++];
+                        let continued = false;
+                        r.result = { key: k, continue() { continued = true; step(); } };
+                        r.onsuccess?.({ target: r });
+                        if (!continued) maybeFinish();
+                      });
+                    };
+                    step();
+                    return r;
+                  },
+                };
+                // Empty batch still commits on the next microtask.
+                queueMicrotask(maybeFinish);
+                return tx;
+              },
+            };
+            state.conns.push(conn);
+            return { conn, isNew };
+          };
+          if (state.blockNextOpen) {
+            state.blockNextOpen = false;
+            const thenOk = state.blockThenSucceed;
+            state.blockThenSucceed = false;
+            req.onblocked?.({ target: req });
+            if (thenOk) {
+              queueMicrotask(() => {
+                const { conn, isNew } = makeConn();
+                req.result = conn;
+                if (isNew) req.onupgradeneeded?.({ target: req });
+                req.onsuccess?.({ target: req });
+              });
+            }
+            return;
+          }
+          const { conn, isNew } = makeConn();
+          req.result = conn;
+          if (isNew) req.onupgradeneeded?.({ target: req });
+          req.onsuccess?.({ target: req });
+        };
+        if (state.holdOpen) state.pendingOpens.push(run);
+        else queueMicrotask(run);
+        return req;
+      },
+    };
+    return { factory, state, backing };
+  };
+
+  const origIdbDesc = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  const origRangeDesc = Object.getOwnPropertyDescriptor(globalThis, "IDBKeyRange");
+  const setGlobal = (k, desc) => Object.defineProperty(globalThis, k, { configurable: true, ...desc });
+  const restoreGlobal = (k, desc) => {
+    if (desc) Object.defineProperty(globalThis, k, desc);
+    else delete globalThis[k];
+  };
+
+  const mkHost = () => {
+    const sent = [];
+    const ctrl = { gen: 1, mounted: true };
+    const hx = createHost({
+      root: {},
+      nodeByKey: () => null,
+      isMounted: () => ctrl.mounted,
+      isCurrentGen: (g) => g === ctrl.gen,
+      sendHost: (kind, key, pl) => sent.push({ kind, key, pl: pl.slice() }),
+    });
+    return { hx, sent, ctrl };
+  };
+
+  const MAX = 16_777_216;
+  const cmdGet = (rk, db, key, store = "kv", max = MAX) => mkW().str(rk).u8(0).str(db).str(store).str(key).u32(max).done();
+  const cmdPut = (rk, db, key, val, store = "kv") => mkW().str(rk).u8(1).str(db).str(store).str(key).bytes(val).done();
+  const cmdDel = (rk, db, key, store = "kv") => mkW().str(rk).u8(2).str(db).str(store).str(key).done();
+  const cmdBatch = (rk, db, ops, store = "kv") => {
+    const w = mkW().str(rk).u8(3).str(db).str(store).u32(ops.length);
+    for (const op of ops) {
+      if (op[0] === "put") w.u8(0).str(op[1]).bytes(op[2]);
+      else w.u8(1).str(op[1]);
+    }
+    return w.done();
+  };
+  const cmdKeys = (rk, db, prefix = "", limit = 4096, store = "kv") => mkW().str(rk).u8(4).str(db).str(store).str(prefix).u32(limit).done();
+  const cmdClear = (rk, db, store = "kv") => mkW().str(rk).u8(5).str(db).str(store).done();
+
+  try {
+    const { factory, state, backing } = makeFakeIdb();
+    setGlobal("indexedDB", { value: factory, writable: true });
+    setGlobal("IDBKeyRange", { value: { lowerBound: (lower, lowerOpen = false) => ({ lower, lowerOpen }) }, writable: true });
+
+    const { hx, sent } = mkHost();
+    const run = async (frame) => {
+      sent.length = 0;
+      hx.exec(35, frame, 1);
+      assert.equal(sent.length, 0, "HK_IDB_REPLY must never fire synchronously");
+      await flush();
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].kind, 44);
+      return { key: sent[0].key, res: decodeIdb(sent[0].pl) };
+    };
+
+    // 40a. Binary put/get (0x00 & 0xff), missing vs empty Uint8Array(0), max_bytes, delete.
+    const bin = new Uint8Array([0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, 0x00]);
+    assert.deepEqual((await run(cmdGet("g0", "db1", "missing"))).res, { kind: "none" });
+    assert.deepEqual((await run(cmdPut("p1", "db1", "bin", bin))).res, { kind: "ok" });
+    assert.deepEqual((await run(cmdPut("p2", "db1", "empty", new Uint8Array(0)))).res, { kind: "ok" });
+    assert.deepEqual((await run(cmdGet("g1", "db1", "bin"))).res, { kind: "some", bytes: bin });
+    assert.deepEqual((await run(cmdGet("g2", "db1", "empty"))).res, { kind: "some", bytes: new Uint8Array(0) });
+    assert.deepEqual((await run(cmdGet("g3", "db1", "bin", "kv", 3))).res, { kind: "err", err: "Invalid" });
+    assert.deepEqual((await run(cmdDel("d1", "db1", "bin"))).res, { kind: "ok" });
+    assert.deepEqual((await run(cmdGet("g4", "db1", "bin"))).res, { kind: "none" });
+    assert.equal(state.openCount, 1, "DB handle is cached across operations");
+
+    // 40b. Fire-and-forget (empty reply_key) commits without emitting sendHost.
+    sent.length = 0;
+    hx.exec(35, cmdPut("", "db1", "ff", new Uint8Array([42])), 1);
+    await flush();
+    assert.equal(sent.length, 0);
+    assert.deepEqual((await run(cmdGet("gff", "db1", "ff"))).res, { kind: "some", bytes: new Uint8Array([42]) });
+
+    // 40c. Atomic batch commit and rollback on failure (QuotaExceededError).
+    assert.deepEqual((await run(cmdBatch("b1", "db1", [
+      ["put", "k1", new Uint8Array([1])],
+      ["put", "k2", new Uint8Array([2])],
+      ["del", "ff"],
+    ]))).res, { kind: "ok" });
+    assert.deepEqual((await run(cmdGet("gk1", "db1", "k1"))).res, { kind: "some", bytes: new Uint8Array([1]) });
+    assert.deepEqual((await run(cmdGet("gff2", "db1", "ff"))).res, { kind: "none" });
+
+    state.failPutKey = { key: "k_boom", err: domErr("QuotaExceededError") };
+    assert.deepEqual((await run(cmdBatch("b2", "db1", [
+      ["put", "k1", new Uint8Array([99])],
+      ["del", "k2"],
+      ["put", "k_boom", new Uint8Array([3])],
+    ]))).res, { kind: "err", err: "QuotaExceeded" });
+    // Rolled back completely!
+    assert.deepEqual((await run(cmdGet("gk1b", "db1", "k1"))).res, { kind: "some", bytes: new Uint8Array([1]) });
+    assert.deepEqual((await run(cmdGet("gk2b", "db1", "k2"))).res, { kind: "some", bytes: new Uint8Array([2]) });
+    assert.deepEqual((await run(cmdGet("gkb", "db1", "k_boom"))).res, { kind: "none" });
+
+    // Explicit tx abort -> Aborted.
+    state.abortNextTx = domErr("AbortError");
+    assert.deepEqual((await run(cmdPut("pa", "db1", "k1", new Uint8Array([77])))).res, { kind: "err", err: "Aborted" });
+    assert.deepEqual((await run(cmdGet("gk1c", "db1", "k1"))).res, { kind: "some", bytes: new Uint8Array([1]) });
+
+    // 40d. keys() with prefix, empty prefix, limit (incl. 0), and \uffff edge cases (with & without IDBKeyRange).
+    assert.deepEqual((await run(cmdClear("cl0", "db1"))).res, { kind: "ok" });
+    const keySet = ["a", "a\uffff", "a\uffff0", "a\uffff\uffff", "b", "room:1", "room:2", "\uffff", "\uffff\uffff"];
+    assert.deepEqual((await run(cmdBatch("bk", "db1", keySet.map((k) => ["put", k, new Uint8Array([1])])))).res, { kind: "ok" });
+    // Also inject a non-string key to ensure lowerBound("\uffff") stops cleanly before it.
+    backing.get("db1").get("kv").set(["arr"], new Uint8Array([9]));
+
+    for (const withRange of [true, false]) {
+      setGlobal("IDBKeyRange", {
+        value: withRange ? { lowerBound: (lower, lowerOpen = false) => ({ lower, lowerOpen }) } : undefined,
+        writable: true,
+      });
+      assert.deepEqual((await run(cmdKeys("ka", "db1", ""))).res, { kind: "keys", keys: keySet });
+      assert.deepEqual((await run(cmdKeys("kr", "db1", "room:"))).res, { kind: "keys", keys: ["room:1", "room:2"] });
+      assert.deepEqual((await run(cmdKeys("kf1", "db1", "a"))).res, { kind: "keys", keys: ["a", "a\uffff", "a\uffff0", "a\uffff\uffff"] });
+      assert.deepEqual((await run(cmdKeys("kf2", "db1", "a\uffff"))).res, { kind: "keys", keys: ["a\uffff", "a\uffff0", "a\uffff\uffff"] });
+      assert.deepEqual((await run(cmdKeys("kf3", "db1", "\uffff"))).res, { kind: "keys", keys: ["\uffff", "\uffff\uffff"] });
+      assert.deepEqual((await run(cmdKeys("kl", "db1", "a", 2))).res, { kind: "keys", keys: ["a", "a\uffff"] });
+      assert.deepEqual((await run(cmdKeys("kl0", "db1", "a", 0))).res, { kind: "keys", keys: [] });
+    }
+    setGlobal("IDBKeyRange", { value: { lowerBound: (lower, lowerOpen = false) => ({ lower, lowerOpen }) }, writable: true });
+
+    // 40e. tx.oncomplete gating: no reply until commit fires.
+    state.holdCommits = true;
+    sent.length = 0;
+    hx.exec(35, cmdPut("gate", "db1", "gated", new Uint8Array([5])), 1);
+    await flush();
+    assert.equal(sent.length, 0, "must wait for tx.oncomplete, not req.onsuccess");
+    assert.equal(state.pendingCommits.length, 1);
+    state.holdCommits = false;
+    state.pendingCommits.shift()();
+    await flush();
+    assert.equal(sent.length, 1);
+    assert.deepEqual(decodeIdb(sent[0].pl), { kind: "ok" });
+
+    // 40f. Wasm-buffer mutation AND ArrayBuffer detach before async open/tx completes.
+    state.holdOpen = true;
+    const rawFrame = cmdPut("mut", "db_mut", "k", new Uint8Array([0x11, 0x22, 0x33, 0xff]));
+    const ab = new ArrayBuffer(rawFrame.byteLength);
+    const view = new Uint8Array(ab);
+    view.set(rawFrame);
+    sent.length = 0;
+    hx.exec(35, view, 1);
+    view.fill(0xaa); // mutate immediately
+    structuredClone(ab, { transfer: [ab] }); // detach immediately (simulates Wasm memory.grow)
+    assert.equal(ab.byteLength, 0);
+    state.holdOpen = false;
+    while (state.pendingOpens.length) state.pendingOpens.shift()();
+    await flush();
+    assert.equal(sent.length, 1);
+    assert.deepEqual(decodeIdb(sent[0].pl), { kind: "ok" });
+    assert.deepEqual((await run(cmdGet("gmut", "db_mut", "k"))).res, {
+      kind: "some",
+      bytes: new Uint8Array([0x11, 0x22, 0x33, 0xff]),
+    });
+
+    // 40g. onblocked -> Blocked, late onsuccess closes dangling handle, retry succeeds.
+    state.blockNextOpen = true;
+    state.blockThenSucceed = true;
+    const beforeConns = state.conns.length;
+    assert.deepEqual((await run(cmdGet("blk", "db_blk", "k"))).res, { kind: "err", err: "Blocked" });
+    await flush();
+    assert.equal(state.conns.length, beforeConns + 1);
+    assert.equal(state.conns[beforeConns].closed, true, "late onsuccess after onblocked must close connection");
+    assert.deepEqual((await run(cmdGet("blk2", "db_blk", "k"))).res, { kind: "none" });
+
+    // 40h. onversionchange closes & evicts, next op reopens; onclose also evicts.
+    const db1Conn = state.conns.find((c) => c.name === "db1" && !c.closed);
+    const opensBefore = state.openCount;
+    db1Conn.onversionchange();
+    assert.equal(db1Conn.closed, true);
+    assert.deepEqual((await run(cmdGet("reopen", "db1", "gated"))).res, { kind: "some", bytes: new Uint8Array([5]) });
+    assert.equal(state.openCount, opensBefore + 1);
+
+    // 40i. SecurityError (sync throw, async error, throwing getter) and missing indexedDB -> Unavailable.
+    state.failOpenSync = domErr("SecurityError");
+    assert.deepEqual((await run(cmdGet("sec1", "db_sec", "k"))).res, { kind: "err", err: "Unavailable" });
+    state.failOpenAsync = domErr("SecurityError");
+    assert.deepEqual((await run(cmdGet("sec2", "db_sec", "k"))).res, { kind: "err", err: "Unavailable" });
+    // Evicted after failure, so next open succeeds.
+    assert.deepEqual((await run(cmdGet("sec3", "db_sec", "k"))).res, { kind: "none" });
+
+    setGlobal("indexedDB", { get() { throw domErr("SecurityError"); } });
+    assert.deepEqual((await run(cmdGet("sec4", "db1", "k"))).res, { kind: "err", err: "Unavailable" });
+    setGlobal("indexedDB", { value: undefined, writable: true });
+    assert.deepEqual((await run(cmdGet("sec5", "db1", "k"))).res, { kind: "err", err: "Unavailable" });
+    setGlobal("indexedDB", { value: factory, writable: true });
+
+    // 40j. Invalid frames: IDB_OP_INVALID (255), empty db/key, truncated, trailing, unknown op, missing store.
+    assert.deepEqual((await run(mkW().str("i1").u8(255).done())).res, { kind: "err", err: "Invalid" });
+    assert.deepEqual((await run(cmdGet("i2", "", "k"))).res, { kind: "err", err: "Invalid" });
+    assert.deepEqual((await run(cmdPut("i3", "db1", "", new Uint8Array([1])))).res, { kind: "err", err: "Invalid" });
+    assert.deepEqual((await run(mkW().str("i4").u8(99).str("db1").str("kv").done())).res, { kind: "err", err: "Invalid" });
+    const withTrail = new Uint8Array([...cmdClear("i5", "db1"), 0]);
+    assert.deepEqual((await run(withTrail)).res, { kind: "err", err: "Invalid" });
+    const trunc = cmdClear("i6", "db1").slice(0, -1);
+    assert.deepEqual((await run(trunc)).res, { kind: "err", err: "Invalid" });
+    const missStore = (await run(cmdGet("i7", "db1", "k", "other_store"))).res;
+    assert.equal(missStore.kind, "err");
+    assert.equal(missStore.err, "Failed");
+
+    // 40k. No reply after dispose (stop(), unmount, or gen bump); shared DB stays open for sibling island.
+    const h2 = mkHost();
+    state.holdCommits = true;
+    h2.hx.exec(35, cmdPut("d_stop", "db1", "s1", new Uint8Array([1])), 1);
+    await flush();
+    h2.hx.stop();
+    state.holdCommits = false;
+    while (state.pendingCommits.length) state.pendingCommits.shift()();
+    await flush();
+    assert.equal(h2.sent.length, 0, "no reply after hx.stop()");
+
+    const h3 = mkHost();
+    state.holdCommits = true;
+    h3.hx.exec(35, cmdPut("d_gen", "db1", "s2", new Uint8Array([2])), 1);
+    await flush();
+    h3.ctrl.gen = 2;
+    state.holdCommits = false;
+    while (state.pendingCommits.length) state.pendingCommits.shift()();
+    await flush();
+    assert.equal(h3.sent.length, 0, "no reply after gen bump");
+
+    // Original island still reads from shared db1 without reopening.
+    const opensAfterDispose = state.openCount;
+    assert.deepEqual((await run(cmdGet("alive", "db1", "s1"))).res, { kind: "some", bytes: new Uint8Array([1]) });
+    assert.equal(state.openCount, opensAfterDispose);
+  } finally {
+    restoreGlobal("indexedDB", origIdbDesc);
+    restoreGlobal("IDBKeyRange", origRangeDesc);
+  }
+}
+
+console.log("ok: test-v4.mjs (40/40 groups passed)");
