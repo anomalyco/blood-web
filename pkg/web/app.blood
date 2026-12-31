@@ -355,9 +355,9 @@ priv fn run_commit<S: Storable, M, P>(
 priv fn run_event<S: Storable, M: Storable, P>(
     mut entry: MountEntry,
     app: App<S, M, P>,
-    input: [u8],
+    move input: Vec<u8>,
 ) -> Vec<u8> {
-    let .Ok(ev) = try { decode_in_event(input)? } else { return [] }
+    let .Ok(ev) = try { decode_in_event(move input)? } else { return [] }
     let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return [] }
 
     let routed: Vec<M> = []
@@ -713,7 +713,7 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
     } else if b.op == web.internal.HOST_COMMIT {
         b.table.last_out = run_host_commit(mut b.table.islands[idx], app, b.input)
     } else if b.op == web.internal.HOST_EVENT {
-        b.table.last_out = run_event(mut b.table.islands[idx], app, b.input)
+        b.table.last_out = run_event(mut b.table.islands[idx], app, std.mem.take(mut b.input))
     } else if b.op == web.internal.HOST_FRAME {
         if app.tick_fn is .Some(tf) && app.tick_hooks is .Some(th) {
             let sbox = b.table.islands[idx].state_box

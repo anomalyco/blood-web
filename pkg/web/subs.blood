@@ -119,7 +119,7 @@ priv fn subs_finish_route<M>(move sub: Subs<M>) -> Vec<M> {
 priv const MAX_RESP_HEADERS: u64 = 64u64
 priv const MAX_RESP_HEADER_BYTES: u64 = 16384u64
 
-priv fn decode_fetch_headers(mut r: WireIn) -> Vec<(str, str)> {
+priv fn decode_fetch_headers(move r: WireIn) -> Vec<(str, str)> {
     if r.remaining() < 2u64 { return [] }
     let raw_n = (r.u16() ?? 0u16).to_u64()
     let n = if raw_n > MAX_RESP_HEADERS { MAX_RESP_HEADERS } else { raw_n }
@@ -137,13 +137,15 @@ priv fn decode_fetch_headers(mut r: WireIn) -> Vec<(str, str)> {
 }
 
 priv fn decode_fetch_payload(payload: [u8]) -> Result<Response, NetError> {
-    let r = WireIn.new(payload)
+    // Reads in place: `payload` holds the whole body, so only the body itself is copied out.
+    let r = std.bytes.Reader.new(payload)
     let ok = r.u8() ?? 0u8
-    let status = r.u16() ?? 0u16
-    let body = r.bytes() ?? []
+    let status = r.u16_le() ?? 0u16
+    let n = r.u32_le() ?? 0u32
+    let body = (r.take(n.to_u64()) ?? []).to_vec()
     if ok == 1u8 {
         if status >= 200u16 && status < 300u16 {
-            let headers = decode_fetch_headers(mut r)
+            let headers = decode_fetch_headers(WireIn.new(payload[r.pos()..]))
             .Ok(Response { status, headers: move headers, body })
         } else {
             .Err(.Status(status, std.text.from_utf8_lossy(body)))
