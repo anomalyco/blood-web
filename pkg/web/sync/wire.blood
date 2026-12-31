@@ -100,7 +100,7 @@ priv fn take_req_pair(mut src: web.WireIn) -> Option<(sync.AttemptId, web.Reques
 
 impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Storable + sync.Apply<S>, Event: std.Storable> web.Wire for Room<S, Op, Event> {
     fn schema() -> u64 {
-        let h = web.wire_hash(web.FNV_OFFSET, "web.sync.Room.v3")
+        let h = web.wire_hash(web.FNV_OFFSET, "web.sync.Room.v4")
         web.wire_mix(web.wire_mix(h, web.Wire.schema<S>()), web.Wire.schema<Op>())
     }
 
@@ -127,6 +127,10 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         out.bool(r.has_server_state)
         out.bool(r.has_local_edits)
         out.bool(r.restored)
+        out.bool(r.persist_blocked)
+        out.u64(r.entity_seed.hi)
+        out.u64(r.entity_seed.lo)
+        out.u64(r.entity_counter)
 
         let s = r.inner.to_snapshot()
         out.u64(s.client_id.hi)
@@ -177,6 +181,8 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         out.u8(s.pause_kind)
         put_opt_err(s.pause_error, mut out)
         out.u32(s.pause_schema)
+        out.bool(s.awaiting_reconcile)
+        out.u64(s.restored_max_op_id)
     }
 
     fn take(mut src: web.WireIn) -> Self fails { web.WireError } {
@@ -205,6 +211,9 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         let has_server_state = src.bool()?
         let has_local_edits = src.bool()?
         let restored = src.bool()?
+        let persist_blocked = src.bool()?
+        let entity_seed = sync.ClientId.new(src.u64()?, src.u64()?)
+        let room_entity_counter = src.u64()?
 
         let cid = sync.ClientId.new(src.u64()?, src.u64()?)
         let entity_counter = src.u64()?
@@ -259,6 +268,8 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         let pause_kind = src.u8()?
         let pause_error = take_opt_err(mut src)?
         let pause_schema = src.u32()?
+        let awaiting_reconcile = src.bool()?
+        let restored_max_op_id = src.u64()?
         let snap = sync.RoomSnapshot<S, Op> {
             client_id: cid,
             entity_counter,
@@ -288,6 +299,8 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
             pause_kind,
             pause_error,
             pause_schema,
+            awaiting_reconcile,
+            restored_max_op_id,
         }
         let inner = sync.Room.from_snapshot<S, Op, Event>(move snap)
         Room {
@@ -307,6 +320,9 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
             has_server_state,
             has_local_edits,
             restored,
+            persist_blocked,
+            entity_seed,
+            entity_counter: room_entity_counter,
         }
     }
 }

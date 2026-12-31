@@ -56,6 +56,8 @@ pub fn Room.discard_head<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, 
     r.in_flight_pull = .None
     r.pulled_through = 0u64
     r.pushed_through = 0u64
+    r.awaiting_reconcile = false
+    r.restored_max_op_id = 0u64
     r.push_failures = 0u32
     r.push_backoff = false
     if r.pull_failures == 0u32 {
@@ -224,6 +226,8 @@ pub struct RoomSnapshot<S, Op> {
     pub pause_kind: u8,
     pub pause_error: Option<Error>,
     pub pause_schema: u32,
+    pub awaiting_reconcile: bool = false,
+    pub restored_max_op_id: u64 = 0u64,
 }
 
 /// Captures a [[RoomSnapshot]] without copying the derived optimistic cache.
@@ -271,6 +275,8 @@ pub fn Room.to_snapshot<S: std.Clone, Op: std.Clone, Event>(r: Room<S, Op, Event
         pause_kind,
         pause_error,
         pause_schema,
+        awaiting_reconcile: r.awaiting_reconcile,
+        restored_max_op_id: r.restored_max_op_id,
     }
 }
 
@@ -327,6 +333,8 @@ pub fn Room.from_snapshot<S: std.Clone, Op: Apply<S>, Event>(
         pull_backoff: snap.pull_backoff,
         last_error: snap.last_error,
         pause,
+        awaiting_reconcile: snap.awaiting_reconcile,
+        restored_max_op_id: snap.restored_max_op_id,
     }
 }
 
@@ -427,8 +435,11 @@ priv fn pump<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Event>, 
     if !(r.pause is .None) {
         return
     }
-    // 1. At most one ordered Push batch in flight at a time.
-    if r.in_flight_push.is_none() && !r.push_backoff {
+    if r.client_id.is_zero() {
+        return
+    }
+    // 1. At most one ordered Push batch in flight at a time (held while reconciling a restore).
+    if r.in_flight_push.is_none() && !r.push_backoff && !r.awaiting_reconcile {
         let cap: u64 = if r.config.max_batch == 0u64 { 1u64 } else { r.config.max_batch }
         let batch: Vec<PushOp<Op>> = r.overlay.collect_after(r.pushed_through, cap)
         if !batch.is_empty() {

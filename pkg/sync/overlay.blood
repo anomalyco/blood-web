@@ -420,3 +420,39 @@ pub fn Overlay.renumber_from<S, Op>(mut o: Overlay<S, Op>, start_id: u64) {
     }
     o.next_id = next
 }
+
+/// Ensures `next_id` stays strictly greater than `through` (saturating at `u64` max).
+pub fn Overlay.ensure_next_id_after<S, Op>(mut o: Overlay<S, Op>, through: u64) {
+    let floor: u64 = through.saturating_add(1u64)
+    if o.next_id < floor {
+        o.next_id = floor
+    }
+}
+
+/// Reconciles pending `OpId`s after restoring a persisted snapshot once the first `Pull` returns
+/// the server's `through` watermark (caller passes `floor = max(through, pushed_through)` and has
+/// already dropped restored ops with `id <= min(through, restored_max_op_id)`).
+///
+/// Surviving restored ops (`id <= restored_max_op_id`) keep their original `OpId`s for idempotent
+/// deduplication; post-restore ops (`id > restored_max_op_id`) are renumbered contiguously starting
+/// at `max(floor, max_surviving_restored_id) + 1`, and `next_id` is set to the next free ID.
+pub fn Overlay.reconcile_after_restore<S, Op>(
+    mut o: Overlay<S, Op>,
+    restored_max_op_id: u64,
+    floor: u64,
+) {
+    let cursor: u64 = floor
+    for i in 0u64..o.pending.len() {
+        let raw: u64 = o.pending[i].id.raw
+        if raw <= restored_max_op_id {
+            if raw > cursor {
+                cursor = raw
+            }
+        } else {
+            cursor = cursor.saturating_add(1u64)
+            o.pending[i].id = OpId { raw: cursor }
+            o.pending[i].acked = false
+        }
+    }
+    o.next_id = cursor.saturating_add(1u64)
+}

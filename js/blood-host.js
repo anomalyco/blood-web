@@ -90,6 +90,7 @@ const MAX_IDB_KEY = 1024;
 const MAX_IDB_VAL = 16_777_216;
 const MAX_IDB_BATCH = 1024;
 const MAX_IDB_KEYS = 4096;
+const IDB_OPEN_TIMEOUT_MS = 10_000;
 const IDB_OK = new Uint8Array([2]);
 const IDB_NONE = new Uint8Array([0]);
 const IDB_INVALID = new Uint8Array([8]);
@@ -139,6 +140,12 @@ function openIdb(idb, name, store) {
       reject(err);
       return;
     }
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      evict();
+      reject({ _bwBlocked: true });
+    }, IDB_OPEN_TIMEOUT_MS);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(store)) db.createObjectStore(store);
@@ -146,12 +153,14 @@ function openIdb(idb, name, store) {
     req.onblocked = () => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       evict();
       reject({ _bwBlocked: true });
     };
     req.onerror = () => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       evict();
       reject(req.error || new Error("open failed"));
     };
@@ -159,6 +168,7 @@ function openIdb(idb, name, store) {
       const db = req.result;
       if (settled) { try { db?.close?.(); } catch {} return; }
       settled = true;
+      clearTimeout(timer);
       db.onversionchange = () => {
         try { db.close(); } catch {}
         evict();
@@ -241,10 +251,11 @@ function parseIdbCmd(r) {
   return r.p === r.b.byteLength ? cmd : null;
 }
 
-function execIdb(cmd, send) {
+function execIdb(cmd, send, retried = false) {
   const idb = getIdbFactory();
   if (!idb) { send(new Uint8Array([4])); return; }
-  openIdb(idb, cmd.db, cmd.store).then((db) => {
+  const entry = openIdb(idb, cmd.db, cmd.store);
+  entry.then((db) => {
     if (!db.objectStoreNames.contains(cmd.store)) {
       send(encodeIdbErr({ name: "NotFoundError", message: "object store not found" }));
       return;
@@ -259,7 +270,11 @@ function execIdb(cmd, send) {
       tx = db.transaction(cmd.store, mode);
       os = tx.objectStore(cmd.store);
     } catch (err) {
-      if (err?.name === "InvalidStateError") getIdbCache(idb).delete(cmd.db);
+      if (err?.name === "InvalidStateError") {
+        const cache = getIdbCache(idb);
+        if (cache.get(cmd.db) === entry) cache.delete(cmd.db);
+        if (!retried) { execIdb(cmd, send, true); return; }
+      }
       send(encodeIdbErr(err));
       return;
     }

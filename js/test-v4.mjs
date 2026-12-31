@@ -6753,6 +6753,106 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     const opensAfterDispose = state.openCount;
     assert.deepEqual((await run(cmdGet("alive", "db1", "s1"))).res, { kind: "some", bytes: new Uint8Array([1]) });
     assert.equal(state.openCount, opensAfterDispose);
+
+    // 40l. InvalidStateError on db.transaction (closing-connection race):
+    // identity-checked cache eviction, reopen, and retry once; second failure returns error.
+    const staleConn = state.conns.find((c) => c.name === "db1" && !c.closed);
+    staleConn.closed = true; // closed without firing onversionchange/onclose yet
+    const opensBeforeRace = state.openCount;
+    // Two concurrent ops hit the same stale entry: first evicts & reopens, second must NOT evict
+    // the freshly opened replacement entry (so only 1 reopen total, not 2!).
+    sent.length = 0;
+    hx.exec(35, cmdGet("race1", "db1", "s1"), 1);
+    hx.exec(35, cmdGet("race2", "db1", "s1"), 1);
+    await flush(20);
+    assert.equal(sent.length, 2);
+    assert.deepEqual(decodeIdb(sent[0].pl), { kind: "some", bytes: new Uint8Array([1]) });
+    assert.deepEqual(decodeIdb(sent[1].pl), { kind: "some", bytes: new Uint8Array([1]) });
+    assert.equal(state.openCount, opensBeforeRace + 1, "identity-checked eviction reopens only once");
+
+    // If the reopened connection also throws InvalidStateError, retry stops after 1 retry.
+    const origOpen = factory.open;
+    let forceClosedOpens = 1;
+    const curConn = state.conns.find((c) => c.name === "db1" && !c.closed);
+    curConn.closed = true;
+    factory.open = (name, ver) => {
+      const req = origOpen(name, ver);
+      if (name === "db1" && forceClosedOpens > 0) {
+        forceClosedOpens--;
+        let userOk = null;
+        Object.defineProperty(req, "onsuccess", {
+          configurable: true,
+          get: () => userOk,
+          set: (fn) => {
+            userOk = (ev) => {
+              req.result.closed = true;
+              fn?.(ev);
+            };
+          },
+        });
+      }
+      return req;
+    };
+    const opensBeforeDouble = state.openCount;
+    const doubleFail = (await run(cmdGet("race_fail", "db1", "s1"))).res;
+    factory.open = origOpen;
+    assert.equal(doubleFail.kind, "err");
+    assert.equal(doubleFail.err, "Failed");
+    assert.equal(state.openCount, opensBeforeDouble + 1, "must retry at most once");
+
+    // 40m. openIdb timeout (10_000 ms) rejects with Blocked, evicts by identity, and closes late onsuccess.
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const capturedTimers = [];
+    const clearedTimers = new Set();
+    let nextTid = 9000;
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms === 10_000) {
+        const id = ++nextTid;
+        capturedTimers.push({ id, fn, ms });
+        return id;
+      }
+      return origSetTimeout(fn, ms, ...args);
+    };
+    globalThis.clearTimeout = (id) => {
+      if (typeof id === "number" && id > 9000) { clearedTimers.add(id); return; }
+      return origClearTimeout(id);
+    };
+    try {
+      state.holdOpen = true;
+      const connsBeforeTo = state.conns.length;
+      sent.length = 0;
+      hx.exec(35, cmdGet("to1", "db_hung", "k"), 1);
+      await flush();
+      assert.equal(sent.length, 0);
+      assert.equal(capturedTimers.length, 1);
+      assert.equal(capturedTimers[0].ms, 10_000);
+      // Fire the timeout synchronously without waiting 10 real seconds.
+      capturedTimers[0].fn();
+      await flush();
+      assert.equal(sent.length, 1);
+      assert.deepEqual(decodeIdb(sent[0].pl), { kind: "err", err: "Blocked" });
+
+      // Start a fresh open for the same db BEFORE the hung open's late onsuccess arrives.
+      const hungOpen = state.pendingOpens.shift();
+      state.holdOpen = false;
+      assert.deepEqual((await run(cmdGet("to2", "db_hung", "k"))).res, { kind: "none" });
+      assert.equal(clearedTimers.has(capturedTimers[1].id), true, "successful open clears timeout");
+      const opensAfterFresh = state.openCount;
+
+      // Late onsuccess of the timed-out open must close its dangling handle and NOT evict the fresh one.
+      hungOpen();
+      await flush();
+      const lateConn = state.conns[state.conns.length - 1];
+      assert.equal(state.conns.length, connsBeforeTo + 2);
+      assert.equal(lateConn.closed, true, "late onsuccess after timeout must close handle");
+      assert.deepEqual((await run(cmdGet("to3", "db_hung", "k"))).res, { kind: "none" });
+      assert.equal(state.openCount, opensAfterFresh, "late open must not evict fresh cached connection");
+    } finally {
+      state.holdOpen = false;
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
   } finally {
     restoreGlobal("indexedDB", origIdbDesc);
     restoreGlobal("IDBKeyRange", origRangeDesc);

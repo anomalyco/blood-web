@@ -72,7 +72,8 @@ pub enum IdbReply {
     /// zero-byte value was stored.
     Value(Option<Vec<u8>>)
     /// Result of `Cmds.idb_put`, `Cmds.idb_delete`, `Cmds.idb_batch`, or `Cmds.idb_clear` after
-    /// the `readwrite` transaction has durably committed (`tx.oncomplete`).
+    /// the `readwrite` transaction has committed (`tx.oncomplete`, using the browser's default
+    /// transaction durability).
     Ok
     /// Result of `Cmds.idb_keys`: matching string keys in ascending UTF-16 code-unit order.
     Keys(Vec<str>)
@@ -85,7 +86,8 @@ pub enum IdbError {
     Unavailable
     /// Browser storage quota was exceeded (`QuotaExceededError`).
     QuotaExceeded
-    /// Opening or upgrading the database was blocked by another open connection (`onblocked`).
+    /// Opening or upgrading the database was blocked by another open connection (`onblocked`)
+    /// or timed out waiting for `indexedDB.open` to settle (10 s).
     Blocked
     /// The transaction aborted before committing (`AbortError` / `onabort`).
     Aborted
