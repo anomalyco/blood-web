@@ -265,10 +265,19 @@ export function createRuntime(ex, wasmBytes = 0) {
     outPtr = guard("ALLOC", () => ex.blood_alloc(outCap, 16) >>> 0);
   }
 
-  const h = guard("INIT", () => ex.bw_call(ABI.INIT, 0n, 0, 0, 0, 0, 0));
+  const initHandle = () => guard("INIT", () => ex.bw_call(ABI.INIT, 0n, 0, 0, 0, 0, 0));
+  // `dispatch_bare` and `web.slots.dispatch` keep one island per handle, so each open island owns
+  // its own; closed islands return theirs to `free` for the next OPEN.
+  const free = [initHandle()];
+  const handles = new Map(); // islandId -> handle
 
   function call(op, arg, input = EMPTY, label = `op_${op}`, copy = false) {
     if (retired) throw retiredError(label);
+    let h = handles.get(arg);
+    if (h === undefined) {
+      if (op === ABI.OPEN || op === ABI.RESTORE) handles.set(arg, h = free.pop() ?? initHandle());
+      else h = 0n; // Not open: Wasm ignores the null handle and returns 0.
+    }
     ensureIn(input.byteLength);
     if (input.byteLength > 0) new Uint8Array(ex.memory.buffer, inPtr, input.byteLength).set(input);
     let need = Number(guard(label, () => ex.bw_call(op, h, arg, inPtr, input.byteLength, outPtr, outCap)));
@@ -276,12 +285,13 @@ export function createRuntime(ex, wasmBytes = 0) {
       ensureOut(need);
       need = Number(guard("READ", () => ex.bw_call(ABI.READ, h, arg, 0, 0, outPtr, outCap)));
     }
+    if (op === ABI.CLOSE && handles.delete(arg)) free.push(h);
     if (need === 0) return EMPTY;
     const view = new Uint8Array(ex.memory.buffer, outPtr, need);
     return copy ? view.slice() : view;
   }
 
-  return { ex, h, wasmBytes, call, get retired() { return retired; } };
+  return { ex, wasmBytes, call, get retired() { return retired; } };
 }
 
 export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY) {

@@ -355,6 +355,18 @@ priv struct BareEntry<S> {
     pub last_out: Vec<u8>
 }
 
+priv fn bare_entry_new<S>() -> BareEntry<S> {
+    BareEntry<S> {
+        state: .None,
+        store: Store.new(),
+        rec: Reconciler.new(),
+        ops: OpBuffer.new(),
+        pending_focus: [],
+        pending_mount: .None,
+        last_out: [],
+    }
+}
+
 priv fn bare_take_focus(mut pending: Vec<u64>, host: [HostCmd]) {
     for i in 0..host.len() {
         if host[i].kind == 3u8 { pending.push(host[i].id) }
@@ -454,15 +466,7 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
     mut out: [u8],
 ) -> u64 {
     if op == web.internal.HOST_INIT {
-        return std.hot.box_new(BareEntry<S> {
-            state: .None,
-            store: Store.new(),
-            rec: Reconciler.new(),
-            ops: OpBuffer.new(),
-            pending_focus: [],
-            pending_mount: .None,
-            last_out: [],
-        })
+        return std.hot.box_new(bare_entry_new<S>())
     }
     let .Some(e) = std.hot.try_box_take<BareEntry<S>>(h) else { return 0u64 }
     if op == web.internal.HOST_READ {
@@ -472,9 +476,8 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
         return n
     }
     if op == web.internal.HOST_CLOSE {
-        e.state = .None
-        e.last_out = []
-        let _ = std.hot.try_box_put<BareEntry<S>>(h, move e)
+        // The JS host reuses closed handles, so the next `HOST_OPEN` must not see this island's tree.
+        let _ = std.hot.try_box_put<BareEntry<S>>(h, bare_entry_new<S>())
         return 0u64
     }
     if op == web.internal.HOST_OPEN {

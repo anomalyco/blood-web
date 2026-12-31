@@ -1893,6 +1893,38 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
       assert.equal(spanC.childNodes[0].nodeValue, "-1");
       hc.unmount();
     }
+
+    // (d) Roots sharing one data-bw-src (one cached Wasm instance) keep independent state, and a
+    // root mounted after an unmount starts fresh (anomalyco/blood-web#137).
+    for (const [boot, name] of [[pure, "slots-counter"], [prod, "slots-counter"], [prod, "counter"]]) {
+      if (!wasmMap.has(`/${name}.wasm`)) continue;
+      const mkShared = () => {
+        const r = new SNode("div", 1);
+        r.setAttribute("data-bw-island", name);
+        r.setAttribute("data-bw-src", `/${name}.wasm?shared`);
+        return r;
+      };
+      const val = (r) => r.childNodes[0]?.childNodes[1].childNodes[0].nodeValue;
+      const inc = (r) => r.dispatch("click", r.childNodes[0].childNodes[2]);
+      const a = mkShared(), b = mkShared();
+      const [ha, hb] = await Promise.all([boot.bootIsland(a), boot.bootIsland(b)]);
+      assert.deepEqual([val(a), val(b)], ["0", "0"], `${name}: both roots must render`);
+      inc(b);
+      assert.deepEqual([val(a), val(b)], ["0", "1"], `${name}: second root must not share state`);
+      ha.unmount();
+      ha.unmount();
+      inc(b);
+      assert.equal(val(b), "2", `${name}: unmounting one root must not affect the other`);
+      const c = mkShared(), d = mkShared();
+      const hc = await boot.bootIsland(c);
+      const hd = await boot.bootIsland(d);
+      assert.deepEqual([val(b), val(c), val(d)], ["2", "0", "0"], `${name}: later roots must start fresh`);
+      inc(c);
+      assert.deepEqual([val(b), val(c), val(d)], ["2", "1", "0"]);
+      hb.unmount();
+      hc.unmount();
+      hd.unmount();
+    }
   } finally {
     globalThis.window = origWin;
     globalThis.document = origDoc;

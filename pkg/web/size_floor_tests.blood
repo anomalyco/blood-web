@@ -325,4 +325,13 @@ test "web.host.dispatch_bare renders View.memo inline and routes scoped clicks" 
     assert std.text.from_utf8_lossy(out.view_of()[0u64..en]).contains("n=6")
 
     assert web.host.dispatch_bare(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut out) == 0u64
+
+    // A closed handle is reusable: the next island renders in full from fresh state.
+    assert web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut out) == 0u64
+    let wo2 = WireOut.new()
+    wo2.str("bm"); wo2.u8(0u8); wo2.bytes(empty)
+    assert web.host.dispatch_bare(app, web.internal.HOST_OPEN, h, 2u32, wo2.into_vec(), mut out) == 1u64
+    assert web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 2u32, empty, mut out) == cn
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..cn]).contains("n=5")
+    assert web.host.dispatch_bare(app, web.internal.HOST_CLOSE, h, 2u32, empty, mut out) == 0u64
 }
