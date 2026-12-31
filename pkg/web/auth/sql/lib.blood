@@ -244,13 +244,48 @@ pub fn revoke_token(token_id: str) -> bool needs { sql.Db } fails { sql.Error } 
     n > 0i64
 }
 
+/// `web.auth.Store` layer backed by the active `sql.Db`, mapping `sql.Error` to
+/// `web.auth.Error.StoreFailed`.
+pub layer Store: web.auth.Store needs { sql.Db } {
+    fn put_session(session: web.auth.Session) fails { web.auth.Error } {
+        web.auth.sql.put_session(session) catch { e => fail store_err(e) }
+    }
+
+    fn get_session_by_hash(token_hash: str) -> Option<web.auth.Session> fails { web.auth.Error } {
+        web.auth.sql.get_session_by_hash(token_hash) catch { e => fail store_err(e) }
+    }
+
+    fn touch_session(session_id: str, expires_at_ms: i64) -> bool fails { web.auth.Error } {
+        web.auth.sql.touch_session(session_id, expires_at_ms) catch { e => fail store_err(e) }
+    }
+
+    fn delete_session(session_id: str) -> bool fails { web.auth.Error } {
+        web.auth.sql.delete_session(session_id) catch { e => fail store_err(e) }
+    }
+
+    fn delete_user_sessions(user_id: str) -> u64 fails { web.auth.Error } {
+        web.auth.sql.delete_user_sessions(user_id) catch { e => fail store_err(e) }
+    }
+
+    fn put_token(token: web.auth.ApiToken) fails { web.auth.Error } {
+        web.auth.sql.put_token(token) catch { e => fail store_err(e) }
+    }
+
+    fn get_token_by_hash(token_hash: str) -> Option<web.auth.ApiToken> fails { web.auth.Error } {
+        web.auth.sql.get_token_by_hash(token_hash) catch { e => fail store_err(e) }
+    }
+
+    fn revoke_token(token_id: str) -> bool fails { web.auth.Error } {
+        web.auth.sql.revoke_token(token_id) catch { e => fail store_err(e) }
+    }
+}
+
 /// Verifies `cred` directly against `sql.Db` at `now_ms`, failing closed on any missing,
 /// malformed, revoked, or expired credential and mapping `sql.Error` to
 /// `web.auth.Error.StoreFailed`.
 ///
-/// Provided as a direct function because `web.auth.Store` is a `shareable service` while
-/// `sql.Db` is not `shareable` in Blood 0.0.28, so a `layer` implementing `web.auth.Store`
-/// cannot forward `needs { sql.Db }`.
+/// Prefer providing `web.auth.sql.Store` and calling `web.auth.authenticate_credential` (or
+/// `web.http.require`) when sharing one code path across `Store` implementations.
 pub fn authenticate_credential(
     cred: web.auth.Credential,
     now_ms: i64,

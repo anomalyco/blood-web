@@ -294,3 +294,195 @@ test "decode_sync_push and decode_sync_pull honor trust_forwarded_host" {
         assert evil_pull.status == 403u16
     }
 }
+
+@derive(Copy, Eq, Show)
+priv enum RoomTestErr {
+    Storage
+}
+
+priv fn parse_sync_req(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 4096u64) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}
+
+priv fn sync_post_req(path: str, body: str) -> Option<http.Request> {
+    parse_sync_req(
+        "POST ${path} HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}",
+    )
+}
+
+test "room_push auto-pokes on accept, skips poke on None or empty topic, and maps errors" {
+    let cid = sync.ClientId.new(5u64, 6u64)
+    let good_body = std.json.encode(sync.PushRequest<SyncTestOp> {
+        client: cid,
+        schema: TEST_SCHEMA,
+        ops: [.{ id: 1u64, op: SyncTestOp { title: "buy milk" } }],
+    })
+    let bad_schema_body = std.json.encode(sync.PushRequest<SyncTestOp> {
+        client: cid,
+        schema: 99u32,
+        ops: [],
+    })
+    let conn = http.ConnId { slot: 1u32, gen: 1u32 }
+
+    provide { std.sys.Random.Live, http.SseHub.Memory(.{}) } {
+        assert http.SseHub.subscribe(conn, "todos")
+
+        // Accepted push with poke emits SSE event: poke.
+        let .Some(r1) = sync_post_req("/sync/todos", good_body) else { assert false; return }
+        let resp1 = room_push<SyncTestOp>(r1, TEST_SCHEMA, "todos") { move preq =>
+            .Ok(sync.PushOutcome {
+                response: sync.PushResponse { through: preq.ops.len(), rejected: [] },
+                poke: .Some(sync.Poke { seq: 7u64 }),
+            })
+        }
+        assert resp1.status == 200u16
+        assert resp1.header("Cache-Control") == .Some("no-store")
+        let d1 = http.SseHub.drain_pending()
+        assert d1.len() == 1u64
+        assert d1[0].conn == conn
+        assert d1[0].frame.event == "poke"
+        assert d1[0].frame.data == "{\"seq\":7}"
+
+        // Refused/noop push with poke = .None emits NO poke.
+        let .Some(r2) = sync_post_req("/sync/todos", good_body) else { assert false; return }
+        let resp2 = room_push<SyncTestOp>(r2, TEST_SCHEMA, "todos") { move _preq =>
+            .Ok(sync.PushOutcome {
+                response: sync.PushResponse {
+                    through: 1u64,
+                    rejected: [sync.RejectedOp { id: 1u64, reason: "empty" }],
+                },
+                poke: .None,
+            })
+        }
+        assert resp2.status == 200u16
+        assert http.SseHub.drain_pending().is_empty()
+
+        // Empty topic suppresses poke even when poke is .Some.
+        let .Some(r3) = sync_post_req("/sync/todos", good_body) else { assert false; return }
+        let resp3 = room_push<SyncTestOp>(r3, TEST_SCHEMA, "") { move _preq =>
+            .Ok(sync.PushOutcome {
+                response: sync.PushResponse { through: 1u64, rejected: [] },
+                poke: .Some(sync.Poke { seq: 8u64 }),
+            })
+        }
+        assert resp3.status == 200u16
+        assert http.SseHub.drain_pending().is_empty()
+
+        // Gap -> 409, no poke.
+        let .Some(r_gap) = sync_post_req("/sync/todos", good_body) else { assert false; return }
+        let resp_gap = room_push<SyncTestOp>(r_gap, TEST_SCHEMA, "todos") { move _preq =>
+            .Err(.Gap { expected: 2u64, got: 5u64 })
+        }
+        assert resp_gap.status == 409u16
+        assert http.SseHub.drain_pending().is_empty()
+
+        // Schema mismatch at decode -> 426, and from apply -> 426.
+        let .Some(r_sm1) = sync_post_req("/sync/todos", bad_schema_body) else { assert false; return }
+        let resp_sm1 = room_push<SyncTestOp>(r_sm1, TEST_SCHEMA, "todos") { move _preq =>
+            .Ok(sync.PushOutcome { response: .{ through: 0u64, rejected: [] }, poke: .None })
+        }
+        assert resp_sm1.status == 426u16
+
+        let .Some(r_sm2) = sync_post_req("/sync/todos", good_body) else { assert false; return }
+        let resp_sm2 = room_push<SyncTestOp>(r_sm2, TEST_SCHEMA, "todos") { move _preq =>
+            .Err(.SchemaMismatch { expected: TEST_SCHEMA, got: 1u32 })
+        }
+        assert resp_sm2.status == 426u16
+
+        // Bad JSON -> 400; wrong method -> 405 with Allow: POST.
+        let .Some(r_bad) = sync_post_req("/sync/todos", "{bad") else { assert false; return }
+        let resp_bad = room_push<SyncTestOp>(r_bad, TEST_SCHEMA, "todos") { move _preq =>
+            .Ok(sync.PushOutcome { response: .{ through: 0u64, rejected: [] }, poke: .None })
+        }
+        assert resp_bad.status == 400u16
+
+        let .Some(r_get) = parse_sync_req("GET /sync/todos HTTP/1.1\r\nHost: app.example\r\n\r\n") else {
+            assert false
+            return
+        }
+        let resp_405 = room_push<SyncTestOp>(r_get, TEST_SCHEMA, "todos") { move _preq =>
+            .Ok(sync.PushOutcome { response: .{ through: 0u64, rejected: [] }, poke: .None })
+        }
+        assert resp_405.status == 405u16
+        assert resp_405.header("Allow") == .Some("POST")
+
+        // Custom fails E propagates.
+        let .Some(r_err) = sync_post_req("/sync/todos", good_body) else { assert false; return }
+        let err_res: Result<http.Response, RoomTestErr> = try {
+            room_push<SyncTestOp>(r_err, TEST_SCHEMA, "todos") { move _preq =>
+                fail RoomTestErr.Storage
+            }?
+        }
+        assert err_res is .Err(.Storage)
+        assert http.SseHub.drain_pending().is_empty()
+    }
+}
+
+test "room_pull handles GET, POST, 405, ServerError, and fails E" {
+    let .Some(r_get) = parse_sync_req("GET /sync/todos?schema=2&since=0 HTTP/1.1\r\nHost: app.example\r\n\r\n") else {
+        assert false
+        return
+    }
+    let ok = room_pull<Vec<str>, SyncTestOp>(r_get, TEST_SCHEMA) { move preq =>
+        .Ok(sync.PullResponse {
+            seq: 3u64,
+            through: preq.since,
+            body: .Changes { from_seq: 0u64, events: [] },
+        })
+    }
+    assert ok.status == 200u16
+    assert ok.header("Cache-Control") == .Some("no-store")
+
+    let post_body = std.json.encode(sync.PullRequest {
+        client: sync.ClientId.new(1u64, 2u64),
+        schema: TEST_SCHEMA,
+        since: 2u64,
+        force_snapshot: false,
+    })
+    let .Some(r_post) = sync_post_req("/sync/todos", post_body) else { assert false; return }
+    let ok_post = room_pull<Vec<str>, SyncTestOp>(r_post, TEST_SCHEMA) { move preq =>
+        .Ok(sync.PullResponse {
+            seq: 3u64,
+            through: preq.since,
+            body: .Changes { from_seq: preq.since, events: [] },
+        })
+    }
+    assert ok_post.status == 200u16
+
+    let .Some(r_del) = parse_sync_req("DELETE /sync/todos?schema=2 HTTP/1.1\r\nHost: app.example\r\n\r\n") else {
+        assert false
+        return
+    }
+    let m405 = room_pull<Vec<str>, SyncTestOp>(r_del, TEST_SCHEMA) { move _preq =>
+        .Err(.SchemaMismatch { expected: TEST_SCHEMA, got: 0u32 })
+    }
+    assert m405.status == 405u16
+    assert m405.header("Allow") == .Some("GET, POST")
+
+    let .Some(r_sm) = parse_sync_req("GET /sync/todos?schema=9 HTTP/1.1\r\nHost: app.example\r\n\r\n") else {
+        assert false
+        return
+    }
+    let resp_sm = room_pull<Vec<str>, SyncTestOp>(r_sm, TEST_SCHEMA) { move _preq =>
+        .Ok(sync.PullResponse { seq: 0u64, through: 0u64, body: .Snapshot { state: [] } })
+    }
+    assert resp_sm.status == 426u16
+
+    let resp_gap = room_pull<Vec<str>, SyncTestOp>(r_get, TEST_SCHEMA) { move _preq =>
+        .Err(.Gap { expected: 1u64, got: 4u64 })
+    }
+    assert resp_gap.status == 409u16
+
+    let err_res: Result<http.Response, RoomTestErr> = try {
+        room_pull<Vec<str>, SyncTestOp>(r_get, TEST_SCHEMA) { move _preq =>
+            fail RoomTestErr.Storage
+        }?
+    }
+    assert err_res is .Err(.Storage)
+}

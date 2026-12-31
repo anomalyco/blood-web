@@ -123,6 +123,42 @@ pub fn check_mutation_csrf(
     true
 }
 
+/// Options for `require` and `require_at`.
+@derive(Eq, Show)
+pub struct RequireOptions {
+    pub cookie_name: str = "__Host-bw_session"
+    pub csrf: CsrfOptions = CsrfOptions {}
+}
+
+/// Extracts the request credential, enforces mutation CSRF, authenticates against the active
+/// `web.auth.Store` at `now_ms`, and checks `scope` (exact match) when non-empty.
+///
+/// CSRF runs before credential lookup so unauthenticated, cookie, and malformed-bearer
+/// state-changing requests without a valid origin fail closed with `.CsrfRejected`.
+pub fn require_at(
+    req: http.Request,
+    now_ms: i64,
+    scope: str = "",
+    o: RequireOptions = RequireOptions {},
+) -> web.auth.Principal needs { web.auth.Store } fails { web.auth.Error } {
+    let cred = extract_credential(req, o.cookie_name)
+    if !check_mutation_csrf(req, cred, o.csrf) { fail .CsrfRejected }
+    let user = web.auth.authenticate_credential(cred, now_ms)?
+    if !scope.is_empty() { web.auth.require_scope(user, scope)? }
+    user
+}
+
+/// Extracts the request credential, enforces mutation CSRF, authenticates against the active
+/// `web.auth.Store` at `std.sys.Clock.wall()`, and checks `scope` (exact match) when non-empty.
+pub fn require(
+    req: http.Request,
+    scope: str = "",
+    o: RequireOptions = RequireOptions {},
+) -> web.auth.Principal needs { web.auth.Store, std.sys.Clock } fails { web.auth.Error } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    require_at(req, now_ms, scope, o)?
+}
+
 /// Builds a JSON error response `{"error":"<code>"}` for `err` with `Cache-Control: no-store`,
 /// `X-Content-Type-Options: nosniff`, and `WWW-Authenticate: Bearer` on token/auth 401s.
 pub fn auth_error_response(err: web.auth.Error) -> http.Response {
