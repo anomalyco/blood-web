@@ -351,8 +351,6 @@ pub fn Overlay.settle_changes<S: std.Clone, Op: Apply<S> + std.Storable, E: Appl
     count
 }
 
-/// Drops the head pending op (if any) and re-numbers all remaining pending ops starting from `1`
-/// (used by [[Room.discard_head]] alongside a fresh [[ClientId]] so no sequence gap is sent).
 /// Clones up to `cap` pending operations with `id.raw > after_id` into an owned push batch.
 pub fn Overlay.collect_after<S, Op: std.Clone + std.Storable>(
     o: Overlay<S, Op>,
@@ -374,6 +372,8 @@ pub fn Overlay.collect_after<S, Op: std.Clone + std.Storable>(
     out
 }
 
+/// Drops the head pending op (if any) and re-numbers all remaining pending ops starting from `1`
+/// (used by [[Room.discard_head]] alongside a fresh [[ClientId]] so no sequence gap is sent).
 pub fn Overlay.discard_head_and_renumber<S: std.Clone, Op: Apply<S> + std.Storable>(
     mut o: Overlay<S, Op>,
     drop_after_through: u64,
