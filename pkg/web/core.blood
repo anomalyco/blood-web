@@ -286,8 +286,9 @@ pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
 
 @inline(never)
 pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
+    if s.is_empty() { return }
     if use_ssr_sink(c) { SsrSink.push_text(mut c.ssr, s); return }
-    if c.is_route() || s.is_empty() { return }
+    if c.is_route() { return }
     let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
     // Coalesce adjacent plain `.Text` siblings (and drop empty `s` above) to match
     // HTML parsing during SSR hydration, which merges adjacent text and omits empty text.

@@ -274,7 +274,9 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
     new_t.nodes[ni].dom_id = h
     match nn.kind {
         .Text => {
-            if !tree_span_eq(old_t, on.text, new_t, nn.text) {
+            // Force SET_TEXT when TEXT_BOUND changes: a TextCell may have mutated the DOM
+            // node via Frame.set_text without updating its initial span in old_t.
+            if on.attr_off != nn.attr_off || !tree_span_eq(old_t, on.text, new_t, nn.text) {
                 let lo = nn.text.off.to_u64()
                 ops.set_text_b(h, new_t.strs.view_of()[lo..(lo + nn.text.len.to_u64())])
             }
