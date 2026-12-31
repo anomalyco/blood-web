@@ -59,7 +59,7 @@ priv fn step_all_unbounded<M>(mut c: web.Cmds<M>) {
     let ie = InlineEdit.new<u64>()
     let _ = ie.step(.Blur, mut c)
     let so = Sortable.new()
-    let _ = so.step(.PointerCancel, mut c)
+    let _ = so.step(.PointerCancel { pointer_id: 0i32 }, mut c)
     let dlg = Dialog.new()
     let _ = dlg.step(.RequestClose(web.Id.none()), mut c)
     let pop = Popover.new()
@@ -253,7 +253,19 @@ test "Popover state transitions, Cmds, and SSR ARIA markup" {
             { v => v.text("Body") },
         )
     }
-    assert !plain_html.contains("role=")
+    assert plain_html.contains("role=\"menu\"")
+
+    let no_role_html = web.render_view<PopoverEvent>() { v =>
+        let _ = p.draw(
+            mut v,
+            "plain",
+            PopoverOptions { haspopup: "false" },
+            { ev => ev },
+            { v => v.text("Open") },
+            { v => v.text("Body") },
+        )
+    }
+    assert !no_role_html.contains("role=")
 }
 
 test "Combobox filtering, keyboard nav skipping disabled, select, close, and SSR" {

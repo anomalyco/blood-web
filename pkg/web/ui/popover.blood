@@ -162,7 +162,9 @@ pub fn Popover.step<M>(mut p: Popover, ev: PopoverEvent, mut c: web.Cmds<M>) {
 }
 
 priv fn popover_panel_role(haspopup: view str) -> str {
-    if haspopup == "dialog" || haspopup == "menu" || haspopup == "listbox" || haspopup == "tree" || haspopup == "grid" {
+    if haspopup == "true" {
+        "menu"
+    } else if haspopup == "dialog" || haspopup == "menu" || haspopup == "listbox" || haspopup == "tree" || haspopup == "grid" {
         haspopup.to_owned()
     } else {
         ""

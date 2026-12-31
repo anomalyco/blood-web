@@ -96,7 +96,7 @@ pub enum SortableEvent {
     PointerDown { key: u64, group: u64, index: u64, label: str, handle: web.Id, ev: web.PointerEvent }
     PointerEnter { group: u64, index: u64, count: u64, pointer_id: i32, buttons: u16 }
     PointerUp { pointer_id: i32 }
-    PointerCancel
+    PointerCancel { pointer_id: i32 }
     MoveUp { key: u64, index: u64, count: u64, label: str, focus: web.Id }
     MoveDown { key: u64, index: u64, count: u64, label: str, focus: web.Id }
     MoveTo { key: u64, from: u64, to: u64, count: u64, label: str }
@@ -355,7 +355,7 @@ pub fn Sortable.step<M>(mut s: Sortable, move ev: SortableEvent, mut c: web.Cmds
             .None
         },
         .PointerDown { key, group, index, label, handle, ev: pev } => {
-            if pev.button != 0u8 { return .None }
+            if pev.button != 0u8 || (s.mode is .Pointer { .. }) { return .None }
             let name = spoken_label(label)
             s.mode = .Pointer {
                 key,
@@ -391,8 +391,11 @@ pub fn Sortable.step<M>(mut s: Sortable, move ev: SortableEvent, mut c: web.Cmds
             }
             .None
         },
-        .PointerCancel => {
-            if s.mode is .Pointer { .. } { s.cancel() } else { .None }
+        .PointerCancel { pointer_id } => {
+            if s.mode is .Pointer { pointer_id: pid, .. } {
+                if pid == pointer_id { return s.cancel() }
+            }
+            .None
         },
         .MoveUp { key, index, count, label, focus } => {
             if index == 0u64 { return .None }
@@ -500,7 +503,7 @@ pub fn Sortable.row_attrs<M: std.Storable>(
             .Some(send(.PointerEnter { group, index, count, pointer_id: ev.pointer_id, buttons: ev.buttons }))
         }
         v.on(web.POINTER_UP) { ev => .Some(send(.PointerUp { pointer_id: ev.pointer_id })) }
-        v.on(web.POINTER_CANCEL) { _ev => .Some(send(.PointerCancel)) }
+        v.on(web.POINTER_CANCEL) { ev => .Some(send(.PointerCancel { pointer_id: ev.pointer_id })) }
     }
 }
 
@@ -568,7 +571,7 @@ pub fn Sortable.draw_handle<M: std.Storable>(
                 }
             }
             v.on(web.POINTER_UP) { ev => .Some(send(.PointerUp { pointer_id: ev.pointer_id })) }
-            v.on(web.POINTER_CANCEL) { _ev => .Some(send(.PointerCancel)) }
+            v.on(web.POINTER_CANCEL) { ev => .Some(send(.PointerCancel { pointer_id: ev.pointer_id })) }
             v.text(o.handle_text)
         }
         if o.show_buttons {

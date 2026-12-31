@@ -141,7 +141,7 @@ test "InlineEdit Enter commit, trim, no double-commit on blur, and accept" {
 
     // Enter commits trimmed value and latches pending commit.
     let o1 = s.step(.Key(key_ev("Enter")), mut c)
-    assert o1 == .Some(.Commit { key: 0u64, value: "New title" })
+    assert o1 == .Some(.Commit { key: 0u64, value: "New title", rev: 1u64 })
 
     // Immediate blur before accept must NOT double-commit.
     assert s.step(.Blur, mut c) == .None
@@ -149,7 +149,7 @@ test "InlineEdit Enter commit, trim, no double-commit on blur, and accept" {
     assert s.step(.Key(key_ev("Enter")), mut c) == .None
 
     let before_accept = c.host_count()
-    assert s.accept(0u64, mut c)
+    assert s.accept(0u64, 1u64, mut c)
     assert !s.is_active()
     assert s.draft == ""
     assert c.host_count() == before_accept + 1u64
@@ -167,29 +167,42 @@ test "InlineEdit blur commit does not steal focus and stale key accept/reject is
     // Blur -> accept emits 0 focus commands.
     let _ = s.step(.Start { key: 1u64, value: "One", trigger: trig, input: inp }, mut c)
     let _ = s.step(.Change("One!"), mut c)
-    assert s.step(.Blur, mut c) == .Some(.Commit { key: 1u64, value: "One!" })
+    assert s.step(.Blur, mut c) == .Some(.Commit { key: 1u64, value: "One!", rev: 1u64 })
     let before_blur_accept = c.host_count()
-    assert s.accept(1u64, mut c)
+    assert s.accept(1u64, 1u64, mut c)
     assert !s.is_active()
     assert c.host_count() == before_blur_accept
 
     // Enter -> accept emits 1 focus command.
     let _ = s.step(.Start { key: 1u64, value: "One!", trigger: trig, input: inp }, mut c)
     let _ = s.step(.Change("One!!"), mut c)
-    assert s.step(.Key(key_ev("Enter")), mut c) == .Some(.Commit { key: 1u64, value: "One!!" })
+    assert s.step(.Key(key_ev("Enter")), mut c) == .Some(.Commit { key: 1u64, value: "One!!", rev: 2u64 })
     let before_enter_accept = c.host_count()
-    assert s.accept(1u64, mut c)
+    assert s.accept(1u64, 2u64, mut c)
     assert c.host_count() == before_enter_accept + 1u64
 
     // Late K1 accept/reject must not clobber active K2 edit.
     let _ = s.step(.Start { key: 2u64, value: "Two", trigger: trig, input: inp }, mut c)
     let before_stale = c.host_count()
-    assert !s.accept(1u64, mut c)
-    assert !s.reject(1u64, "Stale error")
+    assert !s.accept(1u64, 2u64, mut c)
+    assert !s.reject(1u64, 2u64, "Stale error")
     assert s.is_editing(2u64)
     assert s.draft == "Two"
     assert !s.has_error()
     assert c.host_count() == before_stale
+
+    // Same-row stale commit cannot discard a newer draft or supersede a newer commit.
+    let .Some(.Commit { rev: r_a, .. }) = s.commit() else { assert false; return }
+    s.set_draft("Newer draft")
+    assert !s.accept(2u64, r_a, mut c)
+    assert !s.reject(2u64, r_a, "Stale same-row")
+    assert s.draft == "Newer draft"
+    let .Some(.Commit { rev: r_b, .. }) = s.commit() else { assert false; return }
+    assert r_b > r_a
+    assert !s.accept(2u64, r_a, mut c)
+    assert s.is_editing(2u64)
+    assert s.accept(2u64, r_b, mut c)
+    assert !s.is_active()
 }
 
 test "InlineEdit Escape cancels and suppresses follow-up blur" {
@@ -231,16 +244,16 @@ test "InlineEdit empty validation, reject, allow_empty, no-trim, and commit_on_b
 
     // commit_on_blur: true with trim: false keeps whitespace.
     let out = s.step(.Blur, mut c, InlineEditOptions { trim: false, commit_on_blur: true })
-    assert out == .Some(.Commit { key: 7u64, value: "  dup  " })
+    assert out == .Some(.Commit { key: 7u64, value: "  dup  ", rev: 1u64 })
 
     // Caller rejects: stays open, shows error, and allows re-commit after editing.
-    assert s.reject(7u64, "Already taken")
+    assert s.reject(7u64, 1u64, "Already taken")
     assert s.is_editing(7u64)
     assert s.error == "Already taken"
     let _ = s.step(.Change(""), mut c)
     assert !s.has_error()
-    assert s.step(.Key(key_ev("Enter")), mut c, InlineEditOptions { allow_empty: true }) == .Some(.Commit { key: 7u64, value: "" })
-    assert s.accept(7u64, mut c)
+    assert s.step(.Key(key_ev("Enter")), mut c, InlineEditOptions { allow_empty: true }) == .Some(.Commit { key: 7u64, value: "", rev: 2u64 })
+    assert s.accept(7u64, 2u64, mut c)
     assert !s.is_active()
 }
 
@@ -255,7 +268,8 @@ test "InlineEdit SSR renders trigger, active input, data-bw-keys, and linked err
     assert !idle_html.contains("aria-label=\"Task title\"")
 
     s.start(3u64, "Buy")
-    assert s.reject(3u64, "Too short")
+    let .Some(.Commit { rev: r3, .. }) = s.commit() else { assert false; return }
+    assert s.reject(3u64, r3, "Too short")
     let err_id = dom_id(web.Id.root().child("title").child("error"))
     let edit_html = web.render_view<InlineEditEvent<u64>>() { v =>
         s.draw(mut v, "title", 3u64, "Buy milk", InlineEditOptions { label: "Task title", placeholder: "Name" }) { move ev => ev }
@@ -399,9 +413,14 @@ test "Sortable pointer drag, touch capture release, outside release, and direct 
     assert s.step(.PointerUp { pointer_id: 5i32 }, mut c)
         == .Some(.Move { key: 1u64, from_group: 1u64, from: 0u64, to_group: 2u64, to: 2u64 })
 
-    // Pointer cancel.
+    // Pointer ownership: second pointer cannot hijack, unrelated cancel is ignored.
     let _ = s.step(.PointerDown { key: 2u64, group: 0u64, index: 1u64, label: "Card 2", handle: h, ev: left }, mut c)
-    assert s.step(.PointerCancel, mut c) == .Some(.Cancel { key: 2u64 })
+    let other = web.PointerEvent { pointer_id: 99i32, button: 0u8, buttons: 1u16, x: 0.0, y: 0.0 }
+    let _ = s.step(.PointerDown { key: 3u64, group: 0u64, index: 2u64, label: "Card 3", handle: h, ev: other }, mut c)
+    assert s.active_key() == .Some(2u64)
+    assert s.step(.PointerCancel { pointer_id: 99i32 }, mut c) == .None
+    assert s.is_dragging()
+    assert s.step(.PointerCancel { pointer_id: 5i32 }, mut c) == .Some(.Cancel { key: 2u64 })
     assert !s.is_dragging()
 
     // Explicit MoveUp / MoveDown / MoveTo and focus restoration.

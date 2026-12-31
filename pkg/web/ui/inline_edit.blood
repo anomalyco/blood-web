@@ -24,6 +24,7 @@ pub struct InlineEdit<K> {
     priv trigger_bits: u64
     priv input_bits: u64
     priv pending_commit: Option<CommitSource>
+    priv commit_rev: u64
 }
 
 impl<K> Default for InlineEdit<K> {
@@ -35,6 +36,7 @@ impl<K> Default for InlineEdit<K> {
             trigger_bits: 0u64,
             input_bits: 0u64,
             pending_commit: .None,
+            commit_rev: 0u64,
         }
     }
 }
@@ -66,13 +68,13 @@ pub enum InlineEditEvent<K> {
 
 /// Outcome produced by stepping, committing, or cancelling an `InlineEdit`.
 ///
-/// On `.Some(.Commit { key, value })`, call `accept(key, mut c)` to close the editor (returning
-/// focus to the trigger for explicit `Enter`/`commit` saves, and leaving focus alone for blur
-/// saves), or `reject(key, err)` to keep it open with a validation message. Until then, the
-/// pending commit latch suppresses any follow-up blur so `Enter` never double-commits.
+/// On `.Some(.Commit { key, value, rev })`, call `accept(key, rev, mut c)` to close the editor
+/// (returning focus to the trigger for explicit `Enter`/`commit` saves, and leaving focus alone for
+/// blur saves), or `reject(key, rev, err)` to keep it open with a validation message. Until then,
+/// the pending commit latch suppresses any follow-up blur so `Enter` never double-commits.
 @derive(Eq, Show)
 pub enum InlineEditOutcome<K> {
-    Commit { key: K, value: str }
+    Commit { key: K, value: str, rev: u64 }
     Cancel { key: K }
 }
 
@@ -149,8 +151,10 @@ priv fn commit_with<K: std.Clone>(
         return .None
     }
     let key = cur.clone()
+    s.commit_rev = s.commit_rev.saturating_add(1u64)
+    let rev = s.commit_rev
     s.pending_commit = .Some(source)
-    .Some(.Commit { key: move key, value: move val })
+    .Some(.Commit { key: move key, value: move val, rev })
 }
 
 /// Validates and attempts to commit the active draft as an explicit commit.
@@ -162,12 +166,13 @@ pub fn InlineEdit.commit<K: std.Clone>(
     commit_with(mut s, .Explicit, o)
 }
 
-/// Closes the editor after a `.Commit` for `key` is accepted.
-/// Returns `false` without changing state if `key` is no longer the active edit (preventing a
-/// late async save from clobbering a newer edit). Restores focus to the trigger only when the
-/// pending commit came from an explicit `Enter` or `commit` call, not from `Blur`.
-pub fn InlineEdit.accept<K: Eq, M>(mut s: InlineEdit<K>, key: K, mut c: web.Cmds<M>) -> bool {
-    if !s.is_editing(key) { return false }
+/// Closes the editor after a `.Commit` for `(key, rev)` is accepted.
+/// Returns `false` without changing state if `key` is no longer active, the user has since edited
+/// the draft, or a newer commit superseded `rev` (preventing a late async save from discarding
+/// newer work on the same or another row). Restores focus to the trigger only when the pending
+/// commit came from an explicit `Enter` or `commit` call, not from `Blur`.
+pub fn InlineEdit.accept<K: Eq, M>(mut s: InlineEdit<K>, key: K, rev: u64, mut c: web.Cmds<M>) -> bool {
+    if !s.is_editing(key) || s.pending_commit.is_none() || s.commit_rev != rev { return false }
     let restore_focus = s.pending_commit is .Some(.Explicit)
     let trig = s.trigger_bits
     s.reset()
@@ -177,10 +182,10 @@ pub fn InlineEdit.accept<K: Eq, M>(mut s: InlineEdit<K>, key: K, mut c: web.Cmds
     true
 }
 
-/// Keeps the editor open with `err` after a `.Commit` for `key` fails caller validation.
-/// Returns `false` without changing state if `key` is no longer the active edit.
-pub fn InlineEdit.reject<K: Eq>(mut s: InlineEdit<K>, key: K, move err: str) -> bool {
-    if !s.is_editing(key) { return false }
+/// Keeps the editor open with `err` after a `.Commit` for `(key, rev)` fails caller validation.
+/// Returns `false` without changing state if `(key, rev)` is no longer the pending commit.
+pub fn InlineEdit.reject<K: Eq>(mut s: InlineEdit<K>, key: K, rev: u64, move err: str) -> bool {
+    if !s.is_editing(key) || s.pending_commit.is_none() || s.commit_rev != rev { return false }
     s.error = move err
     s.pending_commit = .None
     true
