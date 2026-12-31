@@ -20,6 +20,9 @@ priv layer SyncTestApp: http.App {
         b.add(.Post, "/sync/room-small", 3u32)?
         b.add(.Get, "/sync/room", 4u32)?
         b.add(.Post, "/sync/pull", 5u32)?
+        b.add(.Post, "/sync/room-default", 6u32)?
+        b.add(.Post, "/sync/room-fwd", 7u32)?
+        b.add(.Post, "/sync/pull-fwd", 8u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -42,6 +45,18 @@ priv layer SyncTestApp: http.App {
                 .Err(resp) => resp,
             },
             5u32 => match decode_sync_pull(req, TEST_SCHEMA, .{ allowed_origin: "https://app.example" }) {
+                .Ok(preq) => sync_json_response(200u16, preq),
+                .Err(resp) => resp,
+            },
+            6u32 => match decode_sync_push<SyncTestOp>(req, TEST_SCHEMA) {
+                .Ok(preq) => sync_json_response(200u16, sync.PushResponse { through: preq.ops.len(), rejected: [] }),
+                .Err(resp) => resp,
+            },
+            7u32 => match decode_sync_push<SyncTestOp>(req, TEST_SCHEMA, .{ trust_forwarded_host: true }) {
+                .Ok(preq) => sync_json_response(200u16, sync.PushResponse { through: preq.ops.len(), rejected: [] }),
+                .Err(resp) => resp,
+            },
+            8u32 => match decode_sync_pull(req, TEST_SCHEMA, .{ trust_forwarded_host: true }) {
                 .Ok(preq) => sync_json_response(200u16, preq),
                 .Err(resp) => resp,
             },
@@ -203,5 +218,57 @@ test "decode_sync_pull parses GET query, POST JSON, 400, 426, and sync_error_res
 
     provide { std.sys.Random.Live, http.SseHub.Memory(.{}) } {
         assert sync_poke("todos", 42u64, "1") == 0u64
+    }
+}
+
+test "decode_sync_push and decode_sync_pull honor trust_forwarded_host" {
+    let cid = sync.ClientId.new(3u64, 4u64)
+    let push_body = sync.PushRequest<SyncTestOp> { client: cid, schema: TEST_SCHEMA, ops: [] }
+    let pull_body = sync.PullRequest { client: cid, schema: TEST_SCHEMA, since: 0u64, force_snapshot: false }
+    provide { SyncTestApp } {
+        let untrusted = http.call_req(
+            http.TestReq.post("/sync/room-default")
+                .header("Host", "127.0.0.1:4001")
+                .header("X-Forwarded-Host", "app.example")
+                .header("Origin", "https://app.example")
+                .json(push_body),
+        )
+        assert untrusted.status == 403u16
+
+        let trusted_push = http.call_req(
+            http.TestReq.post("/sync/room-fwd")
+                .header("Host", "127.0.0.1:4001")
+                .header("X-Forwarded-Host", "app.example")
+                .header("Origin", "https://app.example")
+                .json(push_body),
+        )
+        assert trusted_push.status == 200u16
+
+        let evil_push = http.call_req(
+            http.TestReq.post("/sync/room-fwd")
+                .header("Host", "127.0.0.1:4001")
+                .header("X-Forwarded-Host", "app.example")
+                .header("Origin", "https://evil.example")
+                .json(push_body),
+        )
+        assert evil_push.status == 403u16
+
+        let trusted_pull = http.call_req(
+            http.TestReq.post("/sync/pull-fwd")
+                .header("Host", "127.0.0.1:4001")
+                .header("X-Forwarded-Host", "app.example")
+                .header("Origin", "https://app.example")
+                .json(pull_body),
+        )
+        assert trusted_pull.status == 200u16
+
+        let evil_pull = http.call_req(
+            http.TestReq.post("/sync/pull-fwd")
+                .header("Host", "127.0.0.1:4001")
+                .header("X-Forwarded-Host", "app.example")
+                .header("Origin", "https://evil.example")
+                .json(pull_body),
+        )
+        assert evil_pull.status == 403u16
     }
 }

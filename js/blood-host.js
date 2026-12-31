@@ -10,7 +10,9 @@ const URL_ATTRS = new Set(["href", "src", "action", "formaction", "poster", "cit
 const CTRL_RE = /[\x00-\x1f\x7f]/;
 const SCHEME_RE = /^([^/?#]*):/;
 const MAX_MEASURED = 4096;
+const WIDGET_SEL = '[role="slider"],[role="spinbutton"],[role="radio"],[role="listbox"],[role="combobox"],[role="menu"],[role="menubar"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="tree"],[role="treeitem"],[role="treegrid"],[role="grid"],[role="gridcell"],[role="img"],[role="application"],[role="scrollbar"],[role="separator"][tabindex],video[controls],audio[controls],svg[role="button"],canvas[role="button"],svg [role="button"],[data-bw-keys]';
 const buses = new WeakMap();
+let activeRafTs = null;
 
 function isSafeAttrName(name) {
   if (typeof name !== "string" || !name) return false;
@@ -469,14 +471,27 @@ export function createHost(host) {
       const name = (flags & 1) ? "keyup" : "keydown";
       const cap = !!(flags & 2);
       const fn = (e) => {
-        const t = e.target;
+        const path = typeof e.composedPath === "function" ? e.composedPath() : null;
+        const raw = (path && path.length ? path[0] : null) ?? e.target;
+        const t = raw && raw.nodeType === 1 ? raw : raw?.parentElement ?? null;
+        const hit = (sel) => {
+          if (path && path.length) {
+            for (let i = 0; i < path.length; i++) {
+              const n = path[i];
+              if (n && n.nodeType === 1 && n.matches?.(sel)) return true;
+            }
+            return false;
+          }
+          return !!t?.closest?.(sel);
+        };
         const composing = !!(e.isComposing || e.keyCode === 229);
         const mods = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0)
           | (e.metaKey ? 8 : 0) | (composing ? 16 : 0) | (e.repeat ? 32 : 0);
-        const ed = isEditable(t);
-        const ctrl = ed || !!t?.closest?.("button,a[href],summary");
-        const dlg = !!t?.closest?.("dialog,[popover],[role=\"dialog\"]");
-        const cf = (ed ? 1 : 0) | (ctrl ? 2 : 0) | (dlg ? 4 : 0);
+        const ed = isEditable(t) || (!!path && path.some((n) => n && n.nodeType === 1 && isEditable(n)));
+        const ctrl = ed || hit("button,a[href],summary");
+        const dlg = hit('dialog,[popover],[role="dialog"]');
+        const widget = ed || hit(WIDGET_SEL);
+        const cf = (ed ? 1 : 0) | (ctrl ? 2 : 0) | (dlg ? 4 : 0) | (widget ? 8 : 0);
         send(new W(32).str(e.key || "").u8(mods).u8(cf).done(), e);
       };
       window.addEventListener(name, fn, cap);
@@ -484,8 +499,8 @@ export function createHost(host) {
     } else if (kind === 9) { // HK_WIN_POINTER_DOWN
       if (typeof window === "undefined") return;
       const fn = (e) => send(encodePointer(e));
-      window.addEventListener("pointerdown", fn, { passive: true });
-      entry.stop = () => window.removeEventListener("pointerdown", fn);
+      window.addEventListener("pointerdown", fn, { capture: true, passive: true });
+      entry.stop = () => window.removeEventListener("pointerdown", fn, { capture: true });
     } else if (kind === 10 || kind === 11) { // HK_WIN_WHEEL / HK_WIN_TOUCH_START
       if (typeof window === "undefined") return;
       const name = kind === 10 ? "wheel" : "touchstart";
@@ -501,7 +516,9 @@ export function createHost(host) {
         if (entry.closed || !alive(gen)) return;
         const dt = prev === null ? 16.67 : Math.max(0, Math.min(100, now - prev));
         prev = now;
-        send(encodeFrame(now, dt));
+        const prevRaf = activeRafTs;
+        activeRafTs = now;
+        try { send(encodeFrame(now, dt)); } finally { activeRafTs = prevRaf; }
         if (!entry.closed && alive(gen)) {
           const nextRaf = getRaf();
           if (nextRaf) rid = nextRaf(tick);
@@ -784,13 +801,17 @@ export function createHost(host) {
         const key = r.str();
         const raf = getRaf();
         if (!raf) break;
-        const start = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : null;
+        const start = activeRafTs !== null
+          ? activeRafTs
+          : (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : null);
         let rid = null;
         rid = raf((now) => {
           if (rid !== null) onceRafs.delete(rid);
           if (!alive(gen)) return;
           const dt = start === null ? 16.67 : Math.max(0, Math.min(100, now - start));
-          host.sendHost(41, key, encodeFrame(now, dt));
+          const prevRaf = activeRafTs;
+          activeRafTs = now;
+          try { host.sendHost(41, key, encodeFrame(now, dt)); } finally { activeRafTs = prevRaf; }
         });
         if (rid !== null && rid !== undefined) onceRafs.add(rid);
         break;

@@ -172,6 +172,14 @@ pub struct BootIslandOptions {
     pub data: str = ""
 }
 
+/// Decoded `Cmds.boot_island` request returned by `Cmds.boot_islands`.
+@derive(Eq, Show)
+pub struct BootRequest {
+    pub name: str = ""
+    pub topic: str = ""
+    pub data: str = ""
+}
+
 // ── Value & event types ──────────────────────────────────────────────────────
 
 @derive(Copy, Eq, Show)
@@ -272,6 +280,12 @@ pub struct WindowKeyEvent {
     pub in_control: bool = false
     /// True when the event target is inside `dialog`, `[popover]`, or `[role="dialog"]`.
     pub in_dialog: bool = false
+    /// True when the event target is editable or inside a widget that owns arrow/navigation keys
+    /// (such as `slider`, `spinbutton`, `radio`, `listbox`, `combobox`, `menu*`, `tree*`, `grid*`,
+    /// `img`, `application`, `scrollbar`, `svg`/`canvas` `[role="button"]`, or any element marked
+    /// `[data-bw-keys]`). Unlike `in_control`, this stays `false` for ordinary `button`, `a[href]`,
+    /// `summary`, and `[role="tab"]` elements.
+    pub in_widget: bool = false
 }
 
 /// Local wall-clock snapshot returned by `Cmds.clock` (never drifts across system sleep).
@@ -551,6 +565,22 @@ pub fn Cmds.boot_island<M>(mut c: Cmds<M>, name: str, o: BootIslandOptions = Boo
     let w = WireOut.with_capacity(12u64 + name.len() + o.topic.len() + o.data.len())
     w.str(name); w.str(o.topic); w.str(o.data)
     push_host_cmd(mut c, HC_BOOT_ISLAND, w.into_vec())
+}
+
+/// Returns all queued `Cmds.boot_island` requests in emission order (useful in pure reducer tests).
+pub fn Cmds.boot_islands<M>(c: Cmds<M>) -> Vec<BootRequest> {
+    let out: Vec<BootRequest> = []
+    for i in 0..c.host.len() {
+        let hc = c.host[i]
+        if hc.kind == HOST_CMD_EXT && hc.id == HC_BOOT_ISLAND.to_u64() {
+            let r = WireIn.new(hc.body)
+            let .Ok(name) = try { r.str()? } else { continue }
+            let .Ok(topic) = try { r.str()? } else { continue }
+            let .Ok(data) = try { r.str()? } else { continue }
+            out.push(BootRequest { name: move name, topic: move topic, data: move data })
+        }
+    }
+    out
 }
 
 /// Sets an inline CSS property on `target`. Passing an empty `value` removes the property.

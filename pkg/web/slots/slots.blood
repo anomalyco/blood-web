@@ -754,9 +754,14 @@ pub fn Host.settle<State, Msg: std.Storable>(
 ) -> bool {
     let changed: bool = dirty
     let q = std.mem.replace(mut h.queued, [])
-    for _ in 0..SLOT_MAX_DRAIN {
-        let .Ok(msg) = try { q.remove(0u64)? } else { break }
-        if on(mut h.state, move msg, mut q) { changed = true }
+    let ran: u32 = 0u32
+    while !q.is_empty() && ran < SLOT_MAX_DRAIN {
+        let batch = std.mem.replace(mut q, [])
+        for msg in move batch {
+            if ran >= SLOT_MAX_DRAIN { break }
+            ran += 1u32
+            if on(mut h.state, move msg, mut q) { changed = true }
+        }
     }
     q.clear()
     h.queued = move q

@@ -12,6 +12,7 @@ namespace web.http
 pub struct SyncHttpOptions {
     pub max_body_bytes: u64 = 1_048_576u64
     pub allowed_origin: str = ""
+    pub trust_forwarded_host: bool = false
     pub check_csrf: bool = true
     pub require_json: bool = true
 }
@@ -34,6 +35,7 @@ priv fn to_rpc_options(o: SyncHttpOptions) -> RpcOptions {
     RpcOptions {
         max_body_bytes: o.max_body_bytes,
         allowed_origin: o.allowed_origin.clone(),
+        trust_forwarded_host: o.trust_forwarded_host,
         check_csrf: o.check_csrf,
         require_content_type: o.require_json,
     }

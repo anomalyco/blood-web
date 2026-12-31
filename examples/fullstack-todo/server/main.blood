@@ -53,8 +53,8 @@ pub layer PingTicker: http.Ticker needs { http.SseHub } {
     }
 }
 
-priv fn handle_sync_push(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.SseHub, AppCfg } {
-    let preq = match web.http.decode_sync_push<todo.TodoOp>(req, todo.SYNC_SCHEMA) {
+priv fn handle_sync_push(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.SseHub, AppConfig } {
+    let preq = match web.http.decode_sync_push<todo.Op>(req, todo.SYNC_SCHEMA, .{ trust_forwarded_host: AppConfig.dev_mode() }) {
         .Ok(v) => move v,
         .Err(resp) => return resp,
     }
@@ -71,8 +71,8 @@ priv fn handle_sync_push(req: http.Request) -> http.Response needs { sql.Db, std
     web.http.sync_json_response(200u16, out.response)
 }
 
-priv fn handle_sync_pull(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio } {
-    let preq = match web.http.decode_sync_pull(req, todo.SYNC_SCHEMA) {
+priv fn handle_sync_pull(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio, AppConfig } {
+    let preq = match web.http.decode_sync_pull(req, todo.SYNC_SCHEMA, .{ trust_forwarded_host: AppConfig.dev_mode() }) {
         .Ok(v) => move v,
         .Err(resp) => return resp,
     }
@@ -96,21 +96,21 @@ priv fn next_target(req: http.Request) -> str {
     if nojs && !base.contains("nojs=1") { "${base}?nojs=1" } else { base }
 }
 
-priv fn serve_named_asset(req: http.Request, name: str) -> http.Response needs { std.sys.Fs, AppCfg } {
+priv fn serve_named_asset(req: http.Request, name: str) -> http.Response needs { std.sys.Fs, AppConfig } {
     if !web.http.is_safe_asset_name(name) { return http.Response.status(400u16) }
-    let no_store = AppCfg.dev_mode()
+    let no_store = AppConfig.dev_mode()
     match name {
-        "todo.wasm" => web.http.serve_file_request(req, AppCfg.wasm_path(), no_store),
-        "app.css" | "inspector.js" => web.http.serve_file_request(req, "${AppCfg.public_dir()}/${name}", no_store),
+        "todo.wasm" => web.http.serve_file_request(req, AppConfig.wasm_path(), no_store),
+        "app.css" | "inspector.js" => web.http.serve_file_request(req, "${AppConfig.public_dir()}/${name}", no_store),
         "blood-tap.js" | "blood-boot.js" | "blood-core.js" | "blood-motion.js" | "blood-net.js" | "blood-host.js"
         | "blood-tap.min.js" | "blood-boot.min.js" | "blood-core.min.js" | "blood-motion.min.js" | "blood-net.min.js" | "blood-host.min.js" =>
-            web.http.serve_file_request(req, "${AppCfg.js_dir()}/${name}", no_store),
+            web.http.serve_file_request(req, "${AppConfig.js_dir()}/${name}", no_store),
         _ => http.Response.status(404u16),
     }
 }
 
 pub layer TodoExchange: http.Exchange needs {
-    Todos, http.App, sql.Db, http.SseHub, AppCfg, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+    Todos, http.App, sql.Db, http.SseHub, AppConfig, std.sys.Fs, std.sys.Clock, std.sys.Stdio
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -152,7 +152,7 @@ pub layer TodoExchange: http.Exchange needs {
         if rid == R_SOURCE {
             let q = std.text.from_utf8_lossy(req.query())
             let active = web.query(q, "src") ?? "ui"
-            let tabs = load_source_tabs(AppCfg.root_dir())
+            let tabs = load_source_tabs(AppConfig.root_dir())
             let html = render_source_panels_html(tabs, active)
             let base = if web.http.accepts_gzip(req) && html.len() > 1024u64 {
                 let gz = std.compress.gzip.compress_level(std.bytes.of_str(html), 4u8)
@@ -177,18 +177,18 @@ pub layer TodoExchange: http.Exchange needs {
         }
         // 0-JS progressive HTML form POSTs (CSRF-checked), routed through the atomic sync log.
         if rid == R_FORM_ADD || rid == R_FORM_TOGGLE || rid == R_FORM_DELETE || rid == R_FORM_CLEAR {
-            if !web.http.check_csrf(req, "") {
+            if !web.http.check_csrf(req, "", AppConfig.dev_mode()) {
                 return .Reply(http.Response.text(403u16, "CSRF check failed"))
             }
             let dest = next_target(req)
-            let op_opt: Option<todo.TodoOp> = if rid == R_FORM_ADD {
+            let op_opt: Option<todo.Op> = if rid == R_FORM_ADD {
                 let pairs = http.Form.parse(std.text.from_utf8_lossy(req.body_bytes()))
                 let title = http.Form.get_cloned(pairs, "title") ?? ""
                 let now = std.sys.Clock.wall().ns.to_u64()
-                let id = todo.TodoId.from_entity(sync.EntityId.derive(sync.ClientId.new(0u64, now), AppCfg.next_seq()))
+                let id = todo.Id.from_entity(sync.EntityId.derive(sync.ClientId.new(0u64, now), AppConfig.next_seq()))
                 .Some(.Create { id, title })
             } else if rid == R_FORM_TOGGLE {
-                match todo.TodoId.from_hex(req.param(0u64) ?? "") {
+                match todo.Id.from_hex(req.param(0u64) ?? "") {
                     .Some(id) => {
                         let (_seq, items) = db_snapshot()
                         let cur: Option<bool> = for i in 0..items.len() {
@@ -199,7 +199,7 @@ pub layer TodoExchange: http.Exchange needs {
                     .None => .None,
                 }
             } else if rid == R_FORM_DELETE {
-                match todo.TodoId.from_hex(req.param(0u64) ?? "") {
+                match todo.Id.from_hex(req.param(0u64) ?? "") {
                     .Some(id) => .Some(.Delete { id }),
                     .None => .None,
                 }
@@ -211,7 +211,7 @@ pub layer TodoExchange: http.Exchange needs {
             }
             return .Reply(web.http.see_other(dest))
         }
-        let resp = http.App.handle(mut req).with_header("X-Blood-Contract", AppCfg.contract_hash())
+        let resp = http.App.handle(mut req).with_header("X-Blood-Contract", AppConfig.contract_hash())
         .Reply(move resp)
     }
 
@@ -243,7 +243,7 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
         }
         let seq = Atomic.new<u64>(0u64)
         provide {
-            AppCfg.Live(config, move seq),
+            AppConfig.Live(config, move seq),
             sql.sqlite.Open(db_path, readers: 2u64, busy_ms: 5000u64),
             http.SseHub.Memory(.{}),
             PingTicker,

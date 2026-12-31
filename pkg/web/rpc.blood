@@ -444,7 +444,7 @@ pub fn Mutation.Reply.new(id: RequestId, move result: Result<Response, NetError>
 /// Single-slot typed async mutation (companion to `Query<T, E>`).
 /// Supports single-flight dedup (default) or abort-and-replace, stale-reply rejection,
 /// `cancel`, `reset`, and `Mutation.listen`. Pure, `std.Storable`, and `Wire`.
-@derive(Eq, Show, Wire)
+@derive(Copy, Eq, Show, Wire)
 pub struct Mutation<T, E = NetError> {
     priv state: Remote<T, E>
     priv active: Option<RequestId>

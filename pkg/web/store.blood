@@ -9,6 +9,7 @@ priv struct LocalSlot {
     pub seen: bool
 }
 
+@derive(Copy)
 priv struct SpringSlot {
     pub id: u64
     pub val: motion.Value

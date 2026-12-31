@@ -220,7 +220,7 @@ priv fn mc_pump(mut c: MClient) {
     }
 }
 
-@derive(Copy, Eq, Ord, Hash, std.Show)
+@derive(Eq, Ord, Hash, std.Show)
 priv struct MState {
     priv srv_val: u8,
     priv srv_seq: u8,
