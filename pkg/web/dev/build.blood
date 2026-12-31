@@ -9,24 +9,46 @@ priv fn emit_dev(event: str, data: str) needs { http.SseHub } {
     })
 }
 
+priv fn is_path_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn is_drive_abs(path: str) -> bool {
+    if path.len() < 3u64 { return false }
+    let b0 = path.byte(0u64)
+    let is_alpha = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    is_alpha && path.byte(1u64) == ':' && is_path_sep(path.byte(2u64))
+}
+
+priv fn is_abs_path(path: str) -> bool {
+    path.starts_with("/") || path.starts_with("\\\\") || is_drive_abs(path)
+}
+
 /// Resolves a `Config` path relative to `root` for filesystem access from the supervisor's cwd.
 /// Commands spawned with `std.sys.in_dir(cmd, cfg.root_dir)` receive the unprefixed path so
 /// relative `root_dir` values are never doubled.
 priv fn resolve_under(root: str, path: str) -> str {
-    if path.is_empty() || path.starts_with("/") || root.is_empty() || root == "." {
+    if path.is_empty() || is_abs_path(path) || root.is_empty() || root == "." {
         return path.clone()
     }
+    let min_end: u64 = if is_drive_abs(root) {
+        3u64
+    } else if root.starts_with("\\\\") || root.starts_with("//") {
+        2u64
+    } else {
+        1u64
+    }
     let end = root.len()
-    while end > 1u64 && root.byte(end - 1u64) == '/' {
+    while end > min_end && is_path_sep(root.byte(end - 1u64)) {
         end -= 1u64
     }
     let base = root[0u64..end]
-    if base == "/" {
-        if path == "." { return "/" }
-        return "/${path}"
-    }
     if path == "." { return base.clone() }
-    "${base}/${path}"
+    if is_path_sep(base.byte(base.len() - 1u64)) {
+        return "${base}${path}"
+    }
+    let sep = if base.contains("\\") && !base.contains("/") { "\\" } else { "/" }
+    "${base}${sep}${path}"
 }
 
 priv fn effective_watch_dirs(cfg: Config) -> Vec<str> {
@@ -50,7 +72,14 @@ priv fn compute_contract_hash(root_dir: str) -> str needs { std.sys.Fs } {
     if hex.len() >= 12u64 { hex[0u64..12u64].clone() } else { hex }
 }
 
-priv fn make_build_env(cfg: Config, x64: bool) -> Vec<str> needs { std.sys.Env } {
+priv fn resolve_obj_cache(cfg: Config) -> str needs { std.sys.Fs } {
+    if cfg.obj_cache.is_empty() { return "" }
+    let raw = resolve_under(cfg.root_dir, cfg.obj_cache)
+    // Blood 0.0.29 requires BLOOD_OBJ_CACHE to be absolute with no dot segments.
+    std.sys.Fs.resolve(raw) ?? raw
+}
+
+priv fn make_build_env(cfg: Config, x64: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = []
     let keep: [str; 13] = [
         "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP",
@@ -65,7 +94,9 @@ priv fn make_build_env(cfg: Config, x64: bool) -> Vec<str> needs { std.sys.Env }
     }
     out.push("BLOOD_TOOLCHAIN=local")
     if !cfg.obj_cache.is_empty() {
-        out.push("BLOOD_OBJ_CACHE=${cfg.obj_cache}")
+        out.push("BLOOD_OBJ_CACHE=${resolve_obj_cache(cfg)}")
+    } else if std.sys.Env.var("BLOOD_OBJ_CACHE") is .Some(v) {
+        out.push("BLOOD_OBJ_CACHE=${v}")
     }
     if x64 {
         out.push("BLOOD_DEV_BACKEND=x64")
@@ -164,7 +195,7 @@ priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChi
     std.sys.arg(mut cmd, "--port-file")
     std.sys.arg(mut cmd, pf)
     std.sys.arg(mut cmd, "--root")
-    let child_root = if cfg.root_dir.starts_with("/") { cfg.root_dir.clone() } else { "." }
+    let child_root = if is_abs_path(cfg.root_dir) { cfg.root_dir.clone() } else { "." }
     std.sys.arg(mut cmd, child_root)
     std.sys.arg(mut cmd, "--db")
     std.sys.arg(mut cmd, cfg.db_path)
