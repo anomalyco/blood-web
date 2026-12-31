@@ -17,7 +17,7 @@ pub fn speed(f: Facts, mut v: web.View<()>) {
         }
         chart(Chart {
             id: "pages", title: "Drawing a page on the server", choice: "Page size", tabs: move pages, start: 1u64,
-            bars: page_bars(m, ["ssr-100", "ssr-1000", "ssr-10000"]), key: [],
+            bars: page_bars(m, ["ssr-100", "ssr-1000", "ssr-10000"]),
         }, mut v)
 
         let clicks: [(str, str, str); 5] = [
@@ -28,13 +28,9 @@ pub fn speed(f: Facts, mut v: web.View<()>) {
         for i in 0..5u64 {
             changes.push(Tab { id: clicks[i].0.clone(), label: clicks[i].1.clone(), about: "Time to ${clicks[i].2}. Shorter is better." })
         }
-        let modes: Vec<(str, str)> = [
-            ("blood-web · direct", "Writes straight to the places that change. Made for widgets with a fixed shape, like a counter or a live list."),
-            ("blood-web · full app", "Draws a view from your state and updates what’s different, the way React does. Made for everything else."),
-        ]
         chart(Chart {
             id: "clicks", title: "Handling a click in the browser", choice: "Change", tabs: move changes, start: 0u64,
-            bars: click_bars(m, ["mark", "update", "swap", "create", "clear"]), key: move modes,
+            bars: click_bars(m, ["mark", "update", "swap", "create", "clear"]),
         }, mut v)
         v.cls("p", "note") { v =>
             v.text("Medians of many runs, taken in turns on an ${m.cpu}. Ours used Blood ${m.speeds.blood}, JavaScript ran on Node ${m.node}, and clicks in ${m.browser.replace(" ", "\u{a0}")}. ")
@@ -60,7 +56,7 @@ priv fn levels(f: Facts, mut v: web.View<()>) {
                 v.cls_text("p", "level__n", kb(rows[i].3))
                 v.tag("h3") { v => v.text(rows[i].0) }
                 v.tag("p") { v => v.text(rows[i].1) }
-                if !rows[i].2.is_empty() { v.cls_text("p", "level__mode", rows[i].2) }
+                if !rows[i].2.is_empty() { v.cls_text("p", if i == 3u64 { "level__mode mode" } else { "level__mode mode is-direct" }, rows[i].2) }
             }
         }
     }
@@ -84,7 +80,7 @@ pub fn size(f: Facts, mut v: web.View<()>) {
         }
         chart(Chart {
             id: "app", title: "Downloading the same app", choice: "App", tabs: move tabs, start: 0u64,
-            bars: size_bars(f.measured, [.Counter, .Todo, .Table]), key: [],
+            bars: size_bars(f.measured, [.Counter, .Todo, .Table]),
         }, mut v)
     }
 }

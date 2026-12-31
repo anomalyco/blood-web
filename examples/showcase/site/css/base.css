@@ -13,9 +13,11 @@
   --name: oklch(0.61 0.218 25);
   --red: oklch(0.75 0.14 24);
   --green: oklch(0.8 0.12 155);
+  --live: oklch(0.62 0.14 155);
   --ana: oklch(0.56 0.12 248);
   --ben: oklch(0.72 0.135 70);
   --glow: 1;
+  --shade: oklch(0 0 0 / 0.5);
   --t1: color-mix(in oklab, var(--ink) 5%, transparent);
   --t2: color-mix(in oklab, var(--ink) 9%, transparent);
   --t3: color-mix(in oklab, var(--ink) 17%, transparent);
@@ -47,6 +49,7 @@
   --ana: oklch(0.55 0.14 250);
   --ben: oklch(0.76 0.145 72);
   --glow: 0.42;
+  --shade: oklch(0.3 0.02 40 / 0.16);
   --hue-key: oklch(0.52 0.18 22);
   --hue-type: oklch(0.47 0.11 245);
   --hue-str: oklch(0.5 0.1 65);
@@ -74,7 +77,7 @@ body::before {
     radial-gradient(46% 48% at 8% -6%, oklch(0.4 0.15 8 / 0.3), oklch(0.4 0.15 8 / 0.1) 52%, transparent);
 }
 ::selection { background: color-mix(in oklab, var(--brand) 55%, transparent); }
-:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+:focus-visible { outline: 2px solid color-mix(in oklab, var(--ink) 62%, transparent); outline-offset: 2px; }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; }
 button:disabled { cursor: default; }
 ol, ul { list-style: none; }
@@ -142,12 +145,13 @@ p code, dt code { padding: 1px 5px; border-radius: 5px; background: var(--t2); w
 [role="tab"] { position: relative; }
 .seg[role="tablist"] { display: inline-grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
 .seg[role="tablist"]::before { top: 3px; bottom: 3px; left: 3px; width: calc((100% - 6px) / var(--n)); border-radius: 6px; transform: translateX(calc(var(--at) * 100%)); }
-.seg__btn { transition: color var(--fade); }
+.seg__btn, .rail__btn { transition: color var(--fade); }
 .seg__btn[aria-selected="true"] { color: var(--ink); }
-/* Hidden panels keep their place in the shared cell, so a tab never moves the page. */
+/* Hidden panels keep their place in the shared cell, so a tab never moves the page. They swap at
+   once, because two texts fading through each other can't be read. */
 .panels { display: grid; }
-.panel { grid-area: 1 / 1; min-width: 0; transition: opacity var(--fade); }
-.panel[hidden] { display: block; opacity: 0; visibility: hidden; transition: opacity 120ms, visibility 0s 120ms; }
+.panel { grid-area: 1 / 1; min-width: 0; }
+.panel[hidden] { display: block; visibility: hidden; }
 
 .code { min-width: 0; border-radius: 12px; background: var(--well); box-shadow: var(--edge); }
 .code__head { display: flex; align-items: center; justify-content: space-between; height: 44px; padding: 0 7px 0 20px; box-shadow: inset 0 -1px var(--line); font-size: 13px; color: var(--quiet); }
@@ -210,7 +214,7 @@ p code, dt code { padding: 1px 5px; border-radius: 5px; background: var(--t2); w
 
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
-  *, *::before, *::after { transition: none !important; }
+  *, *::before, *::after { transition: none !important; animation: none !important; }
 }
 @media (max-width: 900px) {
   :root { --band: 112px; }

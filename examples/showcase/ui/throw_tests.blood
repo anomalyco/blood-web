@@ -1,8 +1,11 @@
 namespace showcase.ui
 
-/// A pointer at `x` pixels on a track 588 pixels wide, which leaves the puck a run of 500.
+/// The track is 828 pixels wide here, which leaves 500 between the stops.
+priv const WIDE: f32 = 828.0
+
+/// A pointer `x` pixels past the middle of the left stop.
 priv fn finger(x: f32, buttons: u16 = 1u16) -> web.PointerEvent {
-    web.PointerEvent { buttons, local_x: x, local_y: 44.0, width: 588.0, height: 88.0 }
+    web.PointerEvent { buttons, local_x: x + 164.0, local_y: 44.0, width: WIDE, height: 88.0 }
 }
 
 priv fn rest(mut t: web.TestApp<Throw, ThrowMsg>) -> u32 {
@@ -16,31 +19,50 @@ test "nothing moves on load, and a preset sends the puck across" {
     assert !t.frame(16.0)
     t.send(.Pick(0u8))
     let n = rest(mut t)
-    assert n > 40u32 && n < 90u32
+    assert n > 60u32 && n < 130u32
     assert t.state().at == 1.0
     t.send(.Pick(1u8))
     let _ = rest(mut t)
     assert t.state().at == 0.0 && t.render_html().contains("Smooth")
 }
 
-test "the puck follows the hand, and a slow release returns it to the nearer end" {
+test "no flight jumps at its end" {
+    for i in 0..PRESETS {
+        let t = web.TestApp.new(throw_app(), ())?
+        t.send(.Pick(i))
+        let last = t.state().at
+        let step: f32 = 0.0
+        while t.frame(8.0) {
+            let next = t.state().at - last
+            // From one frame to the next, a spring changes its step a little, and less as it settles.
+            // Cutting the flight short at one second would change it ten times as much.
+            let most = 0.012 * (t.state().since * -5.0).exp() + 0.0003
+            if t.state().since > 0.1 { assert std.f32.abs(next - step) < most }
+            step = next
+            last = t.state().at
+        }
+        assert t.state().at == 1.0
+    }
+}
+
+test "the puck follows the hand, and a slow release returns it to the nearer stop" {
     let t = web.TestApp.new(throw_app(), ())?
-    t.send(.Grab(finger(50.0)))
+    t.send(.Grab(finger(6.0)))
     assert t.state().held
-    t.send(.Drag(finger(256.0)))
+    t.send(.Drag(finger(206.0)))
     for _i in 0..60u32 { let _ = t.frame(16.0) }
-    assert std.f32.abs(t.state().at - 0.4) < 0.02
+    assert std.f32.abs(t.state().at - 0.4) < 0.001
     assert std.f32.abs(t.state().speed) < 0.01
     t.send(.Drop)
     let _ = rest(mut t)
     assert t.state().at == 0.0
 }
 
-test "a flick carries its speed into the spring and reaches the far end" {
+test "a flick carries its speed into the spring and reaches the far stop" {
     let t = web.TestApp.new(throw_app(), ())?
-    t.send(.Grab(finger(44.0)))
+    t.send(.Grab(finger(0.0)))
     for i in 1..6u32 {
-        t.send(.Drag(finger(44.0 + i.to_f32() * 30.0)))
+        t.send(.Drag(finger(i.to_f32() * 30.0)))
         let _ = t.frame(16.0)
     }
     assert t.state().at < 0.4 && t.state().speed > 1.5
@@ -51,31 +73,71 @@ test "a flick carries its speed into the spring and reaches the far end" {
     assert t.state().at == 1.0
 }
 
-test "pressing the empty track calls the puck over, and a lost release lets go" {
+test "no throw takes the puck off the rail" {
+    for hard in [40.0f32, 140.0f32, 400.0f32] {
+        for from in [0.0f32, 250.0f32, 480.0f32, 620.0f32] {
+            for way in [1.0f32, -1.0f32] {
+                let t = web.TestApp.new(throw_app(), ())?
+                t.send(.Grab(finger(0.0)))
+                t.send(.Drag(finger(from)))
+                for _i in 0..30u32 { let _ = t.frame(16.0) }
+                for i in 1..4u32 {
+                    t.send(.Drag(finger(from + way * hard * i.to_f32())))
+                    let _ = t.frame(16.0)
+                }
+                t.send(.Drop)
+                while t.frame(8.0) { assert t.state().at > -EDGE - 0.004 && t.state().at < 1.0 + EDGE + 0.004 }
+                assert t.state().at == t.state().to
+            }
+        }
+    }
+}
+
+test "pressing the empty rail calls the puck over, and a lost release lets go" {
     let t = web.TestApp.new(throw_app(), ())?
-    t.send(.Grab(finger(500.0)))
+    t.send(.Grab(finger(400.0)))
     assert !t.state().held && t.state().to == 1.0
     let _ = rest(mut t)
-    t.send(.Grab(finger(544.0)))
+    t.send(.Grab(finger(500.0)))
     assert t.state().held
-    t.send(.Drag(finger(540.0, 0u16)))
+    t.send(.Drag(finger(496.0, 0u16)))
     assert !t.state().held
 }
 
-test "only the bouncy spring overshoots, and the curve starts and ends on the track's ends" {
+test "a new spring bends the curve, and one playhead leaves while another enters" {
+    let t = web.TestApp.new(throw_app(), ())?
+    let head = web.Cell.named("head-size")
+    let bouncy = curve_path(t.state())
+    // Every curve starts at the lower line, and has the same number of cubics.
+    assert bouncy.starts_with("M0.00 325.00C") && bouncy.split("C").len() == KNOTS
+    t.send(.Pick(2u8))
+    let _ = rest(mut t)
+    assert curve_path(t.state()) == bouncy && t.cell_value(head.index(0u64)) == .Some(1.0)
+
+    t.send(.Pick(0u8))
+    let _ = t.frame(16.0)
+    let _ = t.frame(16.0)
+    let early = curve_path(t.state())
+    assert early != bouncy && early.split("C").len() == KNOTS
+    let leaving = t.cell_value(head.index(0u64)) ?? 0.0
+    let entering = t.cell_value(head.index(1u64)) ?? 0.0
+    assert leaving > 0.3 && leaving < 1.0 && entering > 0.0 && entering < 0.7
+    assert !t.render_html().contains("0.25")
+    let _ = rest(mut t)
+    assert curve_path(t.state()) != early && curve_path(t.state()).starts_with("M0.00 325.00C")
+    assert t.cell_value(head.index(0u64)) == .Some(0.0) && t.cell_value(head.index(1u64)) == .Some(1.0)
+}
+
+test "only the bouncy spring overshoots, and the rail has room for it" {
     let tops: [f32; 3] = [0.0, 0.0, 0.0]
     for i in 0..PRESETS {
-        for k in 0..101u64 {
+        for k in 0..151u64 {
             let x = motion.sample(preset(i).spring, 0.0, 0.0, 1.0, k.to_f32() * 0.01).x
             tops[i.to_u64()] = std.f32.max(tops[i.to_u64()], x)
         }
-        let s = throw_init(())
-        s.pick = i
-        let path = curve_path(s)
-        assert path.starts_with("M0.00 325.00C")
-        assert path.split("C").len() == 17u64
     }
-    assert tops[0u64] < 1.001 && tops[1u64] < 1.001 && tops[2u64] > 1.1 && tops[2u64] < 1.3
+    assert tops[0u64] < 1.001 && tops[1u64] < 1.001
+    assert tops[2u64] > 1.1 && tops[2u64] < 1.0 + EDGE - 0.05
 }
 
 test "two decimals round and keep leading zeros" {

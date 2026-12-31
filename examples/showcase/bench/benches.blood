@@ -70,7 +70,7 @@ pub fn bench_json_decode(mut b: std.perf.Bencher) -> u64 {
     sum
 }
 
-/// One claim accepted, one poke produced, on a server that already holds other state.
+/// One edit accepted and one poke produced: a seat booked and given back, over and over.
 pub fn bench_sync_push(mut b: std.perf.Bencher) -> u64 {
     let server = sync.ServerCore.new<showcase.ui.Board, showcase.ui.SeatOp, showcase.ui.SeatOp>(showcase.ui.Board.empty())
     let user = sync.UserId.new(1u64)
@@ -79,8 +79,8 @@ pub fn bench_sync_push(mut b: std.perf.Bencher) -> u64 {
     let sum: u64 = 0u64
     while b.step() {
         id += 1u64
-        let seat = 9u8
-        let op: showcase.ui.SeatOp = if id % 2u64 == 1u64 { .Claim { seat, by: 1u8 } } else { .Release { seat, by: 1u8 } }
+        let (from, to) = if id % 2u64 == 1u64 { (showcase.ui.FREE, showcase.ui.ANA) } else { (showcase.ui.ANA, showcase.ui.FREE) }
+        let op = showcase.ui.SeatOp { seat: 4u8, from, to }
         let req = sync.PushRequest { client, schema: 1u32, ops: [sync.PushOp { id, op }] }
         if (try { server.push(showcase.ui.SeatPolicy {}, user, req)? }) is .Ok(out) {
             sum = sum.wrapping_add(out.response.through)

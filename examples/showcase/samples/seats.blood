@@ -2,15 +2,17 @@
 /// the seat map runs in one tab, without a server.
 namespace showcase.samples.seats
 
-// One endpoint takes the edits and tells everyone else.
+// …and the server runs it again. A refusal undoes the edit.
 pub fn push(req: http.Request, me: sync.UserId, mut h: Hall)
     -> http.Response needs { http.SseHub }
 {
     web.http.room_push(req, 1, "hall") { move edits =>
-        try h.room.push(showcase.ui.SeatPolicy {}, me, edits)
+        try h.room.push(RULES, me, edits)
     }
 }
 // end
+
+priv const RULES: showcase.ui.SeatPolicy = showcase.ui.SeatPolicy {}
 
 pub struct Hall { pub room: sync.ServerCore<showcase.ui.Board, showcase.ui.SeatOp> }
 
@@ -18,7 +20,7 @@ pub struct Hall { pub room: sync.ServerCore<showcase.ui.Board, showcase.ui.SeatO
 priv fn send(who: u8, seat: u8, mut h: Hall) -> http.Response needs { http.SseHub } {
     let edits = sync.PushRequest<showcase.ui.SeatOp> {
         client: sync.ClientId.new(0, who.to_u64()), schema: 1,
-        ops: [.{ id: 1, op: .Claim { seat, by: who } }],
+        ops: [.{ id: 1, op: .{ seat, from: showcase.ui.FREE, to: who } }],
     }
     let .Some(req) = showcase.samples.request("POST /hall HTTP/1.1", std.json.encode(edits)) else {
         return http.Response.text(500, "the test’s request isn’t valid")
@@ -38,7 +40,7 @@ test "the first claim is kept and everyone hears about it, and the second is ref
         assert heard.len() == 1 && heard[0].conn == page && heard[0].frame.event == "poke"
 
         let (status, body) = showcase.samples.said(send(showcase.ui.BEN, 4, mut h))
-        assert status == 200 && body.contains("seat 5 is already Ana’s")
+        assert status == 200 && body.contains("Ana already has seat 5")
         assert h.room.state().holder(4) == showcase.ui.ANA
         assert http.SseHub.drain_pending().is_empty()
     }

@@ -34,7 +34,7 @@ pub fn batteries(f: Facts, mut v: web.View<()>) {
                     }
                 }
             }
-            // One window for all of them, so only the code inside it fades.
+            // One window for all of them, so only the code inside it changes.
             v.cls("div", "kit__code panels") { v =>
                 for i in 0..KIT.len() {
                     let s = f.sample(KIT[i])

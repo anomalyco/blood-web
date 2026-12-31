@@ -2,20 +2,19 @@
 /// the browser and easy for the server to refuse.
 namespace showcase.ui
 
-pub const SEAT_COUNT: u64 = 12u64
-pub const SEAT_LIMIT: u64 = 5u64
+pub const SEAT_COUNT: u64 = 6u64
 
 pub const FREE: u8 = 0u8
 pub const ANA: u8 = 1u8
 pub const BEN: u8 = 2u8
 
 pub fn person(who: u8) -> str {
-    match who { 1u8 => "Ana", 2u8 => "Ben", _ => "nobody" }
+    match who { 1u8 => "Ana", 2u8 => "Ben", _ => "Nobody" }
 }
 
 @derive(Eq, Show)
 pub struct Board {
-    /// Holder of each seat: `FREE`, `ANA`, or `BEN`.
+    /// Who holds each seat: `FREE`, `ANA`, or `BEN`.
     pub seats: Vec<u8>
 }
 
@@ -25,66 +24,41 @@ pub fn Board.holder(b: Board, seat: u8) -> u8 {
     if seat.to_u64() < b.seats.len() { b.seats[seat.to_u64()] } else { FREE }
 }
 
-/// Passes a seat on, but only if `from` still holds it.
-pub fn Board.hand(mut b: Board, seat: u8, from: u8, to: u8) {
-    if seat.to_u64() < b.seats.len() && b.holder(seat) == from { b.seats[seat.to_u64()] = to }
+pub fn Board.give(mut b: Board, seat: u8, to: u8) {
+    if seat.to_u64() < b.seats.len() { b.seats[seat.to_u64()] = to }
 }
 
-pub fn Board.held_by(b: Board, who: u8) -> u64 {
-    let n: u64 = 0u64
-    for i in 0..b.seats.len() { if b.seats[i] == who { n += 1u64 } }
-    n
-}
-
+/// Passes a seat on. A booking takes it from `FREE`, and giving it back goes the other way.
 @derive(Copy, Eq, Show, std.Json)
-pub enum SeatOp {
-    Claim { seat: u8, by: u8 }
-    Release { seat: u8, by: u8 }
+pub struct SeatOp { pub seat: u8, pub from: u8, pub to: u8 }
+
+/// Who is doing it.
+pub fn SeatOp.by(op: SeatOp) -> u8 { if op.to == FREE { op.from } else { op.to } }
+
+// The browser runs this rule at once, even offline…
+pub fn check(b: Board, op: SeatOp) -> Result<(), str> {
+    let holder = b.holder(op.seat)
+    if holder == op.from { return .Ok(()) }
+    .Err("${person(holder)} already has seat ${op.seat + 1}")
 }
 
-pub fn SeatOp.seat(op: SeatOp) -> u8 {
-    match op { .Claim { seat, .. } => seat, .Release { seat, .. } => seat }
-}
-
-pub fn SeatOp.by(op: SeatOp) -> u8 {
-    match op { .Claim { by, .. } => by, .Release { by, .. } => by }
-}
-
-// The browser runs this at once, even with no connection.
 impl sync.Apply<Board> for SeatOp {
     fn apply(op: Self, mut b: Board) {
-        match op {
-            .Claim { seat, by } => b.hand(seat, FREE, by),
-            .Release { seat, by } => b.hand(seat, by, FREE),
-        }
+        if check(b, op) is .Ok(_) { b.give(op.seat, op.to) }
     }
 }
-
-// The server runs this first. A refusal undoes the change.
-pub fn check(b: Board, op: SeatOp) -> Result<(), str> {
-    let .Claim { seat, by } = op else { return .Ok(()) }
-    let holder = b.holder(seat)
-    if holder == FREE || holder == by { return .Ok(()) }
-    .Err("seat ${seat + 1} is already ${person(holder)}’s")
-}
 // end
-
-priv fn over_limit(b: Board, op: SeatOp) -> bool {
-    match op { .Claim { seat, by } => b.holder(seat) == FREE && b.held_by(by) >= SEAT_LIMIT, .Release { .. } => false }
-}
 
 @derive(Copy, Eq, Show)
 pub struct SeatPolicy {}
 
 impl sync.ServerPolicy<Board, SeatOp, SeatOp> for SeatPolicy {
     fn execute(_p: Self, user: sync.UserId, b: Board, op: SeatOp, _seq: u64) -> Result<Vec<SeatOp>, str> {
-        if op.seat().to_u64() >= b.seats.len() { return .Err("there is no such seat") }
-        if op.by().to_u64() != user.raw { return .Err("people act in their own name") }
+        if op.seat.to_u64() >= b.seats.len() { return .Err("There is no such seat") }
+        let own = op.by().to_u64() == user.raw && (op.from == FREE || op.to == FREE)
+        if !own { return .Err("People act in their own name") }
         if check(b, op) is .Err(why) { return .Err(why.clone()) }
-        if over_limit(b, op) { return .Err("nobody gets more than ${SEAT_LIMIT} seats") }
-        let holder = b.holder(op.seat())
-        let changes = match op { .Claim { .. } => holder == FREE, .Release { by, .. } => holder == by }
-        .Ok(if changes { [op] } else { [] })
+        .Ok([op])
     }
     fn visible(_p: Self, _user: sync.UserId, _ev: SeatOp) -> bool { true }
     fn project(_p: Self, _user: sync.UserId, b: Board) -> Board { b.clone() }

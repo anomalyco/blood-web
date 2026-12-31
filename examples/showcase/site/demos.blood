@@ -34,10 +34,10 @@ pub fn demos(f: Facts, mut v: web.View<()>) {
         }
         demo(
             "Multiplayer sync that works offline.", [],
-            "Follow the four steps. Ben loses the connection, keeps working, and then learns what Ana did.", mut v,
+            "Press the red button to walk through it. Or go your own way: every seat and both switches work.", mut v,
         ) { v =>
             v.mount(showcase.ui.lab_app(), src: f.wasm_url, boot: .Visible, class: "stage")
-            v.cls_text("p", "demo__note", "Both browsers and the server are the real sync package, running in this tab over a slowed-down pretend network so you can watch each message. In your app, the server is yours.")
+            v.cls_text("p", "demo__note", "Both browsers and the server are the real sync package, running in this tab over a pretend network that’s slow enough to watch. It only draws the messages about bookings. In your app, the server is yours.")
         }
         demo(
             "Physics-driven motion, loaded only when used.", [],

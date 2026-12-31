@@ -63,12 +63,32 @@ test "only our own rows are compared with React, and only when they lead" {
 test "a chart draws each framework once and opens on the tab it’s told to" {
     let tabs: Vec<Tab> = [Tab { id: "a", label: "A", about: "First." }, Tab { id: "b", label: "B", about: "Second." }]
     let c = Chart {
-        id: "c", title: "T", choice: "Rows", tabs: move tabs, start: 1, bars: page_bars(sample(), ["ssr-1000", "ssr-10000"]), key: [],
+        id: "c", title: "T", choice: "Rows", tabs: move tabs, start: 1, bars: page_bars(sample(), ["ssr-1000", "ssr-10000"]),
     }
     let html = web.render_html { v => chart(c, mut v) }
     assert html.split("bar__name").len() == 5 && html.split("class=\"cell\"").len() == 9
-    assert html.contains(">blood-web<") && html.contains("native code") && html.contains("7.0× faster")
+    assert html.contains(">blood-web<") && html.contains("native code") && html.contains("7.0× faster than React")
     assert html.contains("hidden=\"\"") || html.contains(" hidden")
+    // Only one of our modes renders pages, so there's nothing to explain.
+    assert !html.contains("opt-in")
+}
+
+test "a number’s digits line up by place, and wheels it doesn’t need fold away" {
+    let html = web.render_html { v => rolling(["25 µs", "237 µs", "3.0 ms"], mut v) }
+    // Hundreds, tens, and ones, then the point, the tenths, and the unit.
+    let wheels = ["--d0:-1;--d1:2;--d2:-1", "--d0:2;--d1:3;--d2:-1", "--d0:5;--d1:7;--d2:3", "--d0:-1;--d1:-1;--d2:0", "--d0:0;--d1:0;--d2:1"]
+    for want in wheels { assert html.contains(want) }
+    assert html.split("<i").len() == 7 && html.contains("µs") && html.contains("ms")
+    assert !web.render_html { v => rolling(["1.6", "3.9"], mut v) }.contains("num__u")
+}
+
+test "a long bar has its badge inside, and a short one after the number" {
+    let bars = size_bars(sample(), [.Counter])
+    let long = web.render_html { v => bar(bars, row(bars, "app"), mut v) }
+    let short = web.render_html { v => bar(bars, row(bars, "slots"), mut v) }
+    assert long.contains("class=\"lead is-in\"") && !long.contains("class=\"lead\"")
+    assert short.contains("class=\"lead\"") && !short.contains("lead is-in")
+    assert long.contains("36 B, 1.6× smaller than React")
 }
 
 test "a sentence the numbers contradict is caught" {

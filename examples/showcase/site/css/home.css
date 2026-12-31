@@ -30,7 +30,7 @@
 .aside { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 24px; margin-top: 24px; padding: 18px 28px; border-radius: 16px; box-shadow: var(--edge); color: var(--quiet); }
 .aside strong { color: var(--ink); white-space: nowrap; }
 /* The network line meets the middle of the box it feeds: the app on the left or the page on the right. */
-.map { --app: calc(25% - 13px); --page: calc(75% + 13px); --on: var(--name); display: grid; grid-template-rows: 44px 76px auto; padding: 20px; border-radius: 10px; background: var(--well); font-size: 13px; line-height: 20px; }
+.map { --app: calc(25% - 13px); --page: calc(75% + 13px); --on: var(--quiet); display: grid; grid-template-rows: 44px 76px auto; padding: 20px; border-radius: 10px; background: var(--well); font-size: 13px; line-height: 20px; }
 .map__box { display: grid; place-items: center; height: 44px; border-radius: 8px; background: var(--t1); box-shadow: inset 0 0 0 1px var(--line); color: var(--faint); white-space: nowrap; }
 .map__net { position: relative; }
 .map__net::before { content: ""; position: absolute; left: var(--x); top: 6px; bottom: -12px; width: 2px; margin-left: -1px; background: var(--on); }
@@ -43,7 +43,7 @@
 .map__bus .map__tag { position: relative; padding-bottom: 7px; color: var(--quiet); }
 .map__bus .map__tag::before { content: ""; position: absolute; left: 8px; right: 6px; bottom: 3px; height: 2px; background: currentColor; }
 .map__bus .map__tag::after { content: ""; position: absolute; left: 4px; bottom: -1.5px; width: 8px; height: 11px; background: currentColor; clip-path: polygon(100% 0, 100% 100%, 0 50%); }
-.map__bus .is-back { font-weight: 600; color: var(--on); }
+.map__bus .is-back { font-weight: 600; color: var(--name); }
 .map__bus .is-back::after { left: auto; right: 4px; clip-path: polygon(0 0, 100% 50%, 0 100%); }
 .map__bus .is-back::before { left: 6px; right: 8px; }
 .map--1 { --x: var(--page); }
@@ -61,7 +61,7 @@
 /* A chart has one row per framework. Each row carries its place (--y) and length (--w) for every
    tab, the open tab decides which pair applies, and the rows slide there. */
 .bars { --pitch: 48px; position: relative; height: calc(var(--rows) * var(--pitch)); font-size: 13px; line-height: 18px; font-variant-numeric: tabular-nums; }
-.bar { position: absolute; inset: 0 0 auto; display: grid; grid-template-columns: 160px minmax(0, 1fr); align-items: center; height: var(--pitch); transform: translateY(calc(var(--y) * var(--pitch))); transition: transform var(--move); }
+.bar { position: absolute; inset: 0 0 auto; display: grid; grid-template-columns: 236px minmax(0, 1fr); align-items: center; height: var(--pitch); transform: translateY(calc(var(--y) * var(--pitch))); transition: transform var(--move); }
 .bar.is-ours { z-index: 1; }
 .bar__who { display: grid; white-space: nowrap; }
 .bar__name { color: var(--quiet); font-weight: 500; }
@@ -75,24 +75,41 @@
 .is-react .bar__fill { background: color-mix(in oklab, var(--ink) 24%, transparent); }
 .is-ours .bar__name, .is-react .bar__name { color: var(--ink); }
 .is-ours .bar__name { font-weight: 600; }
-.is-ours .bar__fill { background: linear-gradient(90deg, var(--brand), var(--brand-hi)); box-shadow: inset 0 1px 0 oklch(1 0 0 / 0.16); }
-.cell { position: absolute; top: 0; left: 100%; display: flex; align-items: center; gap: 10px; height: 100%; padding-left: 10px; white-space: nowrap; opacity: 0; visibility: hidden; transform: translateY(8px); transition: opacity 120ms, visibility 0s 120ms, transform 0s 120ms; }
-.cell__n { font-weight: 600; }
-.cell__lead { padding-inline: 8px; border-radius: 6px; background: color-mix(in oklab, var(--brand) 24%, transparent); color: var(--red); font-weight: 600; line-height: 22px; }
-.cell__lead.is-in { position: absolute; right: calc(100% + 3px); background: oklch(0 0 0 / 0.26); color: oklch(0.985 0 0); }
-.race:has(.seg > :nth-child(1)[aria-selected="true"]) .bar { --y: var(--y0); --w: var(--w0); }
-.race:has(.seg > :nth-child(2)[aria-selected="true"]) .bar { --y: var(--y1); --w: var(--w1); }
-.race:has(.seg > :nth-child(3)[aria-selected="true"]) .bar { --y: var(--y2); --w: var(--w2); }
-.race:has(.seg > :nth-child(4)[aria-selected="true"]) .bar { --y: var(--y3); --w: var(--w3); }
-.race:has(.seg > :nth-child(5)[aria-selected="true"]) .bar { --y: var(--y4); --w: var(--w4); }
-.race:has(.seg > :nth-child(1)[aria-selected="true"]) .cell:nth-child(1),
-.race:has(.seg > :nth-child(2)[aria-selected="true"]) .cell:nth-child(2),
-.race:has(.seg > :nth-child(3)[aria-selected="true"]) .cell:nth-child(3),
-.race:has(.seg > :nth-child(4)[aria-selected="true"]) .cell:nth-child(4),
-.race:has(.seg > :nth-child(5)[aria-selected="true"]) .cell:nth-child(5) { opacity: 1; visibility: visible; transform: none; transition: opacity var(--fade), transform var(--move); }
-.key { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 48px; margin-top: 20px; padding-top: 20px; box-shadow: inset 0 1px var(--line); font-size: 13px; line-height: 20px; }
-.key dt { font-weight: 600; }
-.key dd { color: var(--quiet); }
+/* Our main mode is solid and the opt-in one is hatched, in the bars and in the line under them. */
+.is-ours .bar__fill, .mode::before { background: linear-gradient(90deg, var(--brand), var(--brand-hi)); box-shadow: inset 0 1px 0 oklch(1 0 0 / 0.16); }
+.is-direct .bar__fill, .is-direct.mode::before { background: repeating-linear-gradient(-45deg, color-mix(in oklab, var(--brand) 56%, var(--raised)) 0 4px, color-mix(in oklab, var(--brand) 39%, var(--raised)) 4px 8px); box-shadow: none; }
+.bar__read { position: absolute; top: 0; left: 100%; display: flex; align-items: center; gap: 10px; height: 100%; padding-left: 10px; white-space: nowrap; }
+/* A number is a row of wheels with ten digits each. --d0 is the digit a wheel turns to in the first
+   tab, and -1 folds it away. The bar's end, the wheels, and the row all move together. A wheel shows
+   4px more than its line on both sides, where the digits fade. Units don't turn, so they're always
+   whole. A badge on its way out waits, and keeps its number until it's gone. */
+.num { display: inline-flex; font-weight: 600; line-height: 18px; }
+.num i { --on: clamp(0, var(--d) + 1, 1); --wait: calc((1 - var(--o, 1)) * 200ms); flex: none; height: 26px; margin-block: -4px; padding-top: 4px; font-style: normal; overflow: hidden; }
+.num__d, .num__p { width: calc(var(--on) * 1ch); opacity: var(--on); transition: width var(--move) var(--wait), opacity var(--move) var(--wait); }
+.num__d { mask: linear-gradient(transparent, #000 7px, #000 19px, transparent); }
+.num__d::before { content: "0\a 1\a 2\a 3\a 4\a 5\a 6\a 7\a 8\a 9"; display: block; text-align: center; white-space: pre; transition: transform var(--move) var(--wait); }
+.num__d::before, .num__u b { transform: translateY(calc(var(--d) * -18px)); }
+.num__p { width: calc(var(--on) * 0.33em); }
+.num__p::before { content: "."; }
+.num i.num__u { height: 18px; margin: 0 0 0 3px; padding: 0; }
+.num__u b { display: block; font-weight: inherit; }
+.lead { display: inline-flex; align-items: center; height: 22px; padding-inline: 8px; border-radius: 6px; background: color-mix(in oklab, var(--brand) 24%, transparent); color: var(--red); font-weight: 600; white-space: pre; opacity: var(--o); transition: opacity 120ms; }
+.lead.is-in { position: absolute; top: 3px; right: 3px; background: oklch(0 0 0 / 0.26); color: oklch(0.985 0 0); }
+.is-direct .lead.is-in { background: oklch(0.2 0.04 22 / 0.82); }
+.cells > * { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; visibility: hidden; }
+.race:has(.seg > :nth-child(1)[aria-selected="true"]) :is(.bar, .num i, .lead) { --y: var(--y0); --w: var(--w0); --d: var(--d0); --o: var(--o0); }
+.race:has(.seg > :nth-child(2)[aria-selected="true"]) :is(.bar, .num i, .lead) { --y: var(--y1); --w: var(--w1); --d: var(--d1); --o: var(--o1); }
+.race:has(.seg > :nth-child(3)[aria-selected="true"]) :is(.bar, .num i, .lead) { --y: var(--y2); --w: var(--w2); --d: var(--d2); --o: var(--o2); }
+.race:has(.seg > :nth-child(4)[aria-selected="true"]) :is(.bar, .num i, .lead) { --y: var(--y3); --w: var(--w3); --d: var(--d3); --o: var(--o3); }
+.race:has(.seg > :nth-child(5)[aria-selected="true"]) :is(.bar, .num i, .lead) { --y: var(--y4); --w: var(--w4); --d: var(--d4); --o: var(--o4); }
+.race:has(.seg > :nth-child(1)[aria-selected="true"]) .cells > :nth-child(1),
+.race:has(.seg > :nth-child(2)[aria-selected="true"]) .cells > :nth-child(2),
+.race:has(.seg > :nth-child(3)[aria-selected="true"]) .cells > :nth-child(3),
+.race:has(.seg > :nth-child(4)[aria-selected="true"]) .cells > :nth-child(4),
+.race:has(.seg > :nth-child(5)[aria-selected="true"]) .cells > :nth-child(5) { visibility: visible; }
+.modes { margin-top: 20px; padding-top: 20px; box-shadow: inset 0 1px var(--line); font-size: 13px; line-height: 20px; color: var(--quiet); }
+.mode { color: var(--ink); white-space: nowrap; }
+.mode::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 6px; border-radius: 3px; vertical-align: -1px; }
 
 .ship { display: grid; grid-template-columns: 8fr 5fr; gap: 24px 48px; align-items: center; }
 .ship__ways li { padding-block: 22px; box-shadow: inset 0 1px var(--line); }
@@ -112,15 +129,14 @@
 .kit { display: grid; grid-template-columns: 5fr 8fr; gap: 24px; }
 .kit__list { display: grid; grid-auto-rows: 1fr; gap: 4px; }
 .kit__list::before {
-  inset: 0 0 auto; height: calc((100% - 12px) / 4); border-radius: 14px; box-shadow: var(--edge);
-  background: linear-gradient(var(--name), var(--name)) 0 50% / 3px 36px no-repeat, var(--raised);
+  inset: 0 0 auto; height: calc((100% - 12px) / 4); border-radius: 14px; background: var(--t1); box-shadow: inset 0 0 0 1px var(--line);
   transform: translateY(calc(var(--at) * (100% + 4px)));
 }
 .kit__tab { display: grid; align-content: center; gap: 4px; padding: 16px 24px; border-radius: 14px; text-align: left; font-size: 13px; line-height: 20px; color: var(--faint); }
 .kit__tab strong { font-size: 20px; line-height: 28px; letter-spacing: -0.016em; color: var(--quiet); transition: color var(--fade); }
 .kit__tab:hover strong, .kit__tab[aria-selected="true"] strong { color: var(--ink); }
 .kit__about { color: var(--quiet); }
-/* The window and the line under its title stay put while the code inside them fades. */
+/* One window for all four, with a line under its title. The code inside it changes. */
 .kit__code { border-radius: 14px; background: linear-gradient(var(--line), var(--line)) 0 43px / 100% 1px no-repeat, var(--well); box-shadow: var(--edge); }
 .kit__code .code { background: none; box-shadow: none; }
 .kit__code .code__head { box-shadow: none; }
@@ -156,10 +172,9 @@
 }
 @media (max-width: 720px) {
   .how__step { display: block; padding-bottom: 24px; }
-  .key { grid-template-columns: minmax(0, 1fr); }
   .aside { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   /* The badges say "3.8× smaller" and leave out "than React". */
-  .cell .wide { display: none; }
+  .lead .wide { display: none; }
   .levels { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px 16px; }
   .level__bar { height: 120px; }
 }
@@ -168,12 +183,12 @@
   .tiles { margin-top: 48px; }
   .tile { padding: 18px 16px 20px; }
   .tile__n { font-size: 40px; line-height: 44px; }
-  .bars { --pitch: 60px; }
+  .bars { --pitch: 76px; }
   .bar { grid-template-columns: minmax(0, 1fr); align-content: center; gap: 5px; }
-  .bar__who { display: flex; gap: 8px; }
   .bar__track { height: 22px; margin-right: 62px; }
-  .cell { gap: 8px; padding-left: 8px; }
-  .cell__lead { line-height: 18px; }
+  .bar__read { gap: 8px; padding-left: 8px; }
+  .lead { height: 18px; }
+  .lead.is-in { top: 2px; right: 2px; }
   .card__head .seg { display: grid; width: 100%; }
   .card__head .seg__btn { padding-inline: 0; }
   .kit__tab { padding: 12px 20px; }
