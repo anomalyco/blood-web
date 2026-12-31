@@ -237,6 +237,14 @@ pub fn Store.finish_fetch(mut s: Store, id: u64) {
     s.in_flight.retain({ x => x != id })
 }
 
+/// Optional flags and initial delay for `Store.touch_spring`.
+@derive(Copy, Eq, Show)
+pub struct SpringTouchOptions {
+    pub is_follow: bool = false
+    pub delay_s: f32 = 0.0
+    pub is_presence: bool = false
+}
+
 pub fn Store.touch_spring(
     mut s: Store,
     id: u64,
@@ -244,10 +252,11 @@ pub fn Store.touch_spring(
     sp: motion.Spring,
     lane: Lane,
     from: Option<f32>,
-    is_follow: bool,
-    delay_s: f32 = 0.0,
-    is_presence: bool = false,
+    o: SpringTouchOptions = SpringTouchOptions {},
 ) {
+    let is_follow = o.is_follow
+    let delay_s = o.delay_s
+    let is_presence = o.is_presence
     let snap = s.reduced_motion && (lane is .Geometry)
     if s.spring_idx.lookup(id) is .Some(i) {
         s.springs[i].seen = true

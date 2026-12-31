@@ -9,6 +9,7 @@ Workspace {
         "pkg/sync/sql",
         "pkg/web",
         "pkg/web/slots",
+        "pkg/web/runtime",
         "pkg/web/sync",
         "pkg/web/auth",
         "pkg/web/auth/sql",

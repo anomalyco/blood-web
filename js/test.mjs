@@ -4,6 +4,7 @@
 // 3. serve.mjs path safety + 127.0.0.1 HTTP smoke
 // 4. blood-canvas2d.js ops 51-54
 // 5. blood-worker.js bounded bodies (413), alloc failure (503), and cached FETCH
+import { createHash } from "node:crypto";
 import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
@@ -723,4 +724,78 @@ if (existsSync(dist)) {
     else globalThis.caches = origCaches;
   }
   console.log("PASS blood-worker.js 413, 503 alloc checks, and cached FETCH");
+}
+
+// 6. Drift check: pkg/web/runtime/assets.blood matches js/blood-*.min.js and rewritten boot hashes
+{
+  const root = resolve(import.meta.dir, "..");
+  const src = readFileSync(join(root, "pkg/web/runtime/assets.blood"), "utf8");
+  const sha12 = (buf) => createHash("sha256").update(buf).digest("hex").slice(0, 12);
+  const strConst = (name) => {
+    const m = new RegExp(`^pub const ${name}: str = "([^"\\n]*)"$`, "m").exec(src);
+    assert(m, `assets.blood missing str const ${name}`);
+    return m[1];
+  };
+  const u64Const = (name) => {
+    const m = new RegExp(`^pub const ${name}: u64 = (\\d+)u64$`, "m").exec(src);
+    assert(m, `assets.blood missing u64 const ${name}`);
+    return Number(m[1]);
+  };
+  const rawConst = (name) => {
+    const m = new RegExp(`^pub const ${name}: str = r(#+)"([\\s\\S]*?)"\\1$`, "m").exec(src);
+    assert(m, `assets.blood missing raw str const ${name}`);
+    return m[2];
+  };
+
+  const leaves = [
+    ["TAP", "tap"],
+    ["MOTION", "motion"],
+    ["NET", "net"],
+    ["HOST", "host"],
+    ["BOOT_SLOTS_PURE", "boot-slots-pure"],
+  ];
+  const leafHashed = new Map();
+  for (const [id, slug] of leaves) {
+    const file = `blood-${slug}.min.js`;
+    const disk = readFileSync(join(root, "js", file));
+    const embedded = rawConst(`${id}_JS`);
+    assert(!embedded.includes("\r"), `assets.blood ${id}_JS contains CR`);
+    assert(Buffer.from(embedded, "utf8").equals(disk), `assets.blood ${id}_JS drifted from js/${file}`);
+    const hash = sha12(disk);
+    const hashedName = `blood-${slug}.${hash}.js`;
+    assert(strConst(`${id}_NAME`) === file, `assets.blood ${id}_NAME mismatch`);
+    assert(strConst(`${id}_HASH`) === hash, `assets.blood ${id}_HASH mismatch`);
+    assert(strConst(`${id}_HASHED_NAME`) === hashedName, `assets.blood ${id}_HASHED_NAME mismatch`);
+    assert(u64Const(`${id}_LEN`) === disk.byteLength, `assets.blood ${id}_LEN mismatch`);
+    leafHashed.set(slug, hashedName);
+  }
+
+  for (const [id, slug] of [["BOOT", "boot"], ["BOOT_PROD", "boot-prod"]]) {
+    const file = `blood-${slug}.min.js`;
+    const disk = readFileSync(join(root, "js", file));
+    const rawEmbedded = rawConst(`${id}_JS`);
+    assert(!rawEmbedded.includes("\r"), `assets.blood ${id}_JS contains CR`);
+    assert(Buffer.from(rawEmbedded, "utf8").equals(disk), `assets.blood ${id}_JS drifted from js/${file}`);
+    const rawHash = sha12(disk);
+    assert(strConst(`${id}_NAME`) === file, `assets.blood ${id}_NAME mismatch`);
+    assert(strConst(`${id}_RAW_HASH`) === rawHash, `assets.blood ${id}_RAW_HASH mismatch`);
+    assert(u64Const(`${id}_RAW_LEN`) === disk.byteLength, `assets.blood ${id}_RAW_LEN mismatch`);
+
+    let rewritten = disk.toString("utf8");
+    for (const dep of ["motion", "net", "host"]) {
+      const from = `./blood-${dep}.min.js`;
+      const to = `./${leafHashed.get(dep)}`;
+      assert(rewritten.includes(from), `js/${file} missing lazy import ${from}`);
+      rewritten = rewritten.replaceAll(from, to);
+      assert(!rewritten.includes(from), `js/${file} still contains ${from} after rewrite`);
+    }
+    const rewrittenBuf = Buffer.from(rewritten, "utf8");
+    const hashedEmbedded = rawConst(`${id}_HASHED_JS`);
+    assert(Buffer.from(hashedEmbedded, "utf8").equals(rewrittenBuf), `assets.blood ${id}_HASHED_JS drifted from rewritten js/${file}`);
+    const hash = sha12(rewrittenBuf);
+    assert(strConst(`${id}_HASH`) === hash, `assets.blood ${id}_HASH mismatch`);
+    assert(u64Const(`${id}_HASHED_LEN`) === rewrittenBuf.byteLength, `assets.blood ${id}_HASHED_LEN mismatch`);
+    assert(strConst(`${id}_HASHED_NAME`) === `blood-${slug}.${hash}.js`, `assets.blood ${id}_HASHED_NAME mismatch`);
+  }
+  console.log("PASS pkg/web/runtime/assets.blood matches js/blood-*.min.js and rewritten hashes");
 }

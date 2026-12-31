@@ -357,74 +357,63 @@ priv fn run_event<S: Storable, M: Storable, P>(
     app: App<S, M, P>,
     input: [u8],
 ) -> Vec<u8> {
-    let r = WireIn.new(input)
-    let kind = r.u8() ?? 0u8
+    let .Ok(ev) = try { decode_in_event(input)? } else { return [] }
     let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return [] }
 
     let routed: Vec<M> = []
     let local_dirty = false
     let timer_rearm = false
 
-    if kind == web.internal.IN_DOM {
-        let _epoch = r.u32() ?? 0u32
-        let ev_code = r.u8() ?? 0u8
-        let handler_id = r.u64() ?? 0u64
-        let pl = r.bytes() ?? []
-        let store = std.mem.replace(mut entry.store, Store.new())
-        let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
-        let v = view_from_core<M>(ViewCore.new_route_with(
-            move store, move memos, .Dom { handler_id, ev_code }, move pl,
-        ))
-        let draw_fn = app.draw
-        draw_fn(state, mut v)
-        let View { core, routed: dom_routed } = v
-        let ViewCore { store: r_store, memos: r_memos, local_dirty: ld, .. } = core
-        entry.store = move r_store
-        entry.rec.memos = move r_memos
-        routed = move dom_routed
-        local_dirty = ld
-    } else if kind == web.internal.IN_FETCH {
-        let raw_id = r.u64() ?? 0u64
-        let pl = r.bytes() ?? []
-        Store.finish_fetch(mut entry.store, raw_id)
-        routed = route_subs(app, state, .Fetch { id: RequestId { raw: raw_id } }, move pl)
-    } else if kind == web.internal.IN_SSE {
-        let key = r.str() ?? ""
-        let pl = r.bytes() ?? []
-        routed = route_subs(app, state, .Sse { key }, move pl)
-    } else if kind == web.internal.IN_TIMER {
-        let key = r.str() ?? ""
-        let was_repeat = for i in 0..entry.store.active_timers.len() {
-            if entry.store.active_timers[i].key == key && entry.store.active_timers[i].repeat {
-                break true
+    match move ev {
+        .Dom { ev_code, handler_id, payload } => {
+            let store = std.mem.replace(mut entry.store, Store.new())
+            let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
+            let v = view_from_core<M>(ViewCore.new_route_with(
+                move store, move memos, .Dom { handler_id, ev_code }, move payload,
+            ))
+            let draw_fn = app.draw
+            draw_fn(state, mut v)
+            let View { core, routed: dom_routed } = v
+            let ViewCore { store: r_store, memos: r_memos, local_dirty: ld, .. } = core
+            entry.store = move r_store
+            entry.rec.memos = move r_memos
+            routed = move dom_routed
+            local_dirty = ld
+        },
+        .Fetch { raw_id, payload } => {
+            Store.finish_fetch(mut entry.store, raw_id)
+            routed = route_subs(app, state, .Fetch { id: RequestId { raw: raw_id } }, move payload)
+        },
+        .Sse { key, payload } => {
+            routed = route_subs(app, state, .Sse { key }, move payload)
+        },
+        .Timer { key } => {
+            let was_repeat = for i in 0..entry.store.active_timers.len() {
+                if entry.store.active_timers[i].key == key && entry.store.active_timers[i].repeat {
+                    break true
+                }
+            } else { false }
+            if was_repeat {
+                entry.store.active_timers.retain({ t => !(t.key == key && t.repeat) })
+                timer_rearm = true
             }
-        } else { false }
-        if was_repeat {
-            entry.store.active_timers.retain({ t => !(t.key == key && t.repeat) })
-            timer_rearm = true
-        }
-        routed = route_subs(app, state, .Timer { key }, [])
-    } else if kind == web.internal.IN_ROUTE {
-        let path = r.str() ?? "/"
-        routed = route_subs(app, state, .Route, std.bytes.of_str(path))
-    } else if kind == web.internal.IN_SHORTCUT {
-        let id = r.str() ?? ""
-        let pl = r.bytes() ?? []
-        routed = route_subs(app, state, .Shortcut { id }, move pl)
-    } else if kind == web.internal.IN_VISIBLE {
-        let on = (r.u8() ?? 0u8) == 1u8
-        routed = route_subs(app, state, .Visible { on }, [])
-    } else if kind == web.internal.IN_ONLINE {
-        let on = (r.u8() ?? 0u8) == 1u8
-        routed = route_subs(app, state, .Online { on }, [])
-    } else if kind == web.internal.IN_HOST {
-        let hk = r.u8() ?? 0u8
-        let key = r.str() ?? ""
-        let pl = r.bytes() ?? []
-        routed = route_subs(app, state, .Host { kind: hk, key }, move pl)
-    } else {
-        let _ = std.hot.try_box_put<S>(entry.state_box, move state)
-        return []
+            routed = route_subs(app, state, .Timer { key }, [])
+        },
+        .Route { path } => {
+            routed = route_subs(app, state, .Route, std.bytes.of_str(path))
+        },
+        .Shortcut { id, payload } => {
+            routed = route_subs(app, state, .Shortcut { id }, move payload)
+        },
+        .Visible { on } => {
+            routed = route_subs(app, state, .Visible { on }, [])
+        },
+        .Online { on } => {
+            routed = route_subs(app, state, .Online { on }, [])
+        },
+        .Host { kind, key, payload } => {
+            routed = route_subs(app, state, .Host { kind, key }, move payload)
+        },
     }
 
     if routed.is_empty() && !local_dirty && !timer_rearm {
