@@ -440,7 +440,7 @@ pub struct MutationOptions {
 }
 
 /// An HTTP reply tagged with the `RequestId` that produced it.
-/// Emitted by `Mutation.listen` and checked by `Mutation.receive_with` / `Mutation.receive_json`
+/// Emitted by `Mutation.listen` and checked by `Mutation.receive` / `Mutation.receive_with` / `Mutation.receive_json`
 /// so stale replies from replaced or cancelled mutations are ignored.
 @derive(Eq, Show)
 pub struct Mutation.Reply {
@@ -546,6 +546,18 @@ pub fn Mutation.receive_with<T: Storable, E: Storable>(
             .Some(false)
         },
     }
+}
+
+/// Applies `reply` when its `RequestId` matches the active mutation, decoding a JSON
+/// response with `ep`'s `Out` and `Err` contract types.
+/// Returns `true` when `reply` matched and decoded to `.Ok`, and `false` when stale,
+/// unmatched, or `.Err` (inspect `Mutation.error` / `Mutation.is_failed` for failures).
+pub fn Mutation.receive<In, T: std.Json + Storable, E: std.Json + Storable>(
+    mut m: Mutation<T, RpcError<E>>,
+    ep: Endpoint<In, T, E>,
+    move reply: Mutation.Reply,
+) -> bool {
+    m.receive_with(move reply, { move r => ep.decode_json(r) }) == .Some(true)
 }
 
 /// Applies `reply` when its `RequestId` matches the active mutation, decoding JSON into `T`.

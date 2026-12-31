@@ -177,6 +177,108 @@ pub fn TestApp.send<S: Storable, M: Storable>(mut t: TestApp<S, M>, move msg: M)
     test_app_drain(mut t, [move msg])
 }
 
+priv fn test_app_find_handler(tree: Tree, target_id: u64, ev_code: u8) -> Option<u64> {
+    // Prefer a handler attached directly to the keyed element matching `path`.
+    for i in 0..tree.nodes.len() {
+        let node = tree.nodes[i]
+        if node.key_id == target_id {
+            let off = node.handler_off.to_u64()
+            let len = node.handler_len.to_u64()
+            for j in 0..len {
+                let hs = tree.handlers[off + j]
+                if hs.ev_code == ev_code { return .Some(hs.id) }
+            }
+        }
+    }
+    // Fall back to any handler registered directly inside the matching scope
+    // (e.g. an unkeyed element inside `View.scope`, `View.each`, or the root).
+    let n = tree.handlers.len()
+    for ord in 0..n {
+        let want = wire_mix(wire_mix(target_id, ord), ev_code.to_u64())
+        for i in 0..n {
+            let hs = tree.handlers[i]
+            if hs.ev_code == ev_code && hs.id == want { return .Some(want) }
+        }
+    }
+    .None
+}
+
+priv fn test_app_fire_dom<S: Storable, M: Storable>(
+    mut t: TestApp<S, M>,
+    path: str,
+    ev_code: u8,
+    payload: [u8],
+) -> bool {
+    let id = Id.root()
+    if !path.is_empty() {
+        for key in path.split("/") {
+            id = id.child(key)
+        }
+    }
+    let draw_fn = t.draw_fn
+    let store = std.mem.replace(mut t.store, Store.new())
+    let rv = view_from_core<M>(ViewCore.new_render(move store, false))
+    draw_fn(t.state, mut rv)
+    let View { core: rcore, .. } = rv
+    let ViewCore { tree, store: after_render, .. } = rcore
+    let found = test_app_find_handler(tree, id.raw(), ev_code)
+    let .Some(handler_id) = found else {
+        t.store = move after_render
+        return false
+    }
+    let v = view_from_core<M>(ViewCore.new_route(
+        move after_render,
+        .Dom { handler_id, ev_code },
+        payload.to_vec(),
+    ))
+    draw_fn(t.state, mut v)
+    let View { core, routed } = v
+    let ViewCore { store: back, local_dirty, .. } = core
+    t.store = move back
+    if !routed.is_empty() {
+        test_app_drain(mut t, move routed)
+        return true
+    }
+    local_dirty
+}
+
+/// Clicks the element at the `/`-separated key `path` (e.g. `"clear"`, `"filter/clear"`),
+/// routing a real `EV_CLICK` through `draw`. Returns `false` when no click handler matches.
+pub fn TestApp.click<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(PointerEvent {})
+    test_app_fire_dom(mut t, path, EV_CLICK, pl.view_of())
+}
+
+/// Sends an `EV_INPUT` with `value` to the control at the `/`-separated key `path`
+/// (matching `View.field`). Returns `false` when no input handler matches.
+pub fn TestApp.input<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str, value: str) -> bool {
+    let pl = encode_raw(InputEvent { value: value.clone() })
+    test_app_fire_dom(mut t, path, EV_INPUT, pl.view_of())
+}
+
+/// Sends an `EV_CHANGE` with `checked` to the checkbox at the `/`-separated key `path`
+/// (matching `View.checkbox`). Returns `false` when no change handler matches.
+pub fn TestApp.toggle<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str, checked: bool) -> bool {
+    let pl = encode_raw(InputEvent { checked })
+    test_app_fire_dom(mut t, path, EV_CHANGE, pl.view_of())
+}
+
+/// Submits the form at the `/`-separated key `path` with `fields` (preserving order and
+/// duplicates, percent-encoded like `Form.to_urlencoded`). Returns `false` when no submit
+/// handler matches.
+pub fn TestApp.submit<S: Storable, M: Storable>(
+    mut t: TestApp<S, M>,
+    path: str,
+    fields: [(str, str)],
+) -> bool {
+    let f = Form.new()
+    for i in 0..fields.len() {
+        f.add(fields[i].0, fields[i].1)
+    }
+    let pl = std.bytes.of_str(f.to_urlencoded())
+    test_app_fire_dom(mut t, path, EV_SUBMIT, pl.view_of())
+}
+
 /// All fetches emitted since initialization, in order.
 pub fn TestApp.fetches<S, M>(t: TestApp<S, M>) -> [(RequestId, Request)] {
     t.fetches.view_of()

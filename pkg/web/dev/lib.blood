@@ -21,23 +21,23 @@ pub struct DemoEdit {
 }
 
 pub struct Config {
-    pub port: u16
-    pub root_dir: str
-    pub blood_bin: str
+    pub port: u16 = 3000u16
+    pub root_dir: str = "."
+    pub blood_bin: str = "blood"
     pub wasm_entry: str
-    pub wasm_out: str
-    pub release_wasm_out: str
+    pub wasm_out: str = "target/app.wasm"
+    pub release_wasm_out: str = "target/app.release.wasm"
     pub server_entry: str
-    pub server_out_dir: str
-    pub db_path: str
-    pub client_db: str
-    pub server_db: str
-    pub obj_cache: str
-    pub js_dir: str
-    pub watch_dirs: Vec<str>
-    pub demo_edits_enabled: bool
-    pub demo_edits: Vec<DemoEdit>
-    pub use_x64_backend: bool
+    pub server_out_dir: str = "target/dev-server"
+    pub db_path: str = "target/dev.db"
+    pub client_db: str = "target/dev-client-db"
+    pub server_db: str = "target/dev-server-db"
+    pub obj_cache: str = "target/dev-cache"
+    pub js_dir: str = "js"
+    pub watch_dirs: Vec<str> = []
+    pub demo_edits_enabled: bool = false
+    pub demo_edits: Vec<DemoEdit> = []
+    pub use_x64_backend: bool = false
     pub skip_initial_build: bool = false
 }
 
@@ -429,4 +429,29 @@ pub layer DevExchange: http.Exchange needs { Context, http.SseHub, std.sys.Fs } 
         let up = build_upstream(req, port, is_sse)
         .Pipe { upstream: move up, flight: http.FlightId.new(meta.request_id) }
     }
+}
+
+test "Config requires only wasm_entry and server_entry and populates defaults" {
+    let cfg = Config {
+        wasm_entry: "app.wasm.bw_call",
+        server_entry: "app.server.main",
+    }
+    assert cfg.port == 3000u16
+    assert cfg.root_dir == "."
+    assert cfg.blood_bin == "blood"
+    assert cfg.wasm_entry == "app.wasm.bw_call"
+    assert cfg.wasm_out == "target/app.wasm"
+    assert cfg.release_wasm_out == "target/app.release.wasm"
+    assert cfg.server_entry == "app.server.main"
+    assert cfg.server_out_dir == "target/dev-server"
+    assert cfg.db_path == "target/dev.db"
+    assert cfg.client_db == "target/dev-client-db"
+    assert cfg.server_db == "target/dev-server-db"
+    assert cfg.obj_cache == "target/dev-cache"
+    assert cfg.js_dir == "js"
+    assert cfg.watch_dirs.is_empty()
+    assert !cfg.demo_edits_enabled
+    assert cfg.demo_edits.is_empty()
+    assert !cfg.use_x64_backend
+    assert !cfg.skip_initial_build
 }

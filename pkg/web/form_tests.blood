@@ -24,3 +24,187 @@ test "tape: Form urlencoded round-trip preserves names, values, order, and dupli
     }
     assert Form.from_urlencoded(f.to_urlencoded()) == f
 }
+
+@derive(Eq, Show)
+priv struct ErgoTask {
+    pub title: str
+    pub note: str
+    pub tags: Vec<str>
+}
+
+impl FromForm for ErgoTask {
+    fn from_form(form: Form) -> Self {
+        ErgoTask {
+            title: form.get("title") ?? "",
+            note: form.get("note") ?? "",
+            tags: form.all("tag"),
+        }
+    }
+}
+
+priv enum ErgoFilterMsg {
+    Type(str)
+    Clear
+}
+
+priv enum ErgoMsg {
+    Filter(ErgoFilterMsg)
+    Toggle(bool)
+    Remove(u64)
+    Save(ErgoTask)
+    PointerHit(u8)
+    HighOrd
+    Unkeyed
+    Fetch
+}
+
+@derive(Default)
+priv struct ErgoState {
+    pub filter: str
+    pub done: bool
+    pub items: Vec<u64>
+    pub saved: Option<ErgoTask>
+    pub pointer_hits: u32
+    pub high_ord_hits: u32
+    pub unkeyed_hits: u32
+}
+
+priv fn ergo_draw_filter(text: str, mut v: View<ErgoFilterMsg>) {
+    v.field("q", "Filter", text) { move s => .Type(s) }
+    v.button("clear", "Clear", .Clear)
+}
+
+priv fn ergo_draw(s: ErgoState, mut v: View<ErgoMsg>) {
+    let count = v.local("hits", 0u32)
+    v.el("button", Attrs { key: "local-btn" }) { v =>
+        v.on_local(CLICK, count) { mut n, _ev => n += 1u32 }
+        v.text("local")
+    }
+    v.scope("filter", { move m => .Filter(m) }) { v =>
+        ergo_draw_filter(s.filter, mut v)
+    }
+    v.checkbox("done", "Done", s.done) { on => .Toggle(on) }
+    v.each(s.items.view_of(), { id => "${id}" }) { id, v =>
+        v.button("remove", "Remove", .Remove(id))
+    }
+    v.typed_form("new", "/tasks", { move task => .Save(task) }) { v =>
+        v.input("title", "Task", InputOptions { required: true, placeholder: "Buy milk" })
+        v.input("note", "Note", InputOptions { kind: .Area, value: "initial" })
+        v.submit("Add")
+    }
+    v.el("div", Attrs { key: "ptr" }) { v =>
+        v.on(CLICK) { ev => .Some(.PointerHit(ev.button)) }
+    }
+    // More than 16 handlers inside one keyed element before the click handler.
+    v.el("div", Attrs { key: "many" }) { v =>
+        for _i in 0u64..20u64 {
+            v.on(POINTER_MOVE) { _ev => .None }
+        }
+        v.on_click(.HighOrd)
+    }
+    // Unkeyed button inside a named scope.
+    v.scope("anon", { move m => m }) { v =>
+        v.button("", "Go", .Unkeyed)
+    }
+}
+
+priv fn ergo_on(mut s: ErgoState, move msg: ErgoMsg, mut c: Cmds<ErgoMsg>) {
+    match move msg {
+        .Filter(.Type(text)) => s.filter = move text,
+        .Filter(.Clear) => s.filter = "",
+        .Toggle(on) => s.done = on,
+        .Remove(id) => s.items.retain({ x => x != id }),
+        .Save(task) => s.saved = .Some(move task),
+        .PointerHit(btn) => if btn == 0u8 { s.pointer_hits += 1u32 },
+        .HighOrd => s.high_ord_hits += 1u32,
+        .Unkeyed => s.unkeyed_hits += 1u32,
+        .Fetch => { let _ = c.fetch(Request.get("/api/ping")) },
+    }
+}
+
+test "View.input renders uncontrolled labeled input and textarea with options" {
+    let html = render_view<()> { v =>
+        v.input("title", "Task")
+        v.input("email", "Email", InputOptions {
+            kind: .Email,
+            name: "user_email",
+            value: "a@example.com",
+            placeholder: "you@example.com",
+            class: "field",
+            autocomplete: "email",
+            inputmode: "email",
+            required: true,
+            disabled: true,
+        })
+        v.input("bio", "Bio", InputOptions {
+            kind: .Area,
+            value: "hello & <world>",
+            class: "area",
+        })
+    }
+    assert html.contains("<label>Task<input type=\"text\" name=\"title\"></label>")
+    assert html.contains("<label>Email<input class=\"field\" disabled type=\"email\" name=\"user_email\" placeholder=\"you@example.com\" autocomplete=\"email\" inputmode=\"email\" required value=\"a@example.com\"></label>")
+    assert html.contains("<label>Bio<textarea class=\"area\" name=\"bio\">hello &amp; &lt;world&gt;</textarea></label>")
+}
+
+test "TestApp DOM helpers route click, input, toggle, and submit through draw and preserve store" {
+    let app = App.new("ergo", ergo_draw, ergo_on)
+    let t = TestApp.new(app, ())?
+    t.state.items = [1u64, 2u64]
+
+    // Start a fetch and bump local state so we can verify unmatched events keep t.store intact.
+    t.send(.Fetch)
+    assert t.pending_fetches().len() == 1u64
+    assert t.click("local-btn")
+    let local_id = Id.root().child("local:hits").raw()
+    let before_local = Store.get_local_bytes(mut t.store, local_id, Wire.schema<u32>())
+    assert before_local is .Some(_)
+
+    // Unmatched paths and wrong event kinds return false without losing store state.
+    assert !t.click("missing")
+    assert !t.click("filter/missing")
+    assert !t.click("filter/q")
+    assert !t.input("filter/clear", "x")
+    assert !t.toggle("missing", true)
+    assert !t.submit("missing", [("title", "x")])
+    assert t.pending_fetches().len() == 1u64
+    assert Store.get_local_bytes(mut t.store, local_id, Wire.schema<u32>()) == before_local
+
+    // Input and click inside nested View.scope.
+    assert t.input("filter/q", "milk & eggs")
+    assert t.state().filter == "milk & eggs"
+    assert t.click("filter/clear")
+    assert t.state().filter == ""
+
+    // Checkbox toggle.
+    assert t.toggle("done", true)
+    assert t.state().done
+    assert t.toggle("done", false)
+    assert !t.state().done
+
+    // View.each scoped click.
+    assert t.click("1/remove")
+    assert t.state().items == [2u64]
+    assert !t.click("1/remove")
+
+    // View.on(CLICK) receives a valid PointerEvent payload; >16 ordinal and unkeyed scope work.
+    assert t.click("ptr")
+    assert t.state().pointer_hits == 1u32
+    assert t.click("many")
+    assert t.state().high_ord_hits == 1u32
+    assert t.click("anon")
+    assert t.state().unkeyed_hits == 1u32
+
+    // View.typed_form submit preserves escaping, unicode, order, and duplicate field names.
+    assert t.submit("new", [
+        ("title", "a&b=c+d 100%"),
+        ("note", "café\nline2"),
+        ("tag", "one"),
+        ("tag", "two"),
+    ])
+    assert t.state().saved == .Some(ErgoTask {
+        title: "a&b=c+d 100%",
+        note: "café\nline2",
+        tags: ["one", "two"],
+    })
+}
