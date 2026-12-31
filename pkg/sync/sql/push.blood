@@ -12,7 +12,9 @@ pub enum Verdict {
 ///
 /// Skips already-seen operations (`log.is_seen`), calls `decide` once per unseen operation,
 /// records accepted ops (emitting `[op.clone()]`) and refused ops, and finalizes via
-/// `PushTx.finish`. If `decide` fails, the entire transaction rolls back.
+/// `PushTx.finish`. If `decide` fails, the entire transaction rolls back. Returning
+/// `.Refuse` still commits any domain writes `decide` already made in `tx`, so validate
+/// before writing (or use a savepoint for tentative changes).
 pub fn apply_push<Op: std.Json + std.Clone + std.Storable>(
     room_id: str,
     user: sync.UserId,
@@ -40,7 +42,9 @@ pub fn apply_push<Op: std.Json + std.Clone + std.Storable>(
 ///
 /// Skips already-seen operations (`log.is_seen`), calls `decide` once per unseen operation,
 /// records `.Ok(events)` as accepted and `.Err(reason)` as rejected, and finalizes via
-/// `PushTx.finish`. If `decide` fails, the entire transaction rolls back.
+/// `PushTx.finish`. If `decide` fails, the entire transaction rolls back. Returning
+/// `.Err(reason)` still commits any domain writes `decide` already made in `tx`, so
+/// validate before writing (or use a savepoint for tentative changes).
 pub fn apply_push_events<Op: std.Storable, Event: std.Json>(
     room_id: str,
     user: sync.UserId,

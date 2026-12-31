@@ -151,21 +151,9 @@ priv fn method_matches(actual: http.Method, expected: web.Method) -> bool {
     }
 }
 
-priv fn method_name(m: web.Method) -> str {
-    match m {
-        .Get => "GET",
-        .Head => "HEAD",
-        .Post => "POST",
-        .Put => "PUT",
-        .Patch => "PATCH",
-        .Delete => "DELETE",
-        .Options => "OPTIONS",
-    }
-}
-
 priv fn method_not_allowed(expected: web.Method) -> http.Response {
     rpc_error_response(405u16, "method not allowed")
-        .with_header("Allow", method_name(expected))
+        .with_header("Allow", expected.as_str())
 }
 
 /// Answers one JSON-body `web.Endpoint`: checks `req.method()` against `ep.method` (returning
