@@ -94,6 +94,11 @@ pub struct Subs<M> {
     priv fallback: Vec<M>
 }
 
+/// Creates an empty subscription collector (useful in pure `App.listen` unit tests).
+pub fn Subs.new<M>() -> Subs<M> {
+    subs_collect<M>(false)
+}
+
 priv fn subs_collect<M>(is_ssr: bool) -> Subs<M> {
     Subs { core: sub_core_collect(is_ssr), routed: [], fallback: [] }
 }
@@ -300,6 +305,23 @@ pub fn Subs.after<M>(mut sub: Subs<M>, key: str, wait: std.time.Duration, move m
 /// Re-armed after each tick completes so slow frames never overlap.
 pub fn Subs.every<M>(mut sub: Subs<M>, key: str, wait: std.time.Duration, move msg: M) {
     sub_timer(mut sub, key, wait, true, move msg)
+}
+
+/// Returns the declared delay/interval in milliseconds for timer `key` (`Subs.after` or
+/// `Subs.every`) in the current scope, or `.None` if not declared (useful in unit tests).
+pub fn Subs.timer_ms<M>(sub: Subs<M>, key: str) -> Option<u32> {
+    let full_key = scoped_key(sub.core.prefix, key)
+    let found: Option<u32> = .None
+    for i in 0..sub.core.timer_decls.len() {
+        let d = sub.core.timer_decls[i]
+        if d.key == full_key { found = .Some(d.ms) }
+    }
+    found
+}
+
+/// Returns `true` when timer `key` (`Subs.after` or `Subs.every`) is declared in the current scope.
+pub fn Subs.has_timer<M>(sub: Subs<M>, key: str) -> bool {
+    sub.timer_ms(key) is .Some(_)
 }
 
 /// Subscribes to a global `window` keyboard shortcut while declared.

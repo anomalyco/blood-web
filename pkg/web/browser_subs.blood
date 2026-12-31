@@ -140,7 +140,8 @@ pub fn Subs.page_restore<M>(mut sub: Subs<M>, move msg: M) {
 }
 
 /// Subscribes to `window` `keydown` (or `keyup` when `keyup: true`) events while declared,
-/// reporting whether focus sits in an editable element, interactive control, or dialog/popover.
+/// reporting whether focus sits in an editable element, interactive control, dialog/popover,
+/// or keyboard-owned widget (`in_widget`).
 pub fn Subs.window_key<M>(
     mut sub: Subs<M>,
     key: str,
@@ -158,6 +159,7 @@ pub fn Subs.window_key<M>(
                 in_editable: (cf & 1u8) != 0u8,
                 in_control: (cf & 2u8) != 0u8,
                 in_dialog: (cf & 4u8) != 0u8,
+                in_widget: (cf & 8u8) != 0u8,
             }))
         }
         return
@@ -166,7 +168,10 @@ pub fn Subs.window_key<M>(
     decl_host_sub(mut sub, HK_WIN_KEY, move fk, [flags])
 }
 
-/// Subscribes to passive `window` `pointerdown` events while declared.
+/// Subscribes to passive, capture-phase `window` `pointerdown` events while declared.
+/// Because it runs in the capture phase, it fires before element-level `pointerdown`
+/// handlers and is not suppressed by `stop: true` (`stopPropagation()`) in either
+/// sibling islands or the same island.
 pub fn Subs.window_pointer_down<M>(mut sub: Subs<M>, f: (PointerEvent) -> M) {
     let fk = scoped_key(sub.core.prefix, "")
     if sub.core.is_route {

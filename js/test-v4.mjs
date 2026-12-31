@@ -3134,7 +3134,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.equal(new DataView(sent.find((x) => x.kind === 1).pl.buffer).getFloat32(0, true), 500);
     assert.equal(sent.find((x) => x.kind === 2).pl[0], 1);
     const wkPl = sent.find((x) => x.kind === 8).pl;
-    assert.equal(wkPl[wkPl.length - 1], 7); // editable | control | dialog
+    assert.equal(wkPl[wkPl.length - 1], 15); // editable | control | dialog | widget
 
     // stopSubs disconnects observers and removes listeners.
     hx.stopSubs();
@@ -4705,4 +4705,366 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (34/34 groups passed)");
+// ── 35. Host parity: HK_WIN_KEY in_widget, HC_RAF_ONCE dt_ms, HK_WIN_POINTER_DOWN capture ──
+{
+  const { createHost } = await import("./blood-host.js");
+  const te = new TextEncoder();
+  const mkW = () => {
+    const buf = [];
+    const push = (u8) => { for (const b of u8) buf.push(b); };
+    const api = {
+      u8(v) { buf.push(v & 255); return api; },
+      u32(v) { const a = new Uint8Array(4); new DataView(a.buffer).setUint32(0, v >>> 0, true); push(a); return api; },
+      bytes(u8) { api.u32(u8.byteLength); push(u8); return api; },
+      str(s) { return api.bytes(te.encode(s)); },
+      done() { return new Uint8Array(buf); },
+    };
+    return api;
+  };
+
+  // Minimal selector matcher supporting tag, [attr], [attr="val"], and single-space descendant.
+  const matchSimple = (el, sel) => {
+    const m = /^([a-z0-9]*)((?:\[[^\]]+\])*)$/i.exec(sel.trim());
+    if (!m) return false;
+    if (m[1] && el.tagName.toLowerCase() !== m[1].toLowerCase()) return false;
+    const attrRe = /\[([^\]=]+)(?:="([^"]*)")?\]/g;
+    let am;
+    while ((am = attrRe.exec(m[2]))) {
+      const k = am[1], v = am[2];
+      if (!(k in el.attrs)) return false;
+      if (v !== undefined && el.attrs[k] !== v) return false;
+    }
+    return true;
+  };
+  const matchOne = (el, sel) => {
+    const parts = sel.trim().split(/\s+/);
+    let cur = el;
+    if (!matchSimple(cur, parts[parts.length - 1])) return false;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      cur = cur.parentElement;
+      while (cur && !matchSimple(cur, parts[i])) cur = cur.parentElement;
+      if (!cur) return false;
+    }
+    return true;
+  };
+  const mkNode = (tag, attrs = {}, parentElement = null) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    attrs,
+    parentElement,
+    isContentEditable: attrs.contenteditable === "true",
+    matches(list) {
+      return list.split(",").some((s) => matchOne(this, s));
+    },
+    closest(list) {
+      const sels = list.split(",");
+      for (let cur = this; cur; cur = cur.parentElement) {
+        if (sels.some((s) => matchOne(cur, s))) return cur;
+      }
+      return null;
+    },
+  });
+
+  const origWin = globalThis.window;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCaf = globalThis.cancelAnimationFrame;
+  const origPerf = globalThis.performance;
+
+  const added = [];
+  const removed = [];
+  const captureMap = new Map();
+  const bubbleMap = new Map();
+  const isCap = (opts) => (typeof opts === "boolean" ? opts : !!opts?.capture);
+  const rafQ = new Map();
+  let nextRid = 1;
+  let perfNow = 1000;
+
+  globalThis.window = {
+    devicePixelRatio: 1,
+    innerWidth: 1024,
+    innerHeight: 768,
+    scrollY: 0,
+    addEventListener(name, fn, opts) {
+      added.push({ name, fn, opts });
+      const m = isCap(opts) ? captureMap : bubbleMap;
+      if (!m.has(name)) m.set(name, new Set());
+      m.get(name).add(fn);
+    },
+    removeEventListener(name, fn, opts) {
+      removed.push({ name, fn, opts });
+      const m = isCap(opts) ? captureMap : bubbleMap;
+      m.get(name)?.delete(fn);
+    },
+  };
+  globalThis.requestAnimationFrame = (cb) => { const id = nextRid++; rafQ.set(id, cb); return id; };
+  globalThis.cancelAnimationFrame = (id) => { rafQ.delete(id); };
+  globalThis.performance = { now: () => perfNow };
+
+  try {
+    // 1. HK_WIN_KEY in_widget vs in_control
+    const keyFlags = [];
+    const hxKey = createHost({
+      root: null, nodeByKey: () => null, isMounted: () => true, isCurrentGen: (g) => g === 1,
+      sendHost(kind, _key, pl) { if (kind === 8) keyFlags.push(pl[pl.length - 1]); },
+    });
+    hxKey.exec(1, mkW().u8(8).str("wk").bytes(new Uint8Array([0])).done(), 1);
+    const fireKey = (ev) => {
+      keyFlags.length = 0;
+      for (const fn of bubbleMap.get("keydown")) fn({ key: "ArrowRight", ...ev });
+      assert.equal(keyFlags.length, 1);
+      const cf = keyFlags[0];
+      return { ed: !!(cf & 1), ctrl: !!(cf & 2), dlg: !!(cf & 4), widget: !!(cf & 8) };
+    };
+
+    for (const el of [
+      mkNode("button"),
+      mkNode("a", { href: "/docs" }),
+      mkNode("summary"),
+      mkNode("button", { role: "tab" }),
+    ]) {
+      const f = fireKey({ target: el });
+      assert.equal(f.ctrl, true, `${el.tagName} should be in_control`);
+      assert.equal(f.widget, false, `${el.tagName} should not be in_widget`);
+    }
+    assert.deepEqual(fireKey({ target: mkNode("div", { role: "tab" }) }), { ed: false, ctrl: false, dlg: false, widget: false });
+
+    const svgRoot = mkNode("svg");
+    const widgetTargets = [
+      mkNode("div", { role: "slider" }),
+      mkNode("div", { role: "radio" }),
+      mkNode("div", { role: "listbox" }),
+      mkNode("div", { role: "spinbutton" }),
+      mkNode("div", { role: "treegrid" }),
+      mkNode("div", { role: "separator", tabindex: "0" }),
+      mkNode("video", { controls: "" }),
+      mkNode("audio", { controls: "" }),
+      mkNode("div", { role: "img" }),
+      mkNode("svg", { role: "button" }),
+      mkNode("canvas", { role: "button" }),
+      mkNode("g", { role: "button" }, svgRoot),
+      mkNode("div", { "data-bw-keys": "" }),
+      mkNode("input"),
+    ];
+    for (const el of widgetTargets) {
+      const f = fireKey({ target: el });
+      assert.equal(f.widget, true, `${el.tagName} ${JSON.stringify(el.attrs)} should be in_widget`);
+    }
+    // Non-focusable separator and media without controls are not keyboard-owned widgets.
+    assert.equal(fireKey({ target: mkNode("div", { role: "separator" }) }).widget, false);
+    assert.equal(fireKey({ target: mkNode("video") }).widget, false);
+    assert.equal(fireKey({ target: mkNode("audio") }).widget, false);
+
+    // composedPath()[0] takes precedence over retargeted e.target, and Text nodes unwrap to parentElement.
+    const slider = mkNode("div", { role: "slider" });
+    assert.equal(fireKey({ target: mkNode("div"), composedPath: () => [slider] }).widget, true);
+    assert.equal(fireKey({ target: { nodeType: 3, parentElement: slider } }).widget, true);
+
+    // Shadow DOM: composedPath crosses shadow boundaries (inner node has no parentElement to host).
+    const shadowRoot = { nodeType: 11 };
+    const innerBtn = mkNode("button");
+    const dlgEl = mkNode("dialog");
+    const dlgHost = mkNode("x-card", {}, dlgEl);
+    assert.deepEqual(
+      fireKey({ target: dlgHost, composedPath: () => [innerBtn, shadowRoot, dlgHost, dlgEl] }),
+      { ed: false, ctrl: true, dlg: true, widget: false },
+    );
+    const keysHost = mkNode("x-keys", { "data-bw-keys": "" });
+    assert.deepEqual(
+      fireKey({ target: keysHost, composedPath: () => [innerBtn, shadowRoot, keysHost] }),
+      { ed: false, ctrl: true, dlg: false, widget: true },
+    );
+    const edHost = mkNode("x-editor", { contenteditable: "true" });
+    const innerSpan = mkNode("span");
+    assert.deepEqual(
+      fireKey({ target: edHost, composedPath: () => [innerSpan, shadowRoot, edHost] }),
+      { ed: true, ctrl: true, dlg: false, widget: true },
+    );
+    hxKey.stop();
+
+    // 2. HC_RAF_ONCE consecutive-frame dt_ms, idle reset, HK_RAF handoff, and [0, 100] clamping
+    const dts = [];
+    let onFrame = null;
+    let hxRaf;
+    hxRaf = createHost({
+      root: null, nodeByKey: () => null, isMounted: () => true, isCurrentGen: (g) => g === 1,
+      sendHost(kind, key, pl) {
+        const dt = new DataView(pl.buffer, pl.byteOffset, pl.byteLength).getFloat32(8, true);
+        dts.push({ kind, key, dt });
+        onFrame?.(kind, key, dt);
+      },
+    });
+    const stepRaf = (now) => {
+      assert.equal(rafQ.size, 1);
+      const [id, cb] = [...rafQ.entries()][0];
+      rafQ.delete(id);
+      perfNow = now;
+      cb(now);
+    };
+
+    // 3-frame HC_RAF_ONCE chain where each callback spends +8 ms before re-requesting.
+    let chain = 0;
+    onFrame = () => {
+      chain++;
+      perfNow += 8;
+      if (chain < 3) hxRaf.exec(28, mkW().str(`f${chain + 1}`).done(), 1);
+    };
+    perfNow = 990;
+    hxRaf.exec(28, mkW().str("f1").done(), 1);
+    stepRaf(1000);
+    stepRaf(1016.67);
+    stepRaf(1033.34);
+    assert.equal(dts[0].dt, 10);
+    assert.equal(dts[1].dt, Math.fround(16.67));
+    assert.equal(dts[2].dt, Math.fround(16.67));
+    assert.equal(rafQ.size, 0);
+
+    // After going idle, a later HC_RAF_ONCE resets to performance.now().
+    onFrame = null;
+    perfNow = 5000;
+    hxRaf.exec(28, mkW().str("idle").done(), 1);
+    stepRaf(5012);
+    assert.equal(dts[3].dt, 12);
+
+    // Clamping to [0, 100].
+    perfNow = 6000;
+    hxRaf.exec(28, mkW().str("neg").done(), 1);
+    stepRaf(5995);
+    assert.equal(dts[4].dt, 0);
+    perfNow = 6000;
+    hxRaf.exec(28, mkW().str("big").done(), 1);
+    stepRaf(6500);
+    assert.equal(dts[5].dt, 100);
+
+    // HK_RAF -> HC_RAF_ONCE handoff uses HK_RAF's frame timestamp, not post-work performance.now().
+    dts.length = 0;
+    onFrame = (kind) => {
+      if (kind === 12) {
+        perfNow += 9;
+        hxRaf.exec(2, mkW().u8(12).str("").done(), 1);
+        hxRaf.exec(28, mkW().str("handoff").done(), 1);
+      }
+    };
+    hxRaf.exec(1, mkW().u8(12).str("").bytes(new Uint8Array(0)).done(), 1);
+    stepRaf(7000);
+    onFrame = null;
+    stepRaf(7016.67);
+    assert.equal(dts.length, 2);
+    assert.equal(dts[1].kind, 41);
+    assert.equal(dts[1].key, "handoff");
+    assert.equal(dts[1].dt, Math.fround(16.67));
+
+    // Throwing inside sendHost restores activeRafTs to null so a later idle HC_RAF_ONCE uses performance.now().
+    dts.length = 0;
+    onFrame = () => { throw new Error("boom"); };
+    perfNow = 7990;
+    hxRaf.exec(28, mkW().str("thrower").done(), 1);
+    assert.throws(() => stepRaf(8000), /boom/);
+    onFrame = null;
+    perfNow = 8500;
+    hxRaf.exec(28, mkW().str("after-throw").done(), 1);
+    stepRaf(8515);
+    assert.equal(dts[1].key, "after-throw");
+    assert.equal(dts[1].dt, 15);
+
+    // Nested/re-entrant rAF callback restores the outer frame timestamp cleanly.
+    dts.length = 0;
+    onFrame = (_kind, key) => {
+      if (key === "outer") {
+        perfNow = 9015;
+        hxRaf.exec(28, mkW().str("inner").done(), 1);
+        const [innerId, innerCb] = [...rafQ.entries()][0];
+        rafQ.delete(innerId);
+        perfNow = 9020;
+        innerCb(9020);
+        // Back in outer: activeRafTs must be 9010 again (not 9020 or null).
+        perfNow = 9028;
+        hxRaf.exec(28, mkW().str("from-outer").done(), 1);
+      } else if (key === "inner") {
+        perfNow = 9024;
+        hxRaf.exec(28, mkW().str("from-inner").done(), 1);
+      }
+    };
+    perfNow = 9000;
+    hxRaf.exec(28, mkW().str("outer").done(), 1);
+    stepRaf(9010);
+    onFrame = null;
+    assert.equal(rafQ.size, 2);
+    const pending = [...rafQ.entries()];
+    rafQ.clear();
+    perfNow = 9030;
+    for (const [, cb] of pending) cb(9030);
+    const byKey = Object.fromEntries(dts.map((d) => [d.key, d.dt]));
+    assert.equal(byKey.outer, 10);
+    assert.equal(byKey.inner, 10);
+    assert.equal(byKey["from-inner"], 10);
+    assert.equal(byKey["from-outer"], 20);
+    // After outer exits, activeRafTs is null again.
+    dts.length = 0;
+    perfNow = 9500;
+    hxRaf.exec(28, mkW().str("after-nested").done(), 1);
+    stepRaf(9507);
+    assert.equal(dts[0].dt, 7);
+
+    // Module-level activeRafTs is shared across sibling createHost instances.
+    const dtsB = [];
+    const hxRafB = createHost({
+      root: null, nodeByKey: () => null, isMounted: () => true, isCurrentGen: (g) => g === 1,
+      sendHost(kind, key, pl) {
+        const dt = new DataView(pl.buffer, pl.byteOffset, pl.byteLength).getFloat32(8, true);
+        dtsB.push({ kind, key, dt });
+      },
+    });
+    onFrame = () => {
+      perfNow = 10006;
+      hxRafB.exec(28, mkW().str("cross").done(), 1);
+    };
+    perfNow = 9990;
+    hxRaf.exec(28, mkW().str("src").done(), 1);
+    stepRaf(10000);
+    onFrame = null;
+    stepRaf(10016);
+    assert.deepEqual(dtsB, [{ kind: 41, key: "cross", dt: 16 }]);
+    hxRafB.stop();
+    hxRaf.stop();
+
+    // 3. HK_WIN_POINTER_DOWN uses capture + passive and survives target/bubble stopPropagation().
+    added.length = 0;
+    removed.length = 0;
+    const ptrSeen = [];
+    const hxPtr = createHost({
+      root: null, nodeByKey: () => null, isMounted: () => true, isCurrentGen: (g) => g === 1,
+      sendHost(kind, _key, pl) { if (kind === 9) ptrSeen.push(pl.slice()); },
+    });
+    hxPtr.exec(1, mkW().u8(9).str("").bytes(new Uint8Array(0)).done(), 1);
+    assert.equal(added.length, 1);
+    assert.equal(added[0].name, "pointerdown");
+    assert.deepEqual(added[0].opts, { capture: true, passive: true });
+    assert.equal(captureMap.get("pointerdown")?.size, 1);
+    assert.equal(bubbleMap.get("pointerdown")?.size ?? 0, 0);
+
+    // Simulate capture -> target (stopPropagation) -> bubble.
+    let stopped = false;
+    let bubbleRan = false;
+    const ev = { button: 0, clientX: 12, clientY: 34, pointerType: "mouse", stopPropagation() { stopped = true; } };
+    for (const fn of captureMap.get("pointerdown") || []) { if (!stopped) fn(ev); }
+    ev.stopPropagation();
+    for (const fn of bubbleMap.get("pointerdown") || []) { if (!stopped) { bubbleRan = true; fn(ev); } }
+    assert.equal(ptrSeen.length, 1);
+    assert.equal(bubbleRan, false);
+
+    hxPtr.stopSubs();
+    assert.equal(removed.length, 1);
+    assert.equal(removed[0].name, "pointerdown");
+    assert.equal(removed[0].fn, added[0].fn);
+    assert.deepEqual(removed[0].opts, { capture: true });
+    assert.equal(captureMap.get("pointerdown").size, 0);
+    hxPtr.stop();
+  } finally {
+    if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+    if (origRaf === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = origRaf;
+    if (origCaf === undefined) delete globalThis.cancelAnimationFrame; else globalThis.cancelAnimationFrame = origCaf;
+    if (origPerf === undefined) delete globalThis.performance; else globalThis.performance = origPerf;
+  }
+}
+
+console.log("ok: test-v4.mjs (35/35 groups passed)");
