@@ -75,12 +75,23 @@ priv fn begin_push_result<Op>(
     schema: u32,
     o: StoreOptions,
 ) -> Result<PushTx, sync.ServerError> needs { sql.Db } fails { sql.Error, BatchTooLarge } {
-    let log = begin_push(tx, room_id, user, req, schema, o) catch {
-        sync.ServerError.Gap { expected, got } => return .Err(.Gap { expected, got }),
-        sync.ServerError.SchemaMismatch { expected, got } => return .Err(.SchemaMismatch { expected, got }),
-        e => fail e,
+    // Run begin_push under a savepoint (via sql.InTx) so a Gap on a previously unseen room
+    // rolls back ensure_room_tx instead of committing an empty sync_rooms row on .Err return.
+    provide { sql.InTx(tx.id()) } {
+        let sp_id = sql.Db.begin(.Deferred)?
+        let committed = false
+        defer {
+            if !committed { let _ = (try sql.Db.rollback(sp_id)).ok() }
+        }
+        let log = begin_push(tx, room_id, user, req, schema, o) catch {
+            sync.ServerError.Gap { expected, got } => return .Err(.Gap { expected, got }),
+            sync.ServerError.SchemaMismatch { expected, got } => return .Err(.SchemaMismatch { expected, got }),
+            e => fail e,
+        }
+        sql.Db.commit(sp_id)?
+        committed = true
+        .Ok(move log)
     }
-    .Ok(move log)
 }
 
 /// Like `apply_push`, but returns `sync.ServerError` (`Gap` / `SchemaMismatch`) as `.Err(...)`

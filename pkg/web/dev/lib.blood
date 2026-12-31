@@ -414,7 +414,9 @@ priv fn build_upstream(req: http.Request, port: u16, is_sse: bool) -> http.Clien
     // WWW-Authenticate, Cache-Control, Allow) are preserved by `http.PipeLane.Live` after
     // stripping hop-by-hop headers.
     forward_request_headers(mut cr.headers, req, is_sse)
-    let fwd_host = req.header("X-Forwarded-Host") ?? (req.header("Host") ?? "")
+    // Always derive X-Forwarded-Host from Host (never trust an incoming client header or
+    // restore one nominated by Connection), matching web.http's trusted-proxy contract.
+    let fwd_host = req.header("Host") ?? ""
     if !fwd_host.is_empty() {
         let _set = try { cr.headers.set("X-Forwarded-Host", fwd_host)?; true } catch {
             http.InvalidHeader.EmptyName
