@@ -3,7 +3,8 @@
 // 2. Built landing site (target/landing-dist): Tier 0/1/2 script invariants, hashed asset links, lazy-chunk siblings, sitemap/robots/manifest
 // 3. serve.mjs path safety + 127.0.0.1 HTTP smoke
 // 4. blood-canvas2d.js ops 51-54
-// 5. blood-worker.js bounded bodies (413), alloc failure (503), and cached FETCH
+// 5. blood-gpu.js vertex attributes after buffer delete/replace
+// 6. blood-worker.js bounded bodies (413), alloc failure (503), and cached FETCH
 import { createHash } from "node:crypto";
 import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -11,6 +12,7 @@ import { join, resolve } from "node:path";
 import { createRuntime } from "./blood-core.js";
 import { createWorker } from "./blood-worker.js";
 import { applyCanvas2d } from "./blood-canvas2d.js";
+import { applyGpu } from "./blood-gpu.js";
 import { resolveSafePath, startServer } from "./serve.mjs";
 
 function assert(cond, msg) {
@@ -326,7 +328,88 @@ if (existsSync(dist)) {
   console.log("PASS blood-canvas2d.js ops 51-54");
 }
 
-// 9. blood-worker.js bounded bodies (413), alloc failure (503), and cached FETCH
+// 9. blood-gpu.js: deleting a buffer disables its attributes; replacing one keeps them attached to the new data
+{
+  // Like WebGL, the fake rejects a draw while any enabled attribute has no buffer.
+  // A successful draw records the data each enabled attribute reads.
+  const makeCanvas = () => {
+    const enabled = new Set(), bound = new Map(), draws = [];
+    let arrayBuffer = null;
+    const gl = {
+      ARRAY_BUFFER: 1,
+      isContextLost: () => false,
+      createVertexArray: () => ({}),
+      bindVertexArray() {},
+      createBuffer: () => ({ data: null }),
+      bindBuffer(_target, buf) { arrayBuffer = buf; },
+      bufferData(_target, data) { arrayBuffer.data = [...data]; },
+      deleteBuffer(buf) { for (const [loc, b] of bound) if (b === buf) bound.delete(loc); },
+      enableVertexAttribArray(loc) { enabled.add(loc); },
+      disableVertexAttribArray(loc) { enabled.delete(loc); },
+      vertexAttribPointer(loc) { bound.set(loc, arrayBuffer); },
+      vertexAttribDivisor() {},
+      drawArrays() {
+        const ok = [...enabled].every((loc) => bound.has(loc));
+        draws.push(ok ? [...enabled].map((loc) => `${loc}:${bound.get(loc).data}`).join(" ") : "rejected");
+      },
+      drawArraysInstanced() { gl.drawArrays(); },
+    };
+    const canvas = { getContext: () => gl, addEventListener() {} };
+    return { canvas, enabled, draws };
+  };
+  // Every operand here is below 128, so each varint is one byte.
+  const frame = (...ops) => {
+    const code = [], data = [];
+    for (const { op, bytes, tail = [] } of ops) {
+      code.push(...op);
+      if (bytes) { code.push(data.length, bytes.length); data.push(...bytes); }
+      code.push(...tail);
+    }
+    const out = new Uint8Array(16 + code.length + data.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x4c475742, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, code.length, true);
+    dv.setUint32(12, data.length, true);
+    out.set(code, 16);
+    out.set(data, 16 + code.length);
+    return out;
+  };
+  const create = (id, byte) => ({ op: [5, id], bytes: [byte], tail: [0] });
+  const del = (id) => ({ op: [25, id] });
+  const bind = (id, loc) => ({ op: [21, id, loc, 2, 8, 0] });
+  const bindInstanced = (id, loc) => ({ op: [29, id, loc, 2, 8, 0, 1] });
+  const draw = { op: [22, 0, 0, 3] };
+  const drawInstanced = { op: [30, 0, 0, 3, 1] };
+
+  for (const [kind, bindOp, drawOp] of [["plain", bind, draw], ["instanced", bindInstanced, drawInstanced]]) {
+    const setup = frame(create(1, 10), create(2, 20), bind(1, 0), bindOp(2, 1), bindOp(2, 2), drawOp);
+
+    const deleted = makeCanvas();
+    applyGpu(deleted.canvas, setup);
+    applyGpu(deleted.canvas, frame(del(2), drawOp));
+    assert(deleted.draws.join("|") === "0:10 1:20 2:20|0:10", `gpu delete ${kind}: ${deleted.draws.join("|")}`);
+
+    // Replaced buffers are drawn with their new data, without binding again; deleting one still disables it.
+    const replaced = makeCanvas();
+    applyGpu(replaced.canvas, setup);
+    applyGpu(replaced.canvas, frame(create(2, 21), drawOp, create(1, 11), drawOp));
+    assert([...replaced.enabled].join() === "0,1,2", `gpu replace ${kind}: attributes stay enabled`);
+    applyGpu(replaced.canvas, frame(del(2), drawOp));
+    assert(
+      replaced.draws.join("|") === "0:10 1:20 2:20|0:10 1:21 2:21|0:11 1:21 2:21|0:11",
+      `gpu replace ${kind}: ${replaced.draws.join("|")}`,
+    );
+  }
+
+  // An attribute that has moved to another buffer stays enabled when its old buffer goes.
+  const moved = makeCanvas();
+  applyGpu(moved.canvas, frame(create(1, 10), create(2, 20), bind(2, 0), bind(1, 0), del(2), draw));
+  assert(moved.draws.join("|") === "0:10", `gpu moved attribute: ${moved.draws.join("|")}`);
+  console.log("PASS blood-gpu.js vertex attributes after buffer delete/replace");
+}
+
+// 10. blood-worker.js bounded bodies (413), alloc failure (503), and cached FETCH
 {
   const emptyMod = await WebAssembly.compile(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
   const origInst = WebAssembly.instantiate;
@@ -383,7 +466,7 @@ if (existsSync(dist)) {
     return b.byteLength;
   };
 
-  // 9a. 413 with Content-Length and without Content-Length (stream)
+  // 10a. 413 with Content-Length and without Content-Length (stream)
   {
     const { run } = makeMockWorker((st) => ({
       bw_http_handle: (_ip, _il, op, oc) => writeStr(st.mem, op, oc, "REPLY 200\n\nok"),
@@ -448,7 +531,7 @@ if (existsSync(dist)) {
     assert(ra2.status === 200 && seenAssetBody === "payload", `ASSET POST body mismatch: ${seenAssetBody}`);
   }
 
-  // 9b. blood_alloc returning 0: initial inBuf (1), callOut initial (2), callOut resize (3)
+  // 10b. blood_alloc returning 0: initial inBuf (1), callOut initial (2), callOut resize (3)
   for (const failAt of [1, 2, 3]) {
     const { state, run } = makeMockWorker((st) => ({
       bw_http_handle: (_ip, _il, op, oc) => (oc < 16384 ? 16384 : writeStr(st.mem, op, oc, "REPLY 200\n\nok")),
@@ -461,7 +544,7 @@ if (existsSync(dist)) {
     assert(state.live.size === 0, `callOut failAt=${failAt} leaked ${state.live.size} allocs`);
   }
 
-  // 9c. blood_alloc returning 0 in callResume: body (2), out ptr (3), out resize (4)
+  // 10c. blood_alloc returning 0 in callResume: body (2), out ptr (3), out resize (4)
   for (const failAt of [2, 3, 4]) {
     let closed = 0;
     const { state, run } = makeMockWorker((st) => ({
@@ -482,7 +565,7 @@ if (existsSync(dist)) {
     if (failAt === 4) assert(state.inBufFreedBeforeResume, "inBuf must be freed before settle/resume");
   }
 
-  // 9d. Cached FETCH: 200 fresh, bearer, include-meta, inflight dedup, 304 ETag, 203 stale-on-error + backoff, SWR, 502 too large
+  // 10d. Cached FETCH: 200 fresh, bearer, include-meta, inflight dedup, 304 ETag, 203 stale-on-error + backoff, SWR, 502 too large
   try {
     let now = 1700000000000;
     Date.now = () => now;

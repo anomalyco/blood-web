@@ -64,6 +64,7 @@ function createGpuState(canvas, gl, onContextEvent) {
     textures: new Map(),
     textures3d: new Map(),
     fbos: new Map(),
+    attribs: new Map(), // enabled attribute location -> WebGLBuffer
     currentProgram: null,
     currentFbo: 0,
     emptyVAO: null,
@@ -76,6 +77,7 @@ function createGpuState(canvas, gl, onContextEvent) {
     st.textures.clear();
     st.textures3d.clear();
     st.fbos.clear();
+    st.attribs.clear();
     st.currentProgram = null;
     st.currentFbo = 0;
     st.emptyVAO = null;
@@ -96,6 +98,7 @@ function resetObjects(st) {
   st.textures.clear();
   st.textures3d.clear();
   st.fbos.clear();
+  st.attribs.clear();
   st.currentProgram = null;
   st.currentFbo = 0;
   st.emptyVAO = st.gl ? st.gl.createVertexArray() : null;
@@ -252,9 +255,8 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       const id = u();
       const dataBytes = blobRef();
       const dynamic = bytes[p++] === 1;
-      const old = st.buffers.get(id);
-      if (old) gl.deleteBuffer(old.buf);
-      const buf = gl.createBuffer();
+      // Re-creating an id respecifies its buffer in place, so attributes that read from it stay attached.
+      const buf = st.buffers.get(id)?.buf ?? gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.bufferData(gl.ARRAY_BUFFER, dataBytes, dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
       st.buffers.set(id, { buf, dynamic, size: dataBytes.byteLength });
@@ -397,6 +399,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
         gl.bindVertexArray(null);
         gl.bindBuffer(gl.ARRAY_BUFFER, entry.buf);
         gl.enableVertexAttribArray(loc);
+        st.attribs.set(loc, entry.buf);
         gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
         gl.vertexAttribDivisor(loc, 0);
       }
@@ -407,6 +410,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
         gl.bindVertexArray(null);
         gl.bindBuffer(gl.ARRAY_BUFFER, entry.buf);
         gl.enableVertexAttribArray(loc);
+        st.attribs.set(loc, entry.buf);
         gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
         gl.vertexAttribDivisor(loc, divisor);
       }
@@ -435,7 +439,14 @@ export function applyGpu(canvas, bytes, onContextEvent) {
     } else if (op === OP_DELETE_BUFFER) {
       const id = u();
       const entry = st.buffers.get(id);
-      if (entry) { gl.deleteBuffer(entry.buf); st.buffers.delete(id); }
+      if (entry) {
+        // WebGL rejects every draw while an enabled attribute has no buffer, even if the program does not read it.
+        for (const [loc, buf] of st.attribs) {
+          if (buf === entry.buf) { gl.disableVertexAttribArray(loc); st.attribs.delete(loc); }
+        }
+        gl.deleteBuffer(entry.buf);
+        st.buffers.delete(id);
+      }
     } else if (op === OP_DELETE_TEXTURE) {
       const id = u();
       const entry = st.textures.get(id);
