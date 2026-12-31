@@ -500,7 +500,9 @@ priv fn should_defer_gen_snapshot<S, Op, Event>(r: Room<S, Op, Event>, gen: u64,
     if r.pushed_gen != 0u64 {
         gen <= r.pushed_gen
     } else {
-        r.push_acked_during_pull
+        // Also defer while a push is in flight so rotation cannot discard an already-dispatched
+        // request and resend the same op under a fresh client_id (duplicate execution).
+        r.push_acked_during_pull || r.in_flight_push.is_some()
     }
 }
 
@@ -529,7 +531,13 @@ priv fn gen_change_renumber_fence<S, Op, Event>(
     prev_pushed: u64,
 ) -> (bool, u64) {
     let pv: [Pending<Op>] = r.overlay.pending_view()
-    if pv.is_empty() || pv[pv.len() - 1u64].id.raw <= through.saturating_add(pv.len()) {
+    // Even when pending is empty (e.g. the only pushed op was rejected), resetting next_id to
+    // through + 1 under the same client_id would reuse an OpId in (through, prev_pushed] and
+    // inherit its rejection receipt on the next submit. Rotate to a fresh client_id instead.
+    if pv.is_empty() {
+        return (true, 0u64)
+    }
+    if pv[pv.len() - 1u64].id.raw <= through.saturating_add(pv.len()) {
         return (false, 0u64)
     }
     let keep: u64 = 0u64

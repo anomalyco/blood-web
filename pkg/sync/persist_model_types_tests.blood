@@ -552,12 +552,13 @@ priv fn pm_should_defer_gen_snap(c: PMClient, gen: u8, through: u8) -> bool {
     if c.pushed_gen != 0u8 {
         gen <= c.pushed_gen
     } else {
-        c.push_acked_during_pull
+        c.push_acked_during_pull || !(c.push_stage is .Idle)
     }
 }
 
 priv fn pm_gen_change_fence(c: PMClient, through: u8, prev_pushed: u8) -> (bool, u8) {
-    if c.pending_len == 0u8 || c.pending[(c.pending_len - 1u8).to_u64()].id <= through + c.pending_len {
+    if c.pending_len == 0u8 { return (true, 0u8) }
+    if c.pending[(c.pending_len - 1u8).to_u64()].id <= through + c.pending_len {
         return (false, 0u8)
     }
     let keep: u8 = 0u8

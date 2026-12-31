@@ -232,7 +232,7 @@ pub fn ServerCore.push<S, Op, Event: Apply<S> + std.Storable, P: ServerPolicy<S,
         last_id = id
     }
 
-    let prev_seq: u64 = s.seq
+    let emitted_any: bool = false
     let start_through: u64 = cursor.through
     let out_rejected: Vec<RejectedOp> = []
     // Replay stored rejection receipts for retried ops before executing new ops (and before
@@ -262,6 +262,7 @@ pub fn ServerCore.push<S, Op, Event: Apply<S> + std.Storable, P: ServerPolicy<S,
                 for ev in move events {
                     Apply.apply(ev, mut s.state)
                     s.seq = s.seq.saturating_add(1u64)
+                    emitted_any = true
                     s.tail.push(StampedEvent { seq: s.seq, event: move ev })
                 }
             },
@@ -283,7 +284,7 @@ pub fn ServerCore.push<S, Op, Event: Apply<S> + std.Storable, P: ServerPolicy<S,
     if final_through > 0u64 {
         s.clients.insert(key, move cursor)
     }
-    let poke: Option<Poke> = if s.seq > prev_seq { .Some(Poke { seq: s.seq }) } else { .None }
+    let poke: Option<Poke> = if emitted_any { .Some(Poke { seq: s.seq }) } else { .None }
     PushOutcome {
         response: PushResponse { through: final_through, rejected: move out_rejected, gen: s.gen },
         poke,
@@ -306,7 +307,7 @@ pub fn ServerCore.pull<S, Op, Event: std.Clone, P: ServerPolicy<S, Op, Event>>(
     }
     let through: u64 = s.through_for(user, req.client)
     let gen_mismatch: bool = req.gen != 0u64 && req.gen != s.gen
-    if req.force_snapshot || gen_mismatch || req.since < s.tail_from || req.since > s.seq {
+    if req.force_snapshot || gen_mismatch || s.seq == std.u64.MAX || req.since < s.tail_from || req.since > s.seq {
         let projected: S = ServerPolicy.project(policy, user, s.state)
         return PullResponse {
             seq: s.seq,

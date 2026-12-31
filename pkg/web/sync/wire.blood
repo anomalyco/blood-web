@@ -100,7 +100,7 @@ priv fn take_req_pair(mut src: web.WireIn) -> Option<(sync.AttemptId, web.Reques
 
 impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Storable + sync.Apply<S>, Event: std.Storable> web.Wire for Room<S, Op, Event> {
     fn schema() -> u64 {
-        let h = web.wire_hash(web.FNV_OFFSET, "web.sync.Room.v5")
+        let h = web.wire_hash(web.FNV_OFFSET, "web.sync.Room.v6")
         web.wire_mix(web.wire_mix(h, web.Wire.schema<S>()), web.Wire.schema<Op>())
     }
 
