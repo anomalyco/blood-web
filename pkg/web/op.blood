@@ -4,7 +4,7 @@
 /// Frame layout (24-byte little-endian header):
 ///   0..4    magic    "BWOP" (0x504f_5742 LE)
 ///   4..6    version  u16 (4)
-///   6..8    flags    u16 (FLAG_UTF16_OFFSETS | FLAG_NON_ASCII | FLAG_HAS_BIN)
+///   6..8    flags    u16 (FLAG_UTF16_OFFSETS | FLAG_NON_ASCII | FLAG_HAS_BIN | FLAG_POST_MOUNT)
 ///   8..12   epoch    u32
 ///   12..16  count    u32 (opcode count)
 ///   16..20  ops_len  u32

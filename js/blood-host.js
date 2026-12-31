@@ -544,6 +544,11 @@ export function createHost(host) {
           }
         });
       }
+    } else if (kind === 15) { // HK_PAGE_RESTORE
+      if (typeof window === "undefined") return;
+      const fn = (ev) => { if (ev?.persisted === true) send(EMPTY); };
+      window.addEventListener("pageshow", fn);
+      entry.stop = () => window.removeEventListener("pageshow", fn);
     } else {
       return;
     }

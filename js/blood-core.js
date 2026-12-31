@@ -696,9 +696,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     }
   } : null;
 
-  function applyPatch(bytes, reason, quiet = false) {
+  function applyPatch(bytes, reason, quiet = false, pre = null) {
     const byteLen = bytes.byteLength;
-    if (byteLen < 24) return { ok: true, adopted: 0, created: 0, ops: 0 };
+    if (byteLen < 24) {
+      if (BW_VDOM && pre) for (const fn of pre) fn();
+      return { ok: true, adopted: 0, created: 0, ops: 0 };
+    }
     const hdv = new DataView(bytes.buffer, bytes.byteOffset, 24);
     const magic = hdv.getUint32(0, true);
     const ver = hdv.getUint16(4, true);
@@ -717,7 +720,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     const binBytes = strEnd < byteLen ? bytes.subarray(strEnd, byteLen) : EMPTY;
     const r = new Reader(bytes.subarray(24, opsEnd), decodedAll, binBytes);
     let aims = null;
-    let postCmds = null;
+    let postCmds = BW_VDOM && pre ? [...pre] : null;
     let needFrame = null;
     let needCommit = false;
     let adopted = 0;
@@ -918,18 +921,18 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           for (let j = 0; j < nh; j++) hdrs.push([r.str(), r.str()]);
           pushCmd(() => withNet(curGen, (n) => n.runFetch(reqId, method, url, ct, body, hdrs)));
         } break;
-        case 19: if (BW_EXT) { const reqId = r.u64(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.abortFetch(reqId))); } break;
+        case 19: if (BW_EXT) { const reqId = r.u64(); if (net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.abortFetch(reqId))); } break;
         case 20: if (BW_EXT) {
           const key = r.str(), url = r.str(), n = r.u16(), events = [];
           for (let j = 0; j < n; j++) events.push(r.str());
           pushCmd(() => withNet(curGen, (nm) => nm.openSse(key, url, events, curGen)));
         } break;
-        case 21: if (BW_EXT) { const key = r.str(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.closeSse(key))); } break;
+        case 21: if (BW_EXT) { const key = r.str(); if (net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.closeSse(key))); } break;
         case 22: if (BW_EXT) { const key = r.str(), ms = r.u32(); pushCmd(() => withNet(curGen, (n) => n.setTimer(key, ms, curGen))); } break;
-        case 23: if (BW_EXT) { const key = r.str(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.cancelTimer(key))); } break;
+        case 23: if (BW_EXT) { const key = r.str(); if (net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.cancelTimer(key))); } break;
         case 24: if (BW_EXT) { const keyId = r.u64(); pushCmd(() => keys.get(keyId)?.focus?.()); } break;
         case 25: if (BW_EXT) { const url = r.str(), rep = r.u8() === 1; pushCmd(() => withNet(curGen, (n) => n.navigate(url, rep))); } break;
-        case 26: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setRouteSub(on))); } break;
+        case 26: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.setRouteSub(on))); } break;
         case 40: if (BW_EXT) { // CMD_LOAD
           const url = r.str();
           if (isSafeLoadUrl(url)) {
@@ -940,12 +943,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 41: if (BW_EXT) { // CMD_RELOAD
           pushCmd(() => { if (typeof location !== "undefined" && typeof location.reload === "function") location.reload(); });
         } break;
-        case 42: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setVisibleSub(on))); } break;
-        case 43: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading) pushCmd(() => withNet(curGen, (n) => n.setOnlineSub(on))); } break;
+        case 42: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.setVisibleSub(on))); } break;
+        case 43: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.setOnlineSub(on))); } break;
         case 44: if (BW_EXT) { const reqId = r.u64(), ms = r.u32(); pushCmd(() => withNet(curGen, (n) => n.setFetchTimeout(reqId, ms))); } break;
         case 47: if (BW_EXT) { // CMD_HOST (lazy blood-host.js)
           const sub = r.u8(), data = r.bytes().slice();
-          if (sub !== 2 || hostExt || hostLoading) pushCmd(() => withHost(curGen, (hx) => hx.exec(sub, data, curGen)));
+          if (sub !== 2 || hostExt || hostLoading || pre) pushCmd(() => withHost(curGen, (hx) => hx.exec(sub, data, curGen)));
         } break;
         case 48: if (BW_EXT) { // CMD_EVENT_CTRL (synchronous during active event dispatch)
           const fl = r.u8();
@@ -986,7 +989,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 31: if (BW_EXT) { // CMD_SHORTCUTS
           const n = r.u16(), list = [];
           for (let j = 0; j < n; j++) list.push({ id: r.str(), key: r.str(), flags: r.u8() });
-          if (n > 0 || net || netLoading) pushCmd(() => withNet(curGen, (nm) => nm.setShortcuts(list, curGen)));
+          if (n > 0 || net || netLoading || pre) pushCmd(() => withNet(curGen, (nm) => nm.setShortcuts(list, curGen)));
         } break;
         case 32: { // CLEAR_CHILDREN
           const el = nodes[r.u32()];
@@ -1321,6 +1324,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     if (BW_DEV && !quiet) {
       emitTrace("bwop", () => ({ reason, ops: count, bytes: byteLen, adopted, created, epoch }));
     }
+    if (BW_VDOM && (flags & 8) && curGen === gen) {
+      const post = rt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:mount");
+      if (post.byteLength) applyPatch(post, "post-mount");
+    }
     return { ok: true, adopted, created, ops: count, restoreMeta };
   }
 
@@ -1330,19 +1337,24 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   rt.call(ABI.OPEN, islandId, openIn, "OPEN");
   const hasSsr = root.childNodes.length > 0;
   let bootRes;
-  if (hasSsr) {
-    const adoptPatch = rt.call(ABI.ADOPT, islandId, EMPTY, "ADOPT");
-    bootRes = applyPatch(adoptPatch, "adopt");
-    if (!bootRes.ok) {
-      const deferred = bootRes.postCmds;
-      console.warn("blood-web: SSR mismatch; remounting island", partName);
-      const remount = rt.call(ABI.COMMIT, islandId, new Uint8Array([1]), "COMMIT:remount");
-      bootRes = applyPatch(remount, "remount");
-      if (deferred) for (const fn of deferred) fn();
+  try {
+    if (hasSsr) {
+      const adoptPatch = rt.call(ABI.ADOPT, islandId, EMPTY, "ADOPT");
+      bootRes = applyPatch(adoptPatch, "adopt");
+      if (!bootRes.ok) {
+        console.warn("blood-web: SSR mismatch; remounting island", partName);
+        const remount = rt.call(ABI.COMMIT, islandId, new Uint8Array([1]), "COMMIT:remount");
+        bootRes = BW_VDOM
+          ? applyPatch(remount, "remount", false, bootRes.postCmds)
+          : applyPatch(remount, "remount");
+      }
+    } else {
+      const mountPatch = rt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:mount");
+      bootRes = applyPatch(mountPatch, "mount");
     }
-  } else {
-    const mountPatch = rt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:mount");
-    bootRes = applyPatch(mountPatch, "mount");
+  } catch (e) {
+    unmount();
+    throw e;
   }
   root.setAttribute("data-bw-hydrated", "1");
   if (BW_DEV) emitTrace("hydrated", () => ({

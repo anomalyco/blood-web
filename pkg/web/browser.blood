@@ -51,6 +51,7 @@ priv const HK_WIN_TOUCH_START: u8 = 11u8
 priv const HK_RAF: u8 = 12u8
 priv const HK_BROADCAST: u8 = 13u8
 priv const HK_BROADCAST_ALL: u8 = 14u8
+priv const HK_PAGE_RESTORE: u8 = 15u8
 
 priv const HK_MEASURE: u8 = 32u8
 priv const HK_VIEWPORT: u8 = 33u8

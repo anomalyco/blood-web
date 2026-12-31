@@ -263,13 +263,74 @@ priv fn push_form_encoded(mut out: std.bytes.Bytes, s: str) {
     }
 }
 
+/// Appends `s` percent-encoded per RFC 3986 (unreserved `A-Z a-z 0-9 - _ . ~`; space becomes `%20`).
+priv fn push_percent_encoded(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if alnum || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper(b >> 4u8))
+            out.push_byte(hex_digit_upper(b & 15u8))
+        }
+    }
+}
+
+/// Percent-encodes `s` per RFC 3986 (unreserved `A-Z a-z 0-9 - _ . ~`; uppercase `%XX`, space -> `%20`).
+pub fn percent_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    push_percent_encoded(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Encodes `(key, value)` pairs as `k=v&...` using RFC 3986 `percent_encode` (`""` when empty).
+pub fn build_query(pairs: [(str, str)]) -> str {
+    if pairs.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push_byte('&') }
+        push_percent_encoded(mut out, pairs[i].0)
+        out.push_byte('=')
+        push_percent_encoded(mut out, pairs[i].1)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Strips any `#fragment` from `path` and appends `build_query(pairs)` with `?` or `&` when non-empty.
+pub fn with_query(path: str, pairs: [(str, str)]) -> str {
+    let hash_pos = path.find("#") ?? path.len()
+    let base = path[0u64..hash_pos]
+    if pairs.is_empty() { return base.clone() }
+    let qs = build_query(pairs)
+    let out = std.bytes.Bytes.with_capacity(base.len() + 1u64 + qs.len())
+    out.push_str(base)
+    if !base.contains("?") {
+        out.push_byte('?')
+    } else if !base.ends_with("?") && !base.ends_with("&") {
+        out.push_byte('&')
+    }
+    out.push_str(qs)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Reads the first query parameter named `name` from a URL or raw query string.
+/// Ignores `#fragment` and returns `.None` for bare pathnames (`"/..."`) or URLs (`"...://..."`) without `?`.
 pub fn query(url: str, name: str) -> Option<str> {
-    let qpos = url.find("?") ?? url.len()
-    let start: u64 = if qpos < url.len() { qpos + 1u64 } else { 0u64 }
-    let end: u64 = url.find_from("#", start) ?? url.len()
-    if start >= end { return .None }
-    let raw = url[start..end].clone()
+    let hash_pos = url.find("#") ?? url.len()
+    let before_hash = url[0u64..hash_pos]
+    let qpos = before_hash.find("?") ?? hash_pos
+    let start: u64 = if qpos < hash_pos {
+        qpos + 1u64
+    } else {
+        let eq = before_hash.find("=") ?? before_hash.len()
+        let sch = before_hash.find("://") ?? before_hash.len()
+        if before_hash.starts_with("/") || sch < eq { return .None }
+        0u64
+    }
+    if start >= hash_pos { return .None }
+    let raw = before_hash[start..hash_pos].clone()
     let parts = raw.split("&")
     for i in 0..parts.len() {
         let p = parts[i]

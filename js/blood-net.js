@@ -22,17 +22,35 @@ export function createNet(host, emitTrace) {
     return !!t.isContentEditable;
   }
 
+  function isActivationTarget(t, key) {
+    if (!t || t.nodeType !== 1) return false;
+    const tag = t.tagName;
+    if (tag === "BUTTON" || tag === "SUMMARY") return true;
+    const role = t.getAttribute?.("role");
+    if (role === "button") return true;
+    if (key === "Enter") {
+      if (tag === "A" && (t.hasAttribute?.("href") || t.getAttribute?.("href") != null)) return true;
+      if (role === "link") return true;
+    }
+    return false;
+  }
+
   function matchShortcuts(e, isUp) {
     if (!shortcuts.length || !host.isCurrentGen(shortcutGen)) return;
     if (e.isComposing || e.keyCode === 229) return;
     const rawKey = typeof e.key === "string" ? e.key : "";
     const ek = rawKey.length === 1 ? rawKey.toLowerCase() : rawKey;
     const editable = isEditableTarget(e.target);
+    const target = e.composedPath?.()[0] ?? e.target;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const activating = (rawKey === "Enter" || rawKey === " ") &&
+      !e.ctrlKey && !e.metaKey && !e.altKey &&
+      (isActivationTarget(target, rawKey) || (active !== target && isActivationTarget(active, rawKey)));
     for (const s of shortcuts) {
       const f = s.flags;
       if (!!(f & 128) !== isUp) continue;
       if (e.repeat && !(f & 64)) continue;
-      if ((f & 32) && editable) continue;
+      if ((f & 32) && (editable || activating)) continue;
       if (!!e.shiftKey !== !!(f & 1)) continue;
       if (!!e.ctrlKey !== !!(f & 2)) continue;
       if (!!e.altKey !== !!(f & 4)) continue;

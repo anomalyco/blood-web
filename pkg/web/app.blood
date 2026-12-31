@@ -90,6 +90,9 @@ pub fn App.tick<S, M, P>(
     p
 }
 
+/// Runs once in the browser when an island mounts. On SSR-hydrated islands it runs after DOM
+/// adoption, so the first `draw` and `listen` see `init(props)` state, followed by a post-mount
+/// commit; `client_only` and empty-root islands run it before their first commit.
 pub fn App.on_mount<S, M, P>(
     move p: App<S, M, P>,
     f: fn(mut S, Env, mut Cmds<M>) -> (),
@@ -192,6 +195,7 @@ priv struct MountEntry {
     pub has_tick: bool
     pub tick_active: bool
     pub restore_status: Option<(u8, str)>
+    pub pending_mount: Option<Env>
 }
 
 /// Single `std.hot` box per Wasm module holding every mounted app and the last reply for `HOST_READ`.
@@ -581,10 +585,10 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
         let .Some(state) = make_initial(app, move props) else { return }
         let store = Store.new()
         store.reduced_motion = reduced
-        let pending: Vec<HostCmd> = []
-        if app.mount_fn is .Some(_) {
-            let env = decode_env(mut r, reduced)
-            run_on_mount(app, mut state, mut store, mut pending, env)
+        let pending_mount: Option<Env> = if app.mount_fn is .Some(_) {
+            .Some(decode_env(mut r, reduced))
+        } else {
+            .None
         }
         let entry = MountEntry {
             id: b.arg,
@@ -593,11 +597,12 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
             store: move store,
             rec: Reconciler.new(),
             ops: OpBuffer.new(),
-            pending_cmds: move pending,
+            pending_cmds: [],
             dirty: true,
             has_tick: app.tick_fn is .Some(_),
             tick_active: app.tick_fn is .Some(_),
             restore_status: .None,
+            pending_mount: move pending_mount,
         }
         b.table.islands.push(move entry)
         b.table.last_out = [1u8]
@@ -703,6 +708,7 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
             has_tick: app.tick_fn is .Some(_),
             tick_active: app.tick_fn is .Some(_),
             restore_status: .Some((status, note.clone())),
+            pending_mount: .None,
         }
         b.table.islands.push(move entry)
         let out = WireOut.new()
@@ -714,12 +720,9 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
 
     let .Some(idx) = find_island(b.table, b.arg) else { return }
     if b.op == web.internal.HOST_ADOPT {
-        b.table.last_out = run_commit(mut b.table.islands[idx], app, true)
+        b.table.last_out = run_adopt(mut b.table.islands[idx], app)
     } else if b.op == web.internal.HOST_COMMIT {
-        if !b.input.is_empty() && b.input[0u64] == 1u8 {
-            b.table.islands[idx].rec.force_clear = true
-        }
-        b.table.last_out = run_commit(mut b.table.islands[idx], app, false)
+        b.table.last_out = run_host_commit(mut b.table.islands[idx], app, b.input)
     } else if b.op == web.internal.HOST_EVENT {
         b.table.last_out = run_event(mut b.table.islands[idx], app, b.input)
     } else if b.op == web.internal.HOST_FRAME {

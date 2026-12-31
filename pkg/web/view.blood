@@ -132,6 +132,7 @@ pub fn View.field<M>(
             let ty = match o.kind {
                 .Text | .Area => "text",
                 .Email => "email",
+                .Password => "password",
                 .Number => "number",
                 .Search => "search",
                 .Tel => "tel",

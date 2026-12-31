@@ -1400,8 +1400,8 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.equal(ioList[0].disconnected, true);
     assert.deepEqual(started, ["e1", "e2", "idle", "vis"]);
 
-    // Interact starts once, keeps focusin/click capture while booting, and removes all 3 on settle.
-    assert.equal(rInt.listeners.size, 3);
+    // Interact starts once, keeps focusin/click/submit capture while booting, and removes all 4 on settle.
+    assert.equal(rInt.listeners.size, 4);
     rInt.listeners.get("focusin")();
     assert.equal(rInt.listeners.has("pointerenter"), false);
     assert.deepEqual(started, ["e1", "e2", "idle", "vis", "int"]);
@@ -4114,4 +4114,595 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (30/30 groups passed)");
+// 31. blood-core: FLAG_POST_MOUNT (8) runs HOST_COMMIT after clean HOST_ADOPT (same DOM node, 0 remount)
+//     and does not double-commit on SSR mismatch fallback.
+{
+  const { mountIsland } = await import("./blood-core.js");
+  const te = new TextEncoder();
+  const mkFrame = (flags, epoch, build) => {
+    const body = [];
+    let strs = "";
+    let count = 0;
+    const u8 = (v) => body.push(v & 255);
+    const u16 = (v) => { body.push(v & 255, (v >>> 8) & 255); };
+    const u32 = (v) => { body.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255); };
+    const u64 = (v) => { const b = BigInt(v); for (let i = 0; i < 8; i++) body.push(Number((b >> BigInt(i * 8)) & 255n)); };
+    const v32 = (v) => { while (v >= 128) { body.push((v & 127) | 128); v >>>= 7; } body.push(v); };
+    const str = (s) => { const off = strs.length; strs += s; v32(off); v32(s.length); };
+    const op = (c) => { count++; u8(c); };
+    build({ op, u8, u16, u32, u64, str });
+    const sb = te.encode(strs);
+    const out = new Uint8Array(24 + body.length + sb.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1 | flags, true);
+    dv.setUint32(8, epoch, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, body.length, true);
+    dv.setUint32(20, sb.length, true);
+    out.set(body, 24);
+    out.set(sb, 24 + body.length);
+    return out;
+  };
+  const mkEl = (tag) => {
+    const attrs = new Map();
+    return {
+      nodeType: 1, tagName: tag.toUpperCase(), childNodes: [], parentNode: null, focused: 0,
+      get firstChild() { return this.childNodes[0] || null; },
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; },
+      removeChild(c) { const i = this.childNodes.indexOf(c); if (i >= 0) this.childNodes.splice(i, 1); c.parentNode = null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener() {}, removeEventListener() {},
+      focus() { this.focused++; },
+    };
+  };
+  const mkText = (v) => ({ nodeType: 3, nodeValue: v, parentNode: null });
+
+  // 31a. Clean adopt + FLAG_POST_MOUNT preserves DOM node identity, updates text, and executes post-mount CMD_FOCUS.
+  {
+    const root = mkEl("div");
+    const ssrSpan = mkEl("span");
+    const ssrText = mkText("ssr:0");
+    ssrSpan.appendChild(ssrText);
+    root.appendChild(ssrSpan);
+
+    const adoptFrame = mkFrame(8, 1, ({ op, u32, u64, str }) => {
+      op(13); u32(1); u32(0); u32(0); str("span"); u64(77n); // ADOPT_EL with key 77
+      op(14); u32(2); u32(1); u32(0); str("ssr:0");          // ADOPT_TEXT
+    });
+    const postFrame = mkFrame(0, 2, ({ op, u32, u64, str }) => {
+      op(7); u32(2); str("hydrated:42"); // SET_TEXT
+      op(24); u64(77n);                  // CMD_FOCUS
+    });
+    const calls = [];
+    const origWarn = console.warn;
+    let warns = 0;
+    console.warn = () => { warns++; };
+    try {
+      const h = mountIsland(root, {
+        wasmBytes: 0,
+        call(op, _id, input) {
+          calls.push({ op, in: Array.from(input || []) });
+          if (op === 6) return adoptFrame;
+          if (op === 3) return postFrame;
+          return new Uint8Array([1]);
+        },
+      }, 1, "pm");
+      assert.equal(warns, 0);
+      assert.deepEqual(calls.map((c) => c.op), [1, 6, 3]);
+      assert.deepEqual(calls[2].in, []);
+      assert.equal(root.childNodes[0], ssrSpan, "SSR span must be adopted in place");
+      assert.equal(ssrSpan.childNodes[0], ssrText, "SSR text node must be adopted in place");
+      assert.equal(ssrText.nodeValue, "hydrated:42");
+      assert.equal(ssrSpan.focused, 1, "post-mount CMD_FOCUS must run");
+      assert.equal(root.getAttribute("data-bw-hydrated"), "1");
+      h.unmount();
+    } finally {
+      console.warn = origWarn;
+    }
+  }
+
+  // 31b. Mismatch on adopt with FLAG_POST_MOUNT runs only the single force-clear COMMIT([1]), not a second COMMIT.
+  {
+    const root = mkEl("div");
+    root.appendChild(mkEl("p")); // mismatches expected <span>
+    const adoptFrame = mkFrame(8, 1, ({ op, u32, u64, str }) => {
+      op(13); u32(1); u32(0); u32(0); str("span"); u64(0n);
+    });
+    const calls = [];
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      const h = mountIsland(root, {
+        wasmBytes: 0,
+        call(op, _id, input) {
+          calls.push({ op, in: Array.from(input || []) });
+          if (op === 6) return adoptFrame;
+          return new Uint8Array(0);
+        },
+      }, 2, "pm-mis");
+      assert.deepEqual(calls.map((c) => c.op), [1, 6, 3]);
+      assert.deepEqual(calls[2].in, [1]);
+      h.unmount();
+    } finally {
+      console.warn = origWarn;
+    }
+  }
+
+  // 31c. Mismatch runs adopt postCmds BEFORE remount postCmds so on_mount updates/cancels win (even before net loads).
+  {
+    const { mountIsland: freshMount } = await import("./blood-core.js?mismatch-pre=1");
+    const root = mkEl("div");
+    root.appendChild(mkEl("p")); // mismatches expected <span>
+    const adoptFrame = mkFrame(8, 1, ({ op, u8, u16, u32, u64, str }) => {
+      op(13); u32(1); u32(0); u32(0); str("span"); u64(0n);
+      op(22); str("t"); u32(5000); // CMD_SET_TIMER (canceled by remount)
+      op(22); str("u"); u32(1000); // CMD_SET_TIMER (replaced by remount)
+      op(31); u16(1); str("old"); str("k"); u8(0); // CMD_SHORTCUTS (cleared by remount)
+    });
+    const remountFrame = mkFrame(0, 2, ({ op, u16, u32, str }) => {
+      op(23); str("t");            // CMD_CANCEL_TIMER
+      op(22); str("u"); u32(2000); // CMD_SET_TIMER
+      op(31); u16(0);              // CMD_SHORTCUTS clear
+    });
+    const origWarn = console.warn;
+    const origST = globalThis.setTimeout;
+    const origCT = globalThis.clearTimeout;
+    const origWin = globalThis.window;
+    const log = [];
+    const active = new Map();
+    const winListeners = new Map();
+    let nextTimer = 100;
+    console.warn = () => {};
+    globalThis.setTimeout = (_fn, ms) => {
+      const id = nextTimer++;
+      active.set(id, ms);
+      log.push(`set:${ms}`);
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      const ms = active.get(id);
+      active.delete(id);
+      log.push(`clear:${ms}`);
+    };
+    globalThis.window = {
+      addEventListener(n, fn) { winListeners.set(n, fn); log.push(`on:${n}`); },
+      removeEventListener(n, fn) { if (winListeners.get(n) === fn) { winListeners.delete(n); log.push(`off:${n}`); } },
+    };
+    let h;
+    try {
+      h = freshMount(root, {
+        wasmBytes: 0,
+        call(op) {
+          if (op === 6) return adoptFrame;
+          if (op === 3) return remountFrame;
+          return new Uint8Array(0);
+        },
+      }, 3, "pm-order");
+      for (let i = 0; i < 20 && log.length < 7; i++) {
+        await new Promise((r) => origST(r, 5));
+      }
+      assert.deepEqual(log, [
+        "set:5000", "set:1000", "on:keydown",
+        "clear:5000", "clear:1000", "set:2000", "off:keydown",
+      ]);
+      assert.deepEqual([...active.values()], [2000]);
+      assert.equal(winListeners.has("keydown"), false);
+    } finally {
+      h?.unmount();
+      console.warn = origWarn;
+      globalThis.setTimeout = origST;
+      globalThis.clearTimeout = origCT;
+      if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+    }
+  }
+
+  // 31d. Trap in post-mount COMMIT unmounts cleanly (detaches delegated listeners, closes island, rethrows).
+  {
+    const root = mkEl("div");
+    const listeners = new Map();
+    root.addEventListener = (n, fn) => {
+      if (!listeners.has(n)) listeners.set(n, new Set());
+      listeners.get(n).add(fn);
+    };
+    root.removeEventListener = (n, fn) => {
+      const s = listeners.get(n);
+      if (s) { s.delete(fn); if (s.size === 0) listeners.delete(n); }
+    };
+    root.appendChild(mkEl("span"));
+    const adoptFrame = mkFrame(8, 1, ({ op, u8, u16, u32, u64, str }) => {
+      op(13); u32(1); u32(0); u32(0); str("span"); u64(0n);
+      op(12); u32(1); u16(1); u8(1); u8(0); u64(1n); // SET_HANDLERS: click
+    });
+    const ops = [];
+    assert.throws(() => mountIsland(root, {
+      wasmBytes: 0,
+      call(op) {
+        ops.push(op);
+        if (op === 6) return adoptFrame;
+        if (op === 3) throw new Error("post-mount trap");
+        return new Uint8Array(0);
+      },
+    }, 4, "pm-trap"), /post-mount trap/);
+    assert.deepEqual(ops, [1, 6, 3, 9], "OPEN, ADOPT, COMMIT, then CLOSE on unmount");
+    assert.equal(listeners.size, 0, "delegated listeners must be detached on trap");
+    assert.equal(root.getAttribute("data-bw-hydrated"), null);
+  }
+}
+
+// 32. blood-net: ignore_inputs ignores bare Enter/Space on <button>, <a href>, <summary>, and role=button|link.
+{
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const winListeners = new Map();
+  globalThis.window = {
+    addEventListener(n, fn) { winListeners.set(n, fn); },
+    removeEventListener(n, fn) { if (winListeners.get(n) === fn) winListeners.delete(n); },
+  };
+  globalThis.document = { activeElement: null };
+  try {
+    const fired = [];
+    const net = createNet({
+      isCurrentGen: (g) => g === 1,
+      sendShortcut: (id) => fired.push(id),
+    }, () => {});
+    // prevent (16) | ignore_inputs (32) = 48; ctrl (2) | 48 = 50; no ignore_inputs = 16
+    net.setShortcuts([
+      { id: "enter", key: "Enter", flags: 48 },
+      { id: "space", key: " ", flags: 48 },
+      { id: "ctrl-enter", key: "Enter", flags: 50 },
+      { id: "slash", key: "/", flags: 48 },
+    ], 1);
+    const el = (tag, attrs = {}) => ({
+      nodeType: 1, tagName: tag,
+      hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k),
+      getAttribute: (k) => attrs[k] ?? null,
+    });
+    const fire = (key, target, extra = {}) => {
+      let prevented = false;
+      winListeners.get("keydown")({
+        key, target, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false,
+        repeat: false, isComposing: false, keyCode: 0,
+        preventDefault() { prevented = true; },
+        ...extra,
+      });
+      return prevented;
+    };
+    const buttons = [
+      el("BUTTON"),
+      el("SUMMARY"),
+      el("DIV", { role: "button" }),
+    ];
+    for (const c of buttons) {
+      assert.equal(fire("Enter", c), false);
+      assert.equal(fire(" ", c), false);
+    }
+    assert.equal(fired.length, 0);
+
+    // Links suppress Enter only; Space is not link activation.
+    const links = [
+      el("A", { href: "/docs" }),
+      el("SPAN", { role: "link" }),
+    ];
+    for (const l of links) {
+      assert.equal(fire("Enter", l), false);
+      assert.equal(fire(" ", l), true);
+    }
+    assert.deepEqual(fired, ["space", "space"]);
+    fired.length = 0;
+
+    // Shadow DOM: composedPath()[0] is checked instead of the retargeted host.
+    const hostEl = el("DIV");
+    assert.equal(fire("Enter", hostEl, { composedPath: () => [el("BUTTON"), hostEl] }), false);
+    assert.equal(fire(" ", hostEl, { composedPath: () => [el("BUTTON"), hostEl] }), false);
+    assert.equal(fire("Enter", hostEl, { composedPath: () => [el("A", { href: "/x" }), hostEl] }), false);
+    assert.equal(fire(" ", hostEl, { composedPath: () => [el("A", { href: "/x" }), hostEl] }), true);
+    assert.deepEqual(fired, ["space"]);
+    fired.length = 0;
+
+    // Also respects document.activeElement when event target is a generic wrapper.
+    globalThis.document.activeElement = el("BUTTON");
+    assert.equal(fire("Enter", el("DIV")), false);
+    assert.equal(fired.length, 0);
+    globalThis.document.activeElement = null;
+
+    // <a> without href is NOT an activation target; Ctrl+Enter and "/" still fire on <button>.
+    assert.equal(fire("Enter", el("A")), true);
+    assert.equal(fire("Enter", el("BUTTON"), { ctrlKey: true }), true);
+    assert.equal(fire("/", el("BUTTON")), true);
+    assert.deepEqual(fired, ["enter", "ctrl-enter", "slash"]);
+
+    // With ignore_inputs disabled (16), Enter fires on <button>.
+    net.setShortcuts([{ id: "raw-enter", key: "Enter", flags: 16 }], 1);
+    assert.equal(fire("Enter", el("BUTTON")), true);
+    assert.equal(fired.at(-1), "raw-enter");
+    net.stopAll();
+  } finally {
+    if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+    if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
+  }
+}
+
+// 33. blood-boot: pre-hydration submit intercept & replay across eager/idle/visible/interact (BW_REPLAY).
+{
+  const { scheduleBoot } = await import("./blood-boot.js");
+  const origRIC = globalThis.requestIdleCallback;
+  const origIO = globalThis.IntersectionObserver;
+  const idleCbs = [];
+  const ios = [];
+  globalThis.requestIdleCallback = (fn) => idleCbs.push(fn);
+  globalThis.IntersectionObserver = class {
+    constructor(cb) { this.cb = cb; this.disconnected = false; ios.push(this); }
+    observe() {}
+    disconnect() { this.disconnected = true; }
+  };
+  class Node {
+    constructor(tag, attrs = {}) {
+      this.tagName = tag.toUpperCase();
+      this.attrs = new Map(Object.entries(attrs));
+      this.childNodes = [];
+      this.parentNode = null;
+      this.isConnected = true;
+      this.listeners = new Map();
+    }
+    appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    hasAttribute(k) { return this.attrs.has(k); }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    addEventListener(n, fn) {
+      let s = this.listeners.get(n);
+      if (!s) { s = new Set(); this.listeners.set(n, s); }
+      s.add(fn);
+    }
+    removeEventListener(n, fn) {
+      const s = this.listeners.get(n);
+      if (s) { s.delete(fn); if (s.size === 0) this.listeners.delete(n); }
+    }
+    dispatchEvent(ev) {
+      if (!ev.target) {
+        try { Object.defineProperty(ev, "target", { value: this, configurable: true }); } catch {}
+      }
+      for (let cur = this; cur; cur = ev.bubbles ? cur.parentNode : null) {
+        const s = cur.listeners.get(ev.type);
+        if (s) for (const fn of [...s]) fn(ev);
+      }
+      return !ev.defaultPrevented;
+    }
+  }
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  const mkSubmit = (submitter = null) => ({
+    type: "submit", bubbles: true, cancelable: true, defaultPrevented: false, submitter,
+    preventDefault() { this.defaultPrevented = true; },
+  });
+  try {
+    // 33a. Action-less form intercepted, kicks boot immediately, replays once after hydration, and cleans up.
+    for (const mode of ["eager", "idle", "visible", "interact"]) {
+      const root = new Node("div", { "data-bw-boot": mode });
+      const form = root.appendChild(new Node("form", mode === "idle" ? { action: "" } : {}));
+      const btn = form.appendChild(new Node("button", { type: "submit" }));
+      btn.form = form;
+      let starts = 0;
+      let resolveBoot;
+      const replayed = [];
+      scheduleBoot(root, () => {
+        starts++;
+        return new Promise((res) => { resolveBoot = res; });
+      });
+      assert.equal(starts, mode === "eager" ? 1 : 0);
+      const ev = mkSubmit(btn);
+      form.dispatchEvent(ev);
+      assert.equal(ev.defaultPrevented, true, `${mode}: action-less submit must be prevented`);
+      assert.equal(starts, 1, `${mode}: submit must kick boot immediately`);
+
+      // Simulate hydration attaching its submit handler and marking data-bw-hydrated="1".
+      root.setAttribute("data-bw-hydrated", "1");
+      root.addEventListener("submit", (e) => { if (e.__bwReplayed) replayed.push(e); });
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.equal(replayed.length, 1, `${mode}: submit must replay exactly once`);
+      assert.equal(replayed[0].submitter, btn);
+      assert.equal(root.listeners.get("submit").size, 1, `${mode}: pre-hydration submit listener must be removed`);
+    }
+    // Deferred idle/visible callbacks firing later must not re-start boot.
+    assert.equal(ios[0].disconnected, true);
+
+    // 33b. Form with explicit action="/login" is left untouched and does not replay or kick idle boot.
+    {
+      const root = new Node("div", { "data-bw-boot": "idle" });
+      const form = root.appendChild(new Node("form", { action: "/login" }));
+      let starts = 0;
+      scheduleBoot(root, () => { starts++; return Promise.resolve({}); });
+      const ev = mkSubmit();
+      form.dispatchEvent(ev);
+      assert.equal(ev.defaultPrevented, false);
+      assert.equal(starts, 0);
+    }
+
+    // 33c. Interact mode: click on submit button followed by submit does not double-replay.
+    {
+      const root = new Node("div", { "data-bw-boot": "interact" });
+      const form = root.appendChild(new Node("form"));
+      const btn = form.appendChild(new Node("button", { type: "submit" }));
+      btn.form = form;
+      let resolveBoot;
+      scheduleBoot(root, () => new Promise((res) => { resolveBoot = res; }));
+      btn.dispatchEvent({
+        type: "click", bubbles: true, cancelable: true, button: 0, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+      });
+      form.dispatchEvent(mkSubmit(btn));
+      let clicks = 0, submits = 0;
+      root.setAttribute("data-bw-hydrated", "1");
+      root.addEventListener("click", (e) => { if (e.__bwReplayed) clicks++; });
+      root.addEventListener("submit", (e) => { if (e.__bwReplayed) submits++; });
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.equal(clicks, 0);
+      assert.equal(submits, 1);
+    }
+
+    // 33d. Failed boot removes submit listener without replaying.
+    {
+      const root = new Node("div", { "data-bw-boot": "eager" });
+      const form = root.appendChild(new Node("form"));
+      let rejectBoot;
+      const p = scheduleBoot(root, () => new Promise((_res, rej) => { rejectBoot = rej; }));
+      p.catch(() => {});
+      form.dispatchEvent(mkSubmit());
+      let submits = 0;
+      form.addEventListener("submit", (e) => { if (e.__bwReplayed) submits++; });
+      rejectBoot(new Error("boom"));
+      await flush();
+      assert.equal(submits, 0);
+      assert.equal(root.listeners.size, 0);
+    }
+
+    // 33e. formaction, method="dialog", and formmethod="dialog" submit natively without intercept or replay.
+    const mkClick = () => ({
+      type: "click", bubbles: true, cancelable: true, button: 0, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+    });
+    for (const [fAttrs, bAttrs] of [
+      [{}, { type: "submit", formaction: "/alt" }],
+      [{ method: "dialog" }, { type: "submit" }],
+      [{ method: "DIALOG" }, { type: "submit" }],
+      [{}, { type: "submit", formmethod: "dialog" }],
+    ]) {
+      const root = new Node("div", { "data-bw-boot": "idle" });
+      const form = root.appendChild(new Node("form", fAttrs));
+      const btn = form.appendChild(new Node("button", bAttrs));
+      btn.form = form;
+      let starts = 0;
+      scheduleBoot(root, () => { starts++; return Promise.resolve({}); });
+      const sev = mkSubmit(btn);
+      form.dispatchEvent(sev);
+      assert.equal(sev.defaultPrevented, false);
+      assert.equal(starts, 0);
+
+      const iRoot = new Node("div", { "data-bw-boot": "interact" });
+      const iForm = iRoot.appendChild(new Node("form", fAttrs));
+      const iBtn = iForm.appendChild(new Node("button", bAttrs));
+      iBtn.form = iForm;
+      let resolveBoot;
+      scheduleBoot(iRoot, () => new Promise((res) => { resolveBoot = res; }));
+      const cev = mkClick();
+      iBtn.dispatchEvent(cev);
+      assert.equal(cev.defaultPrevented, false);
+      let replayed = 0;
+      iRoot.setAttribute("data-bw-hydrated", "1");
+      iRoot.addEventListener("click", (e) => { if (e.__bwReplayed) replayed++; });
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.equal(replayed, 0);
+    }
+
+    // 33f. <button type="submit" form="id"> outside its <form> in interact mode.
+    {
+      // Owned by action-less form inside island -> prevented and replayed once.
+      const root = new Node("div", { "data-bw-boot": "interact" });
+      const form = root.appendChild(new Node("form", { id: "f1" }));
+      const btn = root.appendChild(new Node("button", { type: "submit", form: "f1" }));
+      btn.form = form;
+      let resolveBoot;
+      scheduleBoot(root, () => new Promise((res) => { resolveBoot = res; }));
+      const cev = mkClick();
+      btn.dispatchEvent(cev);
+      assert.equal(cev.defaultPrevented, true);
+      const seen = [];
+      root.setAttribute("data-bw-hydrated", "1");
+      root.addEventListener("click", (e) => { if (e.__bwReplayed) seen.push(e.target); });
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.deepEqual(seen, [btn]);
+
+      // Owned by native-submit form inside island or a form outside island -> ignored.
+      for (const [inside, fAttrs, bAttrs] of [
+        [true, { id: "f2", action: "/save" }, { type: "submit", form: "f2" }],
+        [true, { id: "f2", method: "dialog" }, { type: "submit", form: "f2" }],
+        [true, { id: "f2" }, { type: "submit", form: "f2", formaction: "/save" }],
+        [false, { id: "ext" }, { type: "submit", form: "ext" }],
+      ]) {
+        const r2 = new Node("div", { "data-bw-boot": "interact" });
+        const f2 = new Node("form", fAttrs);
+        if (inside) r2.appendChild(f2);
+        const b2 = r2.appendChild(new Node("button", bAttrs));
+        b2.form = f2;
+        let res2;
+        scheduleBoot(r2, () => new Promise((res) => { res2 = res; }));
+        const ev2 = mkClick();
+        b2.dispatchEvent(ev2);
+        assert.equal(ev2.defaultPrevented, false);
+        let replayed = 0;
+        r2.setAttribute("data-bw-hydrated", "1");
+        r2.addEventListener("click", (e) => { if (e.__bwReplayed) replayed++; });
+        res2({ unmount() {} });
+        await flush();
+        assert.equal(replayed, 0);
+      }
+    }
+
+    // 33g. Replayed submit drops submitter when submitter.form !== resolved form.
+    {
+      const root = new Node("div", { "data-bw-boot": "eager" });
+      const form = root.appendChild(new Node("form"));
+      const otherForm = root.appendChild(new Node("form"));
+      const btn = form.appendChild(new Node("button", { type: "submit" }));
+      btn.form = form;
+      let resolveBoot;
+      scheduleBoot(root, () => new Promise((res) => { resolveBoot = res; }));
+      form.dispatchEvent(mkSubmit(btn));
+      // Simulate hydration replacing the button with one associated with a different form.
+      btn.isConnected = false;
+      const replacement = new Node("button", { type: "submit" });
+      replacement.form = otherForm;
+      replacement.parentNode = form;
+      form.childNodes[0] = replacement;
+      const replayed = [];
+      root.setAttribute("data-bw-hydrated", "1");
+      root.addEventListener("submit", (e) => { if (e.__bwReplayed) replayed.push(e); });
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.equal(replayed.length, 1);
+      assert.equal(replayed[0].submitter ?? null, null);
+    }
+  } finally {
+    if (origRIC === undefined) delete globalThis.requestIdleCallback; else globalThis.requestIdleCallback = origRIC;
+    if (origIO === undefined) delete globalThis.IntersectionObserver; else globalThis.IntersectionObserver = origIO;
+  }
+}
+
+// 34. blood-host: HK_PAGE_RESTORE (15) fires only on window pageshow with persisted === true and cleans up.
+{
+  const { createHost } = await import("./blood-host.js");
+  const origWin = globalThis.window;
+  const winListeners = new Map();
+  globalThis.window = {
+    addEventListener(n, fn) { if (!winListeners.has(n)) winListeners.set(n, new Set()); winListeners.get(n).add(fn); },
+    removeEventListener(n, fn) { winListeners.get(n)?.delete(fn); },
+  };
+  try {
+    const sent = [];
+    const h = createHost({
+      isCurrentGen: (g) => g === 1,
+      sendHost: (kind, key, payload) => sent.push({ kind, key, len: payload.byteLength }),
+    });
+    // HC_SUB_SET (1): kind=15 (u8), key="" (u32 0), spec=[] (u32 0)
+    h.exec(1, new Uint8Array([15, 0, 0, 0, 0, 0, 0, 0, 0]), 1);
+    assert.equal(winListeners.get("pageshow")?.size, 1);
+    for (const fn of winListeners.get("pageshow")) fn({ persisted: false });
+    for (const fn of winListeners.get("pageshow")) fn({});
+    assert.equal(sent.length, 0);
+    for (const fn of winListeners.get("pageshow")) fn({ persisted: true });
+    assert.deepEqual(sent, [{ kind: 15, key: "", len: 0 }]);
+    // HC_SUB_DEL (2): kind=15, key=""
+    h.exec(2, new Uint8Array([15, 0, 0, 0, 0]), 1);
+    assert.equal(winListeners.get("pageshow")?.size, 0);
+  } finally {
+    if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+  }
+}
+
+console.log("ok: test-v4.mjs (34/34 groups passed)");
