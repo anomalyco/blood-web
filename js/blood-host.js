@@ -57,6 +57,39 @@ function isSafeLoadUrl(raw) {
   return sc === "https" || sc === "http";
 }
 
+// Mirrors pkg/web/socket.blood is_safe_ws_url and resolves same-origin /path against location.href.
+function resolveWsUrl(raw) {
+  if (typeof raw !== "string" || CTRL_RE.test(raw)) return null;
+  const s = raw.trim();
+  if (!s) return null;
+  if (s[0] === "/") {
+    if (s.length >= 2 && (s[1] === "/" || s[1] === "\\")) return null;
+    const base = typeof location !== "undefined" && location?.href
+      ? location.href
+      : (typeof window !== "undefined" ? window.location?.href : "");
+    if (!base) return null;
+    try {
+      const u = new URL(s, base);
+      if (u.protocol === "https:") u.protocol = "wss:";
+      else if (u.protocol === "http:") u.protocol = "ws:";
+      else return null;
+      return u.href;
+    } catch { return null; }
+  }
+  if (!/^wss?:\/\//i.test(s)) return null;
+  try {
+    const u = new URL(s);
+    return (u.protocol === "ws:" || u.protocol === "wss:") && u.host ? u.href : null;
+  } catch { return null; }
+}
+
+function truncUtf8(s, max) {
+  const eb = te.encode(s);
+  if (eb.byteLength <= max) return s;
+  let end = max;
+  while (end > 0 && (eb[end] & 0xc0) === 0x80) end--;
+  return td.decode(eb.subarray(0, end));
+}
 function getBus() {
   const k = typeof document !== "undefined" ? document : globalThis;
   let b = buses.get(k);
@@ -108,6 +141,7 @@ class R {
     this.p = 0;
   }
   u8() { return this.b[this.p++]; }
+  u16() { const v = this.dv.getUint16(this.p, true); this.p += 2; return v; }
   u32() { const v = this.dv.getUint32(this.p, true); this.p += 4; return v; }
   i32() { const v = this.dv.getInt32(this.p, true); this.p += 4; return v; }
   u64() { const v = this.dv.getBigUint64(this.p, true); this.p += 8; return v; }
@@ -138,14 +172,14 @@ class W {
   i64(v) { this.grow(8); this.dv.setBigInt64(this.p, v, true); this.p += 8; return this; }
   f32(v) { this.grow(4); this.dv.setFloat32(this.p, v, true); this.p += 4; return this; }
   f64(v) { this.grow(8); this.dv.setFloat64(this.p, v, true); this.p += 8; return this; }
-  str(s) {
-    const eb = te.encode(s);
+  bytes(eb) {
     this.u32(eb.byteLength);
     this.grow(eb.byteLength);
     this.b.set(eb, this.p);
     this.p += eb.byteLength;
     return this;
   }
+  str(s) { return this.bytes(te.encode(s)); }
   done() { return this.b.subarray(0, this.p); }
 }
 
@@ -189,6 +223,9 @@ function encodeFrame(now, dt) {
 
 export function createHost(host) {
   const subs = new Map(); // `${kind}:${key}` -> { closed, stop }
+  const sockets = new Map(); // raw key -> { send, close }
+  const pendingWs = new Map(); // raw key -> Array<{ frame, gen }> flushed after same-turn DEL/SET
+  let pendingWsFlush = false;
   const onceRafs = new Set();
   let wordState = null;
 
@@ -365,6 +402,21 @@ export function createHost(host) {
   }
 
   const alive = (gen) => (!host.isMounted || host.isMounted()) && host.isCurrentGen(gen);
+
+  function flushPendingWs() {
+    if (!pendingWsFlush) return;
+    pendingWsFlush = false;
+    if (!pendingWs.size) return;
+    const batch = [...pendingWs.entries()];
+    pendingWs.clear();
+    for (const [key, q] of batch) {
+      const sock = sockets.get(key);
+      if (!sock) continue;
+      for (const item of q) {
+        if (alive(item.gen)) sock.send(item.frame);
+      }
+    }
+  }
   const defer = (gen, kind, key, payload) => {
     queueMicrotask(() => {
       if (alive(gen)) host.sendHost(kind, key, payload);
@@ -566,6 +618,122 @@ export function createHost(host) {
       const fn = (ev) => { if (ev?.persisted === true) send(EMPTY); };
       window.addEventListener("pageshow", fn);
       entry.stop = () => window.removeEventListener("pageshow", fn);
+    } else if (kind === 16) { // HK_SOCKET
+      const sockKey = r.str();
+      const rawUrl = r.str();
+      const nProto = r.u32();
+      const protocols = [];
+      for (let i = 0; i < nProto; i++) protocols.push(r.str());
+      const reconnect = r.u8() === 1;
+      const minMs = Math.max(100, r.u32());
+      const maxMs = Math.max(minMs, r.u32());
+      const maxQueue = r.u32();
+      const emitErr = (msg) => send(new W(5 + msg.length * 3).u8(3).str(msg).done());
+      const url = resolveWsUrl(rawUrl);
+      const WS = typeof WebSocket === "function"
+        ? WebSocket
+        : (typeof window !== "undefined" && typeof window.WebSocket === "function" ? window.WebSocket : null);
+      if (!url || !WS) {
+        pendingWs.delete(sockKey);
+        const msg = !url ? "invalid url" : "websocket unavailable";
+        queueMicrotask(() => emitErr(msg));
+        subs.set(id, entry);
+        return;
+      }
+      let ws = null, timer = null, manualClose = false, overflowed = false, delay = minMs;
+      const queue = [];
+      const detach = (s) => { if (s) s.onopen = s.onmessage = s.onerror = s.onclose = null; };
+      const enqueue = (frame) => {
+        if (queue.length >= maxQueue) {
+          if (!overflowed) {
+            overflowed = true;
+            queueMicrotask(() => emitErr("send queue full"));
+          }
+          return;
+        }
+        queue.push(frame);
+      };
+      const connect = () => {
+        if (entry.closed || manualClose || !alive(gen)) return;
+        let cur;
+        try {
+          cur = protocols.length ? new WS(url, protocols) : new WS(url);
+          cur.binaryType = "arraybuffer";
+        } catch {
+          queueMicrotask(() => emitErr("connect failed"));
+          return;
+        }
+        ws = cur;
+        cur.onopen = () => {
+          if (entry.closed || ws !== cur || !alive(gen)) return;
+          delay = minMs;
+          while (queue.length && cur.readyState === 1) {
+            const f = queue.shift();
+            try { cur.send(f); } catch { emitErr("socket error"); break; }
+          }
+          if (!queue.length) overflowed = false;
+          const proto = typeof cur.protocol === "string" ? cur.protocol : "";
+          send(new W(5 + proto.length * 3).u8(0).str(proto).done());
+        };
+        cur.onmessage = (ev) => {
+          if (entry.closed || ws !== cur || !alive(gen)) return;
+          const d = ev?.data;
+          if (typeof d === "string") send(new W(5 + d.length * 3).u8(1).str(d).done());
+          else if (d instanceof ArrayBuffer) {
+            const u = new Uint8Array(d);
+            send(new W(5 + u.byteLength).u8(2).bytes(u).done());
+          }
+        };
+        cur.onerror = () => {
+          if (entry.closed || ws !== cur || !alive(gen)) return;
+          emitErr("socket error");
+        };
+        cur.onclose = (ev) => {
+          if (entry.closed || ws !== cur || !alive(gen)) return;
+          detach(cur);
+          ws = null;
+          const code = typeof ev?.code === "number" ? (ev.code & 0xffff) : 1006;
+          const reason = typeof ev?.reason === "string" ? ev.reason : "";
+          send(new W(8 + reason.length * 3).u8(4).u16(code).str(reason).u8(ev?.wasClean ? 1 : 0).done());
+          if (reconnect && !entry.closed && !manualClose && alive(gen) && code !== 1000 && code !== 1008) {
+            const wait = Math.min(delay, 0x7fffffff);
+            delay = Math.min(maxMs, delay * 2);
+            timer = setTimeout(() => { timer = null; connect(); }, wait);
+          } else {
+            queue.length = 0;
+          }
+        };
+      };
+      const sock = {
+        send(frame) {
+          if (entry.closed || manualClose) return;
+          if (ws && ws.readyState === 1) {
+            try { ws.send(frame); } catch { queueMicrotask(() => emitErr("socket error")); }
+          } else if ((ws && ws.readyState === 0) || (reconnect && timer !== null)) {
+            enqueue(frame);
+          }
+        },
+        close(code, reason) {
+          manualClose = true;
+          queue.length = 0;
+          if (timer !== null) { clearTimeout(timer); timer = null; }
+          if (!ws) return;
+          const safeCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
+          const safeReason = truncUtf8(reason, 123);
+          try { ws.close(safeCode, safeReason); } catch {}
+        },
+      };
+      sockets.set(sockKey, sock);
+      entry.stop = () => {
+        entry.closed = true;
+        queue.length = 0;
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        if (sockets.get(sockKey) === sock) sockets.delete(sockKey);
+        const cur = ws;
+        ws = null;
+        if (cur) { detach(cur); try { cur.close(1000); } catch {} }
+      };
+      connect();
     } else {
       return;
     }
@@ -816,6 +984,35 @@ export function createHost(host) {
         if (rid !== null && rid !== undefined) onceRafs.add(rid);
         break;
       }
+      case 29: { // HC_WS_SEND
+        const key = r.str(), tag = r.u8();
+        const frame = tag === 0 ? r.str() : (tag === 1 ? r.bytes().slice() : null);
+        if (frame === null) break;
+        // Cmds are emitted before emit_host_subs in the same commit; flush after DEL/SET settle.
+        let q = pendingWs.get(key);
+        if (!q) { q = []; pendingWs.set(key, q); }
+        q.push({ frame, gen });
+        if (!pendingWsFlush) {
+          pendingWsFlush = true;
+          queueMicrotask(flushPendingWs);
+        }
+        break;
+      }
+      case 30: { // HC_WS_CLOSE
+        const key = r.str(), code = r.u16(), reason = r.str();
+        const sock = sockets.get(key);
+        const q = pendingWs.get(key);
+        if (q) {
+          pendingWs.delete(key);
+          if (sock) {
+            for (const item of q) {
+              if (alive(item.gen)) sock.send(item.frame);
+            }
+          }
+        }
+        sock?.close(code, reason);
+        break;
+      }
     }
   }
 
@@ -825,6 +1022,9 @@ export function createHost(host) {
       entry.stop?.();
     }
     subs.clear();
+    sockets.clear();
+    pendingWs.clear();
+    pendingWsFlush = false;
     if (onceRafs.size) {
       const caf = getCaf();
       for (const rid of onceRafs) caf?.(rid);

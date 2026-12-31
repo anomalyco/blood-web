@@ -5067,4 +5067,325 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (35/35 groups passed)");
+// ── 36. blood-host: HK_SOCKET (16), HC_WS_SEND (29), HC_WS_CLOSE (30) ──
+{
+  const { createHost } = await import("./blood-host.js");
+  const origWs = globalThis.WebSocket;
+  const origLoc = globalThis.location;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+
+  const mkW = () => {
+    const out = [];
+    const api = {
+      u8(v) { out.push(v & 255); return api; },
+      u16(v) { out.push(v & 255, (v >>> 8) & 255); return api; },
+      u32(v) { out.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255); return api; },
+      bytes(b) { api.u32(b.byteLength); for (const x of b) out.push(x); return api; },
+      str(s) { return api.bytes(te.encode(s)); },
+      done() { return new Uint8Array(out); },
+    };
+    return api;
+  };
+  const wsSpec = (sockKey, url, opts = {}) => {
+    const protos = opts.protocols || [];
+    const w = mkW().str(sockKey).str(url).u32(protos.length);
+    for (const p of protos) w.str(p);
+    return w
+      .u8(opts.reconnect ? 1 : 0)
+      .u32(opts.minMs ?? 500)
+      .u32(opts.maxMs ?? 10000)
+      .u32(opts.maxQueue ?? 64)
+      .done();
+  };
+  const setSock = (hx, subKey, sockKey, url, opts, gen = 1) => {
+    hx.exec(1, mkW().u8(16).str(subKey).bytes(wsSpec(sockKey, url, opts)).done(), gen);
+  };
+  const sendText = (hx, key, text, gen = 1) => {
+    hx.exec(29, mkW().str(key).u8(0).str(text).done(), gen);
+  };
+  const sendBin = (hx, key, bytes, gen = 1) => {
+    hx.exec(29, mkW().str(key).u8(1).bytes(bytes).done(), gen);
+  };
+  const closeSock = (hx, key, code, reason = "", gen = 1) => {
+    hx.exec(30, mkW().str(key).u16(code).str(reason).done(), gen);
+  };
+  const decodeEv = (pl) => {
+    const dv = new DataView(pl.buffer, pl.byteOffset, pl.byteLength);
+    let p = 0;
+    const u8 = () => pl[p++];
+    const u16 = () => { const v = dv.getUint16(p, true); p += 2; return v; };
+    const u32 = () => { const v = dv.getUint32(p, true); p += 4; return v; };
+    const bytes = () => { const n = u32(); const s = pl.slice(p, p + n); p += n; return s; };
+    const str = () => td.decode(bytes());
+    const tag = u8();
+    if (tag === 0) return { type: "open", protocol: str() };
+    if (tag === 1) return { type: "text", data: str() };
+    if (tag === 2) return { type: "binary", data: [...bytes()] };
+    if (tag === 3) return { type: "error", msg: str() };
+    if (tag === 4) return { type: "closed", code: u16(), reason: str(), clean: u8() === 1 };
+    throw new Error(`unexpected tag ${tag}`);
+  };
+  const flushMicro = () => new Promise((r) => queueMicrotask(r));
+
+  const created = [];
+  class MockWebSocket {
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.binaryType = "blob";
+      this.readyState = 0;
+      this.protocol = "";
+      this.sent = [];
+      this.closes = [];
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      created.push(this);
+    }
+    send(data) {
+      if (this.readyState !== 1) throw new Error("not open");
+      this.sent.push(data);
+    }
+    close(code, reason) {
+      this.closes.push({ code, reason });
+      this.readyState = 3;
+    }
+  }
+
+  let nextTimer = 1;
+  const timers = new Map();
+  globalThis.WebSocket = MockWebSocket;
+  globalThis.location = { href: "https://app.example/room/1" };
+  globalThis.setTimeout = (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; };
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
+
+  try {
+    let curGen = 1;
+    const events = [];
+    const hx = createHost({
+      root: null,
+      nodeByKey: () => null,
+      isMounted: () => true,
+      isCurrentGen: (g) => g === curGen,
+      sendHost(kind, key, pl) {
+        if (kind === 16) events.push({ key, ev: decodeEv(pl) });
+      },
+    });
+
+    // 1. Unsafe URLs rejected without constructing WebSocket or throwing.
+    for (const bad of ["javascript:alert(1)", "//evil.test/ws", "/\\evil.test/ws", "http://app.example/ws", "https://app.example/ws", "data:text/plain,x", "/ws\r\n", ""]) {
+      setSock(hx, "bad", "bad", bad);
+    }
+    // Only the last "bad" remains unclosed before microtask; wait and confirm Error("invalid url").
+    await flushMicro();
+    assert.equal(created.length, 0);
+    assert.deepEqual(events, [{ key: "bad", ev: { type: "error", msg: "invalid url" } }]);
+    events.length = 0;
+    hx.exec(2, mkW().u8(16).str("bad").done(), 1);
+
+    // 2. Same-turn send before HK_SOCKET, relative https -> wss resolution, CONNECTING queue + max_queue cap.
+    sendText(hx, "chat", "pre");
+    setSock(hx, "4:chat", "chat", "/ws?room=1", { protocols: ["v1"], maxQueue: 2 });
+    assert.equal(created.length, 1);
+    const ws1 = created[0];
+    assert.equal(ws1.url, "wss://app.example/ws?room=1");
+    assert.deepEqual(ws1.protocols, ["v1"]);
+    assert.equal(ws1.binaryType, "arraybuffer");
+
+    const srcBuf = new Uint8Array([10, 20, 30]);
+    sendBin(hx, "chat", srcBuf);
+    srcBuf[0] = 99; // Ensure queued binary frame was copied.
+    sendText(hx, "chat", "overflow"); // 3rd frame exceeds maxQueue=2.
+    sendText(hx, "chat", "overflow2"); // Same overflow episode: must not re-emit error.
+    await flushMicro();
+    assert.deepEqual(events, [{ key: "4:chat", ev: { type: "error", msg: "send queue full" } }]);
+    events.length = 0;
+
+    // Open flushes queued frames in order and delivers Open with selected protocol.
+    ws1.readyState = 1;
+    ws1.protocol = "v1";
+    ws1.onopen();
+    assert.equal(ws1.sent.length, 2);
+    assert.equal(ws1.sent[0], "pre");
+    assert.deepEqual([...ws1.sent[1]], [10, 20, 30]);
+    assert.deepEqual(events, [{ key: "4:chat", ev: { type: "open", protocol: "v1" } }]);
+    events.length = 0;
+
+    // Text, Binary, Error, and send while OPEN (flushed on microtask).
+    sendText(hx, "chat", "live");
+    await Promise.resolve();
+    assert.equal(ws1.sent[2], "live");
+    ws1.onmessage({ data: "pong" });
+    ws1.onmessage({ data: new Uint8Array([7, 8, 9]).buffer });
+    ws1.onerror(new Error("net"));
+    assert.deepEqual(events, [
+      { key: "4:chat", ev: { type: "text", data: "pong" } },
+      { key: "4:chat", ev: { type: "binary", data: [7, 8, 9] } },
+      { key: "4:chat", ev: { type: "error", msg: "socket error" } },
+    ]);
+    events.length = 0;
+
+    // 3. Spec change (same subKey) closes old socket and opens new one (http -> ws).
+    globalThis.location = { href: "http://localhost:3000/" };
+    setSock(hx, "4:chat", "chat", "/ws2", { reconnect: true, minMs: 100, maxMs: 350 });
+    assert.deepEqual(ws1.closes, [{ code: 1000, reason: undefined }]);
+    assert.equal(ws1.onmessage, null);
+    assert.equal(created.length, 2);
+    const ws2 = created[1];
+    assert.equal(ws2.url, "ws://localhost:3000/ws2");
+
+    // 4. Exponential backoff reconnect (100 -> 200 -> 350 cap), reset on open, skipped on 1008.
+    ws2.onclose({ code: 1006, reason: "lost", wasClean: false });
+    assert.deepEqual(events, [{ key: "4:chat", ev: { type: "closed", code: 1006, reason: "lost", clean: false } }]);
+    events.length = 0;
+    assert.equal(timers.size, 1);
+    let [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 100);
+    timers.delete(tid); t.fn();
+    assert.equal(created.length, 3);
+
+    created[2].onclose({ code: 1011, reason: "", wasClean: false });
+    [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 200);
+    timers.delete(tid); t.fn();
+    assert.equal(created.length, 4);
+
+    created[3].onclose({ code: 1011, reason: "", wasClean: false });
+    [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 350);
+    timers.delete(tid); t.fn();
+    assert.equal(created.length, 5);
+
+    // Opening resets backoff to minMs (100).
+    created[4].readyState = 1;
+    created[4].onopen();
+    created[4].onclose({ code: 1006, reason: "", wasClean: false });
+    [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 100);
+    timers.delete(tid); t.fn();
+    assert.equal(created.length, 6);
+
+    // 5. HC_WS_CLOSE clamps invalid code -> 1000, truncates reason <= 123 UTF-8 bytes on char boundary, suppresses reconnect.
+    const ws6 = created[5];
+    ws6.readyState = 1;
+    const longReason = "a".repeat(122) + "é"; // 124 UTF-8 bytes -> "a".repeat(122)
+    closeSock(hx, "chat", 1006, longReason);
+    assert.equal(ws6.closes.length, 1);
+    assert.equal(ws6.closes[0].code, 1000);
+    assert.equal(ws6.closes[0].reason, "a".repeat(122));
+    assert.ok(te.encode(ws6.closes[0].reason).byteLength <= 123);
+    ws6.onclose({ code: 1006, reason: "", wasClean: false });
+    assert.equal(timers.size, 0);
+
+    // Valid app close code 4001 is preserved; 1008 does not reconnect.
+    setSock(hx, "4:app", "app", "wss://example.com/s", { reconnect: true, minMs: 50, maxMs: 200 });
+    const ws7 = created[6];
+    ws7.readyState = 1;
+    closeSock(hx, "app", 4001, "done");
+    assert.deepEqual(ws7.closes, [{ code: 4001, reason: "done" }]);
+
+    setSock(hx, "4:pol", "pol", "wss://example.com/p", { reconnect: true, minMs: 50, maxMs: 200 });
+    created[7].onclose({ code: 1008, reason: "policy", wasClean: true });
+    assert.equal(timers.size, 0);
+
+    // 6. Stale pendingWs send without a same-turn HK_SOCKET is discarded on microtask.
+    sendText(hx, "ghost", "stale");
+    await flushMicro();
+    setSock(hx, "5:ghost", "ghost", "wss://example.com/g", { reconnect: true, minMs: 75, maxMs: 200 });
+    const ws9 = created[8];
+    ws9.readyState = 1;
+    ws9.onopen();
+    assert.equal(ws9.sent.length, 0);
+
+    // 7. Same-turn HC_WS_SEND + DEL old + SET new (room A -> room B) delivers only to B.
+    setSock(hx, "4:room", "room", "wss://example.com/room-a");
+    const wsRoomA = created[created.length - 1];
+    wsRoomA.readyState = 1;
+    wsRoomA.onopen();
+    sendText(hx, "room", "hello-b");
+    hx.exec(2, mkW().u8(16).str("4:room").done(), 1);
+    setSock(hx, "4:room", "room", "wss://example.com/room-b");
+    const wsRoomB = created[created.length - 1];
+    await Promise.resolve();
+    assert.equal(wsRoomA.sent.length, 0);
+    assert.equal(wsRoomB.sent.length, 0);
+    wsRoomB.readyState = 1;
+    wsRoomB.onopen();
+    assert.deepEqual(wsRoomB.sent, ["hello-b"]);
+
+    // 8. Same-turn HC_WS_SEND("bye") + HC_WS_CLOSE(4001) sends "bye" before closing.
+    sendText(hx, "room", "bye");
+    closeSock(hx, "room", 4001, "leaving");
+    assert.deepEqual(wsRoomB.sent, ["hello-b", "bye"]);
+    assert.deepEqual(wsRoomB.closes, [{ code: 4001, reason: "leaving" }]);
+    await Promise.resolve();
+    assert.deepEqual(wsRoomB.sent, ["hello-b", "bye"]);
+
+    // 9. reconnect_min_ms floor (100 ms), queuing during reconnect backoff, and overflow reset on open.
+    events.length = 0;
+    setSock(hx, "4:bo", "bo", "wss://example.com/bo", { reconnect: true, minMs: 0, maxMs: 50, maxQueue: 1 });
+    const wsBo1 = created[created.length - 1];
+    wsBo1.onclose({ code: 1006, reason: "", wasClean: false });
+    events.length = 0;
+    assert.equal(timers.size, 1);
+    [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 100);
+    sendText(hx, "bo", "during-backoff");
+    sendText(hx, "bo", "drop-1");
+    sendText(hx, "bo", "drop-2");
+    await flushMicro();
+    assert.deepEqual(events, [{ key: "4:bo", ev: { type: "error", msg: "send queue full" } }]);
+    events.length = 0;
+    timers.delete(tid); t.fn();
+    const wsBo2 = created[created.length - 1];
+    wsBo2.readyState = 1;
+    wsBo2.onopen();
+    assert.deepEqual(wsBo2.sent, ["during-backoff"]);
+    // After draining on open, a subsequent overflow episode emits again.
+    wsBo2.onclose({ code: 1006, reason: "", wasClean: false });
+    events.length = 0;
+    [tid, t] = [...timers.entries()][0];
+    assert.equal(t.ms, 100); // maxMs was also clamped to >= minMs (100).
+    sendText(hx, "bo", "again-1");
+    sendText(hx, "bo", "again-drop");
+    await flushMicro();
+    assert.deepEqual(events, [{ key: "4:bo", ev: { type: "error", msg: "send queue full" } }]);
+    events.length = 0;
+    hx.exec(2, mkW().u8(16).str("4:bo").done(), 1);
+    assert.equal(timers.size, 0);
+
+    // 10. new WebSocket(...) constructor throw reports "connect failed" (not "invalid url").
+    globalThis.WebSocket = class { constructor() { throw new Error("blocked"); } };
+    setSock(hx, "4:err", "err", "wss://example.com/blocked");
+    await flushMicro();
+    assert.deepEqual(events, [{ key: "4:err", ev: { type: "error", msg: "connect failed" } }]);
+    events.length = 0;
+    hx.exec(2, mkW().u8(16).str("4:err").done(), 1);
+    globalThis.WebSocket = MockWebSocket;
+
+    // 11. stopSubs() clears pending reconnect timers, pendingWs, and closes active sockets.
+    ws9.onclose({ code: 1006, reason: "", wasClean: false });
+    assert.equal(timers.size, 1);
+    setSock(hx, "4:live", "live", "wss://example.com/l");
+    const ws10 = created[created.length - 1];
+    ws10.readyState = 1;
+    sendText(hx, "live", "never-sent");
+    hx.stopSubs();
+    await flushMicro();
+    assert.equal(ws10.sent.length, 0);
+    assert.equal(timers.size, 0);
+    assert.deepEqual(ws10.closes, [{ code: 1000, reason: undefined }]);
+    hx.stop();
+  } finally {
+    if (origWs === undefined) delete globalThis.WebSocket; else globalThis.WebSocket = origWs;
+    if (origLoc === undefined) delete globalThis.location; else globalThis.location = origLoc;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+}
+
+console.log("ok: test-v4.mjs (36/36 groups passed)");
