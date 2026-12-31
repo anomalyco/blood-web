@@ -141,10 +141,27 @@ test "View.input renders uncontrolled labeled input and textarea with options" {
             value: "hello & <world>",
             class: "area",
         })
+        v.input("code", "Code", InputOptions {
+            maxlength: .Some(12u32),
+            minlength: .Some(3u32),
+            pattern: "[a-z0-9]+",
+            readonly: true,
+            autofocus: true,
+        })
+        v.input("notes", "Notes", InputOptions {
+            kind: .Area,
+            maxlength: .Some(200u32),
+            minlength: .Some(5u32),
+            pattern: "[a-z]+",
+            readonly: true,
+            autofocus: true,
+        })
     }
     assert html.contains("<label>Task<input type=\"text\" name=\"title\"></label>")
     assert html.contains("<label>Email<input class=\"field\" disabled type=\"email\" name=\"user_email\" placeholder=\"you@example.com\" autocomplete=\"email\" inputmode=\"email\" required value=\"a@example.com\"></label>")
     assert html.contains("<label>Bio<textarea class=\"area\" name=\"bio\">hello &amp; &lt;world&gt;</textarea></label>")
+    assert html.contains("<label>Code<input type=\"text\" name=\"code\" maxlength=\"12\" minlength=\"3\" pattern=\"[a-z0-9]+\" readonly autofocus></label>")
+    assert html.contains("<label>Notes<textarea name=\"notes\" maxlength=\"200\" minlength=\"5\" readonly autofocus></textarea></label>")
 }
 
 test "TestApp DOM helpers route click, input, toggle, and submit through draw and preserve store" {

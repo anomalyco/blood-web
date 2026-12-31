@@ -30,7 +30,13 @@ pub struct InputOptions {
     pub class: view str = ""
     pub autocomplete: view str = ""
     pub inputmode: view str = ""
+    pub maxlength: Option<u32> = .None
+    pub minlength: Option<u32> = .None
+    /// Validation pattern for `<input>` (ignored when `kind` is `.Area`).
+    pub pattern: view str = ""
     pub required: bool = false
+    pub readonly: bool = false
+    pub autofocus: bool = false
     pub disabled: bool = false
 }
 
@@ -69,7 +75,12 @@ pub fn View.input<M>(mut v: View<M>, key: str, label: str, o: InputOptions = Inp
     if !o.placeholder.is_empty() { ViewCore.set_attr_known(mut v.core, "placeholder", o.placeholder) }
     if !o.autocomplete.is_empty() { ViewCore.set_attr_known(mut v.core, "autocomplete", o.autocomplete) }
     if !o.inputmode.is_empty() { ViewCore.set_attr_known(mut v.core, "inputmode", o.inputmode) }
+    if o.maxlength is .Some(n) { ViewCore.set_attr_known(mut v.core, "maxlength", "${n}") }
+    if o.minlength is .Some(n) { ViewCore.set_attr_known(mut v.core, "minlength", "${n}") }
+    if !is_area && !o.pattern.is_empty() { ViewCore.set_attr_known(mut v.core, "pattern", o.pattern) }
     if o.required { ViewCore.set_attr_known(mut v.core, "required", "") }
+    if o.readonly { ViewCore.set_attr_known(mut v.core, "readonly", "") }
+    if o.autofocus { ViewCore.set_attr_known(mut v.core, "autofocus", "") }
     if !o.value.is_empty() {
         if is_area {
             // HTML parsers strip a single leading LF immediately after `<textarea>`,
