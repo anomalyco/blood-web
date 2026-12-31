@@ -256,10 +256,10 @@ test "per-page RuntimeKind and Site.route_island mix runtimes and dedup shared b
         std.sys.write_text("wasm/slots.wasm", "SLOTSWASM")?
 
         let site = Site.new("dist")
-        let admin_url = site.route_island("/admin/*", "wasm/admin.wasm", .Prod)?
-        let billing_url = site.route_island("/billing/*", "wasm/admin.wasm", .Prod)?
+        let admin_url = site.route_island("/admin/*", "wasm/admin.wasm", .Some(.Prod))?
+        let billing_url = site.route_island("/billing/*", "wasm/admin.wasm", .Some(.Prod))?
         assert admin_url == billing_url
-        let slots_url = site.route_island("/fast", "wasm/slots.wasm", .SlotsPure)?
+        let slots_url = site.route_island("/fast", "wasm/slots.wasm", .Some(.SlotsPure))?
 
         // Static page under /admin/* stays Tier 0 (no script, no preload).
         site.add_page("/admin/help", web.Head { title: "Help" }) { v => v.p { v => v.text("Help") } }
@@ -322,6 +322,117 @@ test "per-page RuntimeKind and Site.route_island mix runtimes and dedup shared b
                 assert p.lazy_js.raw == 17u64
             }
         }
+
+        // Default `runtime = .None` inherits `Site.runtime_file` (e.g. dev HMR boot bundle).
+        let dev_site = Site.new("dist-dev")
+        dev_site.runtime_file = "js/blood-boot.min.js"
+        let dev_url = dev_site.route_island("/app/*", "wasm/admin.wasm")?
+        dev_site.add_page("/app/home", web.Head { title: "Dev" }) { v =>
+            v.div { v => v.attr("data-bw-island", "home"); v.attr("data-bw-src", dev_url) }
+        }
+        let dev_rep = dev_site.build()?
+        assert dev_rep.warnings.is_empty()
+        let dev_html = std.sys.Fs.read_text("dist-dev/app/home/index.html")?
+        assert dev_html.contains(dev_rep.boot_url)
+        let dev_boot_js = std.sys.Fs.read_text("dist-dev/${strip_leading_slash(dev_rep.boot_url)}")?
+        assert dev_boot_js.contains("export const d=")
+        assert dev_html.contains("rel=\"preload\" href=\"${dev_url}\" as=\"fetch\" crossorigin")
+
+        // Preload dedup matches HTML-escaped URLs (e.g. base_path containing `&`).
+        let amp_href = "/a&b/assets/app.0123456789ab.wasm"
+        let already = "<head><link rel=\"preload\" href=\"/a&amp;b/assets/app.0123456789ab.wasm\" as=\"fetch\" crossorigin></head>"
+        assert has_preload_for(already, amp_href)
+        let injected = inject_head_assets(already, amp_href, PageScripts { include_tap: false, boot_src: "" }, "")
+        assert injected == already
+    }
+}
+
+test "prune preserves case-only rename and same-inode aliases on real host filesystem" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let tmp = std.r#test.TempDir.with_prefix("bw-prune-case-")?
+        let root = tmp.path()
+        defer tmp.close_quiet()
+
+        // Detect whether the underlying volume folds ASCII case.
+        let probe_lo = std.path.join_in(flavor, root, "caseprobe")
+        let probe_hi = std.path.join_in(flavor, root, "CASEPROBE")
+        std.sys.write_text(probe_lo, "p")?
+        let case_insensitive = std.sys.Fs.exists(probe_hi)?
+
+        let dist = std.path.join_in(flavor, root, "dist")
+        let s1 = Site.new(dist)
+        s1.add_page("/About", web.Head { title: "Old" }) { v => v.p { v => v.text("Old About") } }
+        let _ = s1.build()?
+
+        let s2 = Site.new(dist)
+        s2.add_page("/about", web.Head { title: "New" }) { v => v.p { v => v.text("New About") } }
+        let r2 = s2.build()?
+        assert r2.warnings.is_empty()
+
+        let lower_html = std.path.join_in(flavor, std.path.join_in(flavor, dist, "about"), "index.html")
+        let upper_dir = std.path.join_in(flavor, dist, "About")
+        let upper_html = std.path.join_in(flavor, upper_dir, "index.html")
+        assert std.sys.Fs.exists(lower_html)?
+        assert std.sys.Fs.read_text(lower_html)?.contains("New About")
+        if case_insensitive {
+            assert std.sys.Fs.read_text(upper_html)?.contains("New About")
+        } else {
+            assert !std.sys.Fs.exists(upper_html)?
+            assert !std.sys.Fs.exists(upper_dir)?
+        }
+
+        // Directly exercise the same-inode guard on case-sensitive POSIX via a hard link.
+        if (flavor is .Posix) && !case_insensitive {
+            std.sys.Fs.make_dir_all(upper_dir)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(lower_html), std.path.OsPath.from_str(upper_html))?
+            let man = std.path.join_in(flavor, dist, ".bw-manifest")
+            std.sys.write_text(man, "# bw-manifest v1\nAbout/index.html\n")?
+            let emitted: std.Set<str> = std.Set.new()
+            let _ = emitted.insert("about/index.html")
+            let warnings: Vec<str> = []
+            let retained = prune_stale_outputs(flavor, dist, [], emitted, mut warnings)?
+            assert warnings.is_empty()
+            assert retained.is_empty()
+            assert std.sys.Fs.exists(upper_html)?
+            assert std.sys.Fs.read_text(lower_html)?.contains("New About")
+        }
+    }
+}
+
+test "prune Windows dot out_dir, zero-inode fallback, and retained manifest entries" {
+    assert is_strictly_under(.Windows, ".\\assets\\app.css", ".")
+    assert is_strictly_under(.Windows, "assets\\app.css", ".")
+    assert !is_strictly_under(.Windows, "..\\escape.txt", ".")
+    assert !is_strictly_under(.Windows, "C:\\escape.txt", ".")
+    assert !is_strictly_under(.Windows, "\\escape.txt", ".")
+    assert !is_strictly_under(.Windows, ".", ".")
+    // Raw manifest lines containing `\` must still be rejected.
+    assert !is_safe_manifest_rel("assets\\app.css")
+
+    // Zero-inode fallback folds ASCII case only on Windows, never on POSIX.
+    let zero_st = std.sys.Stat {
+        kind: .File,
+        len: 1u64,
+        modified: std.time.Timestamp { ns: 0 },
+        inode: 0u64,
+    }
+    let g = EmittedIds { built: false, ids: std.Set.new(), win_lower: std.Set.new() }
+    let _ = g.win_lower.insert("about/index.html")
+    assert emitted_ids_matches(g, .Windows, zero_st, "About/index.html")
+    assert !emitted_ids_matches(g, .Windows, zero_st, "other/index.html")
+    assert !emitted_ids_matches(g, .Posix, zero_st, "About/index.html")
+
+    // Retained (failed-to-remove) entries are written and deduplicated in `.bw-manifest`.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist")?
+        let emitted: std.Set<str> = std.Set.new()
+        let _ = emitted.insert("index.html")
+        let retained: [str; 3] = ["locked.html", "locked.html", "index.html"]
+        let warnings: Vec<str> = []
+        write_prune_manifest(.Posix, "dist", emitted, retained, mut warnings)?
+        assert warnings.is_empty()
+        assert std.sys.Fs.read_text("dist/.bw-manifest")? == "# bw-manifest v1\nindex.html\nlocked.html\n"
     }
 }
 
@@ -346,8 +457,9 @@ test "entry.blood generates slots entries and strictly rejects invalid identifie
     assert pkg.contains("Dep { name: \"counter\" }")
 
     // Invalid namespaces, keywords, and injection attempts.
-    let bad_ns: [str; 8] = [
+    let bad_ns: [str; 12] = [
         "", "123", "a..b", ".a", "a.", "_", "a.fn.b", "a\npub fn evil() {}",
+        "a.requires", "ensures.b", "recur", "region",
     ]
     for i in 0..bad_ns.len() {
         let ns = bad_ns[i].clone()
@@ -382,6 +494,17 @@ test "entry.blood generates slots entries and strictly rejects invalid identifie
         write_entry_package("target/bw-entries/counter", opts, "counter")?
         assert std.sys.Fs.read_text("target/bw-entries/counter/entry.blood")? == src
         assert std.sys.Fs.read_text("target/bw-entries/counter/package.blood")? == pkg
+
+        // Reject self or duplicate built-in `app_dep` in both render and write paths.
+        assert (try { try_render_entry_package("app.wasm", "app.wasm")? }).is_err()
+        assert (try { try_render_entry_package("app.wasm", "web")? }).is_err()
+        assert (try { try_render_entry_package("app.wasm", "web.slots", .Slots)? }).is_err()
+        assert (try { try_render_entry_package("app.wasm", "web.slots", .App)? }).is_ok()
+        let dup_opts = EntryOptions { ns: "counter.wasm", target: "counter.app()" }
+        assert (try { write_entry_package("target/bw-entries/dup", dup_opts, "web")? }).is_err()
+        assert !std.sys.Fs.exists("target/bw-entries/dup/entry.blood")?
+        assert (try { write_entry_package("target/bw-entries/dup", dup_opts, "counter.wasm")? }).is_err()
+        assert !std.sys.Fs.exists("target/bw-entries/dup/package.blood")?
 
         let bad_opts = EntryOptions { ns: "bad;ns", target: "app()" }
         assert (try { write_entry("target/bw-entries/bad/entry.blood", bad_opts)? }).is_err()

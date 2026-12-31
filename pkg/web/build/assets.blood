@@ -278,8 +278,11 @@ priv fn push_wasm_preload(mut out: std.bytes.Bytes, href: str) {
 }
 
 priv fn has_preload_for(html: str, href: str) -> bool {
-    html.contains("rel=\"preload\" href=\"${href}\"")
-        || html.contains("href=\"${href}\" as=\"fetch\"")
+    let buf = std.bytes.Bytes.with_capacity(href.len() + 8u64)
+    web.push_escaped(mut buf, href)
+    let esc = std.text.from_utf8_lossy(buf.view_of())
+    html.contains("rel=\"preload\" href=\"${esc}\"")
+        || html.contains("href=\"${esc}\" as=\"fetch\"")
 }
 
 priv struct PageScripts {

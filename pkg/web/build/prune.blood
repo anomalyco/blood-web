@@ -79,8 +79,14 @@ priv fn is_strictly_under(flavor: std.path.PathFlavor, path: str, norm_out: str)
     let norm = std.path.normalize_in(flavor, path)
     if norm.is_empty() || norm == norm_out { return false }
     if norm_out == "." {
-        // `normalize_in` strips leading `./`, so check `norm` is relative with no `..`.
-        return !is_any_sep(norm.byte(0u64)) && !has_parent_segment(norm) && is_safe_rel_path(norm)
+        // `normalize_in` strips leading `./` (or `.\` on Windows), so check `norm` is relative with no `..`.
+        if is_any_sep(norm.byte(0u64)) || has_parent_segment(norm) { return false }
+        let rel = if flavor is .Windows {
+            std.text.replace_ascii_byte(norm, '\\', '/')
+        } else {
+            norm
+        }
+        return is_safe_rel_path(rel)
     }
     std.path.is_under_in(flavor, norm, norm_out)
 }
@@ -117,31 +123,104 @@ priv fn verify_real_dirs(
     .Some(cur)
 }
 
+priv struct PruneTarget {
+    pub flavor: std.path.PathFlavor
+    pub out_dir: str
+    pub norm_out: str
+}
+
+@derive(Copy, Eq)
+priv enum RemoveOutcome {
+    Removed
+    Skipped
+    Failed
+}
+
+/// Lazily populated set of emitted file identities (`dev:high:low` from `Stat.file_id`) so
+/// case-only renames, NFC/NFD aliases, and Windows 8.3 aliases never unlink a just-written file.
+priv struct EmittedIds {
+    pub built: bool
+    pub ids: std.Set<str>
+    pub win_lower: std.Set<str>
+}
+
+priv fn EmittedIds.new() -> EmittedIds {
+    EmittedIds { built: false, ids: std.Set.new(), win_lower: std.Set.new() }
+}
+
+priv fn file_id_key(id: std.sys.FileId) -> str {
+    "${id.dev}:${id.high}:${id.low}"
+}
+
+priv fn EmittedIds.record_path(mut g: EmittedIds, flavor: std.path.PathFlavor, path: str, rel: str) needs { std.sys.Fs } {
+    if flavor is .Windows {
+        let _ = g.win_lower.insert(std.text.ascii_lower_str(rel))
+    }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if st_opt is .Some(st) {
+        if st.file_id() is .Some(id) {
+            let _ = g.ids.insert(file_id_key(id))
+        }
+    }
+}
+
+priv fn EmittedIds.ensure(mut g: EmittedIds, target: PruneTarget, emitted: std.Set<str>) needs { std.sys.Fs } {
+    if g.built { return }
+    g.built = true
+    let items = emitted.items_view()
+    for i in 0..items.len() {
+        let rel = items[i]
+        let p = join_host_rel(target.flavor, target.out_dir, rel)
+        g.record_path(target.flavor, p, rel)
+    }
+    let man_path = std.path.join_in(target.flavor, target.out_dir, PRUNE_MANIFEST_NAME)
+    g.record_path(target.flavor, man_path, PRUNE_MANIFEST_NAME)
+}
+
+priv fn emitted_ids_matches(g: EmittedIds, flavor: std.path.PathFlavor, st: std.sys.Stat, rel: str) -> bool {
+    match st.file_id() {
+        .Some(id) => g.ids.contains_str(file_id_key(id)),
+        // Windows `lstat` leaves `inode == 0` when `FileIdInfo` is unavailable (e.g. handle-denied
+        // `GetFileAttributesExW` fallback); fall back to ASCII case-folding only on Windows.
+        .None => (flavor is .Windows) && g.win_lower.contains_str(std.text.ascii_lower_str(rel)),
+    }
+}
+
 /// Removes `leaf` inside an already-verified non-symlink `parent_dir` only if `lstat` confirms
-/// it is a regular file strictly inside `norm_out` (never deletes symlinks or directories).
+/// it is a regular file strictly inside `target.norm_out` that does not alias an emitted file.
+/// On a non-`NotFound` removal error, pushes a warning and returns `.Failed` so the caller
+/// keeps `rel` in `.bw-manifest` for the next rebuild.
 priv fn remove_regular_leaf(
-    flavor: std.path.PathFlavor,
+    target: PruneTarget,
     parent_dir: str,
-    norm_out: str,
     leaf: str,
-) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !is_safe_rel_segment(leaf) { return false }
-    let dst = std.path.join_in(flavor, parent_dir, leaf)
-    if !is_strictly_under(flavor, dst, norm_out) { return false }
+    rel: str,
+    emitted: std.Set<str>,
+    mut guard: EmittedIds,
+    mut warnings: Vec<str>,
+) -> RemoveOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_safe_rel_segment(leaf) { return .Skipped }
+    let dst = std.path.join_in(target.flavor, parent_dir, leaf)
+    if !is_strictly_under(target.flavor, dst, target.norm_out) { return .Skipped }
     let st = std.sys.Fs.lstat(dst) catch {
         e => {
-            if e.kind is .NotFound { return false }
+            if e.kind is .NotFound { return .Skipped }
             fail e
         }
     }
-    if !(st.kind is .File) { return false }
+    if !(st.kind is .File) { return .Skipped }
+    guard.ensure(target, emitted)
+    if emitted_ids_matches(guard, target.flavor, st, rel) { return .Skipped }
     std.sys.Fs.remove(dst) catch {
         e => {
-            if e.kind is .NotFound { return false }
-            fail e
+            if e.kind is .NotFound { return .Skipped }
+            warnings.push("could not prune stale file ${rel}: ${e.kind.message()}")
+            return .Failed
         }
     }
-    true
+    .Removed
 }
 
 priv fn record_parent_dirs(parts: [str], mut dirs: std.Set<str>) {
@@ -256,21 +335,22 @@ priv fn read_prune_manifest(
 /// `<stem>.<12hex><ext>` files (and their `.gz`/`.br` sidecars) in `out_dir/assets` only for
 /// `(stem, ext)` pairs currently registered on `Site`, leaving unrelated files untouched.
 priv fn prune_stale_hashed_assets(
-    flavor: std.path.PathFlavor,
-    out_dir: str,
-    norm_out: str,
+    target: PruneTarget,
     assets: [AssetEntry],
     emitted: std.Set<str>,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if assets.is_empty() { return }
-    let assets_dir = std.path.join_in(flavor, out_dir, "assets")
+    mut guard: EmittedIds,
+    mut warnings: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let retained: Vec<str> = []
+    if assets.is_empty() { return retained }
+    let assets_dir = std.path.join_in(target.flavor, target.out_dir, "assets")
     let st = std.sys.Fs.lstat(assets_dir) catch {
         e => {
-            if e.kind is .NotFound { return }
+            if e.kind is .NotFound { return retained }
             fail e
         }
     }
-    if !(st.kind is .Dir) { return }
+    if !(st.kind is .Dir) { return retained }
 
     let keep_leaves: std.Set<str> = std.Set.with_capacity(assets.len())
     let emitted_items = emitted.items_view()
@@ -297,34 +377,41 @@ priv fn prune_stale_hashed_assets(
         let base = strip_compressed_ext(e.name)
         if base != e.name && keep_leaves.contains_str(base) { continue }
         if matches_managed_hashed_leaf(base, managed_stems) {
-            let _ = remove_regular_leaf(flavor, assets_dir, norm_out, e.name)?
+            let rel = "assets/${e.name}"
+            if remove_regular_leaf(target, assets_dir, e.name, rel, emitted, mut guard, mut warnings)? is .Failed {
+                retained.push(move rel)
+            }
         }
     }
+    retained
 }
 
 /// Removes stale outputs from the previous build inside `out_dir` in O(n).
 /// Refuses to prune if `out_dir` itself is not a real directory (e.g. a symlink).
+/// Returns any stale relative paths whose removal failed so they stay in `.bw-manifest` for retry.
 priv fn prune_stale_outputs(
     flavor: std.path.PathFlavor,
     out_dir: str,
     assets: [AssetEntry],
     emitted: std.Set<str>,
     mut warnings: Vec<str>,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let retained: Vec<str> = []
     let root_st = std.sys.Fs.lstat(out_dir) catch {
         e => {
-            if e.kind is .NotFound { return }
+            if e.kind is .NotFound { return retained }
             fail e
         }
     }
     if !(root_st.kind is .Dir) {
         warnings.push("skipping prune because out_dir is not a regular directory")
-        return
+        return retained
     }
     let norm_out = std.path.normalize_in(flavor, out_dir)
+    let target = PruneTarget { flavor, out_dir: out_dir.clone(), norm_out: norm_out.clone() }
+    let guard = EmittedIds.new()
     let .Some(prev) = read_prune_manifest(flavor, out_dir, mut warnings)? else {
-        prune_stale_hashed_assets(flavor, out_dir, norm_out, assets, emitted)?
-        return
+        return prune_stale_hashed_assets(target, assets, emitted, mut guard, mut warnings)?
     }
 
     let ok_dirs: std.Set<str> = std.Set.new()
@@ -338,32 +425,37 @@ priv fn prune_stale_outputs(
             continue
         }
         let leaf = parts[parts.len() - 1u64]
-        let removed_any = remove_regular_leaf(flavor, parent_dir, norm_out, leaf)?
+        let main_res = remove_regular_leaf(target, parent_dir, leaf, rel, emitted, mut guard, mut warnings)?
+        if main_res is .Failed { retained.push(rel.clone()) }
         let gz_rel = "${rel}.gz"
-        let removed_gz = if !emitted.contains_str(gz_rel) {
-            remove_regular_leaf(flavor, parent_dir, norm_out, "${leaf}.gz")?
+        let gz_res = if !emitted.contains_str(gz_rel) {
+            remove_regular_leaf(target, parent_dir, "${leaf}.gz", gz_rel, emitted, mut guard, mut warnings)?
         } else {
-            false
+            RemoveOutcome.Skipped
         }
+        if gz_res is .Failed { retained.push(move gz_rel) }
         let br_rel = "${rel}.br"
-        let removed_br = if !emitted.contains_str(br_rel) {
-            remove_regular_leaf(flavor, parent_dir, norm_out, "${leaf}.br")?
+        let br_res = if !emitted.contains_str(br_rel) {
+            remove_regular_leaf(target, parent_dir, "${leaf}.br", br_rel, emitted, mut guard, mut warnings)?
         } else {
-            false
+            RemoveOutcome.Skipped
         }
-        if removed_any || removed_gz || removed_br {
+        if br_res is .Failed { retained.push(move br_rel) }
+        if (main_res is .Removed) || (gz_res is .Removed) || (br_res is .Removed) {
             record_parent_dirs(parts, mut empty_cands)
         }
     }
     remove_empty_dirs(flavor, out_dir, norm_out, empty_cands)?
+    retained
 }
 
-/// Writes the sorted list of emitted relative paths to `<out_dir>/.bw-manifest`.
-/// Never overwrites an existing symlink or directory at that path.
+/// Writes the sorted list of emitted (plus any failed-to-prune `retained`) relative paths to
+/// `<out_dir>/.bw-manifest`. Never overwrites an existing symlink or directory at that path.
 priv fn write_prune_manifest(
     flavor: std.path.PathFlavor,
     out_dir: str,
     emitted: std.Set<str>,
+    retained: [str],
     mut warnings: Vec<str>,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join_in(flavor, out_dir, PRUNE_MANIFEST_NAME)
@@ -379,15 +471,24 @@ priv fn write_prune_manifest(
         }
     }
     let items = emitted.items()
+    for i in 0..retained.len() {
+        let r = retained[i]
+        if !emitted.contains_str(r) {
+            items.push(r.clone())
+        }
+    }
     items.sort()
     let out = std.bytes.Bytes.new()
     out.push_str(PRUNE_MANIFEST_HEADER)
     out.push_byte('\n')
+    let last = ""
     for i in 0..items.len() {
         let rel = items[i]
+        if rel == last { continue }
         if is_safe_manifest_rel(rel) {
             out.push_str(rel)
             out.push_byte('\n')
+            last = rel.clone()
         }
     }
     write_file(path, out.view_of())?

@@ -72,8 +72,9 @@ pub struct RouteIsland {
     pub prefix: str
     /// Public content-hashed URL of the registered `.wasm` asset (including `base_path`).
     pub wasm_url: str
-    /// Tier 2 boot runtime used for matching island pages unless `PageOptions.runtime` overrides it.
-    pub runtime: RuntimeKind
+    /// Optional Tier 2 boot runtime override for matching island pages. When `.None`, inherits
+    /// `Site.runtime_file`. `PageOptions.runtime` takes precedence.
+    pub runtime: Option<RuntimeKind> = .None
     /// When `true`, injects `<link rel="preload" as="fetch" crossorigin>` on matching island pages
     /// that do not already preload `wasm_url`.
     pub preload: bool = true
@@ -117,6 +118,8 @@ pub struct Site {
     /// are no longer produced (plus their `.gz`/`.br` sidecars and now-empty parent directories)
     /// without touching unmanaged user files. When no `.bw-manifest` exists yet, prunes older
     /// `<stem>.<12hex><ext>` siblings of currently registered assets in `assets/` in O(n).
+    /// `.bw-manifest` lives in `out_dir` (exclude it from public static deploys if you have
+    /// unlisted/noindex pages, or set `prune = false`), and assumes one `Site` per `out_dir`.
     pub prune: bool
     /// Tier 1 declarative runtime (`blood-tap.min.js`, falling back to `blood-tap.js` on disk,
     /// then the unhashed embedded `web.runtime` bundle; warns on non-default fallback or miss).
@@ -226,15 +229,16 @@ pub fn Site.add_css_bundle(mut s: Site, logical: str, src_paths: [str]) -> str n
     s.add_asset_bytes(logical, std.bytes.Bytes.into_vec(move buf))
 }
 
-/// Registers an in-memory `.wasm` bundle for a route or route-group `prefix` (e.g. `"/admin/*"`
-/// or `"/"`) and binds it to `runtime`. Identical `(logical, content hash)` bundles shared across
-/// multiple route groups are emitted once. Returns the public content-hashed `.wasm` URL.
+/// Registers an in-memory `.wasm` bundle for a route or route-group `prefix` (e.g. `"/admin/*"`,
+/// `"/"` for the root route only, or `"/*"` for all routes) and optionally binds it to `runtime`
+/// (`.None` inherits `Site.runtime_file`). Identical `(logical, content hash)` bundles shared
+/// across multiple route groups are emitted once. Returns the public content-hashed `.wasm` URL.
 pub fn Site.route_island_bytes(
     mut s: Site,
     prefix: str,
     logical: str,
     move bytes: Vec<u8>,
-    runtime: RuntimeKind = .Prod,
+    runtime: Option<RuntimeKind> = .None,
     preload: bool = true,
 ) -> str {
     let url = push_asset_dedup(mut s, logical, move bytes)
@@ -248,14 +252,15 @@ pub fn Site.route_island_bytes(
 }
 
 /// Reads `wasm_path`, registers it as a content-hashed asset for route or route-group `prefix`
-/// (e.g. `"/admin/*"` or `"/widgets"`), and binds matching Tier 2 pages to `runtime` (unless
-/// overridden by `PageOptions.runtime`). Identical bundles shared across multiple prefixes are
-/// emitted once. Returns the public content-hashed `.wasm` URL for `v.mount(..., src: url)`.
+/// (e.g. `"/admin/*"`, `"/widgets"`, `"/"` for root only, or `"/*"` for all routes), and optionally
+/// binds matching Tier 2 pages to `runtime` (`.None` inherits `Site.runtime_file`; overridden by
+/// `PageOptions.runtime`). Identical bundles shared across multiple prefixes are emitted once.
+/// Returns the public content-hashed `.wasm` URL for `v.mount(..., src: url)`.
 pub fn Site.route_island(
     mut s: Site,
     prefix: str,
     wasm_path: str,
-    runtime: RuntimeKind = .Prod,
+    runtime: Option<RuntimeKind> = .None,
     preload: bool = true,
 ) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(wasm_path)?
