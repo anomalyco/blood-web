@@ -375,7 +375,9 @@ priv fn bare_take_focus(mut pending: Vec<u64>, host: [HostCmd]) {
 
 priv fn bare_drain<S: std.Storable, M: std.Storable>(
     on_fn: fn(mut S, move M, mut Cmds<M>) -> (),
+    part: str,
     mut st: S,
+    mut store: Store,
     mut pending_focus: Vec<u64>,
     move initial: Vec<M>,
     init_skip: bool,
@@ -396,6 +398,9 @@ priv fn bare_drain<S: std.Storable, M: std.Storable>(
             for qm in move queued { queue.push(move qm) }
         }
     }
+    if !queue.is_empty() {
+        Store.push_fault(mut store, "Cmds.send exceeded 16 rounds; remaining messages dropped", part)
+    }
     skip
 }
 
@@ -411,7 +416,7 @@ priv fn bare_flush_mount<S: std.Storable, M: std.Storable, P>(
     let Cmds { queued, host, .. } = cmds
     bare_take_focus(mut e.pending_focus, host)
     if !queued.is_empty() {
-        let _ = bare_drain(app.on, mut st, mut e.pending_focus, move queued, false)
+        let _ = bare_drain(app.on, app.name, mut st, mut e.store, mut e.pending_focus, move queued, false)
     }
     true
 }
@@ -446,7 +451,8 @@ priv fn bare_commit<S, M, P>(mut e: BareEntry<S>, app: App<S, M, P>, state: S, a
 /// `Cmds.focus`, and `Cmds.skip_draw`. Omits HMR snapshot/restore, motion, subscriptions
 /// (timers/SSE/routes/shortcuts), network (`fetch`/`abort`), `navigate`, `canvas2d`/`gpu`/`audio`,
 /// `OP_CLONE_SEQ` template cloning, and `View.memo` subtree caching (rendering `View.memo` inline
-/// under the same scope) so `--lto full` can drop unused code.
+/// under the same scope) so `--lto full` can drop unused code. Refuses `HOST_OPEN` (returns `0`
+/// and records a `Fault`) when `app` registers `App.listen`; use `dispatch` or `dispatch_prod`.
 pub fn web.host.dispatch_bare<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
     app: App<S, M, P>,
     op: u32,
@@ -481,6 +487,14 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
         return 0u64
     }
     if op == web.internal.HOST_OPEN {
+        if app.listen_fn is .Some(_) {
+            Store.push_fault(mut e.store, "dispatch_bare does not support App.listen; use dispatch or dispatch_prod", app.name)
+            e.pending_mount = .None
+            e.state = .None
+            e.last_out = []
+            let _ = std.hot.try_box_put<BareEntry<S>>(h, move e)
+            return 0u64
+        }
         let r = WireIn.new(input)
         let _name = r.bytes() ?? []
         let reduced = (r.u8() ?? 0u8) == 1u8
@@ -541,7 +555,7 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
                 let ViewCore { store: rs, local_dirty, .. } = core
                 e.store = move rs
                 if !routed.is_empty() || local_dirty {
-                    let skip = bare_drain(app.on, mut st, mut e.pending_focus, move routed, !local_dirty)
+                    let skip = bare_drain(app.on, app.name, mut st, mut e.store, mut e.pending_focus, move routed, !local_dirty)
                     if !skip || !e.pending_focus.is_empty() {
                         bare_commit(mut e, app, st, false)
                     } else {

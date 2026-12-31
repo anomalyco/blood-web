@@ -46,7 +46,7 @@ pub trait Choice {
 /// Formats a `web.Id` into the exact HTML `id` referenced by `web.View.aria`
 /// (`.Controls`, `.LabelledBy`, `.DescribedBy`).
 pub fn dom_id(id: web.Id) -> str {
-    "bw-${id.raw()}"
+    id.dom_id()
 }
 
 /// Keyboard-navigation behavior when stepping past the first or last enabled item.

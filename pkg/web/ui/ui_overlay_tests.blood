@@ -78,7 +78,7 @@ priv fn step_all_unbounded<M>(mut c: web.Cmds<M>) {
     let dlg = Dialog.new()
     let _ = dlg.step(.RequestClose(web.Id.none()), mut c)
     let pop = Popover.new()
-    pop.step(.Toggle(false), mut c)
+    pop.step(.Toggle { open: false, id: web.Id.none() }, mut c)
     let cb = Combobox.new()
     let _ = cb.step(.Close, [], mut c)
     let _ = segmented_step([], .Select { index: 0u64, value: "", target: web.Id.none() }, mut c)
@@ -205,9 +205,21 @@ test "Popover state transitions, Cmds, and SSR ARIA markup" {
     assert p.id() == .Some(panel_id)
     assert c.host_count() == 1u64
 
-    p.step(.Toggle(false), mut c)
+    p.step(.Toggle { open: false, id: panel_id }, mut c)
     assert !p.is_open()
     assert c.host_count() == 1u64
+
+    // Native popovertarget open stores panel_id so a later hide() emits hide_popover.
+    let native_p = Popover.new()
+    let native_c = web.Cmds.new<()>()
+    assert native_p.id() == .None
+    native_p.step(.Toggle { open: true, id: panel_id }, mut native_c)
+    assert native_p.is_open()
+    assert native_p.id() == .Some(panel_id)
+    assert native_c.host_count() == 0u64
+    native_p.hide(mut native_c)
+    assert !native_p.is_open()
+    assert native_c.host_count() == 1u64
 
     p.step(.RequestToggle(panel_id), mut c)
     assert p.is_open()

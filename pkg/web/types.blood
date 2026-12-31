@@ -18,6 +18,8 @@ pub fn Id.none() -> Id { Id { bits: 0u64 } }
 pub fn Id.from_bits(bits: u64) -> Id { Id { bits } }
 pub fn Id.raw(id: Id) -> u64 { id.bits }
 pub fn Id.is_none(id: Id) -> bool { id.bits == 0u64 }
+/// Formats this `Id` as the HTML `id` referenced by `View.aria` and `FieldOptions.hint`.
+pub fn Id.dom_id(id: Id) -> str { "bw-${id.bits}" }
 
 pub fn Id.child(parent: Id, key: str) -> Id {
     let h = wire_hash(wire_mix(parent.bits, 0x2fu64), key)
@@ -111,6 +113,7 @@ pub struct FieldOptions {
     pub required: bool = false
     pub disabled: bool = false
     pub readonly: bool = false
+    /// Unused: `View.field` always emits a bare `<input>` or `<textarea>` without a wrapper.
     pub bare: bool = false
     /// Extra attributes applied via `View.attr` (e.g. `aria-controls`, `aria-activedescendant`).
     pub attrs: Vec<(str, str)> = []

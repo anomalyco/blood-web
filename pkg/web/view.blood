@@ -18,6 +18,25 @@ priv fn view_from_core<M>(move core: ViewCore) -> View<M> {
 pub fn View.scope_id<M>(v: View<M>) -> Id { ViewCore.scope_id(v.core) }
 pub fn View.child_id<M>(v: View<M>, key: str) -> Id { ViewCore.scope_id(v.core).child(key) }
 
+/// Draws a child part with its own message type under an isolated `key` scope and lifts
+/// any routed child messages into `M` (matching `Subs.scope`).
+pub fn View.scope<M, C>(
+    mut v: View<M>,
+    key: str,
+    lift: (move C) -> M,
+    body: (mut View<C>) -> (),
+) {
+    if v.route_done() { return }
+    let core = std.mem.replace(mut v.core, ViewCore.empty())
+    let _ = ViewCore.push_scope(mut core, key)
+    let child = view_from_core<C>(move core)
+    body(mut child)
+    let View { core: next, routed } = child
+    ViewCore.pop_scope(mut next)
+    v.core = move next
+    for m in move routed { v.routed.push(lift(move m)) }
+}
+
 /// True during a `Route` pass once a handler has matched (or mutated `v.local`),
 /// allowing subsequent subtrees to exit immediately without walking their closures.
 pub fn View.route_done<M>(v: View<M>) -> bool {
@@ -74,9 +93,9 @@ pub fn View.aria<M>(mut v: View<M>, a: Aria) {
         .Busy(b) => ViewCore.set_attr_known(mut v.core, "aria-busy", if b { "true" } else { "false" }),
         .Invalid(b) => ViewCore.set_attr_known(mut v.core, "aria-invalid", if b { "true" } else { "false" }),
         .Current(s) => ViewCore.set_attr_known(mut v.core, "aria-current", s),
-        .Controls(id) => ViewCore.set_attr_known(mut v.core, "aria-controls", "bw-${id.raw()}"),
-        .LabelledBy(id) => ViewCore.set_attr_known(mut v.core, "aria-labelledby", "bw-${id.raw()}"),
-        .DescribedBy(id) => ViewCore.set_attr_known(mut v.core, "aria-describedby", "bw-${id.raw()}"),
+        .Controls(id) => ViewCore.set_attr_known(mut v.core, "aria-controls", id.dom_id()),
+        .LabelledBy(id) => ViewCore.set_attr_known(mut v.core, "aria-labelledby", id.dom_id()),
+        .DescribedBy(id) => ViewCore.set_attr_known(mut v.core, "aria-describedby", id.dom_id()),
         .Live(u) => ViewCore.set_attr_known(mut v.core, "aria-live", if u is .Assertive { "assertive" } else { "polite" }),
         .Other(k, val) => ViewCore.set_attr(mut v.core, "aria-${k}", val),
     }
@@ -144,10 +163,11 @@ pub fn View.field<M>(
         ViewCore.set_attr_known(mut v.core, "name", name)
         if !o.placeholder.is_empty() { ViewCore.set_attr_known(mut v.core, "placeholder", o.placeholder) }
         if !o.autocomplete.is_empty() { ViewCore.set_attr_known(mut v.core, "autocomplete", o.autocomplete) }
+        if !o.inputmode.is_empty() { ViewCore.set_attr_known(mut v.core, "inputmode", o.inputmode) }
         if o.required { ViewCore.set_attr_known(mut v.core, "required", "") }
         if o.readonly { ViewCore.set_attr_known(mut v.core, "readonly", "") }
         if !o.error.is_empty() { ViewCore.set_attr_known(mut v.core, "aria-invalid", "true") }
-        if !o.hint.is_none() { ViewCore.set_attr_known(mut v.core, "aria-describedby", "bw-${o.hint.raw()}") }
+        if !o.hint.is_none() { ViewCore.set_attr_known(mut v.core, "aria-describedby", o.hint.dom_id()) }
         for i in 0..o.attrs.len() {
             ViewCore.set_attr(mut v.core, o.attrs[i].0, o.attrs[i].1)
         }
@@ -166,6 +186,7 @@ pub fn View.checkbox<M>(mut v: View<M>, key: str, label: str, on: bool, send: bo
     if v.route_done() { return }
     let had_key = ViewCore.open_el(mut v.core, "input", Attrs { key, label })
     ViewCore.set_attr_known(mut v.core, "type", "checkbox")
+    if !key.is_empty() { ViewCore.set_attr_known(mut v.core, "name", key) }
     ViewCore.set_bool_prop(mut v.core, "checked", on)
     if ViewCore.register_handler(mut v.core, EV_CHANGE, 0u8) {
         let ev = decode_raw<InputEvent>(v.core.payload) ?? InputEvent { checked: !on }
@@ -236,12 +257,14 @@ pub fn View.tap<M>(mut v: View<M>, move t: Tap) {
         .Toggle { target } => {
             ViewCore.set_attr_known(mut v.core, "data-bw-tap", "toggle")
             ViewCore.set_attr_known(mut v.core, "data-bw-target", target)
+            ViewCore.set_attr_default(mut v.core, "aria-expanded", "false")
         },
         .DocAttr { name, value, remember } => {
             ViewCore.set_attr_known(mut v.core, "data-bw-tap", "doc-attr")
             ViewCore.set_attr_known(mut v.core, "data-bw-name", name)
             ViewCore.set_attr_known(mut v.core, "data-bw-value", value)
             if remember { ViewCore.set_attr_known(mut v.core, "data-bw-remember", "1") }
+            ViewCore.set_attr_default(mut v.core, "aria-pressed", "false")
         },
     }
 }

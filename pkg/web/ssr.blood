@@ -468,6 +468,11 @@ pub fn SsrSink.push_raw_bytes(mut s: SsrSink, html: [u8]) {
     s.out.push_bytes(html)
 }
 
+pub fn SsrSink.has_attr(s: SsrSink, name: str) -> bool {
+    s.tag_open && s.suppress_depth == 0u32 && s.out.len() > s.attr_start
+        && (ssr_find_attr(s.out, s.attr_start, name) is .Some(_))
+}
+
 @inline(never)
 pub fn SsrSink.set_attr(mut s: SsrSink, name: str, val: str) {
     if !s.tag_open || s.suppress_depth > 0u32 { return }

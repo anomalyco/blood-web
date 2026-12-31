@@ -107,6 +107,15 @@ priv struct Store {
     pub hydrated: bool
     pub reduced_motion: bool
     pub reset_notes: Vec<str>
+    pub faults: Vec<Fault>
+}
+
+priv const MAX_STORE_FAULTS: u64 = 64u64
+
+pub fn Store.push_fault(mut s: Store, what: str, part: str) {
+    if s.faults.len() < MAX_STORE_FAULTS {
+        s.faults.push(Fault { what: what.clone(), path: "", part: part.clone() })
+    }
 }
 
 pub fn Store.new() -> Store {
@@ -129,6 +138,7 @@ pub fn Store.new() -> Store {
         hydrated: false,
         reduced_motion: false,
         reset_notes: [],
+        faults: [],
     }
 }
 

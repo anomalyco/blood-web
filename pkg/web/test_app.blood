@@ -85,6 +85,9 @@ priv fn test_app_drain<S: Storable, M: Storable>(mut t: TestApp<S, M>, move init
             for qm in move queued { queue.push(move qm) }
         }
     }
+    if !queue.is_empty() {
+        Store.push_fault(mut t.store, "Cmds.send exceeded 16 rounds; remaining messages dropped", "")
+    }
     test_app_record(mut t, move pending)
 }
 
@@ -209,6 +212,11 @@ pub fn TestApp.loads<S, M>(t: TestApp<S, M>) -> [str] {
 /// Number of `Cmds.reload` calls emitted since initialization.
 pub fn TestApp.reloads<S, M>(t: TestApp<S, M>) -> u64 {
     t.reloads
+}
+
+/// Runtime `Fault`s recorded since initialization (e.g. a `Cmds.send` loop exceeding 16 rounds).
+pub fn TestApp.faults<S, M>(t: TestApp<S, M>) -> [Fault] {
+    t.store.faults.view_of()
 }
 
 /// Delivers an HTTP reply for `id` through `App.listen`, matching the real host.

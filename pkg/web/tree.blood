@@ -258,6 +258,15 @@ pub fn Tree.push_attr_unchecked(mut t: Tree, idx: u64, name: str, val: str) {
     t.nodes[idx].attr_len = (len + 1u64).to_u16()
 }
 
+pub fn Tree.has_attr(t: Tree, idx: u64, name: str) -> bool {
+    let off = t.nodes[idx].attr_off.to_u64()
+    let len = t.nodes[idx].attr_len.to_u64()
+    for i in 0..len {
+        if t.span_eq_str(t.attrs[off + i].name, name) { return true }
+    }
+    false
+}
+
 pub fn Tree.set_attr(mut t: Tree, idx: u64, name: str, val: str) {
     let off = t.nodes[idx].attr_off.to_u64()
     let len = t.nodes[idx].attr_len.to_u64()

@@ -269,6 +269,9 @@ priv fn drain_messages<S: Storable, M: Storable, P>(
             for qm in move queued { queue.push(move qm) }
         }
     }
+    if !queue.is_empty() {
+        Store.push_fault(mut store, "Cmds.send exceeded 16 rounds; remaining messages dropped", app.name)
+    }
     all_skip
 }
 

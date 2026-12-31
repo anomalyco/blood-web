@@ -110,6 +110,33 @@ pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
     ViewCore.new_render_with(move store, Tree.new(), MemoStore.new(), false)
 }
 
+/// Zero-allocation placeholder used by `View.scope` while moving the live `ViewCore` into a child view.
+pub fn ViewCore.empty() -> ViewCore {
+    ViewCore {
+        mode: .Render,
+        tree: Tree.new(),
+        ssr: SsrSink.empty(),
+        open_stack: [],
+        scope_stack: [],
+        store: Store.new(),
+        memos: MemoStore.new(),
+        memo_subs: [],
+        memo_enabled: false,
+        memo_cache: false,
+        route_memo_owner: 0u64,
+        aims: [],
+        faults: [],
+        target: .Idle,
+        payload: [],
+        local_dirty: false,
+        pending_cmds: [],
+        has_island: false,
+        has_tap: false,
+        feat_mask: 0u8,
+        html_span: false,
+    }
+}
+
 pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
     ViewCore {
         mode: .Ssr,
@@ -358,6 +385,18 @@ pub fn ViewCore.set_attr_known(mut c: ViewCore, name: str, val: str) {
     if c.open_stack.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     Tree.set_attr(mut c.tree, idx, name, val)
+}
+
+/// Sets a compile-time-known safe non-URL attribute only when the open element does not already have it.
+pub fn ViewCore.set_attr_default(mut c: ViewCore, name: str, val: str) {
+    if c.is_route() { return }
+    if use_ssr_sink(c) {
+        if !SsrSink.has_attr(c.ssr, name) { SsrSink.set_attr(mut c.ssr, name, val) }
+        return
+    }
+    if c.open_stack.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    if !Tree.has_attr(c.tree, idx, name) { Tree.set_attr(mut c.tree, idx, name, val) }
 }
 
 /// Sets a compile-time-known URL attribute (such as `href` or `action`), validating only the URL
