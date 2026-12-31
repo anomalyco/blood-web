@@ -2,7 +2,7 @@
 ///
 /// `Room` never performs I/O and stores no closures, views, or trait objects, so it satisfies
 /// `std.Storable` whenever `S` and `Op` do (ready for `std.hot` HMR).
-namespace sync;
+namespace sync
 
 /// Tuning parameters for a [[Room]].
 @derive(Copy, Eq, std.Show)
@@ -100,7 +100,7 @@ priv enum LiveState {
 
 @derive(Copy, Eq, std.Show)
 priv enum PauseReason {
-    None,
+    Running,
     Auth { err: Error },
     Schema { server_schema: u32 },
 }
@@ -172,7 +172,7 @@ pub fn Room.new<S, Op, Event>(
         push_backoff: false,
         pull_backoff: false,
         last_error: .None,
-        pause: .None,
+        pause: .Running,
         awaiting_reconcile: false,
         restored_max_op_id: 0u64,
         fresh_client_id: ClientId.new(0u64, 0u64),
@@ -183,7 +183,7 @@ pub fn Room.new<S, Op, Event>(
 /// a fallback poll so the room converges even if SSE never connects.
 pub fn Room.start<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Event>) -> Step<Op> {
     let step: Step<Op> = Step.empty()
-    if !(r.pause is .None) {
+    if !(r.pause is .Running) {
         return step
     }
     r.pull_dirty = true
@@ -354,7 +354,7 @@ pub fn Room.status<S, Op, Event>(r: Room<S, Op, Event>) -> Status {
             local_schema: r.config.schema,
             server_schema,
         },
-        .None => {},
+        .Running => {},
     }
     let fails: u32 = if r.push_failures >= r.pull_failures { r.push_failures } else { r.pull_failures }
     if fails > 0u32 {
@@ -618,12 +618,12 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
         && r.pushed_through > r.pulled_through && r.pulled_through == prev_pulled
     let stale_restored: bool = ignored_stale && r.restored_max_op_id > 0u64 && has_restored_ops(r)
         && r.in_flight_push.is_none() && !has_unpushed_ops(r)
-    if (lagging_through || stale_restored) && r.pause is .None {
+    if (lagging_through || stale_restored) && r.pause is .Running {
         schedule_stale_pull_retry(mut r, prev_pull_failures, mut step)
     }
     pump(mut r, mut step)
     if ignored_stale && r.restored_max_op_id > 0u64 && r.in_flight_push.is_none()
-        && r.in_flight_pull.is_none() && !r.pull_backoff && r.pause is .None
+        && r.in_flight_pull.is_none() && !r.pull_backoff && r.pause is .Running
     {
         schedule_stale_pull_retry(mut r, prev_pull_failures, mut step)
     }
@@ -695,7 +695,7 @@ pub fn Room.on_poke<S, Op: std.Clone + std.Storable, Event>(
 /// Handles a real SSE heartbeat ping (resets the heartbeat watchdog timer).
 pub fn Room.on_live_ping<S, Op, Event>(r: Room<S, Op, Event>) -> Step<Op> {
     let step: Step<Op> = Step.empty()
-    if r.live is .Open { .. } && r.pause is .None {
+    if r.live is .Open { .. } && r.pause is .Running {
         step.effects.push(.ScheduleRetry { kind: .Heartbeat, delay_ms: r.config.heartbeat_timeout_ms })
     }
     step
@@ -712,7 +712,7 @@ pub fn Room.on_live_closed<S, Op: std.Clone, Event>(
         return step
     }
     r.live = .Closed
-    if !(r.pause is .None) {
+    if !(r.pause is .Running) {
         return step
     }
     r.live_failures = r.live_failures.saturating_add(1u32)
@@ -728,7 +728,7 @@ pub fn Room.on_timer<S, Op: std.Clone + std.Storable, Event>(
     kind: TimerKind,
 ) -> Step<Op> {
     let step: Step<Op> = Step.empty()
-    if !(r.pause is .None) {
+    if !(r.pause is .Running) {
         return step
     }
     match kind {

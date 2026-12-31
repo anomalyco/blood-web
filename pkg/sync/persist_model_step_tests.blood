@@ -1,5 +1,5 @@
 /// `verify.Model`, `verify.Named`, and `verify.Temporal` implementations for `PersistModel`.
-namespace sync;
+namespace sync
 
 priv fn pm_is_gen_changed(c: PMClient, resp_gen: u8) -> bool {
     resp_gen != 0u8 && ((c.gen != 0u8 && resp_gen != c.gen) || (c.gen == 0u8 && c.base_seq > 0u8))

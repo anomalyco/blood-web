@@ -1,6 +1,6 @@
 /// Types and pure transition helpers for the exhaustive `PersistModel`
 /// (durable persistence, crash/reload, dead-tab late pushes, and post-restore rotation).
-namespace sync;
+namespace sync
 
 @derive(Copy, Eq, Ord, Hash, std.Show)
 priv enum PMOpKind {

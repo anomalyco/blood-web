@@ -5,17 +5,17 @@
 /// event-log-only, so changing `Apply` does not rewrite history), `(UserId, ClientId)`-keyed
 /// `through` watermarks, and bounded rejection receipts so retried pushes after a dropped `200`
 /// receive the exact same `{ through, rejected }`.
-namespace sync;
+namespace sync
 
 /// Domain authorization, validation, and per-user visibility policy for [[ServerCore]].
 pub trait ServerPolicy<S, Op, Event> {
     /// Validates, authorizes, and translates `op` into zero or more authoritative events (or an
     /// explicit rejection reason string). `next_seq` is the `seq` the first emitted event will get.
-    fn execute(p: Self, user: UserId, state: S, op: Op, next_seq: u64) -> Result<Vec<Event>, str> from {};
+    fn execute(p: Self, user: UserId, state: S, op: Op, next_seq: u64) -> Result<Vec<Event>, str> from {}
     /// Returns `true` when `user` is permitted to see `event` in a `Changes` pull response.
-    fn visible(p: Self, user: UserId, event: Event) -> bool;
+    fn visible(p: Self, user: UserId, event: Event) -> bool
     /// Returns `user`'s authorized projection of `state` for a `Snapshot` pull response.
-    fn project(p: Self, user: UserId, state: S) -> S from {};
+    fn project(p: Self, user: UserId, state: S) -> S from {}
 }
 
 priv fn clone_storable<T: std.Clone + std.Storable>(x: T) -> T {
@@ -77,9 +77,9 @@ pub struct PushOutcome {
 
 /// Pure, `caps: []` reference server core.
 ///
-/// Note: `clients` uses `std.Map` (deterministic, unseeded) for pure `caps: []` reproducibility;
-/// production HTTP adapters exposed to untrusted `ClientId`s should back cursors with SQL
-/// (`pkg/sql`) or `std.SecureMap.with_key`.
+/// `clients` uses `std.BTreeMap` for deterministic, `caps: []` ordering without hash-collision
+/// (HashDoS) risk on untrusted `ClientId`s; durable production HTTP adapters should back cursors
+/// with SQL (`sync.sql`).
 pub struct ServerCore<S, Op, Event = Op> {
     priv state: S,
     priv gen: u64,
@@ -88,7 +88,7 @@ pub struct ServerCore<S, Op, Event = Op> {
     /// Invariant: `tail` holds every event with `seq` in `(tail_from, seq]`.
     priv tail_from: u64,
     priv tail: Vec<StampedEvent<Event>>,
-    priv clients: Map<ClientKey, ClientCursor>,
+    priv clients: std.BTreeMap<ClientKey, ClientCursor>,
     priv config: ServerConfig,
 }
 
@@ -103,7 +103,7 @@ pub fn ServerCore.new<S, Op, Event>(
         seq: 0u64,
         tail_from: 0u64,
         tail: [],
-        clients: Map.new(),
+        clients: std.BTreeMap.new(),
         config,
     }
 }

@@ -1,5 +1,5 @@
 /// Wire protocol types (`std.Json`, named fields and named enum tags) and error classification.
-namespace sync;
+namespace sync
 
 /// One numbered operation inside a [[PushRequest]].
 @derive(Copy, Eq, std.Show, std.Json)

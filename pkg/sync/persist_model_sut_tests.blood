@@ -1,6 +1,6 @@
 /// Conformance `verify.Sut` wrapping the real `Room`, `Overlay`, and `ServerCore`
 /// for `PersistModel`.
-namespace sync;
+namespace sync
 
 priv fn pm_cid(id: u8) -> ClientId {
     if id == 0u8 { ClientId.new(0u64, 0u64) } else { ClientId.new(500u64, id.to_u64()) }

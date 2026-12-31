@@ -287,10 +287,29 @@ pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
 @inline(never)
 pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
     if use_ssr_sink(c) { SsrSink.push_text(mut c.ssr, s); return }
-    if c.is_route() { return }
+    if c.is_route() || s.is_empty() { return }
     let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    // Coalesce adjacent plain `.Text` siblings (and drop empty `s` above) to match
+    // HTML parsing during SSR hydration, which merges adjacent text and omits empty text.
+    let last = if parent == NO_NODE { c.tree.last_root } else { c.tree.nodes[parent.to_u64()].last_child }
+    if last != NO_NODE {
+        let li = last.to_u64()
+        let ln = c.tree.nodes[li]
+        if (ln.kind is .Text) && ln.attr_off == 0u32 {
+            c.tree.nodes[li].text = Tree.extend_span(mut c.tree, ln.text, s)
+            return
+        }
+    }
     let sp = Tree.intern(mut c.tree, s)
     let _ = Tree.push_node(mut c.tree, parent, Node.new(.Text, sp, 0u64, 0u32, 0u32))
+}
+
+/// Pushes a dedicated `.Text` node for a `TextCell` binding (kept even when empty and
+/// never coalesced with adjacent `push_text` calls).
+pub fn ViewCore.push_bound_text(mut c: ViewCore, s: str) -> u32 {
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let sp = Tree.intern(mut c.tree, s)
+    Tree.push_node(mut c.tree, parent, Node.new(.Text, sp, 0u64, TEXT_BOUND, 0u32))
 }
 
 priv fn html_place(c: ViewCore) -> HtmlPlace {
@@ -317,9 +336,9 @@ pub fn ViewCore.push_raw_html(mut c: ViewCore, s: str) {
     // `<style>` and `<script>` hold literal text, so the client needs a text node, not a `<span>`.
     let literal = !c.is_ssr() && parent != NO_NODE
         && is_literal_text_tag(Tree.span_str(c.tree, c.tree.nodes[parent.to_u64()].text))
-    let kind: NodeKind = if literal { .Text } else { .RawHtml }
+    if literal { ViewCore.push_text(mut c, s); return }
     let sp = Tree.intern(mut c.tree, s)
-    let _ = Tree.push_node(mut c.tree, parent, Node.new(kind, sp, 0u64, 0u32, 0u32))
+    let _ = Tree.push_node(mut c.tree, parent, Node.new(.RawHtml, sp, 0u64, 0u32, 0u32))
 }
 
 pub fn ViewCore.push_raw_bytes(mut c: ViewCore, html: [u8]) {

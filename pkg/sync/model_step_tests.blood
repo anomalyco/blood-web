@@ -1,5 +1,5 @@
 /// `verify.Model`, `Named`, `Symmetric`, and `Temporal` impls for `SyncModel`.
-namespace sync;
+namespace sync
 
 impl verify.Model<MState, MAct> for SyncModel {
     fn init(m: Self, mut out: Vec<MState>) {

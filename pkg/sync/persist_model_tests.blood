@@ -1,6 +1,6 @@
 /// `verify.Named`, `verify.Temporal`, exhaustive proofs, conformance, mutation gates,
 /// and deep lockstep `std.Tape` walk for `PersistModel`.
-namespace sync;
+namespace sync
 
 impl verify.Named<PMAct> for PersistModel {
     fn action_name(_m: Self, a: PMAct) -> str {

@@ -1,5 +1,5 @@
 /// Pure optimistic state overlay (`Overlay<S, Op>`) and the single-method [[Apply]] trait.
-namespace sync;
+namespace sync
 
 /// Total, pure state transition for an operation (optimistic prediction) or server event
 /// (authoritative fold).
@@ -8,7 +8,7 @@ namespace sync;
 /// operations should be insert-only (never overwrite an existing row). When `Event == Op`, a
 /// caller writes only one `impl sync.Apply<S> for MyOp`.
 pub trait Apply<S> {
-    fn apply(item: Self, mut state: S);
+    fn apply(item: Self, mut state: S)
 }
 
 /// One uncommitted operation stored in an [[Overlay]].

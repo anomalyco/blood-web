@@ -1,5 +1,5 @@
 /// Lifecycle recovery, HMR restore/reset, snapshot, and internal pump helpers for `Room`.
-namespace sync;
+namespace sync
 
 
 /// Resumes synchronization after an `AuthPaused` state (e.g. after refreshing an auth token).
@@ -9,7 +9,7 @@ pub fn Room.resume<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Ev
     if !(r.pause is .Auth { .. }) {
         return step
     }
-    r.pause = .None
+    r.pause = .Running
     r.push_failures = 0u32
     r.pull_failures = 0u32
     r.push_backoff = false
@@ -25,7 +25,7 @@ pub fn Room.resume<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Ev
 /// Immediately clears retry backoff and retries pending push/pull work (no-op while paused).
 pub fn Room.retry_now<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Event>) -> Step<Op> {
     let step: Step<Op> = Step.empty()
-    if !(r.pause is .None) {
+    if !(r.pause is .Running) {
         return step
     }
     r.push_backoff = false
@@ -122,7 +122,7 @@ pub fn Room.restore<S, Op: std.Clone + std.Storable, Event>(
             }
         },
     }
-    if r.pause is .None {
+    if r.pause is .Running {
         // Also clear stale backoff timers whose host timer handles may have been dropped on HMR.
         if r.push_backoff && r.in_flight_push.is_none() {
             r.push_backoff = false
@@ -257,7 +257,7 @@ pub fn Room.to_snapshot<S: std.Clone, Op: std.Clone, Event>(r: Room<S, Op, Event
         .Open { attempt } => (2u8, attempt.raw),
     }
     let (pause_kind, pause_error, pause_schema): (u8, Option<Error>, u32) = match r.pause {
-        .None => (0u8, .None, 0u32),
+        .Running => (0u8, .None, 0u32),
         .Auth { err } => (1u8, .Some(err), 0u32),
         .Schema { server_schema } => (2u8, .None, server_schema),
     }
@@ -326,7 +326,7 @@ pub fn Room.from_snapshot<S: std.Clone, Op: Apply<S>, Event>(
     } else if snap.pause_kind == 2u8 {
         .Schema { server_schema: snap.pause_schema }
     } else {
-        .None
+        .Running
     }
     Room {
         client_id: snap.client_id,
@@ -687,7 +687,7 @@ priv fn apply_pause_if_fatal<S, Op, Event>(
 }
 
 priv fn open_live_if_closed<S, Op, Event>(mut r: Room<S, Op, Event>, mut step: Step<Op>) {
-    if r.live is .Closed && r.pause is .None {
+    if r.live is .Closed && r.pause is .Running {
         let attempt: AttemptId = alloc_attempt(mut r)
         r.live = .Opening { attempt }
         step.effects.push(.OpenLive { attempt })
@@ -695,7 +695,7 @@ priv fn open_live_if_closed<S, Op, Event>(mut r: Room<S, Op, Event>, mut step: S
 }
 
 priv fn pump<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Event>, mut step: Step<Op>) {
-    if !(r.pause is .None) {
+    if !(r.pause is .Running) {
         return
     }
     if r.client_id.is_zero() {

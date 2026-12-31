@@ -5,6 +5,9 @@ namespace web
 
 priv const NO_NODE: u32 = 0xffff_ffffu32
 priv const MEMO_RETAINED: u32 = 0xffff_ffffu32
+/// Stored in `Node.attr_off` on `.Text` nodes owned by a `TextCell` so adjacent
+/// `ViewCore.push_text` calls never coalesce into them.
+priv const TEXT_BOUND: u32 = 1u32
 
 @derive(Copy, Eq, Show)
 priv enum NodeKind {
@@ -152,6 +155,25 @@ pub fn Tree.intern_bytes(mut t: Tree, xs: [u8]) -> StrSpan {
     let off = t.strs.len().to_u32()
     t.strs.push_bytes(xs)
     StrSpan { off, len: n.to_u32() }
+}
+
+/// Appends `s` to `cur`, extending in place when `cur` sits at the tail of `strs`
+/// and otherwise copying `cur`'s bytes to the tail without allocating a temporary `str`.
+pub fn Tree.extend_span(mut t: Tree, cur: StrSpan, s: str) -> StrSpan {
+    let clo = cur.off.to_u64()
+    let clen = cur.len.to_u64()
+    let n = s.len()
+    if clo + clen == t.strs.len() {
+        t.strs.push_str(s)
+        return StrSpan { off: cur.off, len: (clen + n).to_u32() }
+    }
+    let start = t.strs.len().to_u32()
+    for i in 0..clen {
+        let b = t.strs.byte(clo + i)
+        t.strs.push_byte(b)
+    }
+    t.strs.push_str(s)
+    StrSpan { off: start, len: (clen + n).to_u32() }
 }
 
 pub fn Tree.span_str(t: Tree, sp: StrSpan) -> str {

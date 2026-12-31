@@ -1,5 +1,5 @@
 /// Unit, property, allocation-budget, `std.Storable`, and `std.Json` tests for `pkg/sync`.
-namespace sync;
+namespace sync
 
 // --- Shared test domain (Event == Op: single `impl Apply`) ---
 

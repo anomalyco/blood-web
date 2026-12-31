@@ -650,9 +650,8 @@ priv fn view_add_text_cell(mut c: ViewCore, cell_id: u64, initial: str, lane: La
         return
     }
     if ViewCore.is_route(c) { return }
-    ViewCore.push_text(mut c, initial)
-    if cell_id == 0u64 || c.tree.nodes.is_empty() { return }
-    let node_idx = (c.tree.nodes.len() - 1u64).to_u32()
+    if cell_id == 0u64 { ViewCore.push_text(mut c, initial); return }
+    let node_idx = ViewCore.push_bound_text(mut c, initial)
     store_cells_push_bind(mut c.store, cell_id, node_idx, .Text, lane)
 }
 
