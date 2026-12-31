@@ -451,8 +451,9 @@ priv fn bare_commit<S, M, P>(mut e: BareEntry<S>, app: App<S, M, P>, state: S, a
 /// `Cmds.focus`, and `Cmds.skip_draw`. Omits HMR snapshot/restore, motion, subscriptions
 /// (timers/SSE/routes/shortcuts), network (`fetch`/`abort`), `navigate`, `canvas2d`/`gpu`/`audio`,
 /// `OP_CLONE_SEQ` template cloning, and `View.memo` subtree caching (rendering `View.memo` inline
-/// under the same scope) so `--lto full` can drop unused code. Refuses `HOST_OPEN` (returns `0`
-/// and records a `Fault`) when `app` registers `App.listen`; use `dispatch` or `dispatch_prod`.
+/// under the same scope) so `--lto full` can drop unused code. Records a `Fault` on `HOST_OPEN`
+/// (while still mounting the island) when `app` registers `App.listen`; use `dispatch` or
+/// `dispatch_prod` when subscriptions are needed.
 pub fn web.host.dispatch_bare<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
     app: App<S, M, P>,
     op: u32,
@@ -489,11 +490,6 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
     if op == web.internal.HOST_OPEN {
         if app.listen_fn is .Some(_) {
             Store.push_fault(mut e.store, "dispatch_bare does not support App.listen; use dispatch or dispatch_prod", app.name)
-            e.pending_mount = .None
-            e.state = .None
-            e.last_out = []
-            let _ = std.hot.try_box_put<BareEntry<S>>(h, move e)
-            return 0u64
         }
         let r = WireIn.new(input)
         let _name = r.bytes() ?? []

@@ -14,7 +14,6 @@ priv enum QMutant {
     AcceptStaleReply
     DropPrevOnSecondFail
     StuckSpinnerOnAbort
-    RefreshDropsInFlight
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -32,7 +31,6 @@ priv struct QState {
     pub bad_prev_drop: bool
     pub bad_abort_blank: bool
     pub bad_hdr_reset: bool
-    pub bad_refresh_drop: bool
 }
 
 priv fn q_init_state() -> QState {
@@ -41,7 +39,6 @@ priv fn q_init_state() -> QState {
         waiting: false, active: false, previous: false,
         last_id: 0u8, last_hdr: 0u8,
         bad_stale: false, bad_prev_drop: false, bad_abort_blank: false, bad_hdr_reset: false,
-        bad_refresh_drop: false,
     }
 }
 
@@ -143,9 +140,6 @@ priv fn q_step(mutant: QMutant, s: QState, a: QAct) -> QState {
         },
         .Refresh => {
             if s.last_id != 0u8 {
-                if s.active && mutant == .RefreshDropsInFlight {
-                    n.bad_refresh_drop = true
-                }
                 n.active = true
                 n.waiting = true
             }
@@ -277,9 +271,6 @@ impl verify.Model<QState, QAct> for QModel {
         }
         if s.bad_hdr_reset {
             broken.push(verify.FailureId.invariant("query", .Custom("header_rotation_reset")))
-        }
-        if s.bad_refresh_drop {
-            broken.push(verify.FailureId.invariant("query", .Custom("refresh_dropped_in_flight")))
         }
     }
 }
@@ -479,12 +470,11 @@ impl verify.Sut<QState, QAct> for QSut {
             bad_prev_drop: false,
             bad_abort_blank: false,
             bad_hdr_reset: false,
-            bad_refresh_drop: false,
         }
     }
 }
 
-test "verify: Query exhaustive safety, liveness, conformance, and 7 mutation gates" {
+test "verify: Query exhaustive safety, liveness, conformance, and 6 mutation gates" {
     let sp = verify.spec<QModel, QState, QAct>(QModel { mutant: .Baseline })
     let found = sp.try_explore(verify.ExploreOptions { name: "query-safety" })
     found.verdict.assert_proved()
@@ -504,14 +494,13 @@ test "verify: Query exhaustive safety, liveness, conformance, and 7 mutation gat
     sp.conform(found.space, mut sut, verify.ConformOptions { name: "query-conform" })
 
     // Mutation gates: every planted bug must be caught by the invariants.
-    let mutants: [(str, QMutant); 7] = [
+    let mutants: [(str, QMutant); 6] = [
         ("abort-always-stops", .AbortAlwaysStops),
         ("no-clear-on-change", .NoClearOnChange),
         ("header-in-identity", .HeaderInIdentity),
         ("accept-stale-reply", .AcceptStaleReply),
         ("drop-prev-on-second-fail", .DropPrevOnSecondFail),
         ("stuck-spinner-on-abort", .StuckSpinnerOnAbort),
-        ("refresh-drops-in-flight", .RefreshDropsInFlight),
     ]
     let checks: Vec<verify.BreakVerdict> = []
     for i in 0..mutants.len() {

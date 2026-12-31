@@ -133,7 +133,7 @@ priv fn ssr_find_attr(out: std.bytes.Bytes, start: u64, name: str) -> Option<(u6
         while i < end && out.byte(i) != '=' && out.byte(i) != ' ' { i += 1u64 }
         let ne = i
         let matched = (ne - ns) == nlen && (for k in 0..nlen {
-            if out.byte(ns + k) != name.byte(k) { break false }
+            if to_lower_ascii(out.byte(ns + k)) != to_lower_ascii(name.byte(k)) { break false }
         } else { true })
         if i < end && out.byte(i) == '=' {
             i += 1u64

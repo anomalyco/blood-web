@@ -357,16 +357,16 @@ test "Cmds.send 16-round cap records a Fault in TestApp, dispatch, and dispatch_
     let _ = web.host.dispatch_bare(mapp, web.internal.HOST_CLOSE, hb, 1u32, empty, mut buf)
 }
 
-test "dispatch_bare refuses HOST_OPEN and records a Fault when App.listen is set" {
+test "dispatch_bare mounts and records a Fault when App.listen is set" {
     let app = App.new("pl-restore", pl_restore_draw, pl_restore_on).listen(pl_restore_listen)
     let empty: [u8; 0] = []
     let buf: [u8; 4096] = [0u8; 4096]
     let h = web.host.dispatch_bare(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut buf)
     let ow = WireOut.new(); ow.str("pl-restore"); ow.u8(0u8); ow.bytes(empty)
-    assert web.host.dispatch_bare(app, web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut buf) == 0u64
-    assert web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut buf) == 0u64
+    assert web.host.dispatch_bare(app, web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut buf) == 1u64
+    assert web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut buf) > 0u64
     let .Some(be) = std.hot.try_box_take<BareEntry<PlRestoreState>>(h) else { assert false; return }
-    assert be.state is .None
+    assert be.state is .Some(_)
     assert be.store.faults.len() == 1u64
     assert be.store.faults[0u64].what.contains("App.listen")
     assert be.store.faults[0u64].part == "pl-restore"
@@ -425,4 +425,39 @@ test "View.scope isolates sibling web.Ids, renders SSR, and routes nested child 
     let vr2 = view_from_core<ParentMsg>(ViewCore.new_route(Store.new(), .Dom { handler_id: hid_lb, ev_code: EV_CLICK }, []))
     draw_parent(mut vr2)
     assert vr2.routed == [ParentMsg.Left(.Inner(.Bump))]
+}
+
+test "Tap ARIA defaults respect case-insensitive overrides before and after v.tap" {
+    let before_ssr = render_html { v =>
+        v.el("button") { v =>
+            v.attr("ARIA-EXPANDED", "true")
+            v.tap(.Toggle { target: "menu" })
+        }
+    }
+    assert before_ssr.contains("ARIA-EXPANDED=\"true\"")
+    assert !before_ssr.contains("aria-expanded=\"false\"")
+
+    let after_ssr = render_html { v =>
+        v.el("button") { v =>
+            v.tap(.Toggle { target: "menu" })
+            v.attr("ARIA-EXPANDED", "true")
+        }
+    }
+    assert !after_ssr.contains("\"false\"")
+    assert after_ssr.contains("\"true\"")
+
+    let vt = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    vt.el("button") { v =>
+        v.attr("ARIA-EXPANDED", "true")
+        v.tap(.Toggle { target: "menu" })
+    }
+    vt.el("button") { v =>
+        v.tap(.Toggle { target: "menu" })
+        v.attr("ARIA-EXPANDED", "true")
+    }
+    let View { core, routed: _ } = vt
+    let b = std.bytes.Bytes.new()
+    render_tree_html(core.tree, mut b)
+    let th = std.bytes.Bytes.into_str_lossy(move b)
+    assert !th.contains("\"false\"")
 }
