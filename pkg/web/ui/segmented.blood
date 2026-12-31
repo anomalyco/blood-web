@@ -107,7 +107,7 @@ pub fn segmented_step<M>(
             if index < items.len() && !items[index].disabled { .Some(index) } else { .None }
         },
         .Key { index, ev: kev, group } => {
-            if kev.composing { return .None }
+            if kev.composing || has_nav_mod(kev) { return .None }
             let .Some(next) = segmented_next_index(items, index, kev.key, o.wrap) else { return .None }
             c.prevent_default()
             if !group.is_none() {
@@ -170,7 +170,7 @@ pub fn segmented<M: std.Storable>(
                         .Some(send(.Select { index: i, value: val.clone(), target: btn_id }))
                     }
                     v.on(web.KEY_DOWN) { ev =>
-                        if ev.composing || !is_seg_key(ev.key) {
+                        if ev.composing || has_nav_mod(ev) || !is_seg_key(ev.key) {
                             .None
                         } else {
                             .Some(send(.Key { index: i, ev: ev.clone(), group: group_id }))

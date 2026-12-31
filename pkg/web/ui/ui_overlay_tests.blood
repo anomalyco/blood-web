@@ -61,7 +61,7 @@ priv fn step_all_unbounded<M>(mut c: web.Cmds<M>) {
     let so = Sortable.new()
     let _ = so.step(.PointerCancel, mut c)
     let dlg = Dialog.new()
-    let _ = dlg.step(.RequestClose, mut c)
+    let _ = dlg.step(.RequestClose(web.Id.none()), mut c)
     let pop = Popover.new()
     pop.step(.Toggle(false), mut c)
     let cb = Combobox.new()
@@ -107,21 +107,34 @@ test "Dialog state transitions, Cmds, and SSR ARIA markup" {
     assert d.id() == id
     assert c.host_count() == 1u64
 
-    // Native close event syncs state without issuing another host command.
+    // Native close event (Escape) returns true once and does not emit another host command.
     assert d.step(.Close { return_value: "cancel" }, mut c)
     assert !d.is_open()
     assert c.host_count() == 1u64
+    assert !d.step(.Close { return_value: "" }, mut c)
 
-    // Non-modal show + RequestClose emits close_dialog.
-    d.show(id, mut c)
+    // show_modal -> RequestClose -> native Close returns true once, then false (no double-close).
+    d.show_modal(id, mut c)
     assert d.is_open()
     assert c.host_count() == 2u64
-    assert d.step(.RequestClose, mut c)
+    assert d.step(.RequestClose(id), mut c)
     assert !d.is_open()
     assert c.host_count() == 3u64
+    assert !d.step(.Close { return_value: "" }, mut c)
+    assert c.host_count() == 3u64
 
-    d.close_id(id, mut c, "ok")
+    // RequestClose(id) still closes a dialog opened outside show_modal/show.
+    let ext = Dialog.new()
+    assert !ext.step(.RequestClose(id), mut c)
+    assert ext.id() == id
     assert c.host_count() == 4u64
+
+    // Non-modal show + close_id.
+    d.show(id, mut c)
+    assert d.is_open()
+    d.close_id(id, mut c, "ok")
+    assert !d.is_open()
+    assert c.host_count() == 6u64
 
     d.show_modal(id, mut c)
     let title_dom = dom_id(id.child("title"))
@@ -178,12 +191,17 @@ test "Popover state transitions, Cmds, and SSR ARIA markup" {
     assert p.is_open()
     assert c.host_count() == 2u64
 
-    p.hide(mut c)
+    // Second RequestToggle while open explicitly hides instead of blindly toggling.
+    p.step(.RequestToggle(panel_id), mut c)
     assert !p.is_open()
     assert c.host_count() == 3u64
 
-    p.hide_id(panel_id, mut c)
+    p.hide(mut c)
+    assert !p.is_open()
     assert c.host_count() == 4u64
+
+    p.hide_id(panel_id, mut c)
+    assert c.host_count() == 5u64
 
     let panel_dom = dom_id(panel_id)
     let html = web.render_view<PopoverEvent>() { v =>
@@ -206,6 +224,7 @@ test "Popover state transitions, Cmds, and SSR ARIA markup" {
     assert html.contains("aria-haspopup=\"menu\"")
     assert html.contains("popovertarget=\"${panel_dom}\"")
     assert html.contains("id=\"${panel_dom}\"")
+    assert html.contains("role=\"menu\"")
     assert html.contains("popover=\"auto\"")
     assert html.contains("data-side=\"top\"")
     assert html.contains("data-align=\"end\"")
@@ -220,8 +239,21 @@ test "Popover state transitions, Cmds, and SSR ARIA markup" {
             { v => v.text("Body") },
         )
     }
+    assert manual_html.contains("role=\"dialog\"")
     assert manual_html.contains("popover=\"manual\"")
     assert !manual_html.contains("popovertarget=")
+
+    let plain_html = web.render_view<PopoverEvent>() { v =>
+        let _ = p.draw(
+            mut v,
+            "menu",
+            PopoverOptions { haspopup: "true" },
+            { ev => ev },
+            { v => v.text("Open") },
+            { v => v.text("Body") },
+        )
+    }
+    assert !plain_html.contains("role=")
 }
 
 test "Combobox filtering, keyboard nav skipping disabled, select, close, and SSR" {
@@ -234,49 +266,79 @@ test "Combobox filtering, keyboard nav skipping disabled, select, close, and SSR
 
     let cb = Combobox.new()
     let c = web.Cmds.new<()>()
+    let list_id = web.Id.root().child("fruit").child("list")
 
-    // ArrowDown when closed opens and picks first enabled (index 1, skipping disabled 0).
-    assert cb.step(.Key(web.KeyEvent { key: "ArrowDown" }), items, mut c) == .None
+    // Modified navigation keys are ignored without prevent_default.
+    assert cb.step(.Key { ev: web.KeyEvent { key: "ArrowDown", alt: true }, list: list_id }, items, mut c) == .None
+    assert cb.step(.Key { ev: web.KeyEvent { key: "ArrowDown", ctrl: true }, list: list_id }, items, mut c) == .None
+    assert cb.step(.Key { ev: web.KeyEvent { key: "ArrowDown", meta: true }, list: list_id }, items, mut c) == .None
+    assert !cb.open
+    assert c.host_count() == 0u64
+
+    // ArrowDown when closed opens, picks first enabled (1), and scrolls it into view.
+    assert cb.step(.Key { ev: web.KeyEvent { key: "ArrowDown" }, list: list_id }, items, mut c) == .None
     assert cb.open
     assert cb.active == .Some(1u64)
+    assert c.host_count() == 2u64 // prevent_default + scroll_into_view
 
     // ArrowDown skips disabled 2 -> 3, then wraps skipping 4 and 0 -> 1.
-    let _ = cb.step(.Key(web.KeyEvent { key: "ArrowDown" }), items, mut c)
+    let _ = cb.step(.Key { ev: web.KeyEvent { key: "ArrowDown" }, list: list_id }, items, mut c)
     assert cb.active == .Some(3u64)
-    let _ = cb.step(.Key(web.KeyEvent { key: "ArrowDown" }), items, mut c)
+    assert c.host_count() == 4u64
+    let _ = cb.step(.Key { ev: web.KeyEvent { key: "ArrowDown" }, list: list_id }, items, mut c)
     assert cb.active == .Some(1u64)
+    assert c.host_count() == 6u64
 
-    // No-wrap stops at 1 going up and 3 going down.
+    // No-wrap stops at 1 going up (no redundant scroll_into_view) and 3 going down.
     let no_wrap = ComboboxOptions { wrap: false }
-    let _ = cb.step(.Key(web.KeyEvent { key: "ArrowUp" }), items, mut c, no_wrap)
+    let _ = cb.step(.Key { ev: web.KeyEvent { key: "ArrowUp" }, list: list_id }, items, mut c, no_wrap)
     assert cb.active == .Some(1u64)
-    let _ = cb.step(.Key(web.KeyEvent { key: "End" }), items, mut c, no_wrap)
+    assert c.host_count() == 7u64 // prevent_default only
+    let _ = cb.step(.Key { ev: web.KeyEvent { key: "End" }, list: list_id }, items, mut c, no_wrap)
     assert cb.active == .Some(3u64)
-    let _ = cb.step(.Key(web.KeyEvent { key: "ArrowDown" }), items, mut c, no_wrap)
+    assert c.host_count() == 9u64
+    let _ = cb.step(.Key { ev: web.KeyEvent { key: "ArrowDown" }, list: list_id }, items, mut c, no_wrap)
     assert cb.active == .Some(3u64)
-    let _ = cb.step(.Key(web.KeyEvent { key: "Home" }), items, mut c, no_wrap)
+    let _ = cb.step(.Key { ev: web.KeyEvent { key: "Home" }, list: list_id }, items, mut c, no_wrap)
     assert cb.active == .Some(1u64)
 
     // IME composing Enter ignored.
-    assert cb.step(.Key(web.KeyEvent { key: "Enter", composing: true }), items, mut c) == .None
+    assert cb.step(.Key { ev: web.KeyEvent { key: "Enter", composing: true }, list: list_id }, items, mut c) == .None
     assert cb.open
 
     // Selecting a disabled item directly is ignored.
     assert cb.step(.Select("ap"), items, mut c) == .None
 
-    // Enter selects active item and closes.
-    assert cb.step(.Key(web.KeyEvent { key: "Enter" }), items, mut c) == .Select("ba")
+    // Enter selects active item, clears filtering, and closes.
+    assert cb.step(.Key { ev: web.KeyEvent { key: "Enter" }, list: list_id }, items, mut c) == .Some(.Select("ba"))
     assert !cb.open
+    assert !cb.filtering
     assert cb.selected == "ba"
     assert cb.query == "Banana"
 
-    // Query filters and returns QueryChanged; Escape closes.
-    assert cb.step(.Query("da"), items, mut c) == .QueryChanged("da")
+    // Reopening after select shows all options with the selected one highlighted until typing.
+    assert cb.step(.Open, items, mut c) == .None
     assert cb.open
+    assert cb.active == .Some(1u64)
+    let reopen_html = web.render_view<ComboboxEvent>() { v =>
+        cb.draw(mut v, "fruit", items, ComboboxOptions { label: "Fruit" }) { move ev => ev }
+    }
+    assert reopen_html.contains("Banana")
+    assert reopen_html.contains("Date")
+
+    // Tab closes without prevent_default.
+    let before_tab = c.host_count()
+    assert cb.step(.Key { ev: web.KeyEvent { key: "Tab" }, list: list_id }, items, mut c) == .Some(.Closed)
+    assert !cb.open
+    assert c.host_count() == before_tab
+
+    // Query enables filtering and returns QueryChanged; Escape closes.
+    assert cb.step(.Query("da"), items, mut c) == .Some(.QueryChanged("da"))
+    assert cb.open
+    assert cb.filtering
     assert cb.active == .Some(3u64)
 
     // SSR markup with matching aria-controls and aria-activedescendant.
-    let list_id = web.Id.root().child("fruit").child("list")
     let opt3_dom = dom_id(list_id.child("opt-3"))
     let html = web.render_view<ComboboxEvent>() { v =>
         cb.draw(mut v, "fruit", items, ComboboxOptions { label: "Fruit" }) { move ev => ev }
@@ -309,7 +371,7 @@ test "Combobox filtering, keyboard nav skipping disabled, select, close, and SSR
     assert raw_html.contains("aria-selected=\"true\"")
     assert raw_html.contains("aria-disabled=\"true\"")
 
-    assert cb.step(.Key(web.KeyEvent { key: "Escape" }), items, mut c) == .Closed
+    assert cb.step(.Key { ev: web.KeyEvent { key: "Escape" }, list: list_id }, items, mut c) == .Some(.Closed)
     assert !cb.open
     assert cb.step(.Close, items, mut c) == .None
 }
@@ -330,6 +392,11 @@ test "Segmented navigation, roving tabindex, roles, and Choice helper" {
     let next = segmented_step(items, .Key { index: 1u64, ev: web.KeyEvent { key: "ArrowRight" }, group: grp }, mut c)
     assert next == .Some(3u64)
     assert c.host_count() == 2u64 // prevent_default + focus
+    // Modifier keys (e.g. Alt+ArrowLeft browser Back) are ignored without prevent_default.
+    assert segmented_step(items, .Key { index: 1u64, ev: web.KeyEvent { key: "ArrowLeft", alt: true }, group: grp }, mut c) == .None
+    assert segmented_step(items, .Key { index: 1u64, ev: web.KeyEvent { key: "ArrowRight", ctrl: true }, group: grp }, mut c) == .None
+    assert segmented_step(items, .Key { index: 1u64, ev: web.KeyEvent { key: "Home", meta: true }, group: grp }, mut c) == .None
+    assert c.host_count() == 2u64
     // Disabled click ignored.
     assert segmented_step(items, .Select { index: 0u64, value: "a", target: grp }, mut c) == .None
 
@@ -359,6 +426,15 @@ test "ToastQueue cap, monotonic IDs, expiry, dismiss, clear, and SSR ARIA" {
     let q = ToastQueue.new(2u64)
     assert q.is_empty()
     assert q.next_expiry_ms() == .None
+
+    // Persistent polite and assertive live-region containers stay mounted even when empty.
+    let empty_html = web.render_view<u64>() { v =>
+        q.draw(mut v, "toasts") { id => id }
+    }
+    assert empty_html.contains("role=\"status\"")
+    assert empty_html.contains("aria-live=\"polite\"")
+    assert empty_html.contains("role=\"alert\"")
+    assert empty_html.contains("aria-live=\"assertive\"")
 
     let id1 = q.push("First", 1000u64, ToastOptions { ttl_ms: 500u64 })
     let id2 = q.push("Second", 1000u64, ToastOptions { ttl_ms: 200u64, tone: .Success })

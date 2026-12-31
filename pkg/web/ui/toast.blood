@@ -149,7 +149,35 @@ pub fn ToastQueue.clear(mut q: ToastQueue) {
     q.items.clear()
 }
 
-/// Renders the toast notification region and each queued toast with appropriate ARIA live roles.
+priv fn draw_toast_item<M: std.Storable>(
+    t: Toast,
+    mut v: web.View<M>,
+    dismiss_label: view str,
+    on_dismiss: (u64) -> M,
+) {
+    let tid = t.id
+    let toast_key = "toast-${tid}"
+    v.div(key: toast_key, class: "bw-toast") { v =>
+        v.attr("aria-atomic", "true")
+        v.attr("data-tone", t.tone.as_str())
+        v.cls("div", "bw-toast__content") { v =>
+            v.cls_text("p", "bw-toast__title", t.title)
+            if !t.body.is_empty() {
+                v.cls_text("p", "bw-toast__body", t.body)
+            }
+        }
+        if t.dismissible {
+            v.el("button", key: "dismiss", class: "bw-toast__dismiss", label: dismiss_label) { v =>
+                v.attr("type", "button")
+                v.on(web.CLICK) { _ev => .Some(on_dismiss(tid)) }
+                v.text("×")
+            }
+        }
+    }
+}
+
+/// Renders the toast notification region with persistent polite and assertive ARIA live-region
+/// containers mounted even when empty so newly inserted toasts are reliably announced.
 pub fn ToastQueue.draw<M: std.Storable>(
     q: ToastQueue,
     mut v: web.View<M>,
@@ -159,28 +187,25 @@ pub fn ToastQueue.draw<M: std.Storable>(
 ) {
     v.section(key: key, class: "bw-toast-region", label: o.label) { v =>
         if !o.class.is_empty() { v.class(o.class) }
-        for i in 0..q.items.len() {
-            let t = q.items[i]
-            let tid = t.id
-            let is_alert = t.tone is .Danger
-            let role_str = if is_alert { "alert" } else { "status" }
-            let toast_key = "toast-${tid}"
-            v.div(key: toast_key, class: "bw-toast", role: role_str) { v =>
-                v.aria(.Live(if is_alert { .Assertive } else { .Polite }))
-                v.attr("aria-atomic", "true")
-                v.attr("data-tone", t.tone.as_str())
-                v.cls("div", "bw-toast__content") { v =>
-                    v.cls_text("p", "bw-toast__title", t.title)
-                    if !t.body.is_empty() {
-                        v.cls_text("p", "bw-toast__body", t.body)
-                    }
+        v.div(key: "polite", class: "bw-toast-region__lane", role: "status") { v =>
+            v.aria(.Live(.Polite))
+            v.attr("aria-atomic", "false")
+            v.attr("aria-relevant", "additions text")
+            for i in 0..q.items.len() {
+                let t = q.items[i]
+                if !(t.tone is .Danger) {
+                    draw_toast_item(t, mut v, o.dismiss_label, on_dismiss)
                 }
-                if t.dismissible {
-                    v.el("button", key: "dismiss", class: "bw-toast__dismiss", label: o.dismiss_label) { v =>
-                        v.attr("type", "button")
-                        v.on(web.CLICK) { _ev => .Some(on_dismiss(tid)) }
-                        v.text("×")
-                    }
+            }
+        }
+        v.div(key: "assertive", class: "bw-toast-region__lane", role: "alert") { v =>
+            v.aria(.Live(.Assertive))
+            v.attr("aria-atomic", "false")
+            v.attr("aria-relevant", "additions text")
+            for i in 0..q.items.len() {
+                let t = q.items[i]
+                if t.tone is .Danger {
+                    draw_toast_item(t, mut v, o.dismiss_label, on_dismiss)
                 }
             }
         }

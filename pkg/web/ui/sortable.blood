@@ -8,6 +8,16 @@
 /// Note: `pkg/web` does not expose HTML5 drag-and-drop events (`dragstart`/`drop`) or
 /// container-level edge auto-scroll commands, so this primitive builds on pointer events,
 /// keyboard events, and live-region announcements with zero new JS.
+///
+/// Scope notes:
+/// - **Cross-group container drops:** `row_attrs` attaches drop listeners to populated rows;
+///   to drop into an empty target group (or past its last row), attach `POINTER_ENTER` /
+///   `POINTER_UP` on the group container (or call `move_over(group, count, count)` and `drop()`).
+/// - **Keyboard scope:** built-in keyboard navigation reorders within the grabbed item's group
+///   and previews the destination via `data-drop-target` without moving DOM nodes until drop
+///   (moving the focused row in the DOM while grabbed can trigger `FOCUS_OUT` and cancel the
+///   grab). Cross-group keyboard moves are caller-driven via `move_over` / `drop` or explicit
+///   controls.
 namespace web.ui
 
 /// Bounding rectangle of a sortable row in viewport CSS pixels (for `hit_test_vertical`).
@@ -64,9 +74,13 @@ impl Default for Sortable {
 }
 
 /// Options for `Sortable.draw_handle`.
-@derive(Copy)
 pub struct SortableOptions {
+    /// Accessible `aria-label` applied to the handle button.
     pub label: view str = "Reorder item"
+    /// Optional short item name used in live-region announcements (for example `"Buy milk"`).
+    /// When empty, falls back to `label` unless `label` is the default `"Reorder item"`, in
+    /// which case announcements say `"item"`.
+    pub item_label: view str = ""
     pub class: view str = ""
     pub group: u64 = 0u64
     pub disabled: bool = false
@@ -78,19 +92,19 @@ pub struct SortableOptions {
 @derive(Eq, Show)
 pub enum SortableEvent {
     Key { key: u64, group: u64, index: u64, count: u64, label: str, handle: web.Id, ev: web.KeyEvent }
+    Blur { key: u64 }
     PointerDown { key: u64, group: u64, index: u64, label: str, handle: web.Id, ev: web.PointerEvent }
-    PointerEnter { group: u64, index: u64, count: u64 }
+    PointerEnter { group: u64, index: u64, count: u64, pointer_id: i32, buttons: u16 }
     PointerUp { pointer_id: i32 }
     PointerCancel
-    MoveUp { key: u64, index: u64, count: u64, label: str }
-    MoveDown { key: u64, index: u64, count: u64, label: str }
+    MoveUp { key: u64, index: u64, count: u64, label: str, focus: web.Id }
+    MoveDown { key: u64, index: u64, count: u64, label: str, focus: web.Id }
     MoveTo { key: u64, from: u64, to: u64, count: u64, label: str }
 }
 
-/// Result of stepping a `Sortable`.
+/// Outcome produced by stepping, dropping, or cancelling a `Sortable`.
 @derive(Copy, Eq, Show)
 pub enum SortableOutcome {
-    None
     /// Item moved within the same group (`from != to`).
     Reorder { key: u64, from: u64, to: u64 }
     /// Item moved across groups/columns (`from_group != to_group`).
@@ -144,11 +158,25 @@ priv fn clamp_slot(index: u64, count: u64) -> u64 {
     if count == 0u64 { 0u64 } else if index >= count { count - 1u64 } else { index }
 }
 
-priv fn finish_drop(key: u64, from_group: u64, from: u64, over_group: u64, over: u64) -> SortableOutcome {
+priv fn spoken_label(label: str) -> str {
+    if label.is_empty() || label == "Reorder item" { "item" } else { label.clone() }
+}
+
+priv fn option_spoken_label(o: SortableOptions) -> str {
+    if !o.item_label.is_empty() {
+        o.item_label.to_owned()
+    } else if o.label.is_empty() || o.label == "Reorder item" {
+        "item"
+    } else {
+        o.label.to_owned()
+    }
+}
+
+priv fn finish_drop(key: u64, from_group: u64, from: u64, over_group: u64, over: u64) -> Option<SortableOutcome> {
     if from_group != over_group {
-        .Move { key, from_group, from, to_group: over_group, to: over }
+        .Some(.Move { key, from_group, from, to_group: over_group, to: over })
     } else if from != over {
-        .Reorder { key, from, to: over }
+        .Some(.Reorder { key, from, to: over })
     } else {
         .None
     }
@@ -170,15 +198,15 @@ pub fn Sortable.move_over(mut s: Sortable, group: u64, index: u64, count: u64) {
     }
 }
 
-/// Completes the active drag or grab and returns the resulting outcome.
-pub fn Sortable.drop(mut s: Sortable) -> SortableOutcome {
+/// Completes the active drag or grab and returns the resulting outcome, or `.None` if idle or unchanged.
+pub fn Sortable.drop(mut s: Sortable) -> Option<SortableOutcome> {
     let mode = s.mode
     s.mode = .Idle
     match mode {
         .Idle => .None,
         .Keyboard { key, from_group, from, over_group, over } => {
             let out = finish_drop(key, from_group, from, over_group, over)
-            s.announce = if out is .None {
+            s.announce = if out.is_none() {
                 "Dropped at position ${over + 1u64}."
             } else {
                 "Moved to position ${over + 1u64}."
@@ -187,7 +215,7 @@ pub fn Sortable.drop(mut s: Sortable) -> SortableOutcome {
         },
         .Pointer { key, from_group, from, over_group, over, .. } => {
             let out = finish_drop(key, from_group, from, over_group, over)
-            s.announce = if out is .None {
+            s.announce = if out.is_none() {
                 "Dropped at position ${over + 1u64}."
             } else {
                 "Moved to position ${over + 1u64}."
@@ -198,20 +226,21 @@ pub fn Sortable.drop(mut s: Sortable) -> SortableOutcome {
 }
 
 /// Cancels the active drag or grab and clears mode back to `.Idle`.
-pub fn Sortable.cancel(mut s: Sortable) -> SortableOutcome {
+pub fn Sortable.cancel(mut s: Sortable) -> Option<SortableOutcome> {
     let .Some(key) = s.active_key() else { return .None }
     s.mode = .Idle
     s.announce = "Reorder cancelled."
-    .Cancel { key }
+    .Some(.Cancel { key })
 }
 
-priv fn step_direct_move(mut s: Sortable, key: u64, from: u64, to: u64, count: u64, label: str) -> SortableOutcome {
+priv fn step_direct_move(mut s: Sortable, key: u64, from: u64, to: u64, count: u64, label: str) -> Option<SortableOutcome> {
     if count == 0u64 || from >= count { return .None }
     let target = clamp_slot(to, count)
     if target == from { return .None }
+    let name = spoken_label(label)
     s.mode = .Idle
-    s.announce = "Moved ${label} to position ${target + 1u64} of ${count}."
-    .Reorder { key, from, to: target }
+    s.announce = "Moved ${name} to position ${target + 1u64} of ${count}."
+    .Some(.Reorder { key, from, to: target })
 }
 
 priv fn restore_handle_focus<M>(s: Sortable, mut c: web.Cmds<M>) {
@@ -230,34 +259,47 @@ priv fn step_key<M>(
     handle: web.Id,
     ev: web.KeyEvent,
     mut c: web.Cmds<M>,
-) -> SortableOutcome {
+) -> Option<SortableOutcome> {
     if ev.composing || count == 0u64 { return .None }
+    let name = spoken_label(label)
     match s.mode {
         .Idle => {
-            if ev.alt && ev.key == "ArrowUp" {
+            if ev.alt && !ev.ctrl && !ev.meta && ev.key == "ArrowUp" {
                 c.prevent_default()
                 if index == 0u64 { return .None }
-                return step_direct_move(mut s, key, index, index - 1u64, count, label)
+                let out = step_direct_move(mut s, key, index, index - 1u64, count, label)
+                if out.is_some() {
+                    s.handle_bits = handle.raw()
+                    restore_handle_focus(s, mut c)
+                }
+                return out
             }
-            if ev.alt && ev.key == "ArrowDown" {
+            if ev.alt && !ev.ctrl && !ev.meta && ev.key == "ArrowDown" {
                 c.prevent_default()
                 if index + 1u64 >= count { return .None }
-                return step_direct_move(mut s, key, index, index + 1u64, count, label)
+                let out = step_direct_move(mut s, key, index, index + 1u64, count, label)
+                if out.is_some() {
+                    s.handle_bits = handle.raw()
+                    restore_handle_focus(s, mut c)
+                }
+                return out
             }
+            if has_nav_mod(ev) { return .None }
             if ev.key == " " || ev.key == "Enter" {
                 c.prevent_default()
                 let pos = clamp_slot(index, count)
                 s.mode = .Keyboard { key, from_group: group, from: pos, over_group: group, over: pos }
                 s.handle_bits = handle.raw()
-                s.announce = "Grabbed ${label}, position ${pos + 1u64} of ${count}. Use arrow keys to move, Space or Enter to drop, Escape to cancel."
+                s.announce = "Grabbed ${name} at position ${pos + 1u64} of ${count}. Use arrow keys to move, Space or Enter to drop, Escape to cancel."
             }
             .None
         },
         .Keyboard { key: active, from_group, from, over_group, over } => {
+            if has_nav_mod(ev) { return .None }
             if ev.key == "Escape" {
                 c.prevent_default()
                 let out = s.cancel()
-                s.announce = "Reorder cancelled for ${label}."
+                s.announce = "Reorder cancelled for ${name}."
                 restore_handle_focus(s, mut c)
                 return out
             }
@@ -265,7 +307,7 @@ priv fn step_key<M>(
             if ev.key == " " || ev.key == "Enter" {
                 c.prevent_default()
                 let out = s.drop()
-                s.announce = "Dropped ${label} at position ${over + 1u64} of ${count}."
+                s.announce = "Dropped ${name} at position ${over + 1u64} of ${count}."
                 restore_handle_focus(s, mut c)
                 return out
             }
@@ -282,14 +324,14 @@ priv fn step_key<M>(
             }
             c.prevent_default()
             s.mode = .Keyboard { key: active, from_group, from, over_group, over: next }
-            s.announce = "${label}, position ${next + 1u64} of ${count}."
+            s.announce = "${name}, position ${next + 1u64} of ${count}."
             .None
         },
         .Pointer { .. } => {
-            if ev.key == "Escape" {
+            if !has_nav_mod(ev) && ev.key == "Escape" {
                 c.prevent_default()
                 let out = s.cancel()
-                s.announce = "Reorder cancelled for ${label}."
+                s.announce = "Reorder cancelled for ${name}."
                 restore_handle_focus(s, mut c)
                 return out
             }
@@ -299,13 +341,22 @@ priv fn step_key<M>(
 }
 
 /// Advances the sortable state machine for one event.
-pub fn Sortable.step<M>(mut s: Sortable, move ev: SortableEvent, mut c: web.Cmds<M>) -> SortableOutcome {
+pub fn Sortable.step<M>(mut s: Sortable, move ev: SortableEvent, mut c: web.Cmds<M>) -> Option<SortableOutcome> {
     match move ev {
         .Key { key, group, index, count, label, handle, ev: kev } => {
             step_key(mut s, key, group, index, count, label, handle, kev, mut c)
         },
+        .Blur { key } => {
+            // Only cancel an active keyboard grab on the grabbed handle; drop, cancel, and direct
+            // moves already transition `mode` to `.Idle` before refocusing the handle.
+            if s.mode is .Keyboard { key: active, .. } {
+                if active == key { return s.cancel() }
+            }
+            .None
+        },
         .PointerDown { key, group, index, label, handle, ev: pev } => {
             if pev.button != 0u8 { return .None }
+            let name = spoken_label(label)
             s.mode = .Pointer {
                 key,
                 from_group: group,
@@ -317,18 +368,24 @@ pub fn Sortable.step<M>(mut s: Sortable, move ev: SortableEvent, mut c: web.Cmds
                 start_y: pev.y,
             }
             s.handle_bits = handle.raw()
-            s.announce = "Grabbed ${label}, position ${index + 1u64}."
+            s.announce = "Grabbed ${name} at position ${index + 1u64}."
+            // Release implicit touch pointer capture so pointerenter/pointerup reach sibling rows.
+            if !handle.is_none() {
+                c.release_pointer_capture(.Id(handle), pev.pointer_id)
+            }
             .None
         },
-        .PointerEnter { group, index, count } => {
-            if s.mode is .Pointer { .. } {
+        .PointerEnter { group, index, count, pointer_id, buttons } => {
+            if s.mode is .Pointer { pointer_id: pid, .. } {
+                if pid != pointer_id { return .None }
+                if buttons == 0u16 { return s.cancel() }
                 s.move_over(group, index, count)
             }
             .None
         },
         .PointerUp { pointer_id } => {
             if s.mode is .Pointer { pointer_id: pid, .. } {
-                if pid == pointer_id || pointer_id == 0i32 {
+                if pid == pointer_id {
                     return s.drop()
                 }
             }
@@ -337,11 +394,17 @@ pub fn Sortable.step<M>(mut s: Sortable, move ev: SortableEvent, mut c: web.Cmds
         .PointerCancel => {
             if s.mode is .Pointer { .. } { s.cancel() } else { .None }
         },
-        .MoveUp { key, index, count, label } => {
-            if index == 0u64 { .None } else { step_direct_move(mut s, key, index, index - 1u64, count, label) }
+        .MoveUp { key, index, count, label, focus } => {
+            if index == 0u64 { return .None }
+            let out = step_direct_move(mut s, key, index, index - 1u64, count, label)
+            if out.is_some() && !focus.is_none() { c.focus(focus) }
+            out
         },
-        .MoveDown { key, index, count, label } => {
-            if index + 1u64 >= count { .None } else { step_direct_move(mut s, key, index, index + 1u64, count, label) }
+        .MoveDown { key, index, count, label, focus } => {
+            if index + 1u64 >= count { return .None }
+            let out = step_direct_move(mut s, key, index, index + 1u64, count, label)
+            if out.is_some() && !focus.is_none() { c.focus(focus) }
+            out
         },
         .MoveTo { key, from, to, count, label } => {
             step_direct_move(mut s, key, from, to, count, label)
@@ -351,16 +414,40 @@ pub fn Sortable.step<M>(mut s: Sortable, move ev: SortableEvent, mut c: web.Cmds
 
 /// Computes the vertical insertion index inside `group` by comparing `y` against row midpoints.
 /// Assumes `rects` for `group` are ordered top to bottom.
-pub fn Sortable.hit_test_vertical(rects: [SortableRect], group: u64, y: f32) -> u64 {
+///
+/// Pass `from: .Some(origin)` when dragging within the same group: the slot is adjusted for
+/// removing the dragged item first (subtracting 1 when `slot > origin` and clamping to `len - 1`)
+/// so the result can be passed directly to `reorder_vec`. Pass `.None` (the default) for
+/// cross-group insertion, which returns an index in `0..=len`.
+pub fn Sortable.hit_test_vertical(
+    rects: [SortableRect],
+    group: u64,
+    y: f32,
+    from: Option<u64> = .None,
+) -> u64 {
     let slot: u64 = 0u64
+    let count: u64 = 0u64
+    let found = false
     for i in 0..rects.len() {
         let r = rects[i]
         if r.group != group { continue }
-        let mid = r.y + r.h * 0.5
-        if y < mid { return slot }
-        slot += 1u64
+        if !found {
+            let mid = r.y + r.h * 0.5
+            if y < mid {
+                found = true
+            } else {
+                slot += 1u64
+            }
+        }
+        count += 1u64
     }
-    slot
+    if from is .Some(origin) {
+        if count == 0u64 { return 0u64 }
+        let adjusted = if slot > origin { slot - 1u64 } else { slot }
+        clamp_slot(adjusted, count)
+    } else {
+        slot
+    }
 }
 
 /// Moves the element at `from` to `to` in place, preserving relative order of all other items.
@@ -409,13 +496,18 @@ pub fn Sortable.row_attrs<M: std.Storable>(
     if target { v.attr("data-drop-target", "true") }
     v.attr("data-state", if dragging { "dragging" } else if target { "drop-target" } else { "idle" })
     if s.mode is .Pointer { .. } {
-        v.on(web.POINTER_ENTER) { _ev => .Some(send(.PointerEnter { group, index, count })) }
+        v.on(web.POINTER_ENTER) { ev =>
+            .Some(send(.PointerEnter { group, index, count, pointer_id: ev.pointer_id, buttons: ev.buttons }))
+        }
         v.on(web.POINTER_UP) { ev => .Some(send(.PointerUp { pointer_id: ev.pointer_id })) }
         v.on(web.POINTER_CANCEL) { _ev => .Some(send(.PointerCancel)) }
     }
 }
 
-priv fn is_sortable_key(k: str) -> bool {
+priv fn is_sortable_key_event(ev: web.KeyEvent) -> bool {
+    if ev.composing || ev.ctrl || ev.meta { return false }
+    if ev.alt { return ev.key == "ArrowUp" || ev.key == "ArrowDown" }
+    let k = ev.key
     k == " " || k == "Enter" || k == "Escape" || k == "ArrowUp" || k == "ArrowDown" || k == "Home" || k == "End"
 }
 
@@ -431,7 +523,9 @@ pub fn Sortable.draw_handle<M: std.Storable>(
     send: (move SortableEvent) -> M,
 ) {
     let grabbed = s.is_dragging_key(key)
+    let kb_grabbed = grabbed && (s.mode is .Keyboard { .. })
     let group = o.group
+    let spoken = option_spoken_label(o)
     v.span(key: scope_key, class: "bw-sortable__controls") { v =>
         if !o.class.is_empty() { v.class(o.class) }
         let handle_id = v.child_id("handle")
@@ -439,11 +533,10 @@ pub fn Sortable.draw_handle<M: std.Storable>(
         v.el("button", key: "handle", id: handle_dom, class: "bw-sortable__handle", label: o.label, disabled: o.disabled) { v =>
             v.attr("type", "button")
             v.attr("data-bw-keys", "")
-            v.attr("aria-grabbed", if grabbed { "true" } else { "false" })
             v.attr("aria-roledescription", "sortable")
             v.aria(.Pressed(grabbed))
             v.on(web.KEY_DOWN) { ev =>
-                if ev.composing || !is_sortable_key(ev.key) {
+                if !is_sortable_key_event(ev) {
                     .None
                 } else {
                     .Some(send(.Key {
@@ -451,11 +544,14 @@ pub fn Sortable.draw_handle<M: std.Storable>(
                         group,
                         index,
                         count,
-                        label: o.label.to_owned(),
+                        label: spoken.clone(),
                         handle: handle_id,
                         ev: ev.clone(),
                     }))
                 }
+            }
+            if kb_grabbed {
+                v.on(web.FOCUS_OUT) { _ev => .Some(send(.Blur { key })) }
             }
             v.on(web.POINTER_DOWN) { ev =>
                 if ev.button != 0u8 {
@@ -465,7 +561,7 @@ pub fn Sortable.draw_handle<M: std.Storable>(
                         key,
                         group,
                         index,
-                        label: o.label.to_owned(),
+                        label: spoken.clone(),
                         handle: handle_id,
                         ev,
                     }))
@@ -473,21 +569,36 @@ pub fn Sortable.draw_handle<M: std.Storable>(
             }
             v.on(web.POINTER_UP) { ev => .Some(send(.PointerUp { pointer_id: ev.pointer_id })) }
             v.on(web.POINTER_CANCEL) { _ev => .Some(send(.PointerCancel)) }
-            v.on(web.LOST_POINTER_CAPTURE) { _ev => .Some(send(.PointerCancel)) }
             v.text(o.handle_text)
         }
         if o.show_buttons {
-            v.el("button", key: "up", class: "bw-sortable__btn", label: "Move up", disabled: o.disabled || index == 0u64) { v =>
+            let up_id = v.child_id("up")
+            let down_id = v.child_id("down")
+            let up_dom = dom_id(up_id)
+            let down_dom = dom_id(down_id)
+            // When moving to an edge disables the pressed button, move focus to the enabled
+            // sibling button (or the handle if there is only one item).
+            let up_focus = if index <= 1u64 {
+                if count > 1u64 { down_id } else { handle_id }
+            } else {
+                up_id
+            }
+            let down_focus = if index + 2u64 >= count {
+                if count > 1u64 { up_id } else { handle_id }
+            } else {
+                down_id
+            }
+            v.el("button", key: "up", id: up_dom, class: "bw-sortable__btn", label: "Move up", disabled: o.disabled || index == 0u64) { v =>
                 v.attr("type", "button")
                 v.on(web.CLICK) { _ev =>
-                    .Some(send(.MoveUp { key, index, count, label: o.label.to_owned() }))
+                    .Some(send(.MoveUp { key, index, count, label: spoken.clone(), focus: up_focus }))
                 }
                 v.text("↑")
             }
-            v.el("button", key: "down", class: "bw-sortable__btn", label: "Move down", disabled: o.disabled || index + 1u64 >= count) { v =>
+            v.el("button", key: "down", id: down_dom, class: "bw-sortable__btn", label: "Move down", disabled: o.disabled || index + 1u64 >= count) { v =>
                 v.attr("type", "button")
                 v.on(web.CLICK) { _ev =>
-                    .Some(send(.MoveDown { key, index, count, label: o.label.to_owned() }))
+                    .Some(send(.MoveDown { key, index, count, label: spoken.clone(), focus: down_focus }))
                 }
                 v.text("↓")
             }

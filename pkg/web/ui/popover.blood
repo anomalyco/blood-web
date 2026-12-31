@@ -87,7 +87,10 @@ pub struct PopoverOptions {
     pub class: view str = ""
     pub trigger_class: view str = ""
     pub disabled: bool = false
-    /// When `true`, attaches `popovertarget` for zero-JS toggling; when `false`, emits `RequestToggle` on click.
+    /// When `true`, attaches `popovertarget` for zero-JS toggling; when `false`, emits
+    /// `RequestToggle` on click. Prefer `mode: .Manual` when `native_target` is `false` so
+    /// `.Auto` light-dismiss does not hide the popover on `pointerup` right before `click`
+    /// reopens it.
     pub native_target: bool = true
 }
 
@@ -143,10 +146,26 @@ pub fn Popover.set_open(mut p: Popover, open: bool) {
 }
 
 /// Advances `Popover` state for one `PopoverEvent`.
+/// `RequestToggle` issues an explicit `hide_popover` when `p.open` is `true` and `show_popover`
+/// when `false` (instead of `toggle_popover`) so controlled state stays aligned with the DOM.
 pub fn Popover.step<M>(mut p: Popover, ev: PopoverEvent, mut c: web.Cmds<M>) {
     match ev {
         .Toggle(open) => p.set_open(open),
-        .RequestToggle(id) => p.toggle(id, mut c),
+        .RequestToggle(id) => {
+            if p.open {
+                p.hide_id(id, mut c)
+            } else {
+                p.show(id, mut c)
+            }
+        },
+    }
+}
+
+priv fn popover_panel_role(haspopup: view str) -> str {
+    if haspopup == "dialog" || haspopup == "menu" || haspopup == "listbox" || haspopup == "tree" || haspopup == "grid" {
+        haspopup.to_owned()
+    } else {
+        ""
     }
 }
 
@@ -190,7 +209,8 @@ pub fn Popover.draw_panel<M: std.Storable>(
 ) -> web.Id {
     let panel_id = v.child_id(key)
     let panel_dom = dom_id(panel_id)
-    v.div(key: key, id: panel_dom, class: "bw-popover", label: o.label) { v =>
+    let panel_role = popover_panel_role(o.haspopup)
+    v.div(key: key, id: panel_dom, class: "bw-popover", role: panel_role, label: o.label) { v =>
         if !o.class.is_empty() { v.class(o.class) }
         v.attr("popover", o.mode.as_str())
         v.attr("data-state", if p.open { "open" } else { "closed" })

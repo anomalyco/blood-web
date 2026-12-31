@@ -49,6 +49,12 @@ pub fn dom_id(id: web.Id) -> str {
     "bw-${id.raw()}"
 }
 
+/// True when a key event carries a modifier that should bypass widget navigation
+/// (for example `Alt+ArrowLeft` for browser Back or `Ctrl`/`Meta` shortcuts).
+priv fn has_nav_mod(ev: web.KeyEvent) -> bool {
+    ev.alt || ev.ctrl || ev.meta
+}
+
 priv const TOKENS_CSS: str = r##"@layer bw-ui.tokens {
   :root,
   :root[data-theme="dark"] {
@@ -189,7 +195,7 @@ priv const BASE_CSS: str = r##"@layer bw-ui.base {
   .bw-sortable__btn {
     cursor: pointer;
   }
-  .bw-sortable__handle[aria-grabbed="true"] {
+  .bw-sortable__handle[aria-pressed="true"] {
     cursor: grabbing;
     color: var(--bw-ink);
     background: var(--bw-surface-selected);
@@ -265,8 +271,44 @@ priv const BASE_CSS: str = r##"@layer bw-ui.base {
     border-radius: var(--bw-radius-lg);
     box-shadow: var(--bw-shadow);
     padding: var(--bw-space-md);
-    margin: 0;
+    /* Keep the UA [popover] centered fallback when CSS Anchor Positioning is unsupported. */
+    margin: auto;
     max-width: min(320px, calc(100vw - var(--bw-space-xl)));
+  }
+  @supports (position-area: bottom) {
+    .bw-popover-root {
+      anchor-scope: --bw-popover-anchor;
+    }
+    .bw-popover-root > .bw-popover__trigger {
+      anchor-name: --bw-popover-anchor;
+    }
+    .bw-popover-root > .bw-popover {
+      position-anchor: --bw-popover-anchor;
+      inset: auto;
+      margin: 0;
+      position-area: bottom span-right;
+      position-try-fallbacks: flip-block, flip-inline;
+    }
+    .bw-popover-root > .bw-popover[data-side="bottom"],
+    .bw-popover-root > .bw-popover[data-side="top"] {
+      margin-block: var(--bw-space-xs);
+    }
+    .bw-popover-root > .bw-popover[data-side="left"],
+    .bw-popover-root > .bw-popover[data-side="right"] {
+      margin-inline: var(--bw-space-xs);
+    }
+    .bw-popover-root > .bw-popover[data-side="bottom"][data-align="start"] { position-area: bottom span-right; }
+    .bw-popover-root > .bw-popover[data-side="bottom"][data-align="center"] { position-area: bottom center; }
+    .bw-popover-root > .bw-popover[data-side="bottom"][data-align="end"] { position-area: bottom span-left; }
+    .bw-popover-root > .bw-popover[data-side="top"][data-align="start"] { position-area: top span-right; }
+    .bw-popover-root > .bw-popover[data-side="top"][data-align="center"] { position-area: top center; }
+    .bw-popover-root > .bw-popover[data-side="top"][data-align="end"] { position-area: top span-left; }
+    .bw-popover-root > .bw-popover[data-side="left"][data-align="start"] { position-area: left span-bottom; }
+    .bw-popover-root > .bw-popover[data-side="left"][data-align="center"] { position-area: left center; }
+    .bw-popover-root > .bw-popover[data-side="left"][data-align="end"] { position-area: left span-top; }
+    .bw-popover-root > .bw-popover[data-side="right"][data-align="start"] { position-area: right span-bottom; }
+    .bw-popover-root > .bw-popover[data-side="right"][data-align="center"] { position-area: right center; }
+    .bw-popover-root > .bw-popover[data-side="right"][data-align="end"] { position-area: right span-top; }
   }
 
   .bw-combobox {
@@ -363,9 +405,17 @@ priv const BASE_CSS: str = r##"@layer bw-ui.base {
     z-index: 50;
     display: flex;
     flex-direction: column;
-    gap: var(--bw-space-sm);
+    gap: 0;
     width: min(380px, calc(100vw - var(--bw-space-2xl)));
     pointer-events: none;
+  }
+  .bw-toast-region__lane {
+    display: flex;
+    flex-direction: column;
+    gap: var(--bw-space-sm);
+  }
+  .bw-toast-region__lane:not(:empty) + .bw-toast-region__lane:not(:empty) {
+    margin-block-start: var(--bw-space-sm);
   }
   .bw-toast {
     pointer-events: auto;
