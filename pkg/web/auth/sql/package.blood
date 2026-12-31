@@ -1,4 +1,4 @@
-/// Portable `sql.Db` persistence for `web.auth` sessions and API tokens.
+/// Portable `sql.Db` persistence for `web.auth` sessions, API tokens, and passkeys.
 Package {
     name: "web.auth.sql"
     src: "."
