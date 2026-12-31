@@ -22,7 +22,7 @@ pub struct SlotsTarget {
 @derive(Copy, Eq, Show)
 pub enum EntryProfile {
     /// Production dispatcher without HMR snapshot/restore (`web.host.dispatch_prod` /
-    /// `web.host.dispatch_all_prod`).
+    /// `web.host.dispatch_all_prod`). Motion and `App.tick` are opt-in via `EntryOptions.motion`.
     Prod
     /// Development dispatcher with HMR snapshot/restore and motion (`web.host.dispatch` /
     /// `web.host.dispatch_all`).
@@ -32,12 +32,15 @@ pub enum EntryProfile {
 @derive(Eq, Show)
 pub enum EntryMode {
     /// Single `web.App` (`web.host.dispatch_prod` for `EntryProfile.Prod`, `web.host.dispatch`
-    /// for `EntryProfile.Dev`).
+    /// for `EntryProfile.Dev`). Set `EntryOptions.motion = true` to enable `App.tick`, springs,
+    /// and layout/frame callbacks under `.Prod`.
     App
     /// Single `web.App` without HMR, motion, or network/subscription support (`web.host.dispatch_bare`).
     Bare
     /// Multiple apps registered via `fn(mut web.Mounts) -> ()` (`web.host.dispatch_all_prod` for
-    /// `EntryProfile.Prod`, `web.host.dispatch_all` for `EntryProfile.Dev`).
+    /// `EntryProfile.Prod`, `web.host.dispatch_all` for `EntryProfile.Dev`). Set
+    /// `EntryOptions.motion = true` to enable `App.tick`, springs, and layout/frame callbacks
+    /// under `.Prod`.
     Mounts
     /// VDOM-free `web.slots` island (`web.slots.dispatch<State, Msg>`).
     Slots(SlotsTarget)
@@ -60,6 +63,10 @@ pub struct EntryOptions {
     pub target: str = ""
     pub mode: EntryMode = .App
     pub profile: EntryProfile = .Prod
+    /// Enables `App.tick`, springs, and layout/frame callbacks under `EntryProfile.Prod` for
+    /// `EntryMode.App` and `EntryMode.Mounts`. Always enabled under `EntryProfile.Dev`; ignored
+    /// for `.Bare` and `.Slots(_)`.
+    pub motion: bool = false
 }
 
 /// Returns the matching `RuntimeKind` for `o.mode` and `o.profile`.
@@ -167,14 +174,15 @@ pub fn validate_entry(o: EntryOptions) fails { EntryError } {
 /// Validates `o` and renders a standalone `entry.blood` source file exporting `bw_call`.
 pub fn render_entry(o: EntryOptions) -> str fails { EntryError } {
     validate_entry(o)?
+    let motion_arg = if o.profile is .Prod && o.motion { ", true" } else { "" }
     let call = match o.mode {
         .App => match o.profile {
-            .Prod => "web.host.dispatch_prod(${o.target}, op, h, arg, input, mut out)",
+            .Prod => "web.host.dispatch_prod(${o.target}, op, h, arg, input, mut out${motion_arg})",
             .Dev => "web.host.dispatch(${o.target}, op, h, arg, input, mut out)",
         },
         .Bare => "web.host.dispatch_bare(${o.target}, op, h, arg, input, mut out)",
         .Mounts => match o.profile {
-            .Prod => "web.host.dispatch_all_prod(${o.target}, op, h, arg, input, mut out)",
+            .Prod => "web.host.dispatch_all_prod(${o.target}, op, h, arg, input, mut out${motion_arg})",
             .Dev => "web.host.dispatch_all(${o.target}, op, h, arg, input, mut out)",
         },
         .Slots(st) => "web.slots.dispatch<${st.state}, ${st.msg}>(${st.init}, ${st.mount}, ${st.on_event}, op, h, arg, input, mut out)",

@@ -9,9 +9,40 @@ priv fn emit_dev(event: str, data: str) needs { http.SseHub } {
     })
 }
 
+/// Resolves a `Config` path relative to `root` for filesystem access from the supervisor's cwd.
+/// Commands spawned with `std.sys.in_dir(cmd, cfg.root_dir)` receive the unprefixed path so
+/// relative `root_dir` values are never doubled.
+priv fn resolve_under(root: str, path: str) -> str {
+    if path.is_empty() || path.starts_with("/") || root.is_empty() || root == "." {
+        return path.clone()
+    }
+    let end = root.len()
+    while end > 1u64 && root.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let base = root[0u64..end]
+    if base == "/" {
+        if path == "." { return "/" }
+        return "/${path}"
+    }
+    if path == "." { return base.clone() }
+    "${base}/${path}"
+}
+
+priv fn effective_watch_dirs(cfg: Config) -> Vec<str> {
+    if cfg.watch_dirs.is_empty() {
+        return [resolve_under(cfg.root_dir, ".")]
+    }
+    let out: Vec<str> = []
+    for i in 0..cfg.watch_dirs.len() {
+        out.push(resolve_under(cfg.root_dir, cfg.watch_dirs[i]))
+    }
+    out
+}
+
 priv fn compute_contract_hash(root_dir: str) -> str needs { std.sys.Fs } {
-    let a = std.sys.Fs.read_text("${root_dir}/examples/fullstack-todo/contract/todos.blood") ?? ""
-    let b = std.sys.Fs.read_text("${root_dir}/examples/fullstack-todo/contract/api.blood") ?? ""
+    let a = std.sys.Fs.read_text(resolve_under(root_dir, "examples/fullstack-todo/contract/todos.blood")) ?? ""
+    let b = std.sys.Fs.read_text(resolve_under(root_dir, "examples/fullstack-todo/contract/api.blood")) ?? ""
     let h = web.wire_hash(web.wire_hash(web.FNV_OFFSET, a), b)
     let out = web.WireOut.new()
     out.u64(h)
@@ -72,7 +103,7 @@ priv fn build_wasm(cfg: Config) -> Result<u64, str> needs { std.sys.Process, std
         let msg = if !out.stderr.trim().is_empty() { out.stderr.clone() } else { out.stdout.clone() }
         return .Err(msg)
     }
-    std.sys.Fs.rename(tmp, cfg.wasm_out) catch {
+    std.sys.Fs.rename(resolve_under(cfg.root_dir, tmp), resolve_under(cfg.root_dir, cfg.wasm_out)) catch {
         _ => return .Err("failed to install rebuilt wasm"),
     }
     .Ok(ms)
@@ -108,7 +139,7 @@ priv fn build_server(cfg: Config, seq: u64) -> Result<(str, u64), str> needs { s
         return .Err(msg)
     }
     // Copy stage -> versioned bin preserving executable mode (Replace + Preserve).
-    let _ = std.sys.Fs.copy_file(stage, bin) catch {
+    let _ = std.sys.Fs.copy_file(resolve_under(cfg.root_dir, stage), resolve_under(cfg.root_dir, bin)) catch {
         _ => return .Err("failed to stage server binary"),
     }
     .Ok((bin, ms))
@@ -124,7 +155,8 @@ priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChi
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client }
 {
     let pf = "${cfg.server_out_dir}/port.${seq}"
-    remove_if_exists(pf)
+    let pf_host = resolve_under(cfg.root_dir, pf)
+    remove_if_exists(pf_host)
     let cmd = std.sys.command(bin)
     std.sys.in_dir(mut cmd, cfg.root_dir)
     std.sys.arg(mut cmd, "--port")
@@ -132,7 +164,8 @@ priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChi
     std.sys.arg(mut cmd, "--port-file")
     std.sys.arg(mut cmd, pf)
     std.sys.arg(mut cmd, "--root")
-    std.sys.arg(mut cmd, cfg.root_dir)
+    let child_root = if cfg.root_dir.starts_with("/") { cfg.root_dir.clone() } else { "." }
+    std.sys.arg(mut cmd, child_root)
     std.sys.arg(mut cmd, "--db")
     std.sys.arg(mut cmd, cfg.db_path)
     std.sys.arg(mut cmd, "--wasm")
@@ -159,7 +192,7 @@ priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChi
     let port: u16 = 0u16
     for _i in 0..600u64 {
         if port == 0u16 {
-            let txt = std.sys.Fs.read_text(pf) ?? ""
+            let txt = std.sys.Fs.read_text(pf_host) ?? ""
             let p = std.num.parse_u64(txt.trim()) ?? 0u64
             if p > 0u64 && p < 65536u64 {
                 port = p.to_u16()
@@ -170,7 +203,7 @@ priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChi
                 http.Client.get("http://127.0.0.1:${port}/__health")?
             }
             if r is .Ok(resp) && resp.status == 200u16 {
-                remove_if_exists(pf)
+                remove_if_exists(pf_host)
                 let swap_ms = (std.perf.now_ns() - t0) / 1_000_000u64
                 return .Ok((move child, port, swap_ms))
             }
@@ -199,13 +232,13 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
         std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.os.Libc
     }
 {
-    let _created = try { std.sys.Fs.make_dir_all(cfg.server_out_dir)?; true } catch {
+    let _created = try { std.sys.Fs.make_dir_all(resolve_under(cfg.root_dir, cfg.server_out_dir))?; true } catch {
         std.sys.IoError { .. } => false,
     }
 
     // Initial builds
     let ch = compute_contract_hash(cfg.root_dir)
-    if !cfg.skip_initial_build || !(std.sys.Fs.exists(cfg.wasm_out) ?? false) {
+    if !cfg.skip_initial_build || !(std.sys.Fs.exists(resolve_under(cfg.root_dir, cfg.wasm_out)) ?? false) {
         std.sys.Stdio.eprintln("[web.dev] building initial client wasm32 --dev…")
         match build_wasm(cfg) {
             .Ok(ms) => {
@@ -258,10 +291,11 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
         match move active_child { .Some(c) => c.abort(), .None => () }
         return
     }
-    for i in 0..cfg.watch_dirs.len() {
-        let _ = watcher.attach(cfg.watch_dirs[i])
+    let watch_dirs = effective_watch_dirs(cfg)
+    for i in 0..watch_dirs.len() {
+        let _ = watcher.attach(watch_dirs[i])
     }
-    std.sys.Stdio.eprintln("[web.dev] watching ${cfg.watch_dirs.len()} directories")
+    std.sys.Stdio.eprintln("[web.dev] watching ${watch_dirs.len()} directories")
 
     let events: Vec<watch.Event> = []
     loop {
@@ -318,7 +352,7 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
                             let old_bin = std.mem.replace(mut active_bin, bin)
                             std.sys.Clock.sleep(std.time.millis(120i64))
                             match move old { .Some(oc) => oc.abort(), .None => () }
-                            if !old_bin.is_empty() { remove_if_exists(old_bin) }
+                            if !old_bin.is_empty() { remove_if_exists(resolve_under(cfg.root_dir, old_bin)) }
                             emit_dev("swap", std.json.encode(SwapEv {
                                 url: "/__bw_dev/todo.wasm?v=${seq}",
                                 build_id: seq,
@@ -389,7 +423,7 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
                             let old_bin = std.mem.replace(mut active_bin, bin)
                             std.sys.Clock.sleep(std.time.millis(120i64))
                             match move old { .Some(oc) => oc.abort(), .None => () }
-                            if !old_bin.is_empty() { remove_if_exists(old_bin) }
+                            if !old_bin.is_empty() { remove_if_exists(resolve_under(cfg.root_dir, old_bin)) }
                             emit_dev("server", std.json.encode(ServerEv {
                                 build_id: seq,
                                 elapsed_ms: sms,

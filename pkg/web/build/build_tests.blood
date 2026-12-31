@@ -497,13 +497,18 @@ test "rewrite_css_urls rebases matching url() targets only" {
 test "render_entry and write_entry generate bw_call entries for all modes" {
     let app_opts = EntryOptions { ns: "todo.wasm", target: "todo.ui.app()" }
     assert app_opts.profile == .Prod
+    assert !app_opts.motion
     assert app_opts.runtime_kind() == .Prod
     let app_src = render_entry(app_opts)?
     assert app_src.contains("namespace todo.wasm")
     assert app_src.contains("@export(\"bw_call\")")
     assert app_src.contains("web.host.dispatch_prod(todo.ui.app(), op, h, arg, input, mut out)")
 
-    let app_dev_opts = EntryOptions { ns: "todo.wasm", target: "todo.ui.app()", profile: .Dev }
+    let app_motion_opts = EntryOptions { ns: "todo.wasm", target: "todo.ui.app()", motion: true }
+    let app_motion_src = render_entry(app_motion_opts)?
+    assert app_motion_src.contains("web.host.dispatch_prod(todo.ui.app(), op, h, arg, input, mut out, true)")
+
+    let app_dev_opts = EntryOptions { ns: "todo.wasm", target: "todo.ui.app()", profile: .Dev, motion: true }
     assert app_dev_opts.runtime_kind() == .Dev
     let app_dev_src = render_entry(app_dev_opts)?
     assert app_dev_src.contains("web.host.dispatch(todo.ui.app(), op, h, arg, input, mut out)")
@@ -522,7 +527,11 @@ test "render_entry and write_entry generate bw_call entries for all modes" {
     let multi_src = render_entry(multi_opts)?
     assert multi_src.contains("web.host.dispatch_all_prod(site.mounts, op, h, arg, input, mut out)")
 
-    let multi_dev_opts = EntryOptions { ns: "site.wasm", target: "site.mounts", mode: .Mounts, profile: .Dev }
+    let multi_motion_opts = EntryOptions { ns: "site.wasm", target: "site.mounts", mode: .Mounts, motion: true }
+    let multi_motion_src = render_entry(multi_motion_opts)?
+    assert multi_motion_src.contains("web.host.dispatch_all_prod(site.mounts, op, h, arg, input, mut out, true)")
+
+    let multi_dev_opts = EntryOptions { ns: "site.wasm", target: "site.mounts", mode: .Mounts, profile: .Dev, motion: true }
     assert multi_dev_opts.runtime_kind() == .Dev
     let multi_dev_src = render_entry(multi_dev_opts)?
     assert multi_dev_src.contains("web.host.dispatch_all(site.mounts, op, h, arg, input, mut out)")

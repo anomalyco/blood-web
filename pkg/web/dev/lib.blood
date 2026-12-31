@@ -34,6 +34,8 @@ pub struct Config {
     pub server_db: str = "target/dev-server-db"
     pub obj_cache: str = "target/dev-cache"
     pub js_dir: str = "js"
+    /// Directories to watch for source changes (relative paths resolve under `root_dir`).
+    /// When empty, watches `root_dir`.
     pub watch_dirs: Vec<str> = []
     pub demo_edits_enabled: bool = false
     pub demo_edits: Vec<DemoEdit> = []
@@ -178,8 +180,8 @@ pub layer Context.Live(config: Config, state: Shared<Mutex<SharedState>>): Conte
             }
         }
     }
-    fn js_dir() -> str { config.js_dir.clone() }
-    fn wasm_out() -> str { config.wasm_out.clone() }
+    fn js_dir() -> str { resolve_under(config.root_dir, config.js_dir) }
+    fn wasm_out() -> str { resolve_under(config.root_dir, config.wasm_out) }
     fn root_dir() -> str { config.root_dir.clone() }
     fn demo_enabled() -> bool { config.demo_edits_enabled }
     fn demo_edits() -> Vec<DemoEdit> { config.demo_edits.clone() }
@@ -266,7 +268,7 @@ priv fn apply_demo_edit(id: str) -> DemoEditResult needs { Context, std.sys.Fs }
         let changed: u64 = 0u64
         for i in 0..edits.len() {
             let e = edits[i]
-            let full = "${root}/${e.rel_path}"
+            let full = resolve_under(root, e.rel_path)
             let cur = std.sys.Fs.read_text(full) ?? ""
             if !cur.is_empty() && cur.contains(e.alternate) {
                 let next = cur.replace(e.alternate, e.original)
@@ -289,7 +291,7 @@ priv fn apply_demo_edit(id: str) -> DemoEditResult needs { Context, std.sys.Fs }
     for i in 0..edits.len() {
         let e = edits[i]
         if e.id != id { continue }
-        let full = "${root}/${e.rel_path}"
+        let full = resolve_under(root, e.rel_path)
         let cur = std.sys.Fs.read_text(full) catch {
             std.sys.IoError { .. } | std.Malformed { .. } => return DemoEditResult { ok: false, id: id.clone(), state: "unchanged", message: "Could not read file" },
         }
@@ -450,8 +452,51 @@ test "Config requires only wasm_entry and server_entry and populates defaults" {
     assert cfg.obj_cache == "target/dev-cache"
     assert cfg.js_dir == "js"
     assert cfg.watch_dirs.is_empty()
+    assert effective_watch_dirs(cfg) == ["."]
     assert !cfg.demo_edits_enabled
     assert cfg.demo_edits.is_empty()
     assert !cfg.use_x64_backend
     assert !cfg.skip_initial_build
+}
+
+test "resolve_under and effective_watch_dirs honor custom root_dir" {
+    assert resolve_under(".", "target/app.wasm") == "target/app.wasm"
+    assert resolve_under("", "target/app.wasm") == "target/app.wasm"
+    assert resolve_under("/srv/app", "") == ""
+    assert resolve_under("/srv/app", "/tmp/out.wasm") == "/tmp/out.wasm"
+    assert resolve_under("/srv/app", "target/app.wasm") == "/srv/app/target/app.wasm"
+    assert resolve_under("/srv/app///", "target/app.wasm") == "/srv/app/target/app.wasm"
+    assert resolve_under("/", "target/app.wasm") == "/target/app.wasm"
+    assert resolve_under("apps/demo/", "js") == "apps/demo/js"
+    assert resolve_under("apps/demo/", ".") == "apps/demo"
+
+    let custom = Config {
+        root_dir: "/srv/app/",
+        wasm_entry: "app.wasm.bw_call",
+        server_entry: "app.server.main",
+    }
+    assert resolve_under(custom.root_dir, custom.wasm_out) == "/srv/app/target/app.wasm"
+    assert resolve_under(custom.root_dir, custom.release_wasm_out) == "/srv/app/target/app.release.wasm"
+    assert resolve_under(custom.root_dir, custom.server_out_dir) == "/srv/app/target/dev-server"
+    assert resolve_under(custom.root_dir, custom.db_path) == "/srv/app/target/dev.db"
+    assert resolve_under(custom.root_dir, custom.client_db) == "/srv/app/target/dev-client-db"
+    assert resolve_under(custom.root_dir, custom.server_db) == "/srv/app/target/dev-server-db"
+    assert resolve_under(custom.root_dir, custom.obj_cache) == "/srv/app/target/dev-cache"
+    assert resolve_under(custom.root_dir, custom.js_dir) == "/srv/app/js"
+    assert effective_watch_dirs(custom) == ["/srv/app"]
+
+    let explicit = Config {
+        root_dir: "/srv/app",
+        wasm_entry: "app.wasm.bw_call",
+        server_entry: "app.server.main",
+        watch_dirs: ["ui", "/opt/shared"],
+    }
+    assert effective_watch_dirs(explicit) == ["/srv/app/ui", "/opt/shared"]
+
+    let empty_root = Config {
+        root_dir: "",
+        wasm_entry: "app.wasm.bw_call",
+        server_entry: "app.server.main",
+    }
+    assert effective_watch_dirs(empty_root) == ["."]
 }

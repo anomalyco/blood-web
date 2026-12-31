@@ -72,6 +72,11 @@ pub fn View.input<M>(mut v: View<M>, key: str, label: str, o: InputOptions = Inp
     if o.required { ViewCore.set_attr_known(mut v.core, "required", "") }
     if !o.value.is_empty() {
         if is_area {
+            // HTML parsers strip a single leading LF immediately after `<textarea>`,
+            // so emit an extra LF during SSR only (matching `ssr.blood` and `snap.blood`).
+            if ViewCore.is_ssr(v.core) && o.value.byte(0u64) == '\n' {
+                ViewCore.push_text(mut v.core, "\n")
+            }
             ViewCore.push_text(mut v.core, o.value)
         } else {
             ViewCore.set_attr_known(mut v.core, "value", o.value)
