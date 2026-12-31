@@ -257,11 +257,12 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   const u64 = (v) => { u32(v); u32(0); };
   const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
   const str = (s) => { const off = arena.length; arena += s; v32(off); v32(s.length); };
+  let epoch = 1;
   const mkValuePatch = (val) => {
     u8(10); u32(3); v32(0); v32(5); v32(5); v32(val.length);
-    return mkPatch(2, 1, new Uint8Array(bytes.splice(0)), `value${val}`);
+    return mkPatch(++epoch, 1, new Uint8Array(bytes.splice(0)), `value${val}`);
   };
-  const valuePatch = mkValuePatch("NIHON");
+  const mkEmptyDraw = () => mkPatch(++epoch, 0, new Uint8Array(0)); // a draw that changed nothing
   // 1: div (h=1, click id=10 + input id=11), 2: button (h=2, click id=20, flags=3 prevent|stop), 3: input (h=3, input id=30)
   u8(1); u32(1); str("div"); u64(101);
   u8(8); u32(1); str("class"); str("box");
@@ -339,28 +340,53 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.deepEqual(take(), both("日本", false));
     inp.value = "nihon";
     fire("compositionstart");
-    nextReply = valuePatch;
+    nextReply = mkValuePatch("NIHON");
     fire("compositionend");
     assert.equal(inp.value, "NIHON");
     assert.deepEqual(take(), [both("nihon", false)[0], both("NIHON", false)[1]]);
     fire("input", trailing);
     assert.deepEqual(take(), []);
 
-    // A value write during composition waits for compositionend, when WASM may see no change and send no patch.
+    // A value write during composition waits for compositionend, when WASM may draw without a change.
     const composeHeld = () => {
       fire("compositionstart");
       inp.value = "nihon";
-      nextReply = valuePatch;
+      nextReply = mkValuePatch("NIHON");
       fire("input", { isComposing: true, inputType: "insertCompositionText" });
       assert.equal(inp.value, "nihon");
       take();
     };
     composeHeld();
+    nextReply = mkEmptyDraw();
     fire("compositionend");
     assert.equal(inp.value, "NIHON");
     assert.deepEqual(take(), both("nihon", false));
     fire("input", trailing);
     assert.deepEqual(take(), []);
+
+    // `skip_draw` on compositionend: the held write is older than the text the app just took. Commands sent
+    // without a draw reuse the current epoch.
+    for (const mkReply of [() => new Uint8Array(0), () => mkPatch(epoch, 0, new Uint8Array(0))]) {
+      composeHeld();
+      inp.value = "日本";
+      nextReply = mkReply();
+      fire("compositionend");
+      assert.equal(inp.value, "日本");
+      assert.deepEqual(take(), both("日本", false));
+      fire("input", trailing);
+      assert.deepEqual(take(), []);
+    }
+
+    // No handler got the text, so no draw could answer it: the held write still applies.
+    composeHeld();
+    const { __bk: inpKind } = inp, { __bl: divList } = div;
+    inp.__bk = 0;
+    div.__bl = null;
+    fire("compositionend");
+    assert.equal(inp.value, "NIHON");
+    assert.deepEqual(take(), []);
+    inp.__bk = inpKind;
+    div.__bl = divList;
 
     // A newer write on compositionend replaces the held one, even when the DOM already has that value.
     for (const newer of ["Nihon", "nihon"]) {
