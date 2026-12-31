@@ -357,9 +357,23 @@ pub fn Overlay.collect_after<S, Op: std.Clone + std.Storable>(
     after_id: u64,
     cap: u64,
 ) -> Vec<PushOp<Op>> from {} {
+    Overlay.collect_range(o, after_id, std.u64.MAX, cap)
+}
+
+/// Clones up to `cap` pending operations with `after_id < id.raw <= max_id` into an owned push batch.
+pub fn Overlay.collect_range<S, Op: std.Clone + std.Storable>(
+    o: Overlay<S, Op>,
+    after_id: u64,
+    max_id: u64,
+    cap: u64,
+) -> Vec<PushOp<Op>> from {} {
     let out: Vec<PushOp<Op>> = []
     for i in 0u64..o.pending.len() {
-        if o.pending[i].id.raw > after_id {
+        let raw: u64 = o.pending[i].id.raw
+        if raw > max_id {
+            break
+        }
+        if raw > after_id {
             if o.pending.get_cloned(i) is .Some(p) {
                 let Pending { id, op, .. } = move p
                 out.push(PushOp { id: id.raw, op: move op })

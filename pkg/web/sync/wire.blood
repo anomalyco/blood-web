@@ -100,7 +100,7 @@ priv fn take_req_pair(mut src: web.WireIn) -> Option<(sync.AttemptId, web.Reques
 
 impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Storable + sync.Apply<S>, Event: std.Storable> web.Wire for Room<S, Op, Event> {
     fn schema() -> u64 {
-        let h = web.wire_hash(web.FNV_OFFSET, "web.sync.Room.v4")
+        let h = web.wire_hash(web.FNV_OFFSET, "web.sync.Room.v5")
         web.wire_mix(web.wire_mix(h, web.Wire.schema<S>()), web.Wire.schema<Op>())
     }
 
@@ -183,6 +183,8 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         out.u32(s.pause_schema)
         out.bool(s.awaiting_reconcile)
         out.u64(s.restored_max_op_id)
+        out.u64(s.fresh_client_id.hi)
+        out.u64(s.fresh_client_id.lo)
     }
 
     fn take(mut src: web.WireIn) -> Self fails { web.WireError } {
@@ -270,6 +272,7 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         let pause_schema = src.u32()?
         let awaiting_reconcile = src.bool()?
         let restored_max_op_id = src.u64()?
+        let fresh_client_id = sync.ClientId.new(src.u64()?, src.u64()?)
         let snap = sync.RoomSnapshot<S, Op> {
             client_id: cid,
             entity_counter,
@@ -301,6 +304,7 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
             pause_schema,
             awaiting_reconcile,
             restored_max_op_id,
+            fresh_client_id,
         }
         let inner = sync.Room.from_snapshot<S, Op, Event>(move snap)
         Room {

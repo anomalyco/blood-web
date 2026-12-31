@@ -136,6 +136,7 @@ pub struct Room<S, Op, Event = Op> {
     priv pause: PauseReason,
     priv awaiting_reconcile: bool,
     priv restored_max_op_id: u64,
+    priv fresh_client_id: ClientId,
 }
 
 /// Constructs a new [[Room]] in its initial closed state. Call [[Room.start]] to emit the initial
@@ -170,6 +171,7 @@ pub fn Room.new<S, Op, Event>(
         pause: .None,
         awaiting_reconcile: false,
         restored_max_op_id: 0u64,
+        fresh_client_id: ClientId.new(0u64, 0u64),
     }
 }
 
@@ -413,10 +415,11 @@ pub fn Room.on_push_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
     }
 
     let prev_through: u64 = r.pushed_through
+    let max_ack: u64 = if r.restored_max_op_id > 0u64 { r.restored_max_op_id } else { std.u64.MAX }
     let reported: Vec<u64> = []
     for i in 0u64..resp.rejected.len() {
         let rid: u64 = resp.rejected[i].id
-        if rid <= prev_through || reported.contains(rid) {
+        if rid <= prev_through || rid > max_ack || reported.contains(rid) {
             continue
         }
         reported.push(rid)
@@ -434,8 +437,9 @@ pub fn Room.on_push_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
         }
     }
 
-    if resp.through > r.pushed_through {
-        r.pushed_through = resp.through
+    let ack_through: u64 = if resp.through > max_ack { max_ack } else { resp.through }
+    if ack_through > r.pushed_through {
+        r.pushed_through = ack_through
     }
     if r.pulled_through > r.pushed_through {
         r.pushed_through = r.pulled_through
@@ -443,6 +447,7 @@ pub fn Room.on_push_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
     if r.pushed_through > r.pulled_through {
         r.pull_dirty = true
     }
+    maybe_rotate_after_restore(mut r)
     pump(mut r, mut step)
     step
 }
@@ -460,6 +465,9 @@ pub fn Room.on_push_err<S, Op: std.Clone, Event>(
     r.in_flight_push = .None
     if r.pulled_through > r.pushed_through {
         r.pushed_through = r.pulled_through
+    }
+    if r.in_flight_pull.is_none() {
+        maybe_rotate_after_restore(mut r)
     }
     if apply_pause_if_fatal(mut r, err, mut step) {
         return step
@@ -480,25 +488,6 @@ priv fn is_gen_changed<S, Op, Event>(r: Room<S, Op, Event>, resp_gen: u64) -> bo
     resp_gen != 0u64 && (
         (r.gen != 0u64 && resp_gen != r.gen) || (r.gen == 0u64 && r.base_seq > 0u64)
     )
-}
-
-priv fn pull_drop_cap<S, Op, Event>(r: Room<S, Op, Event>, through: u64) -> u64 {
-    if r.awaiting_reconcile && r.restored_max_op_id < through {
-        r.restored_max_op_id
-    } else {
-        through
-    }
-}
-
-priv fn finish_pull_reconcile<S, Op, Event>(mut r: Room<S, Op, Event>, through: u64) {
-    if r.awaiting_reconcile {
-        let floor: u64 = if through > r.pushed_through { through } else { r.pushed_through }
-        r.overlay.reconcile_after_restore(r.restored_max_op_id, floor)
-        r.awaiting_reconcile = false
-        r.restored_max_op_id = 0u64
-    } else {
-        r.overlay.ensure_next_id_after(through)
-    }
 }
 
 /// Returns `true` when [[Room.on_pull_ok]] will apply `resp` to `base` (assuming a matching
@@ -539,6 +528,7 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
     if !matches_pull_attempt(r, attempt) {
         return step
     }
+    let prev_pull_failures: u32 = r.pull_failures
     r.in_flight_pull = .None
     r.pull_failures = 0u32
     r.pull_backoff = false
@@ -547,26 +537,14 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
     }
 
     let gen_changed: bool = is_gen_changed(r, resp.gen)
+    let ignored_stale: bool = false
     if gen_changed {
         let PullResponse { seq, through, body, gen } = move resp
         match body {
             .Snapshot { state } => {
                 let drop_cap: u64 = pull_drop_cap(r, through)
                 let _ = r.overlay.settle_snapshot(move state, drop_cap)
-                r.overlay.renumber_from(through.saturating_add(1u64))
-                r.awaiting_reconcile = false
-                r.restored_max_op_id = 0u64
-                r.gen = gen
-                r.base_seq = seq
-                r.wanted_seq = seq
-                r.pulled_through = through
-                r.pushed_through = through
-                r.in_flight_push = .None
-                r.push_failures = 0u32
-                r.push_backoff = false
-                r.last_error = .None
-                r.pull_dirty = false
-                r.need_snapshot = false
+                finish_gen_change_snapshot(mut r, gen, seq, through)
                 step.outcomes.push(.SnapshotApplied { seq })
             },
             .Changes { .. } => {
@@ -580,11 +558,10 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
             .Snapshot { state } => {
                 let drop_cap: u64 = pull_drop_cap(r, through)
                 let _ = r.overlay.settle_snapshot(move state, drop_cap)
-                finish_pull_reconcile(mut r, through)
                 if r.gen == 0u64 && gen != 0u64 { r.gen = gen }
                 r.base_seq = seq
-                r.pulled_through = through
                 r.need_snapshot = false
+                finish_pull_reconcile(mut r, through, drop_cap)
                 step.outcomes.push(.SnapshotApplied { seq })
             },
             .Changes { from_seq, events } => {
@@ -594,22 +571,40 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
                 } else {
                     let drop_cap: u64 = pull_drop_cap(r, through)
                     let _ = r.overlay.settle_changes(events.view_of(), r.base_seq, seq, drop_cap)
-                    finish_pull_reconcile(mut r, through)
                     if r.gen == 0u64 && gen != 0u64 { r.gen = gen }
                     r.base_seq = seq
-                    r.pulled_through = through
+                    finish_pull_reconcile(mut r, through, drop_cap)
                 }
             },
+        }
+    } else {
+        ignored_stale = true
+        if r.awaiting_reconcile && resp.through < r.pulled_through {
+            // Stale replica or pruned client cursor: post-restore ops stay held behind
+            // `restored_max_op_id`, so let restored ops push (idempotent on a primary, or a
+            // visible `Gap` error if pruned) instead of hanging silently in `Syncing`.
+            r.awaiting_reconcile = false
         }
     }
 
     if r.in_flight_push.is_none() && r.pulled_through > r.pushed_through {
         r.pushed_through = r.pulled_through
     }
+    maybe_rotate_after_restore(mut r)
     if r.wanted_seq > r.base_seq || r.pushed_through > r.pulled_through || r.need_snapshot {
         r.pull_dirty = true
     }
+    if ignored_stale && r.restored_max_op_id > 0u64 && has_restored_ops(r)
+        && r.in_flight_push.is_none() && !has_unpushed_ops(r) && r.pause is .None
+    {
+        schedule_stale_pull_retry(mut r, prev_pull_failures, mut step)
+    }
     pump(mut r, mut step)
+    if ignored_stale && r.restored_max_op_id > 0u64 && r.in_flight_push.is_none()
+        && r.in_flight_pull.is_none() && !r.pull_backoff && r.pause is .None
+    {
+        schedule_stale_pull_retry(mut r, prev_pull_failures, mut step)
+    }
     step
 }
 

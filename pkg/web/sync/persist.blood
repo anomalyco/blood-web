@@ -14,11 +14,12 @@
 ///
 /// - **Clean snapshots (`pending` empty)** discard the saved `client_id` and use this mount's fresh
 ///   `client_id` (seeded by `Room.mount`), eliminating stale `OpId` reuse and multi-tab collisions.
-/// - **Dirty snapshots (`pending` non-empty)** preserve the saved `client_id` for idempotent server
-///   deduplication and **hold pushes** until the first applied `Pull` returns the server's
-///   `through` watermark. Restored ops with `id <= through` are dropped; ops submitted after
-///   restore are renumbered contiguously above `max(through, pushed_through, max_surviving_id)` so
-///   an edit committed after the last save can never silently collide with a new edit.
+/// - **Dirty snapshots (`pending` non-empty)** preserve the saved `client_id` solely to drain the
+///   restored ops (`id <= restored_max_op_id`) idempotently, holding pushes until the first `Pull`.
+///   Post-restore edits stay visible optimistically in the overlay but are never pushed under the
+///   restored `client_id`; once all restored ops drain, the room rotates to a fresh `client_id` and
+///   renumbers post-restore edits contiguously from `1`, so even a late in-flight push from the old
+///   page can never collide with a new edit.
 ///
 /// ## Identity scoping and logout
 ///
@@ -138,12 +139,15 @@ pub fn Room.save_bytes<S: web.Wire + std.Clone, Op: web.Wire + std.Clone, Event>
     }
     let rid = effective_room_id(r, o)
     let s = r.inner.to_snapshot()
-    let restored_max = if s.awaiting_reconcile {
-        s.restored_max_op_id
-    } else if s.pending.is_empty() {
+    let restored_max = if s.pending.is_empty() {
         0u64
     } else {
-        s.pending[s.pending.len() - 1u64].id.raw
+        let last_id = s.pending[s.pending.len() - 1u64].id.raw
+        if (s.awaiting_reconcile || s.restored_max_op_id > 0u64) && s.restored_max_op_id < last_id {
+            s.restored_max_op_id
+        } else {
+            last_id
+        }
     }
     let out = web.WireOut.with_capacity(104u64 + o.scope.len() + rid.len() + s.pending.len() * 16u64)
     out.u32(PERSIST_MAGIC)
@@ -305,6 +309,10 @@ priv fn install_restored_snapshot<
     r.live_attempt = .None
     r.timers.clear()
     r.inner = sync.Room.from_snapshot<S, Op, Event>(move next)
+    if r.started && (r.inner.restored_max_op_id() > 0u64 || r.inner.is_awaiting_reconcile()) {
+        let fresh = derive_fresh_client_id(r.entity_seed, r.inner.client_id(), r.inner.next_attempt_raw())
+        r.inner.set_next_client_id(fresh)
+    }
     r.restored = true
     r.persist_blocked = false
     if mark_clean {
@@ -348,13 +356,20 @@ pub fn Room.restore_bytes<
     }
 
     let snap_pending_len = snap.pending.len()
+    let cur_cid = r.inner.client_id()
     let cur_gen = r.inner.gen()
     let cur_seq = r.inner.base_seq()
     let diff_gen = cur_gen != 0u64 && snap.gen != 0u64 && cur_gen != snap.gen
     let dirty = r.has_local_edits || r.inner.pending_len() > 0u64
 
+    // Re-restoring the room's own already-installed snapshot is a harmless no-op (never duplicates
+    // pending ops and never sets `persist_blocked`).
+    if !cur_cid.is_zero() && cur_cid == snap.client_id && (snap_pending_len > 0u64 || snap.base_seq <= cur_seq) {
+        return .Ok(.SkippedStale { skipped_pending: 0u64 })
+    }
+
     if dirty {
-        let unpushed_local = !r.started && r.inner.pushed_through() == 0u64 && !r.inner.has_in_flight_push()
+        let unpushed_local = !r.started && cur_cid.is_zero() && r.inner.pushed_through() == 0u64 && !r.inner.has_in_flight_push()
         if snap_pending_len > 0u64 && !diff_gen && unpushed_local {
             let cur = r.inner.to_snapshot()
             if U64_MAX_MINUS_ONE - snap.next_op_id < cur.pending.len() {
@@ -428,10 +443,17 @@ pub fn Room.restore_bytes<
     }
 
     if snap_pending_len == 0u64 {
-        snap.client_id = if r.started { r.inner.client_id() } else { sync.ClientId.new(0u64, 0u64) }
-        snap.pulled_through = 0u64
-        snap.pushed_through = 0u64
-        snap.next_op_id = 1u64
+        if r.started || !cur_cid.is_zero() {
+            snap.client_id = cur_cid
+            snap.pulled_through = r.inner.pulled_through()
+            snap.pushed_through = r.inner.pushed_through()
+            snap.next_op_id = r.inner.next_op_id().raw
+        } else {
+            snap.client_id = sync.ClientId.new(0u64, 0u64)
+            snap.pulled_through = 0u64
+            snap.pushed_through = 0u64
+            snap.next_op_id = 1u64
+        }
         snap.awaiting_reconcile = false
         snap.restored_max_op_id = 0u64
     }

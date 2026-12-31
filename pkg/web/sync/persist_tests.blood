@@ -328,8 +328,8 @@ test "P0 #1a/b: commit-after-last-save never reuses OpIds for edits before or af
     assert server.state().n == 35i64
     assert server.through_for(user, t1.client_id()) == 2u64
 
-    // (a) Reload, submit Add(100) BEFORE the first pull: must NOT push before pull,
-    // then must be renumbered from 2 -> 3 and commit on the server (35 + 100 = 135).
+    // (a) Reload, submit Add(100) BEFORE the first pull: must NOT push before pull; once pull
+    // confirms op 1 is drained, rotates to fresh client_id and pushes Add(100) as id=1 (135).
     let r_a = Room.seeded<Counter, CounterOp, CounterOp>("/sync/p0", Counter { n: 0i64 })
     assert r_a.restore_bytes(stale_bytes, mut c, opts()) == .Ok(.Applied)
     let _ = r_a.mount(web.Env { seed: (0x30u64, 0x40u64) }, mut c)
@@ -337,30 +337,32 @@ test "P0 #1a/b: commit-after-last-save never reuses OpIds for edits before or af
     assert r_a.push_request().is_none()
 
     deliver_pull(mut r_a, server, user, mut c)?
+    assert r_a.client_id() == sync.ClientId.new(0x30u64, 0x40u64)
     assert r_a.push_request().is_some()
     let sent_a = flush_push(mut r_a, mut server, user, mut c)?
     assert sent_a.len() == 1u64
-    assert sent_a[0u64].id == 3u64
+    assert sent_a[0u64].id == 1u64
     assert sent_a[0u64].op == .Add(100i64)
     assert server.state().n == 135i64
     deliver_pull(mut r_a, server, user, mut c)?
     assert r_a.pending_len() == 0u64
     assert r_a.get().n == 135i64
 
-    // (b) Reload from the same stale snapshot (server now at through=3), pull FIRST, then submit
-    // Add(200): next_op_id must be > through (4), committing cleanly (135 + 200 = 335).
+    // (b) Reload from the same stale snapshot, pull FIRST (drains op 1 and rotates to fresh
+    // client_id), then submit Add(200): assigned id=1 under fresh client_id (135 + 200 = 335).
     let r_b = Room.seeded<Counter, CounterOp, CounterOp>("/sync/p0", Counter { n: 0i64 })
     assert r_b.restore_bytes(stale_bytes, mut c, opts()) == .Ok(.Applied)
     let _ = r_b.mount(web.Env { seed: (0x50u64, 0x60u64) }, mut c)
     assert r_b.push_request().is_none()
     deliver_pull(mut r_b, server, user, mut c)?
+    assert r_b.client_id() == sync.ClientId.new(0x50u64, 0x60u64)
     assert r_b.pending_len() == 0u64
     assert r_b.push_request().is_none()
-    let (id4, _) = r_b.submit(.Add(200i64), mut c)
-    assert id4.raw == 4u64
+    let (id_b, _) = r_b.submit(.Add(200i64), mut c)
+    assert id_b.raw == 1u64
     let sent_b = flush_push(mut r_b, mut server, user, mut c)?
     assert sent_b.len() == 1u64
-    assert sent_b[0u64].id == 4u64
+    assert sent_b[0u64].id == 1u64
     assert server.state().n == 335i64
 }
 
@@ -415,12 +417,23 @@ test "P0 #1c & P2 #7: partial commit dedupes op<=through, keeps restored op>thro
     assert r2.push_request().is_none()
     assert r2.get().n == 31i64
 
-    // First pull (through=1) drops op 1 and immediately flushes [op2=Add(7), op3=Add(9)].
+    // First pull (through=1) drops op 1 and pushes ONLY restored [op2=Add(7)] under the restored
+    // client_id while holding post-restore Add(9) until op 2 drains.
     deliver_pull(mut r2, server, user, mut c2)?
-    let sent = flush_push(mut r2, mut server, user, mut c2)?
-    assert sent.len() == 2u64
-    assert sent[0u64].id == 2u64 && sent[0u64].op == .Add(7i64)
-    assert sent[1u64].id == 3u64 && sent[1u64].op == .Add(9i64)
+    assert r2.client_id() == sync.ClientId.new(0xaa11u64, 0xbb22u64)
+    let sent1 = flush_push(mut r2, mut server, user, mut c2)?
+    assert sent1.len() == 1u64
+    assert sent1[0u64].id == 2u64 && sent1[0u64].op == .Add(7i64)
+    assert server.state().n == 22i64
+    assert r2.push_request().is_none() // Add(9) held until pull confirms op 2
+
+    // Pull confirms op 2 (through=2), rotates to a fresh client_id, and pushes Add(9) as id=1.
+    deliver_pull(mut r2, server, user, mut c2)?
+    assert r2.client_id() != sync.ClientId.new(0xaa11u64, 0xbb22u64)
+    assert !r2.client_id().is_zero()
+    let sent2 = flush_push(mut r2, mut server, user, mut c2)?
+    assert sent2.len() == 1u64
+    assert sent2[0u64].id == 1u64 && sent2[0u64].op == .Add(9i64)
     assert server.state().n == 31i64
 
     deliver_pull(mut r2, server, user, mut c2)?
