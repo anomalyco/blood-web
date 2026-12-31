@@ -372,6 +372,7 @@ function b64uDecode(s) {
 }
 
 function b64uEncode(buf) {
+  if (!(buf instanceof ArrayBuffer) && !ArrayBuffer.isView(buf)) throw new TypeError("expected binary buffer");
   const u8 = ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(buf);
   let bin = "";
   for (let i = 0; i < u8.length; i += 0x8000) {
@@ -404,8 +405,19 @@ function parsePkOptions(pkc, isCreate, json) {
   return out;
 }
 
+const nonEmptyStr = (v) => typeof v === "string" && v.length > 0;
+
 function serializePkCred(cred) {
-  if (typeof cred.toJSON === "function") return JSON.stringify(cred.toJSON());
+  if (typeof cred.toJSON === "function") {
+    try {
+      const j = cred.toJSON();
+      const jr = j && j.response;
+      if (nonEmptyStr(j?.id) && nonEmptyStr(jr?.clientDataJSON) &&
+          (nonEmptyStr(jr.attestationObject) || (nonEmptyStr(jr.authenticatorData) && nonEmptyStr(jr.signature)))) {
+        return JSON.stringify(j);
+      }
+    } catch { /* fall back to manual base64url encoding (e.g. extension wrappers throwing Illegal invocation) */ }
+  }
   const r = cred.response || {};
   const response = { clientDataJSON: b64uEncode(r.clientDataJSON) };
   if (r.attestationObject != null) {
@@ -419,7 +431,7 @@ function serializePkCred(cred) {
     response.signature = b64uEncode(r.signature);
     if (r.userHandle != null) response.userHandle = b64uEncode(r.userHandle);
   }
-  const out = { id: cred.id, rawId: b64uEncode(cred.rawId), type: cred.type || "public-key", response };
+  const out = { id: cred.id, rawId: b64uEncode(cred.rawId), type: cred.type || "public-key", response, clientExtensionResults: {} };
   if (cred.authenticatorAttachment != null) out.authenticatorAttachment = cred.authenticatorAttachment;
   return JSON.stringify(out);
 }
@@ -439,7 +451,7 @@ function encodePkErr(reqId, err) {
   if (name === "NotAllowedError" || name === "AbortError") return encodePkReply(reqId, 1);
   if (name === "InvalidStateError") return encodePkReply(reqId, 3);
   if (name === "SecurityError") return encodePkReply(reqId, 4);
-  if (name === "TypeError" || name === "SyntaxError") return encodePkReply(reqId, 5);
+  if (name === "TypeError" || name === "SyntaxError" || name === "EncodingError") return encodePkReply(reqId, 5);
   const msg = typeof err?.message === "string" ? err.message : "";
   const label = name && msg && msg !== name ? `${name}: ${msg}` : (name || msg || "webauthn error");
   return encodePkReply(reqId, 6, label);
@@ -1690,7 +1702,12 @@ export function createHost(host) {
             const json = serializePkCred(cred);
             if (typeof json !== "string") throw new Error("invalid credential JSON");
             eb = te.encode(json);
-          } catch (err) { send(encodePkErr(reqId, err)); return; }
+          } catch (err) {
+            const name = typeof err?.name === "string" ? err.name : "";
+            const msg = typeof err?.message === "string" ? err.message : "";
+            send(encodePkReply(reqId, 6, name && msg && msg !== name ? `${name}: ${msg}` : (name || msg || "credential serialization failed")));
+            return;
+          }
           if (!eb.byteLength || eb.byteLength > MAX_PK_RESP) {
             send(encodePkReply(reqId, 6, "credential response too large"));
             return;

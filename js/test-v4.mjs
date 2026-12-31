@@ -7257,6 +7257,7 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
         ["InvalidStateError", 3],
         ["SecurityError", 4],
         ["TypeError", 5],
+        ["EncodingError", 5],
       ]) {
         nextCreate = async () => { throw domErr(name, "boom"); };
         assert.deepEqual(await run(cmdCreate(40n, '{"challenge":"AQ"}')), { id: 40n, status: 0 + want });
@@ -7272,10 +7273,48 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.deepEqual(await run(cmdInvalid(52n)), { id: 52n, status: 5 });
       assert.deepEqual(await run(cmdGet(53n, '{"challenge":"AQ"}', 9)), { id: 53n, status: 5 });
       assert.deepEqual(await run(cmdCreate(54n, "x".repeat(65_537))), { id: 54n, status: 5 });
-      nextCreate = async () => ({ toJSON: () => ({ id: "a".repeat(131_072) }) });
+      nextCreate = async () => ({ toJSON: () => ({ id: "a".repeat(131_072), response: { clientDataJSON: "e30", attestationObject: "oA" } }) });
       const rBig = await run(cmdCreate(55n, '{"challenge":"AQ"}'));
       assert.equal(rBig.status, 6);
       assert.match(rBig.msg, /too large/);
+
+      // Throwing or incomplete toJSON() (e.g. password-manager extension wrapper) falls back to manual encoder.
+      nextCreate = async () => ({
+        id: "YQ",
+        rawId: new Uint8Array([97]).buffer,
+        type: "public-key",
+        toJSON() { throw new TypeError("Illegal invocation"); },
+        response: {
+          clientDataJSON: new Uint8Array([97]).buffer,
+          attestationObject: new Uint8Array([1, 2, 3, 4]).buffer,
+          getTransports: () => ["internal"],
+        },
+      });
+      const rThrow = await run(cmdCreate(56n, '{"challenge":"AQ"}'));
+      assert.equal(rThrow.status, 0);
+      assert.deepEqual(JSON.parse(rThrow.json), {
+        id: "YQ", rawId: "YQ", type: "public-key",
+        response: { clientDataJSON: "YQ", attestationObject: "AQIDBA", transports: ["internal"] },
+        clientExtensionResults: {},
+      });
+
+      // Post-ceremony serialization failure reports status 6 (Failed), never 5 (InvalidOptions).
+      nextCreate = async () => ({
+        id: "YQ",
+        toJSON() { throw new TypeError("Illegal invocation"); },
+        response: {},
+      });
+      const rSerFail = await run(cmdCreate(57n, '{"challenge":"AQ"}'));
+      assert.equal(rSerFail.status, 6);
+
+      // L3 parseCreationOptionsFromJSON throwing EncodingError maps to status 5 (InvalidOptions).
+      const origParse = globalThis.PublicKeyCredential.parseCreationOptionsFromJSON;
+      globalThis.PublicKeyCredential.parseCreationOptionsFromJSON = () => { throw domErr("EncodingError", "bad b64"); };
+      try {
+        assert.deepEqual(await run(cmdCreate(58n, '{"challenge":"!!!"}')), { id: 58n, status: 5 });
+      } finally {
+        globalThis.PublicKeyCredential.parseCreationOptionsFromJSON = origParse;
+      }
 
       // User-initiated abort cancels in-flight conditional get via AbortController.
       let seenSignal = null;
@@ -7353,6 +7392,7 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
           attestationObject: "AQIDBA",
           transports: ["internal", "hybrid"],
         },
+        clientExtensionResults: {},
       });
 
       const authOpts = {
@@ -7392,6 +7432,7 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
           signature: "-__-",
           userHandle: "YQ",
         },
+        clientExtensionResults: {},
       });
 
       // userHandle: null is omitted; padded/invalid base64url in options -> InvalidOptions.
