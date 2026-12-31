@@ -604,7 +604,8 @@ impl std.Show for Outcome {
             .Unit(v) => { show_field(mut s, "Outcome.Unit(", v); s.push(")") }
             .TextResult(v) => { show_field(mut s, "Outcome.TextResult(", v); s.push(")") }
             .BoolResult(v) => { show_field(mut s, "Outcome.BoolResult(", v); s.push(")") }
-            .BytesResult(v) => { show_field(mut s, "Outcome.BytesResult(", v); s.push(")") }
+            .BytesResult(.Ok(_)) => s.push("Outcome.BytesResult(Ok(\"<redacted>\"))")
+            .BytesResult(.Err(e)) => { show_field(mut s, "Outcome.BytesResult(Err(", e); s.push("))") }
         }
     }
 }

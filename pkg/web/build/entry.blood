@@ -166,6 +166,9 @@ pub fn render_entry_package(name: str, app_dep: str, mode: EntryMode = .App) -> 
     require_ident_path("name", name)?
     require_ident_path("app_dep", app_dep)?
     let is_slots = mode is .Slots(_)
+    if name == "web" || (is_slots && name == "web.slots") {
+        fail .InvalidDep { value: name.clone() }
+    }
     if app_dep == name || app_dep == "web" || (is_slots && app_dep == "web.slots") {
         fail .InvalidDep { value: app_dep.clone() }
     }

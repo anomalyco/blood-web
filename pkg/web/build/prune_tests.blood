@@ -500,6 +500,9 @@ test "entry.blood generates slots entries and strictly rejects invalid identifie
         assert (try { render_entry_package("app.wasm", "web")? }).is_err()
         assert (try { render_entry_package("app.wasm", "web.slots", slots_mode)? }).is_err()
         assert (try { render_entry_package("app.wasm", "web.slots", .App)? }).is_ok()
+        assert (try { render_entry_package("web", "app")? }).is_err()
+        assert (try { render_entry_package("web.slots", "app", slots_mode)? }).is_err()
+        assert (try { render_entry_package("web.slots", "app", .App)? }).is_ok()
         let dup_opts = EntryOptions { ns: "counter.wasm", target: "counter.app()" }
         let dup_web = try { write_entry_package("target/bw-entries/dup", dup_opts, "web")?; false } catch {
             EntryError.InvalidDep { .. } => true,
