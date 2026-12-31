@@ -1,0 +1,59 @@
+namespace showcase.ui
+
+priv fn watch(mut t: web.TestApp<Lab, LabMsg>) -> u32 {
+    let n: u32 = 0u32
+    while t.frame(16.0) && n < 4000u32 { n += 1u32 }
+    n
+}
+
+test "the server's HTML is complete, and nothing moves until someone acts" {
+    let t = web.TestApp.new(lab_app(), ())?
+    let html = t.render_html()
+    assert html.contains("Ana’s browser") && html.contains("both screens agree")
+    assert !html.contains("<!--")
+    assert !t.frame(16.0)
+}
+
+test "the four steps tell the story, and each points to the next" {
+    let t = web.TestApp.new(lab_app(), ())?
+    assert t.state().next() == 1u64
+    t.send(.Online { client: RIGHT, on: false })
+    assert t.state().next() == 2u64 && t.render_html().contains("Ben is offline")
+    t.send(.Edit)
+    assert t.state().next() == 3u64 && t.render_html().contains("waits in the browser")
+    assert t.render_html().contains("1 change waiting to sync")
+    t.send(.Clash)
+    assert t.state().next() == 4u64
+    let _ = watch(mut t)
+    assert t.render_html().contains("Ana booked seat 7 too")
+    t.send(.Online { client: RIGHT, on: true })
+    assert t.state().next() == 0u64
+    let _ = watch(mut t)
+    assert t.state().next() == 0u64 && t.state().sim.settled()
+    assert t.render_html().contains("The server said no: seat 7 is already Ana’s. Ben’s screen rolled back by itself.")
+    t.send(.Reset)
+    assert t.state().next() == 1u64 && !t.state().begun
+}
+
+test "without step 3 the server says yes" {
+    let t = web.TestApp.new(lab_app(), ())?
+    t.send(.Online { client: RIGHT, on: false })
+    t.send(.Edit)
+    t.send(.Online { client: RIGHT, on: true })
+    let _ = watch(mut t)
+    assert t.state().sim.server.state().holder(6u8) == BEN
+    assert t.state().next() == 1u64 && t.render_html().contains("every screen agrees")
+}
+
+test "a conflict online moves packets each frame, then refuses one person" {
+    let t = web.TestApp.new(lab_app(), ())?
+    t.send(.Clash)
+    let id = t.state().sim.packets[0u64].id
+    let _ = t.frame(16.0)
+    let _ = t.frame(16.0)
+    let at = t.cell_value(web.Cell.named("packet").index(id)) ?? 0.0
+    assert at > 0.0 && at < 100.0
+    let frames = watch(mut t)
+    assert frames > 40u32 && frames < 600u32
+    assert t.state().sim.settled() && t.render_html().contains("is-refused")
+}

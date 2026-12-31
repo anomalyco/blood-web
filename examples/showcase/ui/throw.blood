@@ -1,0 +1,245 @@
+/// Motion demo: a puck on a spring that you can grab and throw, and the curve it follows.
+namespace showcase.ui
+
+@derive(Copy)
+pub enum ThrowMsg {
+    Pick(u8)
+    Grab(web.PointerEvent)
+    Drag(web.PointerEvent)
+    Drop
+}
+
+@derive(Copy)
+pub struct Throw {
+    /// Index into the presets.
+    pub pick: u8
+    /// The puck's place on the track, 0 at the left end and 1 at the right, and its speed per second.
+    pub at: f32
+    pub speed: f32
+    pub held: bool
+    /// Where on the puck the pointer holds it, in track lengths.
+    priv grip: f32
+    priv was: f32
+    /// The flight in progress: where it began, how fast, and the end it is heading for.
+    priv from: f32
+    priv push: f32
+    pub to: f32
+    /// Seconds since the puck was let go.
+    pub since: f32
+    /// True once the app runs in a browser, so the rail's pill can take over from CSS.
+    pub live: bool
+}
+
+@derive(Copy)
+pub struct Preset { pub name: view str, pub spring: motion.Spring }
+
+pub const PRESETS: u8 = 3u8
+
+pub fn preset(i: u8) -> Preset {
+    match i {
+        0u8 => Preset { name: "Snappy", spring: motion.Spring { duration: 0.25, bounce: 0.0 } },
+        1u8 => Preset { name: "Smooth", spring: motion.Spring { duration: 0.6, bounce: 0.0 } },
+        _ => Preset { name: "Bouncy", spring: motion.Spring { duration: 0.6, bounce: 0.5 } },
+    }
+}
+
+/// Seconds the plot covers, and how far past each end of the track it can show.
+priv const SPAN: f32 = 1.0
+priv const ROOM: f32 = 0.3
+/// The puck's width and its gap to the track's edge, in pixels. The stylesheet uses the same.
+priv const PUCK: f32 = 64.0
+priv const GAP: f32 = 12.0
+
+pub fn throw_init(move _p: ()) -> Throw {
+    Throw {
+        pick: 2u8, at: 0.0, speed: 0.0, held: false, grip: 0.0, was: 0.0, from: 0.0, push: 0.0, to: 1.0,
+        since: SPAN, live: false,
+    }
+}
+
+pub fn throw_mount(mut s: Throw, _env: web.Env, mut _c: web.Cmds<ThrowMsg>) { s.live = true }
+
+/// Where a pointer sits on the track, in track lengths.
+priv fn place(e: web.PointerEvent) -> f32 {
+    let run = e.width - PUCK - 2.0 * GAP
+    if run <= 0.0 { return 0.0 }
+    (e.local_x - GAP - PUCK / 2.0) / run
+}
+
+/// Lets go: the puck keeps its speed and the spring takes it to `to`.
+priv fn Throw.release(mut s: Throw, to: f32) {
+    s.held = false
+    s.from = s.at
+    s.push = std.f32.clamp(s.speed, -9.0, 9.0)
+    s.to = to
+    s.since = 0.0
+}
+
+/// The end the puck would reach if it were let go now. A flick counts for more than the distance.
+pub fn Throw.aim(s: Throw) -> f32 { if s.at + s.speed * 0.15 > 0.5 { 1.0 } else { 0.0 } }
+
+pub fn throw_on(mut s: Throw, move msg: ThrowMsg, mut c: web.Cmds<ThrowMsg>) {
+    match msg {
+        .Pick(i) => {
+            s.pick = i
+            s.speed = 0.0
+            let away: f32 = if s.at > 0.5 { 0.0 } else { 1.0 }
+            s.release(away)
+        },
+        .Grab(e) => {
+            let here = place(e)
+            let reach = PUCK * 0.7 / std.f32.max(e.width, 1.0)
+            s.speed = 0.0
+            if std.f32.abs(here - s.at) > reach { s.release(if here > 0.5 { 1.0 } else { 0.0 }); return }
+            s.held = true
+            s.grip = here - s.at
+            s.was = s.at
+        },
+        .Drag(e) => {
+            // The next frame moves the puck. The element tree hasn't changed.
+            c.skip_draw()
+            if !s.held { return }
+            if e.buttons == 0u16 { s.release(s.aim()); return }
+            s.at = std.f32.clamp(place(e) - s.grip, -0.04, 1.04)
+        },
+        .Drop => if s.held { s.release(s.aim()) } else { c.skip_draw() },
+    }
+}
+
+priv fn curve_cell() -> web.TextCell { web.TextCell.named("curve") }
+
+/// Height on the plot, as a fraction from its top.
+priv fn plot_y(at: f32) -> f32 { (1.0 + ROOM - at) / (1.0 + 2.0 * ROOM) }
+priv fn dot(t: f32, at: f32) -> str { "${fixed(t / SPAN * 1000.0)} ${fixed(plot_y(at) * 400.0)}" }
+
+/// The flight as an SVG path in the plot's 1000 by 400 space. Each cubic matches the spring's
+/// position and speed at both ends.
+pub fn curve_path(s: Throw) -> str {
+    let seg = motion.segment(preset(s.pick).spring, s.from, s.push, s.to)
+    let step = SPAN / 16.0
+    let third = step / 3.0
+    let a = motion.pose(seg, 0.0)
+    let out = "M${dot(0.0, a.x)}"
+    for i in 0..16u64 {
+        let t = i.to_f32() * step
+        let b = motion.pose(seg, t + step)
+        out.push("C${dot(t + third, a.x + a.v * third)} ${dot(t + step - third, b.x - b.v * third)} ${dot(t + step, b.x)}")
+        a = b
+    }
+    out
+}
+
+/// Runs only while the puck is held or moving. Everything it writes goes through bound cells, so
+/// `throw_draw` isn't called while it moves.
+pub fn throw_tick(mut s: Throw, dt: f32, mut f: web.Frame) -> bool {
+    if !s.held && s.since >= SPAN { return false }
+    if s.held {
+        let now = (s.at - s.was) / std.f32.max(dt, 0.004)
+        s.speed += (now - s.speed) * 0.4
+        s.was = s.at
+        // The curve this hand would start if it let go now.
+        s.from = s.at
+        s.push = s.speed
+        s.to = s.aim()
+        s.since = 0.0
+        f.set_text(curve_cell(), curve_path(s))
+    } else {
+        if s.since == 0.0 { f.set_text(curve_cell(), curve_path(s)) }
+        s.since = std.f32.min(s.since + dt, SPAN)
+        let p = motion.sample(preset(s.pick).spring, s.from, s.push, s.to, s.since)
+        s.at = if s.since >= SPAN { s.to } else { p.x }
+        s.speed = p.v
+    }
+    f.set(web.Cell.named("puck"), s.at * 100.0)
+    f.set(web.Cell.named("dot-x"), s.since / SPAN * 100.0)
+    // From where the stylesheet puts the dot, at the left end of the track.
+    f.set(web.Cell.named("dot-y"), (plot_y(s.at) - plot_y(0.0)) * 100.0)
+    s.held || s.since < SPAN
+}
+
+priv fn draw_rail(s: Throw, mut v: web.View<ThrowMsg>) {
+    let spring = preset(s.pick).spring
+    let tok = motion.Token { enter: spring, exit: spring }
+    let rail_id = v.child_id("rail")
+    let on_id = rail_id.child("p${s.pick}")
+    let left = v.follow("rail-l", on_id.edge(.Left).within(rail_id), token: tok)
+    let right = v.follow("rail-r", on_id.edge(.Right).within(rail_id), token: tok)
+    v.div(key: "rail", class: "rail", role: "group", label: "Spring") { v =>
+        if s.live { v.class("is-live") }
+        v.span(class: "rail__pill", decorative: true) { v =>
+            v.bind(.Width(.Px), right.sub(left))
+            v.bind(.X(.Px), left)
+        }
+        for i in 0..PRESETS {
+            let key = "p${i}"
+            v.el("button", key: key, class: "rail__btn") { v =>
+                v.attr("type", "button")
+                v.aria(.Pressed(s.pick == i))
+                v.on_click(.Pick(i))
+                v.text(preset(i).name)
+            }
+        }
+    }
+}
+
+/// The chosen spring as the line of Blood that makes it.
+priv fn draw_code(s: Throw, mut v: web.View<ThrowMsg>) {
+    let spring = preset(s.pick).spring
+    v.cls("code", "throw__code") { v =>
+        v.text("motion.")
+        v.cls_text("span", "tk-type", "Spring")
+        v.text(" { duration: ")
+        v.cls_text("span", "tk-num", fixed(spring.duration))
+        v.text(", bounce: ")
+        v.cls_text("span", "tk-num", fixed(spring.bounce))
+        v.text(" }")
+    }
+}
+
+/// `x` to two decimals. The islands print numbers no other way, which keeps the decimal conversion
+/// tables out of the Wasm module.
+pub fn fixed(x: f32) -> str {
+    let n = (std.f32.abs(x) * 100.0 + 0.5).to_u64()
+    let rest = n % 100u64
+    "${if x < 0.0 && n > 0u64 { "-" } else { "" }}${n / 100u64}.${if rest < 10u64 { "0" } else { "" }}${rest}"
+}
+
+pub fn throw_draw(s: Throw, mut v: web.View<ThrowMsg>) {
+    v.cls("div", "throw") { v =>
+        v.cls("div", "throw__bar") { v =>
+            draw_rail(s, mut v)
+            draw_code(s, mut v)
+        }
+        v.cls("div", "plot") { v =>
+            v.el("svg", class: "plot__svg", role: "img", label: "The puck’s position over one second") { v =>
+                v.attr("viewBox", "0 0 1000 400")
+                v.attr("preserveAspectRatio", "none")
+                v.el("path", class: "plot__rule") { v => v.attr("d", "M0 75H1000M0 325H1000") }
+                v.el("path", class: "plot__curve") { v =>
+                    v.attr("d", curve_path(s))
+                    v.bind_attr("d", curve_cell())
+                }
+            }
+            v.div(class: "plot__carrier", decorative: true) { v =>
+                v.bind_cell(.X(.Pct), web.Cell.named("dot-x"))
+                v.bind_cell(.Y(.Pct), web.Cell.named("dot-y"))
+                v.span(class: "plot__dot") { _v => }
+            }
+        }
+        v.div(class: "track", decorative: true) { v =>
+            v.on(web.POINTER_DOWN) { e => .Some(.Grab(e)) }
+            v.on(web.POINTER_MOVE) { e => .Some(.Drag(e)) }
+            v.on(web.POINTER_UP) { _e => .Some(.Drop) }
+            v.on(web.POINTER_LEAVE) { _e => .Some(.Drop) }
+            v.on(web.POINTER_CANCEL) { _e => .Some(.Drop) }
+            v.cls("span", "track__run") { v =>
+                v.bind_cell(.X(.Pct), web.Cell.named("puck"))
+                v.cls("span", "track__puck") { _v => }
+            }
+        }
+    }
+}
+
+pub fn throw_app() -> web.App<Throw, ThrowMsg, ()> {
+    web.App.from("motion-lab", throw_init, throw_draw, throw_on).on_mount(throw_mount).tick(throw_tick)
+}

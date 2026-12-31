@@ -1,0 +1,8 @@
+/// `examples/counter` only handles clicks, so it leaves out most of the runtime. This is the same
+/// counter with requests, timers, links, motion, and `View.memo` in it.
+namespace bench_counter
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_prod(counter.app(), op, h, arg, input, mut out, true)
+}
