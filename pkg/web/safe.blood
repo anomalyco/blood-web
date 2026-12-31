@@ -40,24 +40,33 @@ pub fn eq_ci(a: str, b: str) -> bool {
     starts_with_ci(a, b)
 }
 
+priv fn bytes_eq_ci(a: [u8], lower: str) -> bool {
+    let n = a.len()
+    if n != lower.len() { return false }
+    for i in 0..n {
+        if to_lower_ascii(a[i]) != lower.byte(i) { return false }
+    }
+    true
+}
+
+// Bitmask of ASCII bytes `"`, `&`, `'`, `<`, `>` (34, 38, 39, 60, 62).
+priv const HTML_ESC_MASK: u64 = 0x5000_00c4_0000_0000u64
+
 /// Escapes `&`, `<`, `>`, `"`, `'` into `out`, bulk-copying clean runs in one slice.
 pub fn push_escaped(mut out: std.bytes.Bytes, s: str) {
     let n = s.len()
     let start: u64 = 0u64
     for i in 0..n {
         let b = s.byte(i)
-        if b <= '>' {
+        if b <= '>' && ((HTML_ESC_MASK >> b.to_u64()) & 1u64) != 0u64 {
+            if i > start { out.push_str(s[start..i]) }
             let esc = if b == '&' { "&amp;" }
                 else if b == '<' { "&lt;" }
                 else if b == '>' { "&gt;" }
                 else if b == '"' { "&quot;" }
-                else if b == '\'' { "&#39;" }
-                else { "" }
-            if !esc.is_empty() {
-                if i > start { out.push_str(s[start..i]) }
-                out.push_str(esc)
-                start = i + 1u64
-            }
+                else { "&#39;" }
+            out.push_str(esc)
+            start = i + 1u64
         }
     }
     if start == 0u64 {
@@ -183,9 +192,22 @@ pub fn is_url_attr(name: str) -> bool {
 }
 
 pub fn is_void_tag(tag: str) -> bool {
-    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed"
-        || tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta"
-        || tag == "source" || tag == "track" || tag == "wbr"
+    let n = tag.len()
+    if n < 2u64 || n > 6u64 { return false }
+    match tag.byte(0u64) {
+        'a' => n == 4u64 && tag == "area",
+        'b' => (n == 2u64 && tag == "br") || (n == 4u64 && tag == "base"),
+        'c' => n == 3u64 && tag == "col",
+        'e' => n == 5u64 && tag == "embed",
+        'h' => n == 2u64 && tag == "hr",
+        'i' => (n == 3u64 && tag == "img") || (n == 5u64 && tag == "input"),
+        'l' => n == 4u64 && tag == "link",
+        'm' => n == 4u64 && tag == "meta",
+        's' => n == 6u64 && tag == "source",
+        't' => n == 5u64 && tag == "track",
+        'w' => n == 3u64 && tag == "wbr",
+        _ => false,
+    }
 }
 
 priv fn trim_trailing_slash(s: str) -> str {

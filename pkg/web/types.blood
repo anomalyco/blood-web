@@ -283,21 +283,24 @@ pub fn Form.add(mut f: Form, name: str, value: str) {
 
 pub fn Form.from_urlencoded(raw: str) -> Form {
     let f = Form.new()
-    if raw.is_empty() { return f }
-    let parts = raw.split("&")
-    for i in 0..parts.len() {
-        let p = parts[i]
-        if p.is_empty() { continue }
-        let eq: u64 = p.len()
-        for j in 0..p.len() {
-            if p.byte(j) == '=' {
-                eq = j
-                break
-            }
+    let n = raw.len()
+    let start: u64 = 0u64
+    while start < n {
+        let end = start
+        let eq = n
+        while end < n {
+            let b = raw.byte(end)
+            if b == '&' { break }
+            if b == '=' && eq == n { eq = end }
+            end += 1u64
         }
-        let k = percent_decode(p[0u64..eq], true)
-        let v = if eq < p.len() { percent_decode(p[(eq + 1u64)..p.len()], true) } else { "" }
-        f.add(k, v)
+        if end > start {
+            let k_end = if eq < end { eq } else { end }
+            let k = percent_decode(raw[start..k_end], true)
+            let v = if eq < end { percent_decode(raw[(eq + 1u64)..end], true) } else { "" }
+            f.add(k, v)
+        }
+        start = end + 1u64
     }
     f
 }

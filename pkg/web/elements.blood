@@ -6,7 +6,7 @@ namespace web
 @inline(never)
 priv fn open_cls(mut c: ViewCore, tag: str, class: str) {
     if use_ssr_sink(c) {
-        SsrSink.open_el(mut c.ssr, tag, Attrs { class })
+        SsrSink.open_cls(mut c.ssr, tag, class)
         return
     }
     if ViewCore.is_route(c) { return }
@@ -28,6 +28,10 @@ priv fn open_bare(mut c: ViewCore, tag: str) {
 
 @inline(never)
 priv fn emit_cls_text(mut c: ViewCore, tag: str, class: str, text: str) {
+    if use_ssr_sink(c) {
+        SsrSink.push_cls_text(mut c.ssr, tag, class, text)
+        return
+    }
     if ViewCore.is_route(c) { return }
     open_cls(mut c, tag, class)
     ViewCore.push_text(mut c, text)

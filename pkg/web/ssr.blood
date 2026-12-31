@@ -163,7 +163,6 @@ priv fn ssr_parent_sel(s: SsrSink) -> (u32, u32) {
     (p.sel_off, p.sel_len)
 }
 
-@inline(never)
 pub fn SsrSink.flush_open(mut s: SsrSink) {
     // On wasm32, SSR buffers into `ViewCore.tree`; callers must use `ViewCore.flush_ssr`.
     assert !(std.os.target() is .Wasm)
@@ -179,6 +178,11 @@ pub fn SsrSink.flush_open(mut s: SsrSink) {
         s.out.push_byte('>')
         return
     }
+    ssr_flush_open_special(mut s, top, kind)
+}
+
+@inline(never)
+priv fn ssr_flush_open_special(mut s: SsrSink, top: u64, kind: u8) {
     if kind == SSR_TEXTAREA {
         s.out.push_byte('>')
         if s.has_pending_val {
@@ -239,16 +243,15 @@ pub fn SsrSink.flush_open(mut s: SsrSink) {
     }
 }
 
-@inline(never)
-pub fn SsrSink.open_el(mut s: SsrSink, tag: str, a: Attrs) {
+priv fn ssr_open_head(mut s: SsrSink, tag: str) -> bool {
     if s.suppress_depth > 0u32 {
         s.suppress_depth += 1u32
-        return
+        return false
     }
     if s.tag_open { s.flush_open() }
     if s.suppress_depth > 0u32 {
         s.suppress_depth += 1u32
-        return
+        return false
     }
     // If a text-only <option> unexpectedly contains a child element, flush its buffered head.
     let sn = s.stack.len()
@@ -281,6 +284,46 @@ pub fn SsrSink.open_el(mut s: SsrSink, tag: str, a: Attrs) {
     s.class_empty = false
     s.has_pending_val = false
     s.tag_open = true
+    true
+}
+
+pub fn SsrSink.open_cls(mut s: SsrSink, tag: str, class: str) {
+    if !ssr_open_head(mut s, tag) { return }
+    if !class.is_empty() {
+        s.out.push_str(" class=\"")
+        push_escaped(mut s.out, class)
+        s.class_end = s.out.len()
+        s.out.push_byte('"')
+    }
+}
+
+pub fn SsrSink.push_cls_text(mut s: SsrSink, tag: str, class: str, text: str) {
+    if s.suppress_depth == 0u32 && ssr_tag_kind(tag) == SSR_NORMAL {
+        if s.tag_open { s.flush_open() }
+        let sn = s.stack.len()
+        if s.suppress_depth == 0u32 && (sn == 0u64 || !s.stack[sn - 1u64].buf_opt) {
+            s.out.push_byte('<')
+            s.out.push_str(tag)
+            if !class.is_empty() {
+                s.out.push_str(" class=\"")
+                push_escaped(mut s.out, class)
+                s.out.push_byte('"')
+            }
+            s.out.push_byte('>')
+            push_escaped(mut s.out, text)
+            s.out.push_str("</")
+            s.out.push_str(tag)
+            s.out.push_byte('>')
+            return
+        }
+    }
+    SsrSink.open_cls(mut s, tag, class)
+    SsrSink.push_text(mut s, text)
+    SsrSink.close_el(mut s)
+}
+
+pub fn SsrSink.open_el(mut s: SsrSink, tag: str, a: Attrs) {
+    if !ssr_open_head(mut s, tag) { return }
 
     if !a.id.is_empty() {
         s.out.push_str(" id=\"")
@@ -332,7 +375,6 @@ pub fn SsrSink.open_el(mut s: SsrSink, tag: str, a: Attrs) {
     }
 }
 
-@inline(never)
 pub fn SsrSink.close_el(mut s: SsrSink) {
     if s.suppress_depth > 0u32 {
         let sn = s.stack.len()
@@ -377,7 +419,6 @@ pub fn SsrSink.close_el(mut s: SsrSink) {
     s.tag_buf.truncate(toff)
 }
 
-@inline(never)
 pub fn SsrSink.push_text(mut s: SsrSink, text: str) {
     if s.suppress_depth > 0u32 { return }
     if s.tag_open { s.flush_open() }
@@ -394,10 +435,11 @@ pub fn SsrSink.push_text(mut s: SsrSink, text: str) {
 /// Place of the innermost open element's children.
 pub fn SsrSink.html_place(s: SsrSink) -> HtmlPlace {
     let place: HtmlPlace = .Wrapped
+    let tv = s.tag_buf.view_of()
     for i in 0..s.stack.len() {
         let f = s.stack[i]
         let lo = f.tag_off.to_u64()
-        place = HtmlPlace.inside(place, std.text.from_utf8_lossy(s.tag_buf.view_of()[lo..(lo + f.tag_len.to_u64())]))
+        place = HtmlPlace.inside_bytes(place, tv[lo..(lo + f.tag_len.to_u64())])
     }
     place
 }
@@ -571,15 +613,22 @@ priv enum HtmlPlace {
     Foreign
 }
 
-/// Place of the children of a `tag` element that is itself at `outer`.
-pub fn HtmlPlace.inside(outer: HtmlPlace, tag: str) -> HtmlPlace {
-    if outer is .Foreign { return if eq_ci(tag, "foreignObject") { .Wrapped } else { .Foreign } }
-    if eq_ci(tag, "svg") || eq_ci(tag, "math") { return .Foreign }
-    if is_raw_text_tag(tag) { return .Bare }
-    for t in ["option", "optgroup", "select", "table", "thead", "tbody", "tfoot", "tr", "colgroup"] {
-        if eq_ci(tag, t) { return .Bare }
+/// Place of the children of a `tag` element (raw ASCII/UTF-8 bytes) that is itself at `outer`.
+pub fn HtmlPlace.inside_bytes(outer: HtmlPlace, tag: [u8]) -> HtmlPlace {
+    if outer is .Foreign { return if bytes_eq_ci(tag, "foreignobject") { .Wrapped } else { .Foreign } }
+    if bytes_eq_ci(tag, "svg") || bytes_eq_ci(tag, "math") { return .Foreign }
+    for t in [
+        "script", "style", "textarea", "title",
+        "option", "optgroup", "select", "table", "thead", "tbody", "tfoot", "tr", "colgroup",
+    ] {
+        if bytes_eq_ci(tag, t) { return .Bare }
     }
     .Wrapped
+}
+
+/// Place of the children of a `tag` element that is itself at `outer`.
+pub fn HtmlPlace.inside(outer: HtmlPlace, tag: str) -> HtmlPlace {
+    HtmlPlace.inside_bytes(outer, std.bytes.of_str(tag))
 }
 
 priv fn skip_raw_text_end(html: str, start: u64, tag: str) -> u64 {
@@ -706,5 +755,11 @@ pub fn render_page(head: Head, body: (mut View<()>) -> ()) -> RenderedPage {
 
 /// Renders a full HTML document directly into a UTF-8 `str` (zero `Tree` allocation).
 pub fn page(head: Head, body: (mut View<()>) -> ()) -> str {
-    render_page(head, body).html
+    let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
+    write_page_head(head, mut v.core.ssr.out)
+    body(mut v)
+    ViewCore.flush_ssr(mut v.core)
+    v.core.ssr.out.push_str("</body></html>")
+    let View { core, routed: _ } = v
+    ViewCore.into_ssr_html(move core)
 }

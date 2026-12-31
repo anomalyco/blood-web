@@ -38,6 +38,7 @@ priv struct ViewCore {
     pub memos: MemoStore
     pub memo_subs: Vec<Option<MemoSub>>
     pub memo_enabled: bool
+    pub memo_cache: bool
     pub route_memo_owner: u64
     pub aims: Vec<AimReq>
     pub faults: Vec<Fault>
@@ -65,6 +66,7 @@ pub fn ViewCore.new_render_with(move store: Store, move tree: Tree, move memos: 
         memos: move memos,
         memo_subs: [],
         memo_enabled,
+        memo_cache: true,
         route_memo_owner: 0u64,
         aims: [],
         faults: [],
@@ -91,6 +93,7 @@ pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
             memos: MemoStore.new(),
             memo_subs: [],
             memo_enabled: false,
+            memo_cache: false,
             route_memo_owner: 0u64,
             aims: [],
             faults: [],
@@ -118,6 +121,7 @@ pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
         memos: MemoStore.new(),
         memo_subs: [],
         memo_enabled: false,
+        memo_cache: false,
         route_memo_owner: 0u64,
         aims: [],
         faults: [],
@@ -175,6 +179,7 @@ pub fn ViewCore.new_route_with(move store: Store, move memos: MemoStore, move ta
         memos: move memos,
         memo_subs: [],
         memo_enabled: false,
+        memo_cache: true,
         route_memo_owner: owner,
         aims: [],
         faults: [],
@@ -291,8 +296,11 @@ pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
 priv fn html_place(c: ViewCore) -> HtmlPlace {
     if use_ssr_sink(c) { return SsrSink.html_place(c.ssr) }
     let place: HtmlPlace = .Wrapped
+    let sv = c.tree.strs.view_of()
     for i in 0..c.open_stack.len() {
-        place = HtmlPlace.inside(place, Tree.span_str(c.tree, c.tree.nodes[c.open_stack[i].to_u64()].text))
+        let sp = c.tree.nodes[c.open_stack[i].to_u64()].text
+        let lo = sp.off.to_u64()
+        place = HtmlPlace.inside_bytes(place, sv[lo..(lo + sp.len.to_u64())])
     }
     place
 }
@@ -332,6 +340,19 @@ pub fn ViewCore.set_attr_known(mut c: ViewCore, name: str, val: str) {
     Tree.set_attr(mut c.tree, idx, name, val)
 }
 
+/// Sets a compile-time-known URL attribute (such as `href` or `action`), validating only the URL
+/// so callers do not pull in `is_safe_attr_name`, `is_url_attr`, or `sanitize_sandbox`.
+@inline(never)
+pub fn ViewCore.set_url_attr_known(mut c: ViewCore, name: str, val: str) {
+    if c.is_route() { return }
+    if !use_ssr_sink(c) && c.open_stack.is_empty() { return }
+    if !is_safe_url(val) {
+        c.faults.push(Fault { what: "unsafe url in ${name}", path: "", part: "" })
+        return
+    }
+    ViewCore.set_attr_known(mut c, name, val)
+}
+
 @inline(never)
 pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
     if c.is_route() { return }
@@ -340,17 +361,15 @@ pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
         c.faults.push(Fault { what: "unsafe attr: ${name}", path: "", part: "" })
         return
     }
-    if is_url_attr(name) && !is_safe_url(val) {
-        c.faults.push(Fault { what: "unsafe url in ${name}", path: "", part: "" })
+    if is_url_attr(name) {
+        ViewCore.set_url_attr_known(mut c, name, val)
         return
     }
     if eq_ci(name, "sandbox") {
         ViewCore.set_attr_known(mut c, "sandbox", sanitize_sandbox(val))
         return
     }
-    if use_ssr_sink(c) { SsrSink.set_attr(mut c.ssr, name, val); return }
-    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
-    Tree.set_attr(mut c.tree, idx, name, val)
+    ViewCore.set_attr_known(mut c, name, val)
 }
 
 pub fn ViewCore.add_class(mut c: ViewCore, cls: str) {

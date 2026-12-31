@@ -410,19 +410,18 @@ priv fn bare_flush_mount<S: std.Storable, M: std.Storable, P>(
 priv fn bare_commit<S, M, P>(mut e: BareEntry<S>, app: App<S, M, P>, state: S, adopt: bool) {
     let store = std.mem.replace(mut e.store, Store.new())
     let spare = Reconciler.take_spare(mut e.rec)
-    let memos = std.mem.replace(mut e.rec.memos, MemoStore.new())
-    let memo_ok = !adopt && e.rec.mounted && !e.rec.force_clear
-    let v = view_from_core<M>(ViewCore.new_render_with(move store, move spare, move memos, memo_ok))
+    let rc = ViewCore.new_render_with(move store, move spare, MemoStore.new(), false)
+    rc.memo_cache = false
+    let v = view_from_core<M>(move rc)
     let draw_fn = app.draw
     draw_fn(state, mut v)
     let View { core, routed: _ } = v
-    let ViewCore { tree, store: next_store, memos: next_memos, memo_subs, .. } = core
-    e.rec.memos = move next_memos
+    let ViewCore { tree, store: next_store, .. } = core
     let ops = std.mem.replace(mut e.ops, OpBuffer.new())
     if adopt {
-        Reconciler.adopt_with_memos(mut e.rec, move tree, move memo_subs, mut ops)
+        Reconciler.adopt_bare(mut e.rec, move tree, mut ops)
     } else {
-        Reconciler.commit_with_memos(mut e.rec, move tree, move memo_subs, mut ops)
+        Reconciler.commit_bare(mut e.rec, move tree, mut ops)
     }
     for i in 0..e.pending_focus.len() {
         ops.cmd_focus(e.pending_focus[i])
@@ -436,8 +435,9 @@ priv fn bare_commit<S, M, P>(mut e: BareEntry<S>, app: App<S, M, P>, state: S, a
 
 /// Minimal single-`App` dispatcher supporting `init`, `on_mount`, DOM events, `Cmds.send`,
 /// `Cmds.focus`, and `Cmds.skip_draw`. Omits HMR snapshot/restore, motion, subscriptions
-/// (timers/SSE/routes/shortcuts), network (`fetch`/`abort`), `navigate`, and `canvas2d`/`gpu`/`audio`
-/// so `--lto full` can drop unused code.
+/// (timers/SSE/routes/shortcuts), network (`fetch`/`abort`), `navigate`, `canvas2d`/`gpu`/`audio`,
+/// `OP_CLONE_SEQ` template cloning, and `View.memo` subtree caching (rendering `View.memo` inline
+/// under the same scope) so `--lto full` can drop unused code.
 pub fn web.host.dispatch_bare<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
     app: App<S, M, P>,
     op: u32,
@@ -530,16 +530,16 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
         if move decoded is .Ok((ev_code, handler_id, pl)) {
             if std.mem.replace(mut e.state, .None) is .Some(st) {
                 let store = std.mem.replace(mut e.store, Store.new())
-                let memos = std.mem.replace(mut e.rec.memos, MemoStore.new())
-                let v = view_from_core<M>(ViewCore.new_route_with(
-                    move store, move memos, .Dom { handler_id, ev_code }, move pl,
-                ))
+                let rc = ViewCore.new_route(
+                    move store, .Dom { handler_id, ev_code }, move pl,
+                )
+                rc.memo_cache = false
+                let v = view_from_core<M>(move rc)
                 let draw_fn = app.draw
                 draw_fn(st, mut v)
                 let View { core, routed } = v
-                let ViewCore { store: rs, memos: rm, local_dirty, .. } = core
+                let ViewCore { store: rs, local_dirty, .. } = core
                 e.store = move rs
-                e.rec.memos = move rm
                 if !routed.is_empty() || local_dirty {
                     let skip = bare_drain(app.on, mut st, mut e.pending_focus, move routed, !local_dirty)
                     if !skip || !e.pending_focus.is_empty() {

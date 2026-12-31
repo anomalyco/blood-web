@@ -141,11 +141,11 @@ pub fn View.mount<M, S, C, P: Wire + Default + Storable>(
         .None => Default.default<P>(),
     }
     let prop_bytes = encode<P>(props)
-    ViewCore.set_attr(mut v.core, "data-bw-island", app.name)
-    ViewCore.set_attr(mut v.core, "data-bw-props", hex_encode(prop_bytes))
-    ViewCore.set_attr(mut v.core, "data-bw-build", if o.build_id.is_empty() { "1" } else { o.build_id.to_owned() })
+    ViewCore.set_attr_known(mut v.core, "data-bw-island", app.name)
+    ViewCore.set_attr_known(mut v.core, "data-bw-props", hex_encode(prop_bytes))
+    ViewCore.set_attr_known(mut v.core, "data-bw-build", if o.build_id.is_empty() { "1" } else { o.build_id.to_owned() })
     if !o.src.is_empty() {
-        ViewCore.set_attr(mut v.core, "data-bw-src", o.src.to_owned())
+        ViewCore.set_attr_known(mut v.core, "data-bw-src", o.src.to_owned())
     }
     let boot_str = match o.boot {
         .Eager => "eager",
@@ -154,7 +154,7 @@ pub fn View.mount<M, S, C, P: Wire + Default + Storable>(
         .Interact => "interact",
         .Manual => "manual",
     }
-    ViewCore.set_attr(mut v.core, "data-bw-boot", boot_str)
+    ViewCore.set_attr_known(mut v.core, "data-bw-boot", boot_str)
     if make_initial(app, move props) is .Some(state) {
         let inner = view_from_core<C>(ViewCore.new_ssr(if o.client_only { 0u64 } else { 1024u64 }))
         inner.core.html_span = true
@@ -173,7 +173,7 @@ pub fn View.mount<M, S, C, P: Wire + Default + Storable>(
         }
         let feat = format_feat_mask(fm)
         if !feat.is_empty() {
-            ViewCore.set_attr(mut v.core, "data-bw-feat", feat)
+            ViewCore.set_attr_known(mut v.core, "data-bw-feat", feat)
         }
         if !o.client_only {
             ViewCore.push_raw_bytes(mut v.core, inner.core.ssr.out.view_of())
