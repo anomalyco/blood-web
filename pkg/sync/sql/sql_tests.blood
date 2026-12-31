@@ -416,3 +416,188 @@ test "op id > i64::MAX returns Gap, record_* enforces through + 1, monotonic adv
         }?
     }
 }
+
+@derive(Copy, Eq, Show)
+priv enum DecideFail {
+    Abort
+}
+
+test "apply_push accepts, refuses, deduplicates, checks errors, and rolls back on failure" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = sql.exec("CREATE TABLE items (title TEXT NOT NULL)", [])?
+
+        let u1 = sync.UserId.new(1u64)
+        let c1 = sync.ClientId.new(7u64, 8u64)
+        let calls: u64 = 0u64
+
+        // Accept op 1 and refuse op 2 in one batch.
+        let out1 = apply_push<TestOp>("r", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [
+                .{ id: 1u64, op: .Add("first") },
+                .{ id: 2u64, op: .Bad("empty") },
+            ],
+        }, SCHEMA) { mut tx, op =>
+            calls += 1u64
+            match op {
+                .Add(t) => {
+                    let _ = tx.exec(mk_q("INSERT INTO items (title) VALUES (?)", [sql.text(t)]))?
+                    .Accept
+                },
+                .Bad(why) => .Refuse(why.clone()),
+                .Noop => .Accept,
+            }
+        }?
+        assert calls == 2u64
+        assert out1.response.through == 2u64
+        assert out1.response.rejected == [sync.RejectedOp { id: 2u64, reason: "empty" }]
+        assert out1.poke == .Some(sync.Poke { seq: 1u64 })
+        assert room_seq("r")? == 1u64
+
+        // Retry of already-seen ops does NOT re-call decide and replays the rejection receipt.
+        let out_dup = apply_push<TestOp>("r", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [
+                .{ id: 1u64, op: .Add("first") },
+                .{ id: 2u64, op: .Bad("empty") },
+            ],
+        }, SCHEMA) { _tx, _op =>
+            calls += 1u64
+            .Accept
+        }?
+        assert calls == 2u64
+        assert out_dup.response.through == 2u64
+        assert out_dup.response.rejected == [sync.RejectedOp { id: 2u64, reason: "empty" }]
+        assert out_dup.poke is .None
+
+        // Refusal-only batch produces no poke.
+        let out_ref = apply_push<TestOp>("r", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [.{ id: 3u64, op: .Bad("nope") }],
+        }, SCHEMA) { _tx, _op => .Refuse("nope") }?
+        assert out_ref.response.through == 3u64
+        assert out_ref.poke is .None
+        assert room_seq("r")? == 1u64
+
+        // Gap, schema mismatch, and BatchTooLarge.
+        let saw_gap = false
+        let _ = apply_push<TestOp>("r", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [.{ id: 5u64, op: .Add("skip") }],
+        }, SCHEMA) { _tx, _op => .Accept } catch {
+            sync.ServerError.Gap { expected, got } => {
+                assert expected == 4u64 && got == 5u64
+                saw_gap = true
+                sync.PushOutcome { response: .{ through: 0u64, rejected: [] }, poke: .None }
+            },
+            e => fail e,
+        }
+        assert saw_gap
+
+        let saw_schema = false
+        let _ = apply_push<TestOp>("r", u1, .{
+            client: c1,
+            schema: 99u32,
+            ops: [],
+        }, SCHEMA) { _tx, _op => .Accept } catch {
+            sync.ServerError.SchemaMismatch { expected, got } => {
+                assert expected == SCHEMA && got == 99u32
+                saw_schema = true
+                sync.PushOutcome { response: .{ through: 0u64, rejected: [] }, poke: .None }
+            },
+            e => fail e,
+        }
+        assert saw_schema
+
+        let saw_big = false
+        let _ = apply_push<TestOp>("r", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [.{ id: 4u64, op: .Noop }, .{ id: 5u64, op: .Noop }],
+        }, SCHEMA, StoreOptions { max_batch: 1u64 }) { _tx, _op => .Accept } catch {
+            BatchTooLarge { max, got } => {
+                assert max == 1u64 && got == 2u64
+                saw_big = true
+                sync.PushOutcome { response: .{ through: 0u64, rejected: [] }, poke: .None }
+            },
+            e => fail e,
+        }
+        assert saw_big
+
+        // Failure in decide rolls back earlier domain writes and sync metadata in the same batch.
+        let saw_abort = false
+        let _ = apply_push<TestOp>("r", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [
+                .{ id: 4u64, op: .Add("should-rollback") },
+                .{ id: 5u64, op: .Bad("boom") },
+            ],
+        }, SCHEMA) { mut tx, op =>
+            match op {
+                .Add(t) => {
+                    let _ = tx.exec(mk_q("INSERT INTO items (title) VALUES (?)", [sql.text(t)]))?
+                    .Accept
+                },
+                _ => fail DecideFail.Abort,
+            }
+        } catch {
+            DecideFail.Abort => {
+                saw_abort = true
+                sync.PushOutcome { response: .{ through: 0u64, rejected: [] }, poke: .None }
+            },
+            e => fail e,
+        }
+        assert saw_abort
+        assert room_seq("r")? == 1u64
+        let count = sql.scalar_opt<i64>("SELECT COUNT(*) FROM items", [])? ?? -1i64
+        assert count == 1i64
+        sql.tx { mut tx =>
+            assert last_mut_id(tx, "r", u1, c1)? == 3u64
+            let tail = load_tail<TestOp>(tx, "r", 0u64)?
+            assert tail.len() == 1u64
+            assert tail[0].event == .Add("first")
+        }?
+    }
+}
+
+test "apply_push_events supports distinct Event type and zero/multiple events" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let u1 = sync.UserId.new(2u64)
+        let c1 = sync.ClientId.new(9u64, 10u64)
+
+        let out = apply_push_events<TestOp, TestEvent>("ev-room", u1, .{
+            client: c1,
+            schema: SCHEMA,
+            ops: [
+                .{ id: 1u64, op: .Add("hi") },
+                .{ id: 2u64, op: .Noop },
+                .{ id: 3u64, op: .Bad("no") },
+            ],
+        }, SCHEMA) { _tx, op =>
+            match op {
+                .Add(t) => .Ok([
+                    TestEvent { text: t.clone(), owner: u1.raw },
+                    TestEvent { text: "${t}!", owner: u1.raw },
+                ]),
+                .Noop => .Ok([]),
+                .Bad(why) => .Err(why.clone()),
+            }
+        }?
+        assert out.response.through == 3u64
+        assert out.response.rejected == [sync.RejectedOp { id: 3u64, reason: "no" }]
+        assert out.poke == .Some(sync.Poke { seq: 2u64 })
+        sql.tx { mut tx =>
+            let tail = load_tail<TestEvent>(tx, "ev-room", 0u64)?
+            assert tail.len() == 2u64
+            assert tail[0].event.text == "hi"
+            assert tail[1].event.text == "hi!"
+        }?
+    }
+}

@@ -139,6 +139,73 @@ pub fn encode_json_reply<Out: std.Json, Err: std.Json>(reply: RpcReply<Out, Err>
     }
 }
 
+priv fn method_matches(actual: http.Method, expected: web.Method) -> bool {
+    match expected {
+        .Get => actual is .Get,
+        .Head => actual is .Head,
+        .Post => actual is .Post,
+        .Put => actual is .Put,
+        .Patch => actual is .Patch,
+        .Delete => actual is .Delete,
+        .Options => actual is .Options,
+    }
+}
+
+priv fn method_name(m: web.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Options => "OPTIONS",
+    }
+}
+
+priv fn method_not_allowed(expected: web.Method) -> http.Response {
+    rpc_error_response(405u16, "method not allowed")
+        .with_header("Allow", method_name(expected))
+}
+
+/// Answers one JSON-body `web.Endpoint`: checks `req.method()` against `ep.method` (returning
+/// `405` with `Allow` on mismatch), validates guards and decodes `In` via `decode_json_req`,
+/// calls `answer`, and encodes the `RpcReply` as JSON.
+///
+/// For bodyless endpoints (`GET`, `HEAD`, `DELETE`), use `serve_empty`.
+pub fn serve<In: std.Json + Storable, Out: std.Json, Err: std.Json>(
+    ep: web.Endpoint<In, Out, Err>,
+    req: http.Request,
+    o: RpcOptions = RpcOptions {},
+    answer: (move In) -> RpcReply<Out, Err> fails E,
+) -> http.Response fails { E } {
+    if !method_matches(req.method(), ep.method) {
+        return method_not_allowed(ep.method)
+    }
+    match decode_json_req<In>(req, o) {
+        .Ok(input) => encode_json_reply(answer(move input)?),
+        .Err(refused) => move refused,
+    }
+}
+
+/// Answers one bodyless JSON `web.Endpoint` (such as `GET`, `HEAD`, or `DELETE`): checks
+/// `req.method()` against `ep.method` (returning `405` with `Allow` on mismatch), runs
+/// `check_rpc_query`, calls `answer`, and encodes the `RpcReply` as JSON.
+pub fn serve_empty<Out: std.Json, Err: std.Json>(
+    ep: web.Endpoint<(), Out, Err>,
+    req: http.Request,
+    o: RpcOptions = RpcOptions {},
+    answer: () -> RpcReply<Out, Err> fails E,
+) -> http.Response fails { E } {
+    if !method_matches(req.method(), ep.method) {
+        return method_not_allowed(ep.method)
+    }
+    if check_rpc_query(req, o) is .Some(refused) {
+        return move refused
+    }
+    encode_json_reply(answer()?)
+}
+
 /// Convenience wrapper combining `decode_json_req` and `encode_json_reply` for pure handlers.
 /// For handlers with `needs` or `fails`, call `decode_json_req` and `encode_json_reply` directly.
 pub fn handle_json<In: std.Json + Storable, Out: std.Json, Err: std.Json>(

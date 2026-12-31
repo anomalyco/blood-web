@@ -210,3 +210,73 @@ test "API tokens CRUD, revoke, and authenticate_credential over sql.Db" {
         assert rev_res == .Err(.InvalidToken)
     }
 }
+
+test "web.auth.sql.Store layer implements web.auth.Store over sql.Db" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Store } {
+        // Unmigrated database maps sql.Error to StoreFailed through the layer.
+        let unmig: Result<web.auth.Principal, web.auth.Error> =
+            try { web.auth.authenticate_credential(.Cookie("sess_missing"), 1000i64)? }
+        assert unmig is .Err(.StoreFailed(_))
+
+        migrate()?
+        let s_tok = web.auth.mint_token(sample_entropy(30u8), .{ prefix: "sess_" })?
+        let s2_tok = web.auth.mint_token(sample_entropy(31u8), .{ prefix: "sess_" })?
+        let a_tok = web.auth.mint_token(sample_entropy(32u8), .{ prefix: "pat_" })?
+
+        let sess = web.auth.Session {
+            id: "ls1",
+            user_id: "bob",
+            token_hash: s_tok.hash_hex.clone(),
+            roles: ["member"],
+            scopes: ["notes:read"],
+            created_at_ms: 1000i64,
+            expires_at_ms: 5000i64,
+        }
+        web.auth.Store.put_session(sess)?
+        assert web.auth.Store.get_session_by_hash(s_tok.hash_hex)? == .Some(sess.clone())
+        assert web.auth.Store.touch_session("ls1", 9000i64)?
+        assert !web.auth.Store.touch_session("nope", 9000i64)?
+
+        let p_sess = web.auth.authenticate_credential(.Cookie(s_tok.raw.clone()), 6000i64)?
+        assert p_sess.user_id == "bob"
+        assert p_sess.via_cookie
+        assert p_sess.has_scope("notes:read")
+
+        let exp: Result<web.auth.Principal, web.auth.Error> =
+            try { web.auth.authenticate_credential(.Cookie(s_tok.raw), 9000i64)? }
+        assert exp == .Err(.Expired)
+
+        web.auth.Store.put_session(.{
+            id: "ls2",
+            user_id: "bob",
+            token_hash: s2_tok.hash_hex.clone(),
+            created_at_ms: 1000i64,
+            expires_at_ms: 5000i64,
+        })?
+        assert web.auth.Store.delete_session("ls1")?
+        assert !web.auth.Store.delete_session("ls1")?
+        assert web.auth.Store.delete_user_sessions("bob")? == 1u64
+
+        let tok = web.auth.ApiToken {
+            id: "lt1",
+            user_id: "bob",
+            name: "cli",
+            preview: a_tok.preview.clone(),
+            token_hash: a_tok.hash_hex.clone(),
+            scopes: ["notes:write"],
+            created_at_ms: 1000i64,
+        }
+        web.auth.Store.put_token(tok)?
+        assert web.auth.Store.get_token_by_hash(a_tok.hash_hex)? == .Some(tok)
+
+        let p_tok = web.auth.authenticate_credential(.Bearer(a_tok.raw.clone()), 2000i64)?
+        assert p_tok.user_id == "bob"
+        assert !p_tok.via_cookie
+        assert p_tok.has_scope("notes:write")
+
+        assert web.auth.Store.revoke_token("lt1")?
+        let rev: Result<web.auth.Principal, web.auth.Error> =
+            try { web.auth.authenticate_credential(.Bearer(a_tok.raw), 2000i64)? }
+        assert rev == .Err(.InvalidToken)
+    }
+}

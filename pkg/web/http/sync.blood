@@ -168,3 +168,64 @@ pub fn sync_poke(topic: str, seq: u64, id: str = "") -> u64 needs { http.SseHub 
         data: std.json.encode(sync.Poke { seq }),
     })
 }
+
+/// Decodes a `POST` sync push, runs `apply`, maps `.Err(sync.ServerError)` via
+/// `sync_error_response`, publishes a `sync_poke` to `topic` when `topic` is non-empty and
+/// `apply` returned a poke, and returns `200` JSON with `done.response`.
+///
+/// `apply` returns `Result<sync.PushOutcome, sync.ServerError>` because Blood 0.0.28 closure
+/// types only forward an opaque `fails E` row and cannot selectively catch `sync.ServerError`
+/// out of it; any other failure in `E` propagates unchanged.
+/// Rejects non-`POST` requests with `405 Method Not Allowed` and `Allow: POST`.
+pub fn room_push<Op: std.Json + std.Storable>(
+    req: http.Request,
+    schema: u32,
+    topic: str,
+    o: SyncHttpOptions = SyncHttpOptions {},
+    apply: (move sync.PushRequest<Op>) -> Result<sync.PushOutcome, sync.ServerError> fails E,
+) -> http.Response needs { http.SseHub } fails { E } {
+    if !(req.method() is .Post) {
+        return rpc_error_response(405u16, "method not allowed").with_header("Allow", "POST")
+    }
+    let preq = match decode_sync_push<Op>(req, schema, o) {
+        .Ok(v) => move v,
+        .Err(refused) => return move refused,
+    }
+    let done = match apply(move preq)? {
+        .Ok(out) => move out,
+        .Err(err) => return sync_error_response(err),
+    }
+    if !topic.is_empty() {
+        if done.poke is .Some(poke) {
+            let _ = sync_poke(topic, poke.seq)
+        }
+    }
+    sync_json_response(200u16, done.response)
+}
+
+/// Decodes a `GET` or `POST` sync pull, runs `load`, maps `.Err(sync.ServerError)` via
+/// `sync_error_response`, and returns `200` JSON with the `sync.PullResponse`.
+///
+/// `load` returns `Result<sync.PullResponse<S, Event>, sync.ServerError>` so `sync.ServerError`
+/// is mapped to `409`/`426` while any other failure in `E` propagates unchanged.
+/// Rejects methods other than `GET` and `POST` with `405 Method Not Allowed` and
+/// `Allow: GET, POST`.
+pub fn room_pull<S: std.Json, Event: std.Json>(
+    req: http.Request,
+    schema: u32,
+    o: SyncHttpOptions = SyncHttpOptions {},
+    load: (move sync.PullRequest) -> Result<sync.PullResponse<S, Event>, sync.ServerError> fails E,
+) -> http.Response fails { E } {
+    if !(req.method() is .Get || req.method() is .Post) {
+        return rpc_error_response(405u16, "method not allowed").with_header("Allow", "GET, POST")
+    }
+    let preq = match decode_sync_pull(req, schema, o) {
+        .Ok(v) => move v,
+        .Err(refused) => return move refused,
+    }
+    let resp = match load(move preq)? {
+        .Ok(r) => move r,
+        .Err(err) => return sync_error_response(err),
+    }
+    sync_json_response(200u16, resp)
+}

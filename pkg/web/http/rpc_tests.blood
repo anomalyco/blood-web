@@ -327,3 +327,124 @@ test "check_rpc_query allows GET without CSRF and guards bodyless DELETE" {
         assert d_ok.status == 200u16
     }
 }
+
+@derive(Copy, Eq, Show)
+priv enum ServeBoom {
+    Down
+}
+
+priv fn make_rpc_req(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 4096u64) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}
+
+priv fn make_json_post(path: str, body: str) -> Option<http.Request> {
+    make_rpc_req(
+        "POST ${path} HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}",
+    )
+}
+
+test "serve handles 200, 201, 422, 400, 405 with Allow, needs, and fails E" {
+    let ep = web.Endpoint.post<EchoIn, EchoOut, EchoErr>("/rpc/echo")
+
+    // 200 OK with default RpcOptions (trailing closure).
+    let .Some(r_ok) = make_json_post("/rpc/echo", "{\"name\":\"ada\"}") else { assert false; return }
+    let resp_ok = serve(ep, r_ok) { move input => echo_logic(move input) }
+    assert resp_ok.status == 200u16
+    assert resp_ok.header("Cache-Control") == .Some("no-store")
+    assert std.bytes.eq(resp_ok.body.as_bytes(), "{\"greeting\":\"hi ada\"}")
+
+    // 201 Created.
+    let .Some(r_new) = make_json_post("/rpc/echo", "{\"name\":\"new\"}") else { assert false; return }
+    let resp_new = serve(ep, r_new) { move input => echo_logic(move input) }
+    assert resp_new.status == 201u16
+    assert std.bytes.eq(resp_new.body.as_bytes(), "{\"greeting\":\"created\"}")
+
+    // 422 typed domain error.
+    let .Some(r_err) = make_json_post("/rpc/echo", "{\"name\":\"\"}") else { assert false; return }
+    let resp_err = serve(ep, r_err) { move input => echo_logic(move input) }
+    assert resp_err.status == 422u16
+    assert std.bytes.eq(resp_err.body.as_bytes(), "{\"reason\":\"empty_name\"}")
+
+    // 400 malformed JSON.
+    let .Some(r_bad) = make_json_post("/rpc/echo", "{nope") else { assert false; return }
+    let resp_bad = serve(ep, r_bad) { move input => echo_logic(move input) }
+    assert resp_bad.status == 400u16
+
+    // 405 wrong method with Allow header.
+    let .Some(r_get) = make_rpc_req("GET /rpc/echo HTTP/1.1\r\nHost: app.example\r\n\r\n") else {
+        assert false
+        return
+    }
+    let resp_405 = serve(ep, r_get) { move input => echo_logic(move input) }
+    assert resp_405.status == 405u16
+    assert resp_405.header("Allow") == .Some("POST")
+
+    // Custom fails E propagates out of serve.
+    let .Some(r_boom) = make_json_post("/rpc/echo", "{\"name\":\"boom\"}") else { assert false; return }
+    let boom_res: Result<http.Response, ServeBoom> = try {
+        serve(ep, r_boom) { move input =>
+            if input.name == "boom" { fail ServeBoom.Down }
+            RpcReply.ok(EchoOut { greeting: input.name })
+        }?
+    }
+    assert boom_res is .Err(.Down)
+
+    // Explicit RpcOptions + answer using a `needs` capability (web.auth.Store).
+    let body = "{\"name\":\"h1\"}"
+    let .Some(r_bearer) = make_rpc_req(
+        "POST /rpc/echo HTTP/1.1\r\nHost: app.example\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}",
+    ) else { assert false; return }
+    provide { web.auth.Store.Memory } {
+        let h = web.auth.hash_token("secret")
+        web.auth.Store.put_session(.{
+            id: "s1",
+            user_id: "grace",
+            token_hash: h.clone(),
+            created_at_ms: 0i64,
+            expires_at_ms: 1000i64,
+        })?
+        let resp_cap = serve(ep, r_bearer, RpcOptions { check_csrf: false }) { move _input =>
+            let found = web.auth.Store.get_session_by_hash(h)?
+            let who = match found { .Some(s) => s.user_id, .None => "nobody" }
+            RpcReply.ok(EchoOut { greeting: "hi ${who}" })
+        }?
+        assert resp_cap.status == 200u16
+        assert std.bytes.eq(resp_cap.body.as_bytes(), "{\"greeting\":\"hi grace\"}")
+    }
+}
+
+test "serve_empty checks method, CSRF on DELETE, and encodes replies" {
+    let get_ep = web.Endpoint.get<EchoOut, EchoErr>("/rpc/ping")
+    let del_ep = web.Endpoint.delete<EchoOut, EchoErr>("/rpc/item")
+
+    let .Some(r_get) = make_rpc_req("GET /rpc/ping HTTP/1.1\r\nHost: app.example\r\n\r\n") else {
+        assert false
+        return
+    }
+    let ok = serve_empty(get_ep, r_get) { RpcReply.ok(EchoOut { greeting: "pong" }) }
+    assert ok.status == 200u16
+    assert std.bytes.eq(ok.body.as_bytes(), "{\"greeting\":\"pong\"}")
+
+    let wrong = serve_empty(del_ep, r_get) { RpcReply.ok(EchoOut { greeting: "gone" }) }
+    assert wrong.status == 405u16
+    assert wrong.header("Allow") == .Some("DELETE")
+
+    let .Some(r_del_bad) = make_rpc_req("DELETE /rpc/item HTTP/1.1\r\nHost: app.example\r\n\r\n") else {
+        assert false
+        return
+    }
+    let csrf = serve_empty(del_ep, r_del_bad) { RpcReply.ok(EchoOut { greeting: "gone" }) }
+    assert csrf.status == 403u16
+
+    let .Some(r_del_ok) = make_rpc_req(
+        "DELETE /rpc/item HTTP/1.1\r\nHost: app.example\r\nSec-Fetch-Site: same-origin\r\n\r\n",
+    ) else { assert false; return }
+    let del_ok = serve_empty(del_ep, r_del_ok) { RpcReply.ok(EchoOut { greeting: "gone" }) }
+    assert del_ok.status == 200u16
+}

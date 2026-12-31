@@ -329,7 +329,7 @@ impl std.Show for Credential {
 }
 
 /// Persistence boundary for hashed sessions and API tokens.
-pub shareable service Store {
+pub service Store {
     fn put_session(session: Session) fails { Error }
     fn get_session_by_hash(token_hash: str) -> Option<Session> fails { Error }
     fn touch_session(session_id: str, expires_at_ms: i64) -> bool fails { Error }
