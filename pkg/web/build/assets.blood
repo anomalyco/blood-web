@@ -296,7 +296,7 @@ priv fn inject_head_assets(html: str, preload_wasm: str, scripts: PageScripts, t
     let want_boot = !scripts.boot_src.is_empty()
     if !want_preload && !want_tap && !want_boot { return html.clone() }
     let n = html.len()
-    let at = html.find("</head>") ?? (html.find("</body>") ?? n)
+    let at = head_insert_at(html)
     let extra = preload_wasm.len() + tap_url.len() + scripts.boot_src.len() + 160u64
     let out = std.bytes.Bytes.with_capacity(n + extra)
     if at > 0u64 { out.push_str(html[0u64..at]) }

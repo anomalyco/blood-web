@@ -500,3 +500,36 @@ test "Site.build warns when on-disk boot mixes with an embedded lazy sibling" {
         assert rep.warnings[0u64].contains("embedded web.runtime")
     }
 }
+
+test "head asset injection finds the real closing tag, not one in text the browser does not parse as a tag" {
+    provide { std.sys.MemFs } {
+        // `@` marks where the runtime script must land.
+        let tap = "<div data-bw-tap=\"toggle\" data-bw-target=\"x\">t</div>"
+        let cases: [str; 14] = [
+            "<html><head><title>L</title>@</head><body>${tap}</body></html>",
+            "<HTML><HEAD><title>U</title>@</HEAD><BODY>${tap}</BODY></HTML>",
+            "<html><head><title>W</title>@</Head\n><body>${tap}</body></html>",
+            "<html><head><!-- </head> --><title>C</title>@</head><body>${tap}</body></html>",
+            "<html><head><!--></head--><!-- > </head> -->@</head><body>${tap}</body></html>",
+            "<html><head><script>var s='</head>';</script>@</head><body>${tap}</body></html>",
+            "<html><head><SCRIPT>var s='</scripty></head>';</Script >@</head><body>${tap}</body></html>",
+            "<html><head><style>/* </head> */</style>@</head><body>${tap}</body></html>",
+            "<html><head><title>the </head> tag</title>@</head><body>${tap}</body></html>",
+            "<html><head><meta content=\"a > </head>\"><meta content = '</head>'>@</head><body>${tap}</body></html>",
+            "<html><header>h</header></header><BODY>${tap}<!-- </body> -->@</BODY></html>",
+            "<body>${tap}<textarea></body></textarea><script>'</body>'</script>@</body>",
+            "${tap}<p>no closing tags, 1 < 2</p>@",
+            "${tap}<!-- </head></body> -->@",
+        ]
+        let site = Site.new("dist-inject")
+        for i in 0..cases.len() {
+            site.add_html("/p${i}", cases[i].replace("@", ""))
+        }
+        let rep = site.build()?
+        let script = "<script type=\"module\" src=\"${rep.tap_url}\"></script>"
+        for i in 0..cases.len() {
+            let html = std.sys.Fs.read_text("dist-inject/p${i}/index.html")?
+            assert html == cases[i].replace("@", script)
+        }
+    }
+}
