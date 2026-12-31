@@ -21,6 +21,7 @@ A web framework for [Blood](https://github.com/anomalyco/blood) (`v4`, Blood `0.
 | Fast reconciler & views | 56 B flat-arena `Tree`, boxed live state (`std.hot`), `BWOP` v4 single-decode UTF-16 string arena, prefix/suffix scan, `O(M log M)` LIS, automatic template cloning, opt-in `View.memo`, zero-`Attrs` `View.tag`/`cls`/`cls_text`/`void_tag`, and semantic HTML helpers (`table`, `select`/`option`, `details`, `dl`, `figure`, `h4`–`h6`, `kbd`, `time`, etc.) |
 | VDOM-free escape hatch | `pkg/web/slots` (`web.slots`): `Template.Builder`, `Template`, `List`, `Branch`, and `web.slots.dispatch` (zero dependency on `View`/`Reconciler`), paired with `blood-boot-slots-pure.min.js` |
 | Motion, net, and browser hooks | Dirty-spring motion (`View.spring`, `View.follow`, `View.show`, `View.presence`, `Num`), `Cmds.fetch`, `App.listen` + `Subs` (`response`, `responses`, `events`, `route`, `after`, `every`, `shortcut`, `visible`, `online`), opt-in `Remote`/`Query`/`Keyed`/`TestApp`, and lazy `blood-host.min.js` hooks (observers, dialogs/popovers, scroll, measure, storage, clipboard, pointer capture, broadcasts, `requestAnimationFrame`) |
+| Sockets, files, frames, and `Intl` | Bidirectional WebSockets (`Subs.socket` / `web.http.ws_upgrade`), local file reading and `multipart/form-data` (`Cmds.read_files` / `Multipart`), safe `Cmds.download`, opaque-origin sandboxed iframes (`View.sandbox_frame` / `Cmds.set_sandbox_html`), and batched browser `Intl` formatting (`Cmds.format_intl` / `Subs.intl`) — all via lazy `blood-host.min.js` |
 | Typed RPC | `Endpoint`, `Mutation`, and `RpcError` (`pkg/web/rpc.blood`, in `namespace web`) over JSON or `web.Wire`, paired with `web.http.handle_json` / `handle_wire` |
 | Auth & sessions | `web.auth` (`caps: []`: opaque sessions, PATs/API tokens, Argon2id PHC hashing, OAuth 2.0 PKCE S256, guards), `web.auth.sql` (portable SQLite/PostgreSQL persistence of SHA-256 token hashes), and `__Host-` session cookies + CSRF checks in `web.http` |
 | Sync | `sync` (pure push/pull/poke `Room`, `Overlay`, `ServerCore`), `web.sync` (`Cmds`/`Subs`/`Wire` bridge), and `sync.sql` (portable multi-room `sql.Db` store with atomic `sql.Tx` push/pull, bounded event tail, and deduplication) |
@@ -35,13 +36,13 @@ Measured Dec 30, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.28`, `--opt z --lto f
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 1,536 B | 669 B | **531 B** |
+| `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 2,155 B | 1,080 B | **928 B** |
 | `blood-boot-slots-pure.min.js` | Tier 2, pure `web.slots` (no VDOM or lazy chunks) | 18,261 B | 7,165 B | **6,428 B** |
 | `blood-boot-prod.min.js` | Tier 2 default (boot + core; no HMR, trap names, or trace) | 32,171 B | 11,670 B | **10,445 B** |
 | `blood-boot.min.js` | Tier 2 dev/HMR (boot + core + HMR swap + `bw:trace`) | 34,471 B | 12,642 B | **11,361 B** |
 | `blood-motion.min.js` | Lazy, when an island uses motion | 2,283 B | 1,019 B | **912 B** |
 | `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes/timers | 6,809 B | 2,712 B | **2,412 B** |
-| `blood-host.min.js` | Lazy, when an island uses browser hooks/observers | 18,877 B | 6,761 B | **6,087 B** |
+| `blood-host.min.js` | Lazy, when an island uses browser hooks/observers | 28,319 B | 10,073 B | **9,052 B** |
 | `blood-canvas2d.min.js` | Optional Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
 | `blood-gpu.min.js` | Optional WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
 | `blood-audio.min.js` | Optional Web Audio | 11,966 B | 4,342 B | **3,966 B** |
@@ -67,7 +68,7 @@ Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **37,835 B** r
 | Route | Tier | JS | WASM |
 | --- | --- | --- | --- |
 | `/privacy`, `/404.html` | 0 | **0 B** (no `<script>` tag) | **0 B** |
-| `/` | 1 | `blood-tap` (531 B br) | **0 B** |
+| `/` | 1 | `blood-tap` (928 B br) | **0 B** |
 | `/demo` | 2 | `blood-tap` + `blood-boot-prod` | 2 lazy islands (`counter`, `todo-mini`) |
 
 ## Layout

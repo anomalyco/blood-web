@@ -40,6 +40,7 @@ priv const HC_WS_CLOSE: u8 = 30u8
 priv const HC_READ_FILES: u8 = 31u8
 priv const HC_DOWNLOAD: u8 = 32u8
 priv const HC_SANDBOX_HTML: u8 = 33u8
+priv const HC_INTL: u8 = 34u8
 
 // Inbound `IN_HOST` / `HostSubDecl` kinds (must match `js/blood-host.js`).
 priv const HK_RESIZE: u8 = 1u8
@@ -70,6 +71,7 @@ priv const HK_GPU_CONTEXT: u8 = 39u8
 priv const HK_TEXT_WORDS: u8 = 40u8
 priv const HK_RAF_ONCE: u8 = 41u8
 priv const HK_FILES_REPLY: u8 = 42u8
+priv const HK_INTL_REPLY: u8 = 43u8
 
 // ── Element targeting & options ──────────────────────────────────────────────
 

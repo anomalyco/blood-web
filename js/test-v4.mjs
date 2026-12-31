@@ -5986,4 +5986,298 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (38/38 groups passed)");
+// ── 39. blood-host: HC_INTL (34) -> HK_INTL_REPLY (43) batched Intl formatting ──
+{
+  const { createHost } = await import("./blood-host.js");
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const mkW = () => {
+    const buf = [];
+    const push = (u8) => { for (const b of u8) buf.push(b); };
+    const api = {
+      u8(v) { buf.push(v & 255); return api; },
+      u32(v) { const a = new Uint8Array(4); new DataView(a.buffer).setUint32(0, v >>> 0, true); push(a); return api; },
+      i64(v) { const a = new Uint8Array(8); new DataView(a.buffer).setBigInt64(0, BigInt(v), true); push(a); return api; },
+      f64(v) { const a = new Uint8Array(8); new DataView(a.buffer).setFloat64(0, v, true); push(a); return api; },
+      bytes(u8) { api.u32(u8.byteLength); push(u8); return api; },
+      str(s) { return api.bytes(te.encode(s)); },
+      done() { return new Uint8Array(buf); },
+    };
+    return api;
+  };
+  const decodeReply = (u8) => {
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    let p = 0;
+    const u32 = () => { const v = dv.getUint32(p, true); p += 4; return v; };
+    const str = () => { const n = u32(); const s = td.decode(u8.subarray(p, p + n)); p += n; return s; };
+    const locale = str();
+    const timeZone = str();
+    const count = u32();
+    const values = [];
+    for (let i = 0; i < count; i++) values.push(str());
+    assert.equal(p, u8.byteLength, "no trailing bytes in HK_INTL_REPLY");
+    return { locale, timeZone, values };
+  };
+  const flush = async () => {
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+  };
+
+  const sent = [];
+  let gen = 1;
+  let mounted = true;
+  const hx = createHost({
+    root: {},
+    nodeByKey: () => null,
+    isMounted: () => mounted,
+    isCurrentGen: (g) => g === gen,
+    sendHost: (kind, key, pl) => sent.push({ kind, key, pl: pl.slice() }),
+  });
+
+  // 39a. Mixed batch: DateTime (medium, both None, hour12 false/true), Number (decimal, percent, currency, compact, clamping),
+  // RelativeTime, DisplayName, plus per-item errors (bad tz, bad currency, NaN, Infinity, bad locale, out-of-range epoch).
+  const epoch = 1700000000000n; // 2023-11-14T22:13:20Z
+  const w = mkW().str("b1").u32(16);
+  // 0: DateTime medium UTC
+  w.u8(0).i64(epoch).str("en-US").str("UTC").u8(2).u8(0).u8(0);
+  // 1: DateTime both None (default) UTC
+  w.u8(0).i64(epoch).str("en-US").str("UTC").u8(0).u8(0).u8(0);
+  // 2: DateTime short time, hour12 = false
+  w.u8(0).i64(epoch).str("en-US").str("UTC").u8(0).u8(1).u8(1);
+  // 3: Number decimal no grouping, clamped min=25, max=2 -> min=20, max=20
+  w.u8(1).f64(1234.5).str("en-US").u8(0).str("").u8(25).u8(2).u8(0);
+  // 4: Number percent
+  w.u8(1).f64(0.256).str("en-US").u8(1).str("").u8(1).u8(1).u8(1);
+  // 5: Number currency
+  w.u8(1).f64(1234.5).str("en-US").u8(2).str("USD").u8(2).u8(2).u8(1);
+  // 6: Number compact
+  w.u8(1).f64(1500000).str("en-US").u8(3).str("").u8(0).u8(1).u8(1);
+  // 7: RelativeTime auto (-1 day -> yesterday)
+  w.u8(2).f64(-1).u8(3).str("en-US").u8(0).u8(1);
+  // 8: RelativeTime short always (2 hours)
+  w.u8(2).f64(2).u8(2).str("en-US").u8(1).u8(0);
+  // 9: DisplayName region
+  w.u8(3).str("JP").u8(0).str("en-US");
+  // 10: DisplayName language
+  w.u8(3).str("fr").u8(1).str("en-US");
+  // 11: Invalid IANA time_zone -> ""
+  w.u8(0).i64(epoch).str("en-US").str("Mars/Olympus").u8(2).u8(0).u8(0);
+  // 12: Invalid currency -> ""
+  w.u8(1).f64(10).str("en-US").u8(2).str("NOPE").u8(2).u8(2).u8(1);
+  // 13: NaN and 14: Infinity -> ""
+  w.u8(1).f64(NaN).str("en-US").u8(0).str("").u8(0).u8(3).u8(1);
+  w.u8(2).f64(Infinity).u8(0).str("en-US").u8(0).u8(1);
+  // 15: Invalid locale -> "" (and does not fail batch)
+  w.u8(1).f64(42).str("en_US_bad!").u8(0).str("").u8(0).u8(0).u8(1);
+
+  hx.exec(34, w.done(), 1);
+  assert.equal(sent.length, 0, "HK_INTL_REPLY must be delivered asynchronously via queueMicrotask");
+  await flush();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].kind, 43);
+  assert.equal(sent[0].key, "b1");
+  const r1 = decodeReply(sent[0].pl);
+  assert.ok(r1.locale.length > 0, "resolved locale populated");
+  assert.ok(r1.timeZone.length > 0, "resolved timeZone populated");
+  assert.equal(r1.values.length, 16);
+  assert.equal(r1.values[0], new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" }).format(Number(epoch)));
+  assert.equal(r1.values[1], new Intl.DateTimeFormat("en-US", { timeZone: "UTC" }).format(Number(epoch)));
+  assert.equal(r1.values[2], new Intl.DateTimeFormat("en-US", { timeStyle: "short", timeZone: "UTC", hour12: false }).format(Number(epoch)));
+  assert.equal(r1.values[3], "1234.50000000000000000000");
+  assert.equal(r1.values[4], "25.6%");
+  assert.equal(r1.values[5], "$1,234.50");
+  assert.equal(r1.values[6], "1.5M");
+  assert.equal(r1.values[7], "yesterday");
+  assert.equal(r1.values[8], new Intl.RelativeTimeFormat("en-US", { style: "short", numeric: "always" }).format(2, "hour"));
+  assert.equal(r1.values[9], "Japan");
+  assert.equal(r1.values[10], "French");
+  assert.deepEqual(r1.values.slice(11), ["", "", "", "", ""]);
+
+  // 39b. Stale generation and unmounted host are suppressed.
+  sent.length = 0;
+  hx.exec(34, mkW().str("stale").u32(0).done(), 1);
+  gen = 2;
+  await flush();
+  assert.equal(sent.length, 0);
+
+  hx.exec(34, mkW().str("unmounted").u32(0).done(), 2);
+  mounted = false;
+  await flush();
+  assert.equal(sent.length, 0);
+  mounted = true;
+
+  // 39c. Batch size capped at 1024.
+  const wb = mkW().str("cap").u32(1030);
+  for (let i = 0; i < 1030; i++) wb.u8(1).f64(i).str("en-US").u8(0).str("").u8(0).u8(0).u8(0);
+  hx.exec(34, wb.done(), 2);
+  await flush();
+  assert.equal(sent.length, 1);
+  const rb = decodeReply(sent[0].pl);
+  assert.equal(rb.values.length, 1024);
+  assert.equal(rb.values[0], "0");
+  assert.equal(rb.values[1023], "1023");
+
+  // 39d. Formatter cache reuses instances and stays bounded (evicts oldest beyond 64).
+  const OrigNF = Intl.NumberFormat;
+  let nfConstructs = 0;
+  Intl.NumberFormat = function (...args) {
+    nfConstructs++;
+    return new OrigNF(...args);
+  };
+  try {
+    sent.length = 0;
+    const wc = mkW().str("cache").u32(3);
+    for (let i = 0; i < 3; i++) wc.u8(1).f64(i + 1).str("en-US").u8(0).str("").u8(4).u8(4).u8(1);
+    hx.exec(34, wc.done(), 2);
+    await flush();
+    assert.equal(nfConstructs, 1, "repeated identical options reuse cached formatter");
+
+    // Push 70 distinct (min, max) pairs to force eviction of the oldest entry (4, 4).
+    const we = mkW().str("evict").u32(70);
+    let added = 0;
+    for (let mn = 0; mn <= 20 && added < 70; mn++) {
+      for (let mx = mn; mx <= 20 && added < 70; mx++) {
+        if (mn === 4 && mx === 4) continue;
+        we.u8(1).f64(1).str("en-US").u8(0).str("").u8(mn).u8(mx).u8(1);
+        added++;
+      }
+    }
+    hx.exec(34, we.done(), 2);
+    await flush();
+    const before = nfConstructs;
+    hx.exec(34, mkW().str("after").u32(1).u8(1).f64(1).str("en-US").u8(0).str("").u8(4).u8(4).u8(1).done(), 2);
+    await flush();
+    assert.equal(nfConstructs, before + 1, "evicted formatter is reconstructed");
+  } finally {
+    Intl.NumberFormat = OrigNF;
+  }
+
+  // 39e. Default fraction digits (255 = .None), one-sided min/max, grouping "auto",
+  // out-of-range/negative epoch_ms, hour12: true, DisplayKind.Currency.
+  sent.length = 0;
+  const wd = mkW().str("defaults").u32(13);
+  // 0: USD default -> $1,234.50
+  wd.u8(1).f64(1234.5).str("en-US").u8(2).str("USD").u8(255).u8(255).u8(1);
+  // 1: JPY default -> ¥1,235
+  wd.u8(1).f64(1234.5).str("en-US").u8(2).str("JPY").u8(255).u8(255).u8(1);
+  // 2: compact default -> 1.2M
+  wd.u8(1).f64(1200000).str("en-US").u8(3).str("").u8(255).u8(255).u8(1);
+  // 3: percent default -> 13%
+  wd.u8(1).f64(0.125).str("en-US").u8(1).str("").u8(255).u8(255).u8(1);
+  // 4: min-only (4) -> 1.5000
+  wd.u8(1).f64(1.5).str("en-US").u8(0).str("").u8(4).u8(255).u8(1);
+  // 5: max-only (0) on USD -> $1,235
+  wd.u8(1).f64(1234.5).str("en-US").u8(2).str("USD").u8(255).u8(0).u8(1);
+  // 6: es-ES grouping=true omits useGrouping so "auto" keeps 1234 ungrouped
+  wd.u8(1).f64(1234).str("es-ES").u8(0).str("").u8(255).u8(255).u8(1);
+  // 7: es-ES grouping=true on 5 digits
+  wd.u8(1).f64(12345).str("es-ES").u8(0).str("").u8(255).u8(255).u8(1);
+  // 8: es-ES grouping=false on 5 digits
+  wd.u8(1).f64(12345).str("es-ES").u8(0).str("").u8(255).u8(255).u8(0);
+  // 9: out-of-range epoch_ms -> ""
+  wd.u8(0).i64(9_000_000_000_000_000n).str("en-US").str("UTC").u8(2).u8(0).u8(0);
+  // 10: negative epoch_ms (1969-12-31T00:00:00Z)
+  wd.u8(0).i64(-86_400_000n).str("en-US").str("UTC").u8(2).u8(0).u8(0);
+  // 11: hour12 = true
+  wd.u8(0).i64(epoch).str("en-US").str("UTC").u8(0).u8(1).u8(2);
+  // 12: DisplayKind.Currency
+  wd.u8(3).str("USD").u8(2).str("en-US");
+  hx.exec(34, wd.done(), 2);
+  await flush();
+  assert.equal(sent.length, 1);
+  const rd = decodeReply(sent[0].pl);
+  assert.equal(rd.values[0], "$1,234.50");
+  assert.equal(rd.values[1], "¥1,235");
+  assert.equal(rd.values[2], "1.2M");
+  assert.equal(rd.values[3], "13%");
+  assert.equal(rd.values[4], "1.5000");
+  assert.equal(rd.values[5], "$1,235");
+  assert.equal(rd.values[6], new Intl.NumberFormat("es-ES").format(1234));
+  assert.equal(rd.values[7], new Intl.NumberFormat("es-ES").format(12345));
+  assert.equal(rd.values[8], "12345");
+  assert.equal(rd.values[9], "");
+  assert.equal(rd.values[10], new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" }).format(-86_400_000));
+  assert.equal(rd.values[11], new Intl.DateTimeFormat("en-US", { timeStyle: "short", timeZone: "UTC", hour12: true }).format(Number(epoch)));
+  assert.equal(rd.values[12], new Intl.DisplayNames("en-US", { type: "currency" }).of("USD"));
+
+  // 39f. Unknown item tag and truncated payloads pad remaining slots with "".
+  sent.length = 0;
+  const wu = mkW().str("unk").u32(3)
+    .u8(1).f64(7).str("en-US").u8(0).str("").u8(255).u8(255).u8(1)
+    .u8(99)
+    .u8(1).f64(8).str("en-US").u8(0).str("").u8(255).u8(255).u8(1);
+  hx.exec(34, wu.done(), 2);
+  await flush();
+  assert.deepEqual(decodeReply(sent[0].pl).values, ["7", "", ""]);
+
+  sent.length = 0;
+  const wt1 = mkW().str("trunc1").u32(3)
+    .u8(1).f64(9).str("en-US").u8(0).str("").u8(255).u8(255).u8(1)
+    .u8(0).u8(1).u8(2).u8(3); // truncated i64
+  hx.exec(34, wt1.done(), 2);
+  await flush();
+  assert.deepEqual(decodeReply(sent[0].pl).values, ["9", "", ""]);
+
+  sent.length = 0;
+  const wt2 = mkW().str("trunc2").u32(2)
+    .u8(1).f64(5).str("en-US").u8(0).str("").u8(255).u8(255).u8(1); // missing 2nd item
+  hx.exec(34, wt2.done(), 2);
+  await flush();
+  assert.deepEqual(decodeReply(sent[0].pl).values, ["5", ""]);
+
+  // 39g. Default locale/timeZone are resolved fresh once per batch and keyed into the cache.
+  const OrigDTF = Intl.DateTimeFormat;
+  let fakeLoc = "en-US", fakeTz = "UTC", probeCalls = 0;
+  Intl.DateTimeFormat = function (loc, opts) {
+    if (loc === undefined && opts === undefined) {
+      probeCalls++;
+      return { resolvedOptions: () => ({ locale: fakeLoc, timeZone: fakeTz }) };
+    }
+    return new OrigDTF(loc ?? fakeLoc, { ...opts, timeZone: opts?.timeZone ?? fakeTz });
+  };
+  try {
+    sent.length = 0;
+    const wf1 = mkW().str("tz1").u32(2)
+      .u8(0).i64(epoch).str("").str("").u8(0).u8(1).u8(1)
+      .u8(0).i64(epoch).str("").str("").u8(0).u8(1).u8(1);
+    hx.exec(34, wf1.done(), 2);
+    await flush();
+    assert.equal(probeCalls, 1, "resolvedOptions probed once per batch");
+    const rf1 = decodeReply(sent[0].pl);
+    assert.equal(rf1.locale, "en-US");
+    assert.equal(rf1.timeZone, "UTC");
+
+    fakeLoc = "de-DE";
+    fakeTz = "Asia/Tokyo";
+    sent.length = 0;
+    const wf2 = mkW().str("tz2").u32(1)
+      .u8(0).i64(epoch).str("").str("").u8(0).u8(1).u8(1);
+    hx.exec(34, wf2.done(), 2);
+    await flush();
+    assert.equal(probeCalls, 2);
+    const rf2 = decodeReply(sent[0].pl);
+    assert.equal(rf2.locale, "de-DE");
+    assert.equal(rf2.timeZone, "Asia/Tokyo");
+    assert.equal(rf2.values[0], new OrigDTF("de-DE", { timeStyle: "short", timeZone: "Asia/Tokyo", hour12: false }).format(Number(epoch)));
+    assert.notEqual(rf2.values[0], rf1.values[0]);
+  } finally {
+    Intl.DateTimeFormat = OrigDTF;
+  }
+
+  // 39h. Graceful fallback when global Intl is undefined.
+  const origIntl = globalThis.Intl;
+  try {
+    globalThis.Intl = undefined;
+    sent.length = 0;
+    const wn = mkW().str("nointl").u32(2)
+      .u8(0).i64(epoch).str("en-US").str("UTC").u8(2).u8(0).u8(0)
+      .u8(1).f64(42).str("en-US").u8(0).str("").u8(0).u8(0).u8(1);
+    hx.exec(34, wn.done(), 2);
+    await flush();
+    assert.equal(sent.length, 1);
+    assert.deepEqual(decodeReply(sent[0].pl), { locale: "", timeZone: "", values: ["", ""] });
+  } finally {
+    globalThis.Intl = origIntl;
+  }
+}
+
+console.log("ok: test-v4.mjs (39/39 groups passed)");

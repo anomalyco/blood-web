@@ -18,6 +18,73 @@ const SANDBOX_FLAGS = [
 ];
 const SCHEME_RE = /^([^/?#]*):/;
 const MAX_MEASURED = 4096;
+const MAX_INTL_CACHE = 64;
+const MAX_INTL_BATCH = 1024;
+const DATE_STYLES = ["", "short", "medium", "long", "full"];
+const REL_UNITS = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"];
+const DISP_KINDS = ["region", "language", "currency"];
+const intlCache = new Map();
+
+function getIntl(key, make) {
+  let fmt = intlCache.get(key);
+  if (fmt) return fmt;
+  fmt = make();
+  if (intlCache.size >= MAX_INTL_CACHE) intlCache.delete(intlCache.keys().next().value);
+  intlCache.set(key, fmt);
+  return fmt;
+}
+
+function formatIntlItem(r, hasIntl, defLocale, defTz) {
+  const tag = r.u8();
+  if (tag === 0) {
+    const ms = Number(r.i64()), loc = r.str(), tz = r.str(), ds = r.u8(), ts = r.u8(), h12 = r.u8();
+    if (!hasIntl || !Number.isFinite(ms) || ds > 4 || ts > 4 || h12 > 2) return "";
+    const opts = {};
+    if (ds) opts.dateStyle = DATE_STYLES[ds];
+    if (ts) opts.timeStyle = DATE_STYLES[ts];
+    if (tz) opts.timeZone = tz;
+    if (h12 === 1) opts.hour12 = false;
+    else if (h12 === 2) opts.hour12 = true;
+    try {
+      return getIntl(JSON.stringify([0, loc || defLocale, tz || defTz, opts]), () => new Intl.DateTimeFormat(loc || undefined, opts)).format(ms);
+    } catch { return ""; }
+  }
+  if (tag === 1) {
+    const val = r.f64(), loc = r.str(), st = r.u8(), cur = r.str(), rMin = r.u8(), rMax = r.u8(), grp = r.u8() === 1;
+    if (!hasIntl || !Number.isFinite(val) || st > 3) return "";
+    const opts = {};
+    const min = rMin === 255 ? -1 : Math.min(rMin, 20);
+    if (min >= 0) opts.minimumFractionDigits = min;
+    if (rMax !== 255) opts.maximumFractionDigits = Math.max(min, Math.min(rMax, 20));
+    if (!grp) opts.useGrouping = false;
+    if (st === 0) opts.style = "decimal";
+    else if (st === 1) opts.style = "percent";
+    else if (st === 2) { opts.style = "currency"; opts.currency = cur; }
+    else { opts.notation = "compact"; opts.compactDisplay = "short"; }
+    try {
+      return getIntl(JSON.stringify([1, loc || defLocale, opts]), () => new Intl.NumberFormat(loc || undefined, opts)).format(val);
+    } catch { return ""; }
+  }
+  if (tag === 2) {
+    const val = r.f64(), unit = r.u8(), loc = r.str(), short = r.u8() === 1, autoNum = r.u8() === 1;
+    const u = REL_UNITS[unit];
+    if (!hasIntl || !u || !Number.isFinite(val)) return "";
+    const opts = { style: short ? "short" : "long", numeric: autoNum ? "auto" : "always" };
+    try {
+      return getIntl(JSON.stringify([2, loc || defLocale, opts]), () => new Intl.RelativeTimeFormat(loc || undefined, opts)).format(val, u);
+    } catch { return ""; }
+  }
+  if (tag === 3) {
+    const code = r.str(), kind = r.u8(), loc = r.str();
+    const type = DISP_KINDS[kind];
+    if (!hasIntl || !type) return "";
+    const opts = { type };
+    try {
+      return getIntl(JSON.stringify([3, loc || defLocale, opts]), () => new Intl.DisplayNames(loc || undefined, opts)).of(code) ?? "";
+    } catch { return ""; }
+  }
+  return null;
+}
 const WIDGET_SEL = '[role="slider"],[role="spinbutton"],[role="radio"],[role="listbox"],[role="combobox"],[role="menu"],[role="menubar"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="tree"],[role="treeitem"],[role="treegrid"],[role="grid"],[role="gridcell"],[role="img"],[role="application"],[role="scrollbar"],[role="separator"][tabindex],video[controls],audio[controls],svg[role="button"],canvas[role="button"],svg [role="button"],[data-bw-keys]';
 const buses = new WeakMap();
 let activeRafTs = null;
@@ -184,7 +251,9 @@ class R {
   u32() { const v = this.dv.getUint32(this.p, true); this.p += 4; return v; }
   i32() { const v = this.dv.getInt32(this.p, true); this.p += 4; return v; }
   u64() { const v = this.dv.getBigUint64(this.p, true); this.p += 8; return v; }
+  i64() { const v = this.dv.getBigInt64(this.p, true); this.p += 8; return v; }
   f32() { const v = this.dv.getFloat32(this.p, true); this.p += 4; return v; }
+  f64() { const v = this.dv.getFloat64(this.p, true); this.p += 8; return v; }
   bytes() { const n = this.u32(); const s = this.b.subarray(this.p, this.p + n); this.p += n; return s; }
   str() { return td.decode(this.bytes()); }
 }
@@ -1145,6 +1214,33 @@ export function createHost(host) {
           el.setAttribute("referrerpolicy", "no-referrer");
           el.srcdoc = html;
         } catch {}
+        break;
+      }
+      case 34: { // HC_INTL
+        const key = r.str();
+        const count = Math.min(r.u32(), MAX_INTL_BATCH);
+        const hasIntl = typeof Intl !== "undefined";
+        let resLocale = "", resTz = "";
+        if (hasIntl && typeof Intl.DateTimeFormat === "function") {
+          try {
+            const ro = new Intl.DateTimeFormat().resolvedOptions();
+            resLocale = ro.locale || "";
+            resTz = ro.timeZone || "";
+          } catch {}
+        }
+        const vals = [];
+        try {
+          for (let i = 0; i < count; i++) {
+            const s = formatIntlItem(r, hasIntl, resLocale, resTz);
+            if (s === null) break;
+            vals.push(s);
+          }
+        } catch {}
+        while (vals.length < count) vals.push("");
+        const w = new W(12 + resLocale.length * 3 + resTz.length * 3 + count * 16);
+        w.str(resLocale).str(resTz).u32(vals.length);
+        for (const s of vals) w.str(s);
+        defer(gen, 43, key, w.done());
         break;
       }
       case 29: { // HC_WS_SEND
