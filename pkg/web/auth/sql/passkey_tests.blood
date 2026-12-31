@@ -16,7 +16,11 @@ test "passkey challenges: atomic single-use consume, expiry pruning, and null us
         migrate()?
 
         let c_reg = web.auth.Challenge.new(pk_entropy(1u8), .Register, .Some("alice"), 1000i64, 5000i64)?
+        c_reg.require_uv = true
+        c_reg.algorithms = [-7i32, -8i32, -257i32]
         let c_auth = web.auth.Challenge.new(pk_entropy(2u8), .Authenticate, .None, 1000i64, 5000i64)?
+        c_auth.require_uv = true
+        c_auth.allow_credentials = [web.auth.base64url_encode(b"cred-a"), web.auth.base64url_encode(b"cred-b")]
         let c_exp = web.auth.Challenge.new(pk_entropy(3u8), .Authenticate, .Some("bob"), 1000i64, 100i64)?
         let c_exp2 = web.auth.Challenge.new(pk_entropy(4u8), .Register, .Some("bob"), 1000i64, 200i64)?
 

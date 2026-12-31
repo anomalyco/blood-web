@@ -397,9 +397,74 @@ priv fn run_all_algs_e2e() needs { crypto.Crypto, web.auth.PasskeyStore } fails 
     assert web.auth.PasskeyStore.get_passkey(saved.id)? is .None
 }
 
+/// Verifies begin-time challenge bindings (`require_uv`, `algorithms`, `allow_credentials`)
+/// survive persistence and are enforced when `finish_*` is called with default options.
+priv fn run_challenge_binding_e2e() needs { crypto.Crypto, web.auth.PasskeyStore } fails { web.auth.WebAuthnError, crypto.Error } {
+    let rp = test_rp()
+    let carol = test_user("carol")
+    let aaguid: [u8; 16] = [0u8; 16]
+    let s256 = entropy(70u8, 32u64)
+    let xy256 = p256_pub_xy(s256)?
+    let cose256 = web.auth.CoseKey.Es256 { x: copy32(xy256[0u64..32u64]), y: copy32(xy256[32u64..64u64]) }.encode_cbor()
+    let cid = b"cred-bind-256"
+    let att_uv0 = att_none(auth_data_reg("example.com", 0x41u8, 0u32, aaguid, cid, cose256))
+    let att_uv1 = att_none(auth_data_reg("example.com", 0x45u8, 0u32, aaguid, cid, cose256))
+
+    // Restricted algorithms at begin_registration rejects unlisted ES256.
+    let (ra, rca) = web.auth.begin_registration(rp, carol, entropy(71u8), 70_000i64, web.auth.BeginRegistrationOptions {
+        algorithms: .Some([.EdDsa]),
+    })?
+    web.auth.PasskeyStore.put_challenge(rca.to_stored())?
+    assert (try web.auth.finish_registration(rp, reg_resp(cid, cd_str("webauthn.create", ra.challenge, "https://example.com"), att_uv1), 70_100i64)) == .Err(.AlgorithmNotAllowed)
+
+    // user_verification: .Required at begin_registration rejects UV=0 and accepts UV=1.
+    let (r0, rc0) = web.auth.begin_registration(rp, carol, entropy(72u8), 70_000i64, web.auth.BeginRegistrationOptions {
+        user_verification: .Required,
+    })?
+    web.auth.PasskeyStore.put_challenge(rc0.to_stored())?
+    assert (try web.auth.finish_registration(rp, reg_resp(cid, cd_str("webauthn.create", r0.challenge, "https://example.com"), att_uv0), 70_100i64)) == .Err(.UserNotVerified)
+
+    let (r1, rc1) = web.auth.begin_registration(rp, carol, entropy(73u8), 70_000i64, web.auth.BeginRegistrationOptions {
+        user_verification: .Required,
+        algorithms: .Some([.Es256]),
+    })?
+    web.auth.PasskeyStore.put_challenge(rc1.to_stored())?
+    let saved = web.auth.finish_registration(rp, reg_resp(cid, cd_str("webauthn.create", r1.challenge, "https://example.com"), att_uv1), 70_100i64)?
+
+    // user_verification: .Required at begin_authentication rejects UV=0 and accepts UV=1.
+    let uh: Option<str> = .Some(web.auth.base64url_encode("carol"))
+    let (a0, ac0) = web.auth.begin_authentication(rp, entropy(74u8), 71_000i64, web.auth.BeginAuthenticationOptions {
+        user_verification: .Required,
+    })?
+    web.auth.PasskeyStore.put_challenge(ac0.to_stored())?
+    let cd0 = cd_str("webauthn.get", a0.challenge, "https://example.com")
+    let ad0 = auth_data_auth("example.com", 0x01u8, 1u32)
+    assert (try web.auth.finish_authentication(rp, auth_resp(cid, cd0, ad0, p256_sign_der(s256, signed_payload(ad0, cd0))?, uh), 71_100i64)) == .Err(.UserNotVerified)
+
+    let (a1, ac1) = web.auth.begin_authentication(rp, entropy(75u8), 71_000i64, web.auth.BeginAuthenticationOptions {
+        user_verification: .Required,
+        allow_credentials: [saved.to_descriptor()],
+    })?
+    web.auth.PasskeyStore.put_challenge(ac1.to_stored())?
+    let cd1 = cd_str("webauthn.get", a1.challenge, "https://example.com")
+    let ad1 = auth_data_auth("example.com", 0x05u8, 1u32)
+    let v1 = web.auth.finish_authentication(rp, auth_resp(cid, cd1, ad1, p256_sign_der(s256, signed_payload(ad1, cd1))?), 71_100i64)?
+    assert v1.user_verified && v1.sign_count == 1u32
+
+    // Restricted allow_credentials at begin_authentication rejects unlisted credential.
+    let (a2, ac2) = web.auth.begin_authentication(rp, entropy(76u8), 72_000i64, web.auth.BeginAuthenticationOptions {
+        allow_credentials: [web.auth.CredentialDescriptor { id: web.auth.base64url_encode(b"other-id") }],
+    })?
+    web.auth.PasskeyStore.put_challenge(ac2.to_stored())?
+    let cd2 = cd_str("webauthn.get", a2.challenge, "https://example.com")
+    let ad2 = auth_data_auth("example.com", 0x05u8, 2u32)
+    assert (try web.auth.finish_authentication(rp, auth_resp(cid, cd2, ad2, p256_sign_der(s256, signed_payload(ad2, cd2))?, uh), 72_100i64)) == .Err(.CredentialNotAllowed)
+}
+
 test "awslc: ES256, ES384, RS256, EdDSA E2E over PasskeyStore.Memory" {
     provide { crypto.awslc.Sys, crypto.awslc.Live, web.auth.PasskeyStore.Memory } {
         run_all_algs_e2e()?
+        run_challenge_binding_e2e()?
     }
 }
 
@@ -407,6 +472,7 @@ test "awslc: ES256, ES384, RS256, EdDSA E2E over web.auth.sql.PasskeyStore" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, web.auth.sql.PasskeyStore, crypto.awslc.Sys, crypto.awslc.Live } {
         web.auth.sql.migrate()?
         run_all_algs_e2e()?
+        run_challenge_binding_e2e()?
     }
 }
 
@@ -447,7 +513,10 @@ test "awslc: off-curve P-256 and P-384 keys and ceremony negative checks" {
         assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, cd_str("webauthn.create", ro.challenge, "https://example.com.evil"), good_att), 1100i64)) == .Err(.OriginMismatch)
         let co_cd = cd_str("webauthn.create", ro.challenge, "https://example.com", ",\"crossOrigin\":true")
         assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, co_cd, good_att), 1100i64)) == .Err(.CrossOriginRejected)
-        let _ = web.auth.verify_registration(rp, rch, reg_resp(cred_id, co_cd, good_att), 1100i64, web.auth.VerifyRegistrationOptions { allow_cross_origin: true })?
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, co_cd, good_att), 1100i64, web.auth.VerifyRegistrationOptions { allow_cross_origin: true, allowed_top_origins: ["https://parent.example"] })) == .Err(.CrossOriginRejected)
+        let co_top = cd_str("webauthn.create", ro.challenge, "https://example.com", ",\"crossOrigin\":true,\"topOrigin\":\"https://parent.example\"")
+        assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, co_top, good_att), 1100i64, web.auth.VerifyRegistrationOptions { allow_cross_origin: true })) == .Err(.CrossOriginRejected)
+        let _ = web.auth.verify_registration(rp, rch, reg_resp(cred_id, co_top, good_att), 1100i64, web.auth.VerifyRegistrationOptions { allow_cross_origin: true, allowed_top_origins: ["https://parent.example"] })?
 
         assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, good_rcd, att_none(auth_data_reg("other.com", 0x41u8, 0u32, aaguid, cred_id, cose_b))), 1100i64)) == .Err(.RpIdMismatch)
         assert (try web.auth.verify_registration(rp, rch, reg_resp(cred_id, good_rcd, att_none(auth_data_reg("example.com", 0x40u8, 0u32, aaguid, cred_id, cose_b))), 1100i64)) == .Err(.UserNotPresent)

@@ -380,7 +380,9 @@ priv fn map_crypto_key_err(e: crypto.Error) -> WebAuthnError {
 /// For P-256 and P-384, `crypto.p256`/`crypto.p384` `from_xy` only checks `x < p && y < p`;
 /// this probes `PublicKey.verify` with a well-formed `(r = 1, s = 1)` signature so the
 /// backend performs full on-curve and non-identity point validation and rejects off-curve
-/// keys at registration time.
+/// keys at registration time. For RS256, this probes `PublicKey.verify` with a dummy
+/// modulus-length signature so backends without RSA support (such as `crypto.Unaudited`)
+/// fail closed with `.UnsupportedAlgorithm` at registration time.
 pub fn validate_cose_key(key: CoseKey) needs { crypto.Crypto } fails { WebAuthnError } {
     match key {
         .Es256 { x, y } => {
@@ -410,6 +412,9 @@ pub fn validate_cose_key(key: CoseKey) needs { crypto.Crypto } fails { WebAuthnE
             if mod_len < RSA_MIN_MODULUS_BYTES || mod_len > RSA_MAX_MODULUS_BYTES {
                 fail .InvalidPublicKey
             }
+            let probe = Vec.filled<u8>(mod_len, 0u8)
+            probe[mod_len - 1u64] = 1u8
+            let _ = pk.verify(.Pkcs1v15, .Sha256, b"", probe) catch { err => fail map_crypto_key_err(err) }
         },
     }
 }

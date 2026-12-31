@@ -28,6 +28,9 @@ pub struct Challenge {
     pub hash_hex: str
     pub kind: ChallengeKind
     pub user_id: Option<str>
+    pub require_uv: bool = false
+    pub allow_credentials: Vec<str> = []
+    pub algorithms: Vec<i32> = []
     pub created_at_ms: i64
     pub expires_at_ms: i64
 }
@@ -40,6 +43,12 @@ impl std.Show for Challenge {
         std.Show.show(x.kind, mut s)
         s.push(", user_id: ")
         std.Show.show(x.user_id, mut s)
+        s.push(", require_uv: ")
+        std.Show.show(x.require_uv, mut s)
+        s.push(", allow_credentials: ")
+        std.Show.show(x.allow_credentials, mut s)
+        s.push(", algorithms: ")
+        std.Show.show(x.algorithms, mut s)
         s.push(", created_at_ms: ")
         std.Show.show(x.created_at_ms, mut s)
         s.push(", expires_at_ms: ")
@@ -87,12 +96,16 @@ pub fn Challenge.matches_bytes(c: Challenge, candidate: [u8]) -> bool {
     ct_eq(candidate, c.raw)
 }
 
-/// Projects `c` into a `StoredChallenge` containing only its SHA-256 `hash_hex`.
+/// Projects `c` into a `StoredChallenge` containing only its SHA-256 `hash_hex` and
+/// begin-time ceremony bindings.
 pub fn Challenge.to_stored(c: Challenge) -> StoredChallenge {
     StoredChallenge {
         hash_hex: c.hash_hex.clone(),
         kind: c.kind,
         user_id: c.user_id.clone(),
+        require_uv: c.require_uv,
+        allow_credentials: c.allow_credentials.clone(),
+        algorithms: c.algorithms.clone(),
         created_at_ms: c.created_at_ms,
         expires_at_ms: c.expires_at_ms,
     }
@@ -104,6 +117,9 @@ pub struct StoredChallenge {
     pub hash_hex: str
     pub kind: ChallengeKind
     pub user_id: Option<str>
+    pub require_uv: bool = false
+    pub allow_credentials: Vec<str> = []
+    pub algorithms: Vec<i32> = []
     pub created_at_ms: i64
     pub expires_at_ms: i64
 }
@@ -214,7 +230,8 @@ pub fn MemoryPasskeyStore.put_challenge(mut store: MemoryPasskeyStore, challenge
 }
 
 /// Atomically consumes a challenge matching `hash_hex` (constant-time scan) if unexpired
-/// at `now_ms`. Removes the matched entry even if expired so it cannot be reused.
+/// at `now_ms`. Removes the matched entry and prunes all entries expired at `now_ms`
+/// (`expires_at_ms <= now_ms`).
 pub fn MemoryPasskeyStore.consume_challenge(
     mut store: MemoryPasskeyStore,
     hash_hex: str,
@@ -223,16 +240,37 @@ pub fn MemoryPasskeyStore.consume_challenge(
     let next: Vec<StoredChallenge> = Vec.with_capacity(store.challenges.len())
     let found: Option<StoredChallenge> = .None
     for i in 0u64..store.challenges.len() {
-        if ct_eq_str(hash_hex, store.challenges[i].hash_hex) {
-            if !store.challenges[i].is_expired(now_ms) {
+        let matched = ct_eq_str(hash_hex, store.challenges[i].hash_hex)
+        let expired = store.challenges[i].is_expired(now_ms)
+        if matched {
+            if !expired {
                 found = .Some(store.challenges[i].clone())
             }
-        } else {
+        } else if !expired {
             next.push(store.challenges[i].clone())
         }
     }
     store.challenges = move next
     found
+}
+
+/// Deletes all stored challenges expired at `now_ms` (`expires_at_ms <= now_ms`), returning
+/// the number removed.
+pub fn MemoryPasskeyStore.delete_expired_challenges(
+    mut store: MemoryPasskeyStore,
+    now_ms: i64,
+) -> u64 {
+    let next: Vec<StoredChallenge> = Vec.with_capacity(store.challenges.len())
+    let removed: u64 = 0u64
+    for i in 0u64..store.challenges.len() {
+        if store.challenges[i].is_expired(now_ms) {
+            removed += 1u64
+        } else {
+            next.push(store.challenges[i].clone())
+        }
+    }
+    store.challenges = move next
+    removed
 }
 
 /// Inserts `passkey`, failing with `.DuplicateCredential` if `passkey.id` already exists
