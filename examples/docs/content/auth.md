@@ -1,7 +1,7 @@
 ---
 title: Auth & security
 nav: Auth and security
-description: Passwords, sessions, API tokens and sign-in with another service, with safe defaults.
+description: Passwords, passkeys, sessions, API tokens and sign-in with another service, with safe defaults.
 ---
 
 blood-web has the pieces of a sign-in system. You write the routes that put them together, and this page builds them in order. If a hosted login suits you better, skip to [signing in with another service](#signing-in-with-another-service).
@@ -17,10 +17,10 @@ blood-web has the pieces of a sign-in system. You write the routes that put them
 
 `web.auth.sql.Store` keeps sessions and tokens in your database. Everything below finds it there by itself. The table of users is yours.
 
-The three packages come on top of [the ones in the tutorial](/tutorial/#set-up). Only passwords need `crypto`, so leave it out if people [sign in with another service](#signing-in-with-another-service).
+The three packages come on top of [the ones in the tutorial](/tutorial/#set-up). Only passwords and passkeys need `crypto`, so leave it out if people [sign in with another service](#signing-in-with-another-service).
 
 > [!WARNING]
-> `crypto.Unaudited` is Blood's own cryptography, and no outside expert has checked it. Use it while you build. On a real site, add the `crypto.awslc` package with `allow_ffi: true` and provide `crypto.awslc.Sys` and `crypto.awslc.Live` instead. They call Amazon's AWS-LC library. The code that connects Blood to it is new and hasn't been audited either.
+> `crypto.Unaudited` is Blood's own cryptography, and no outside expert has checked it. Use it while you build. On a real site, use `crypto.awslc` instead, [as the passkeys below do](#passkeys). It calls Amazon's AWS-LC library. The code that connects Blood to it is new and hasn't been audited either.
 
 ## Passwords
 
@@ -100,6 +100,37 @@ They send it as `Authorization: Bearer notes_…`. The prefix makes a leaked tok
 
 `auth_error_response` answers 401 when it doesn't know who is asking and 403 when it knows and the answer is no.
 
+## Passkeys
+
+With a passkey, people sign in with their face, a fingerprint or a security key. The device signs a challenge from your server, so there is no password to guess, leak or forget.
+
+```blood sample=samples/passkey/main.blood#main tab=main
+```
+```blood sample=samples/passkey/package.blood#awslc tab=package.blood
+```
+
+> [!NOTE]
+> Passkeys need `crypto.awslc`, even while you develop. Phones and laptops sign with P-256 or RSA, and `crypto.Unaudited` refuses both.
+
+`web.auth.sql.PasskeyStore` keeps the passkeys in your database, in tables that `migrate` has already made. `PasskeyApi` is [`AuthApi`](#the-routes) with four more routes, and the comment above each function names its route. Signing in takes two requests, and so does adding a passkey. One asks for a challenge, and the other brings it back signed.
+
+```blood sample=samples/server/passkey.blood#sign-in tab="Sign in"
+```
+```blood sample=samples/server/passkey.blood#add tab="Add a passkey"
+```
+```blood sample=samples/server/passkey.blood#site tab=Settings
+```
+
+`id` is your domain. A passkey works only there, so changing the domain later makes all of them useless. While you develop, use `id: "localhost"` and `origins: ["http://localhost:8080"]`. A challenge works once and runs out after five minutes.
+
+In the browser, `c.passkey_get` opens the prompt and `sub.passkey` receives the answer:
+
+```blood sample=samples/ui/sign_in.blood#file
+```
+
+People add a passkey once they have signed in some other way. That button is the same island with `c.passkey_create` and the other two routes.
+
+To suggest a passkey right in the email field, give the field `autocomplete="username webauthn"`, ask for the challenge when the page opens and call `c.passkey_get(r.text(), .Conditional)`. For an account page, `web.auth.PasskeyStore` can list, rename and delete someone's passkeys.
 ## Signing in with another service
 
 This is OAuth 2.0 with PKCE. The visitor leaves with a secret that only this browser holds, and comes back with a code that works only together with it.
@@ -111,7 +142,7 @@ This is OAuth 2.0 with PKCE. The visitor leaves with a secret that only this bro
 ```blood sample=samples/server/oauth.blood#callback tab="Welcome them back"
 ```
 
-The reply holds an access token. Use it to ask the service who this is, then start a session as above.
+The reply holds an access token. Use it to ask the service who this is, then call `start_session` as above.
 
 ## Content security policy
 
@@ -132,4 +163,4 @@ To load an image or open a socket on another domain, write the policy yourself a
 
 - A limit on sign-in attempts. Nothing here slows down someone who tries a thousand passwords. Blood's `ratelimit` package can, but you have to call it.
 - Password reset and email confirmation.
-- Passkeys and two-factor codes.
+- A second step, such as a code from an authenticator app.

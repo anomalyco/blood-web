@@ -28,7 +28,7 @@ pub struct SignIn { pub email: str, pub password: str }
 
 priv const WEEK_MS: i64 = 604_800_000
 
-priv fn sign_in(req: http.Request) -> http.Response
+pub fn sign_in(req: http.Request) -> http.Response
     needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random }
     fails { web.auth.Error }
 {
@@ -37,11 +37,18 @@ priv fn sign_in(req: http.Request) -> http.Response
         .Err(refused) => return refused,
     }
     let user = check_password(form)?
+    start_session(user.id)?
+}
+
+pub fn start_session(user_id: str) -> http.Response
+    needs { web.auth.Store, std.sys.Clock, std.sys.Random }
+    fails { web.auth.Error }
+{
     let token = web.auth.mint_token(random(32)?)?
     let (id, now) = (new_id()?, now_ms())
     web.auth.Store.put_session(.{
         id,
-        user_id: user.id.clone(),
+        user_id: user_id.clone(),
         token_hash: token.hash_hex.clone(),
         scopes: ["notes:write"],
         created_at_ms: now,
@@ -153,7 +160,7 @@ pub layer AuthApi: http.App
 // docs:end routes
 
 // docs:start helpers
-priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { web.auth.Error } {
+pub fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { web.auth.Error } {
     std.sys.Random.bytes(n) catch { e => fail broken("${e}") }
 }
 
@@ -161,10 +168,10 @@ priv fn new_id() -> str needs { std.sys.Random } fails { web.auth.Error } {
     web.auth.base64url_encode(random(16)?)
 }
 
-priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 /// Something is wrong with the database, not with the visitor. The reply is a 500.
-priv fn broken(why: str) -> web.auth.Error { .StoreFailed(why.clone()) }
+pub fn broken(why: str) -> web.auth.Error { .StoreFailed(why.clone()) }
 // docs:end helpers
 
 test "sign in, clear the notes and sign out" {

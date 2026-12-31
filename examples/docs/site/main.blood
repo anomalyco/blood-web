@@ -52,6 +52,7 @@ priv fn as_app(code: str) -> str {
         .replace("samples.state.", "timer.")
         .replace("samples.views.", "bookings.")
         .replace("samples.server.auth.", "auth.")
+        .replace("samples.server.passkey.", "passkey.")
         .replace("samples.hot.", "timer.")
         .replace("samples.dev", "timer.dev")
         .replace("samples.site", "site")

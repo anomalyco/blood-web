@@ -27,7 +27,7 @@ blood-web is experimental. Names and behavior change from one commit to the next
 | --- | --- |
 | Published releases | [Add blood-web from its repository](/tutorial/#your-own-project). |
 | Cryptography that an outside expert has checked | Use [AWS-LC](/auth/#set-up) on a real site. |
-| Passkeys and two-factor codes | [Sign in with a service](/auth/#signing-in-with-another-service) that has them. |
+| Codes from an authenticator app | Use [passkeys](/auth/#passkeys), or [sign in with a service](/auth/#signing-in-with-another-service) that has them. |
 | Opening your site without a connection | [Synced rooms](/sync/#keep-changes-after-the-tab-closes) keep the data. The page itself needs a connection. |
 | A WebSocket server that reads, answers and broadcasts | Use a [live stream](/websockets/#live-streams) and send ordinary requests back. |
 | Merging two people's edits to one text | Save smaller pieces, such as one paragraph at a time. |

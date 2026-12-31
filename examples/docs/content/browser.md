@@ -92,6 +92,10 @@ One value can be up to 16 MB. To keep a [synced room](/sync/#keep-changes-after-
 
 `sticky: true` keeps the last value for islands that start later.
 
+## Passkeys
+
+`c.passkey_get` and `c.passkey_create` open the browser's own prompt, and `sub.passkey` receives the answer. The [auth page](/auth/#passkeys) shows them together with the server.
+
 ## Files
 
 ```blood sample=samples/ui/browser.blood#files

@@ -10,7 +10,7 @@ priv fn brotli_bytes(name: str) -> Option<u64> {
         "boot-slots" => .Some(6_531),
         "motion" => .Some(912),
         "net" => .Some(2_412),
-        "host" => .Some(10_589),
+        "host" => .Some(12_145),
         "worker" => .Some(13_230),
         "app-counter" => .Some(22_340),
         "slots-counter" => .Some(8_204),

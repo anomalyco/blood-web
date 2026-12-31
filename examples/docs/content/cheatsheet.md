@@ -18,6 +18,7 @@ Easy to get wrong:
 - `refresh` drops a request that's still on its way. You don't call `cancel` first.
 - `Mutation.receive` returns `true` only when the server saved it. An error of yours is in `error()`.
 - `serve` and `check_csrf` refuse a save without an `Origin` header, and so does `require` when it finds a cookie. Browsers send the header. `curl` and tests have to add it.
+- Passkeys need `crypto.awslc`. `crypto.Unaudited` refuses the signatures that phones and laptops make.
 - Validate before you write in `apply_push`. `.Refuse` doesn't undo what your function already saved.
 - Islands hydrate. They don't resume.
 
@@ -133,6 +134,17 @@ Keep the value in `State`, call `step` in `on` and `draw` in `draw`, with the sa
 ```blood api=pkg/web/http/rpc.blood#serve,serve_empty,RpcOptions
 ```
 ```blood api=pkg/web/http/auth.blood#require,RequireOptions,session_cookie_header
+```
+
+### Passkeys
+
+Both `begin_` functions return options and a challenge. Store the challenge, send the options, and pass the browser's answer to `finish_`.
+
+```blood sample=samples/server/passkey.blood#sign-in
+```
+```blood api=pkg/web/auth/webauthn.blood#begin_registration,finish_registration,begin_authentication,finish_authentication
+```
+```blood api=pkg/web/browser_passkey.blood#Cmds.passkey_create,Cmds.passkey_get,Cmds.passkey_abort,Cmds.passkey_available,Subs.passkey,PasskeyOutcome,PasskeyError
 ```
 
 ### A synced room
