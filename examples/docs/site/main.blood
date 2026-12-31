@@ -1,0 +1,143 @@
+/// Builds the docs site into `target/docs-dist/` (or the first argument). Run from the repo root.
+namespace docs.site
+
+priv const ROOT: str = "examples/docs"
+priv const REPO: str = "https://github.com/anomalyco/blood-web"
+
+@derive(Show)
+pub struct BuildError { pub why: str }
+
+/// Sidebar order. Each slug is a file in `content/`.
+priv fn groups() -> Vec<docs.Group> {
+    [
+        docs.Group { title: "Start here", slugs: ["index", "how-it-works", "tutorial"] },
+        docs.Group { title: "Building UI", slugs: ["views", "state", "islands", "components", "tap", "slots", "browser"] },
+        docs.Group { title: "Full-stack and data", slugs: ["rpc", "sync", "websockets", "auth"] },
+        docs.Group { title: "Deploy and reference", slugs: ["deploy", "limits"] },
+    ]
+}
+
+/// `pkg/...` paths read framework source; everything else lives next to this site.
+/// The tutorial's packages are named `tasks1` to `tasks6`, since a workspace can't hold six
+/// packages with one name. Readers write a single app, so they see `tasks`.
+priv fn source_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let full = if path.starts_with("pkg/") { path.clone() } else { "${ROOT}/${path}" }
+    let text: Option<str> = try std.sys.Fs.read_text(full)
+    let .Some(found) = text else { return .None }
+    if path.starts_with("samples/") { return .Some(as_app(found)) }
+    if !path.starts_with("tutorial/step") { return .Some(found) }
+    let step = path["tutorial/step".len()..("tutorial/step".len() + 1)]
+    .Some(found.replace("tasks${step}", "tasks"))
+}
+
+/// The samples live in packages of their own. On the page they read like parts of one app.
+priv fn as_app(code: str) -> str {
+    code
+        .replace("samples.sync.", "notes.")
+        .replace("samples.notes.", "notes.")
+        .replace("samples.intro.", "counter.")
+        .replace("samples.state.", "timer.")
+        .replace("samples.parts.", "tabs.")
+}
+
+priv fn load_pages(gs: [docs.Group]) -> Vec<docs.Page> needs { std.sys.Fs } fails { BuildError } {
+    let out: Vec<docs.Page> = []
+    for g in gs {
+        for slug in g.slugs {
+            let text = markdown(slug)?
+            let page = docs.parse(slug, text) catch { e => fail bad_page(e) }
+            out.push(move page)
+        }
+    }
+    out
+}
+
+/// One file from `content/` with its code and sizes filled in.
+priv fn markdown(slug: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    let .Some(raw) = source_file("content/${slug}.md") else {
+        fail BuildError { why: "missing content/${slug}.md" }
+    }
+    docs.expand(slug, raw, { path => source_file(path) }, { name => size_of(name) }) catch {
+        e => fail bad_page(e),
+    }
+}
+
+priv fn bad_page(e: docs.BadPage) -> BuildError {
+    BuildError { why: "${e.page}.md:${e.line}: ${e.why}" }
+}
+
+/// The tutorial shows step 4 and runs `demos/tasks`. A package with a `main` can't be a
+/// dependency, so the second is a copy of the first, and this keeps them the same.
+priv fn check_live_copy() needs { std.sys.Fs } fails { BuildError } {
+    let shown = source_file("tutorial/step4/tasks.blood") ?? ""
+    let live = source_file("demos/tasks/tasks.blood") ?? ""
+    if live.replace("demo.tasks", "tasks") != shown {
+        fail BuildError { why: "demos/tasks/tasks.blood no longer matches tutorial/step4/tasks.blood" }
+    }
+}
+
+priv fn build(out_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let out = web.build.Site.new(out_dir)
+    out.clean = true
+    out.public_dir = "${ROOT}/site/public"
+
+    let css = out.add_asset("docs.css", "${ROOT}/site/styles.css")?
+    let search = out.add_asset("search.wasm", "target/docs-search.wasm")?
+    let app = out.add_asset("counter-app.wasm", "target/demo-app.wasm")?
+    let slots = out.add_asset("counter-slots.wasm", "target/demo-slots.wasm")?
+    let tasks = out.add_asset("tasks.wasm", "target/demo-tasks.wasm")?
+    let kit = out.add_asset("kit.wasm", "target/demo-kit.wasm")?
+    let kit_css = out.add_asset_bytes("ui.css", std.bytes.of_str(web.ui.stylesheet()))
+
+    check_live_copy()?
+    let gs = groups()
+    let pages = load_pages(gs)?
+    let index = out.add_asset_bytes("search.bin", web.encode(docs.Index.build(pages)))
+
+    let site = docs.Site {
+        name: "blood-web",
+        description: "Build websites and full-stack apps in Blood.",
+        repo: REPO,
+        groups: move gs,
+        assets: [
+            ("search", search), ("index", index),
+            ("demo-app", app), ("demo-slots", slots), ("demo-tasks", tasks),
+            ("demo-kit", kit), ("ui-css", kit_css),
+        ],
+        figure: draw_figure,
+    }
+    let chrome = docs.Chrome { stylesheet: css, tail: draw_search }
+
+    for i in 0..pages.len() {
+        let page = pages[i]
+        docs.with_head(site, page, chrome.stylesheet) { head =>
+            out.add_page(page.url(), head) { v => docs.draw_page(site, pages, i, chrome, mut v) }
+        }
+        out.add_raw("${page.slug}.md", page.markdown)
+    }
+    out.add_raw("llms.txt", docs.llms_txt(site, pages, markdown("cheatsheet")?))
+    out.build()?.format_table()
+}
+
+/// The search island. `.Idle`, because an island has to be awake to hear Cmd+K.
+priv fn draw_search(site: docs.Site, mut v: web.View<()>) {
+    let src = site.asset("search")
+    v.mount(docs.search.app(site.asset("index")), src: src, boot: .Idle)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let sizes = build(if args.is_empty() { "target/docs-dist" } else { args[0] }) catch {
+            BuildError { why } => return stop(why),
+            std.sys.IoError { path, kind } => return stop("${path}: ${kind}"),
+        }
+        std.sys.Stdio.write_out(sizes) catch { e => return stop("can't print the sizes: ${e}") }
+        0
+    }
+}
+
+priv fn stop(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}

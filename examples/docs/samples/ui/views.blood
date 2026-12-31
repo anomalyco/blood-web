@@ -1,0 +1,153 @@
+/// Examples for the Views page.
+namespace samples.views
+
+// docs:start card
+pub struct Task { pub title: str, pub done: bool }
+
+/// A component is a function that takes a view and draws into it.
+pub fn task_card(t: Task, mut v: web.View<()>) {
+    v.section(class: "card") { v =>
+        v.h2 { v => v.text(t.title) }
+        v.p { v => v.text(if t.done { "Finished" } else { "Still to do" }) }
+    }
+}
+// docs:end card
+
+// docs:start control
+pub fn task_list(tasks: [Task], mut v: web.View<()>) {
+    if tasks.is_empty() {
+        v.p { v => v.text("Nothing to do.") }
+        return
+    }
+    v.ul { v =>
+        for t in tasks {
+            v.li { v => v.text(t.title) }
+        }
+    }
+}
+// docs:end control
+
+// docs:start elements
+pub fn elements(n: u64, mut v: web.View<()>) {
+    v.section(id: "news", class: "card") { v => //!hl
+        v.h2 { v => v.text("Latest") }
+    }
+    v.cls("div", "row row-${n}") { v => v.text("One class, any tag") } //!hl
+    v.cls_text("p", "note", "One class and only text inside") //!hl
+    v.el("dialog", id: "help", label: "Help") { v => //!hl
+        v.attr("closedby", "any")
+        v.text("Any tag, any attribute")
+    }
+    v.void_tag("hr") //!hl
+}
+// docs:end elements
+
+// docs:start links
+pub fn actions(id: u64, mut v: web.View<Msg>) {
+    v.link("/tasks/${id}") { v => v.text("Open") }
+    v.button("done", "Mark done", .Done(id), label: "Mark this task done")
+    v.button_with("remove", .Remove(id), class: "danger") { v =>
+        v.span(class: "icon", decorative: true) { v => v.text("×") }
+        v.text("Remove")
+    }
+}
+// docs:end links
+
+pub enum Msg {
+    Done(u64)
+    Remove(u64)
+    Title(str)
+    Name(str)
+    Email(str)
+    News(bool)
+    Save(web.Form)
+}
+
+// docs:start fields
+pub fn settings(name: str, email: str, news: bool, mut v: web.View<Msg>) {
+    v.label { v =>
+        v.text("Name")
+        v.field("name", "Name", name, required: true) { move text => .Name(text) }
+    }
+    v.label { v =>
+        v.text("Email")
+        v.field("email", "Email", email, kind: .Email) { move text => .Email(text) }
+    }
+    v.label { v =>
+        v.checkbox("news", "Send me news", news, { on => .News(on) })
+        v.text("Send me news")
+    }
+}
+// docs:end fields
+
+// docs:start form
+pub fn add_task(draft: str, mut v: web.View<Msg>) {
+    v.form("add", "/tasks", { move form => .Save(form) }) { v =>
+        v.label { v =>
+            v.text("Task")
+            v.field("title", "Task", draft, required: true) { move t => .Title(t) }
+        }
+        v.submit("Add")
+    }
+}
+// docs:end form
+
+// docs:start svg
+pub fn check_icon(mut v: web.View<()>) {
+    v.el("svg", class: "icon", decorative: true) { v =>
+        v.attr("viewBox", "0 0 16 16")
+        v.tag("path") { v => v.attr("d", "M3 8.5l3 3 7-7") }
+    }
+}
+// docs:end svg
+
+// docs:start document
+pub fn home() -> str {
+    let head = web.Head {
+        title: "Tasks",
+        description: "A small task list.",
+        styles: ["/app.css"],
+        icons: web.Icons { svg: "/favicon.svg" },
+        manifest: "/app.webmanifest",
+    }
+    web.page(head) { v =>
+        v.main { v =>
+            v.h1 { v => v.text("Tasks") }
+        }
+    }
+}
+// docs:end document
+
+// docs:start safety
+pub fn safety(mut v: web.View<()>) {
+    v.text("<script>alert(1)</script>")
+    v.link("javascript:alert(1)") { v => v.text("Bad link") }
+    v.p { v => v.attr("onclick", "alert(1)") }
+}
+// docs:end safety
+
+// docs:start trusted
+pub fn article(markup: str, mut v: web.View<()>) {
+    v.html(web.Html.trusted(markup))
+}
+// docs:end trusted
+
+// docs:start classname
+pub fn row(n: u64, mut v: web.View<()>) {
+    v.li(id: "latest") { v =>
+        v.class("row-${n}")
+        v.text("Both a computed class and an id")
+    }
+}
+// docs:end classname
+
+test "safety escapes text and drops scripts" {
+    let html = web.render_html { v => safety(mut v) }
+    assert html == "&lt;script&gt;alert(1)&lt;/script&gt;<a>Bad link</a><p></p>"
+}
+
+test "elements carry their classes" {
+    let html = web.render_html { v => elements(3, mut v) }
+    assert html.contains("<div class=\"row row-3\">One class, any tag</div>")
+    assert html.contains("<p class=\"note\">One class and only text inside</p>")
+}

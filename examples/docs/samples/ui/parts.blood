@@ -1,0 +1,92 @@
+/// Lists, local state, memo and splitting for the State page.
+namespace samples.parts
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Task { pub id: u64, pub title: str, pub rev: u64 }
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct State { pub tasks: web.Keyed<u64, Task>, pub filter: Filter }
+
+pub enum Msg {
+    Remove(u64)
+    Filter(FilterMsg)
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _c: web.Cmds<Msg>) {
+    match move msg {
+        .Remove(id) => { let _ = s.tasks.remove(id) },
+        .Filter(m) => on_filter(mut s.filter, move m),
+    }
+}
+
+// docs:start each
+pub fn draw_tasks(tasks: [Task], mut v: web.View<Msg>) {
+    v.ul { v =>
+        v.each(tasks, { t => "${t.id}" }) { t, v =>
+            v.li { v =>
+                v.text(t.title)
+                v.button("remove", "Remove", .Remove(t.id))
+            }
+        }
+    }
+}
+// docs:end each
+
+// docs:start keyed
+pub fn rename(mut tasks: web.Keyed<u64, Task>, id: u64, title: str) {
+    tasks.edit(id) { t => t.title = title.clone() }
+    tasks.upsert(9, Task { id: 9, title: "New task", rev: 1 })
+    let _ = tasks.remove(4)
+}
+// docs:end keyed
+
+// docs:start local
+pub fn draw_help(mut v: web.View<Msg>) {
+    let open = v.local("open", false)
+    v.el("button") { v =>
+        v.on_local(web.CLICK, open) { on, _ => on = !on }
+        v.text(if open.value { "Hide help" } else { "Show help" })
+    }
+    if open.value { v.p { v => v.text("Press N for a new task.") } }
+}
+// docs:end local
+
+// docs:start memo
+pub fn draw_row(t: Task, mut v: web.View<Msg>) {
+    v.memo(t.id, t.rev) { v =>
+        v.li { v => v.text(t.title) }
+    }
+}
+// docs:end memo
+
+// docs:start lift
+@derive(Eq, Show, Default, web.Wire)
+pub struct Filter { pub text: str }
+
+pub enum FilterMsg { Type(str), Clear }
+
+pub fn on_filter(mut f: Filter, move msg: FilterMsg) {
+    match move msg {
+        .Type(text) => f.text = move text,
+        .Clear => f.text = "",
+    }
+}
+
+/// Works inside any app: `lift` wraps a filter message in the caller's own message.
+pub fn draw_filter<M>(f: Filter, mut v: web.View<M>, lift: (move FilterMsg) -> M) {
+    v.field("filter", "Filter", f.text) { move text => lift(.Type(move text)) }
+    v.button("clear", "Clear", lift(.Clear))
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    draw_filter(s.filter, mut v, { move m => .Filter(move m) })
+}
+// docs:end lift
+
+pub fn app() -> web.App<State, Msg> { web.App.new("tasks", draw, on) }
+
+test "filter messages reach the child" {
+    let t = web.TestApp.new(app(), ())?
+    t.send(.Filter(.Type("milk")))
+    assert t.state().filter.text == "milk"
+}
