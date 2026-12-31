@@ -728,3 +728,36 @@ test "webauthn: MemoryPasskeyStore prunes expired challenges during consume_chal
     assert store.delete_expired_challenges(7000i64) == 1u64
     assert store.consume_challenge(c_live2.hash_hex, 1100i64) is .None
 }
+
+test "webauthn: RegistrationResponse and AuthenticationResponse decode browser L2/L3 JSON" {
+    let reg_json = "{\"id\":\"-__-\",\"rawId\":\"-__-\",\"type\":\"public-key\",\"authenticatorAttachment\":\"platform\",\"clientExtensionResults\":{},\"response\":{\"clientDataJSON\":\"YQ\",\"attestationObject\":\"AQIDBA\",\"transports\":[\"internal\",\"hybrid\"]}}"
+    let reg = std.json.decode<RegistrationResponse>(reg_json)?
+    assert reg == RegistrationResponse {
+        id: "-__-",
+        raw_id: .Some("-__-"),
+        cred_type: "public-key",
+        response: AuthenticatorAttestationResponse {
+            client_data_json: "YQ",
+            attestation_object: "AQIDBA",
+            transports: ["internal", "hybrid"],
+        },
+    }
+
+    let auth_json = "{\"id\":\"-__-\",\"rawId\":\"-__-\",\"type\":\"public-key\",\"authenticatorAttachment\":\"platform\",\"clientExtensionResults\":{},\"response\":{\"clientDataJSON\":\"YQ\",\"authenticatorData\":\"AQI\",\"signature\":\"-__-\",\"userHandle\":\"YQ\"}}"
+    let auth = std.json.decode<AuthenticationResponse>(auth_json)?
+    assert auth == AuthenticationResponse {
+        id: "-__-",
+        raw_id: .Some("-__-"),
+        cred_type: "public-key",
+        response: AuthenticatorAssertionResponse {
+            client_data_json: "YQ",
+            authenticator_data: "AQI",
+            signature: "-__-",
+            user_handle: .Some("YQ"),
+        },
+    }
+
+    let auth_no_uh = "{\"id\":\"YQ\",\"rawId\":\"YQ\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"YQ\",\"authenticatorData\":\"YQ\",\"signature\":\"YQ\"}}"
+    let auth2 = std.json.decode<AuthenticationResponse>(auth_no_uh)?
+    assert auth2.response.user_handle is .None
+}

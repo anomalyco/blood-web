@@ -7076,4 +7076,428 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
   }
 }
 
-console.log("ok: test-v4.mjs (42/42 groups passed)");
+// ── 43. blood-host: HC_WEBAUTHN (36) -> HK_WEBAUTHN_REPLY (45) passkeys ──
+{
+  const { createHost } = await import("./blood-host.js");
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const mkW = () => {
+    const buf = [];
+    const push = (u8) => { for (const b of u8) buf.push(b); };
+    const api = {
+      u8(v) { buf.push(v & 255); return api; },
+      u32(v) { const a = new Uint8Array(4); new DataView(a.buffer).setUint32(0, v >>> 0, true); push(a); return api; },
+      u64(v) { const a = new Uint8Array(8); new DataView(a.buffer).setBigUint64(0, BigInt(v), true); push(a); return api; },
+      bytes(u8) { api.u32(u8.byteLength); push(u8); return api; },
+      str(s) { return api.bytes(te.encode(s)); },
+      done() { return new Uint8Array(buf); },
+    };
+    return api;
+  };
+  const decodePk = (u8) => {
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    let p = 0;
+    const id = dv.getBigUint64(p, true); p += 8;
+    const status = u8[p++];
+    const readStr = () => {
+      const n = dv.getUint32(p, true); p += 4;
+      const s = td.decode(u8.subarray(p, p + n)); p += n;
+      return s;
+    };
+    let out = { id, status };
+    if (status === 0) out.json = readStr();
+    else if (status === 6) out.msg = readStr();
+    else if (status === 7) {
+      const f = u8[p++];
+      out.avail = { supported: !!(f & 1), platform: !!(f & 2), conditional: !!(f & 4), raw: f };
+    } else if (status < 1 || status > 5) {
+      throw new Error(`unexpected HK_WEBAUTHN_REPLY status ${status}`);
+    }
+    assert.equal(p, u8.byteLength, "no trailing bytes in HK_WEBAUTHN_REPLY");
+    return out;
+  };
+  const flush = async (n = 12) => {
+    for (let i = 0; i < n; i++) await Promise.resolve();
+  };
+  const domErr = (name, message = name) => Object.assign(new Error(message), { name });
+  const cmdCreate = (id, json) => mkW().u8(1).u64(id).str(json).done();
+  const cmdGet = (id, json, med = 0) => mkW().u8(2).u64(id).str(json).u8(med).done();
+  const cmdAbort = (id) => mkW().u8(3).u64(id).done();
+  const cmdAvail = (id) => mkW().u8(4).u64(id).done();
+  const cmdInvalid = (id) => mkW().u8(255).u64(id).done();
+
+  const origPkc = Object.getOwnPropertyDescriptor(globalThis, "PublicKeyCredential");
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const origSec = Object.getOwnPropertyDescriptor(globalThis, "isSecureContext");
+  const setGlobal = (k, desc) => Object.defineProperty(globalThis, k, { configurable: true, ...desc });
+  const restoreGlobal = (k, desc) => {
+    if (desc) Object.defineProperty(globalThis, k, desc);
+    else delete globalThis[k];
+  };
+  const mkHost = () => {
+    const sent = [];
+    const ctrl = { gen: 1, mounted: true };
+    const hx = createHost({
+      root: {},
+      nodeByKey: () => null,
+      isMounted: () => ctrl.mounted,
+      isCurrentGen: (g) => g === ctrl.gen,
+      sendHost: (kind, key, pl) => sent.push({ kind, key, pl: pl.slice() }),
+    });
+    return { hx, sent, ctrl };
+  };
+
+  try {
+    // 43a. Missing PublicKeyCredential -> Unsupported (and available returns all-false).
+    delete globalThis.PublicKeyCredential;
+    setGlobal("navigator", { value: {}, writable: true });
+    setGlobal("isSecureContext", { value: true, writable: true });
+    {
+      const { hx, sent } = mkHost();
+      const run = async (frame) => {
+        sent.length = 0;
+        hx.exec(36, frame, 1);
+        assert.equal(sent.length, 0, "HK_WEBAUTHN_REPLY must never fire synchronously");
+        await flush();
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].kind, 45);
+        assert.equal(sent[0].key, "");
+        return decodePk(sent[0].pl);
+      };
+      assert.deepEqual(await run(cmdCreate(1n, '{"challenge":"AQ"}')), { id: 1n, status: 2 });
+      assert.deepEqual(await run(cmdGet(2n, '{"challenge":"AQ"}', 1)), { id: 2n, status: 2 });
+      assert.deepEqual(await run(cmdAvail(3n)), {
+        id: 3n, status: 7, avail: { supported: false, platform: false, conditional: false, raw: 0 },
+      });
+    }
+
+    // 43b. Native WebAuthn L3 (parse*FromJSON + toJSON), mediation, available, errors, and caps.
+    const calls = [];
+    let nextCreate = null;
+    let nextGet = null;
+    let platAvail = true;
+    let condAvail = true;
+    const l3Pkc = {
+      parseCreationOptionsFromJSON(raw) { calls.push(["parseCreate", raw]); return { parsed: "create", raw }; },
+      parseRequestOptionsFromJSON(raw) { calls.push(["parseGet", raw]); return { parsed: "get", raw }; },
+      isUserVerifyingPlatformAuthenticatorAvailable() { return Promise.resolve(platAvail); },
+      isConditionalMediationAvailable() { return Promise.resolve(condAvail); },
+    };
+    const creds = {
+      create(opts) { calls.push(["create", opts]); return nextCreate(opts); },
+      get(opts) { calls.push(["get", opts]); return nextGet(opts); },
+    };
+    setGlobal("PublicKeyCredential", { value: l3Pkc, writable: true });
+    setGlobal("navigator", { value: { credentials: creds }, writable: true });
+
+    {
+      const { hx, sent } = mkHost();
+      const run = async (frame) => {
+        sent.length = 0;
+        hx.exec(36, frame, 1);
+        assert.equal(sent.length, 0, "HK_WEBAUTHN_REPLY must never fire synchronously");
+        await flush();
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].kind, 45);
+        assert.equal(sent[0].key, "");
+        return decodePk(sent[0].pl);
+      };
+
+      // Insecure context -> Unsupported even when globals exist.
+      setGlobal("isSecureContext", { value: false, writable: true });
+      assert.deepEqual(await run(cmdCreate(10n, '{"challenge":"AQ"}')), { id: 10n, status: 2 });
+      assert.deepEqual(await run(cmdAvail(11n)), {
+        id: 11n, status: 7, avail: { supported: false, platform: false, conditional: false, raw: 0 },
+      });
+      setGlobal("isSecureContext", { value: true, writable: true });
+
+      // available: both true, then platform-only.
+      assert.deepEqual(await run(cmdAvail(12n)), {
+        id: 12n, status: 7, avail: { supported: true, platform: true, conditional: true, raw: 7 },
+      });
+      condAvail = false;
+      assert.deepEqual(await run(cmdAvail(13n)), {
+        id: 13n, status: 7, avail: { supported: true, platform: true, conditional: false, raw: 3 },
+      });
+
+      // Native L3 create (with > MAX_SAFE_INTEGER u64 reqId).
+      const bigId = 0xffff_ffff_ffff_ff01n;
+      const l3Reg = { id: "AQID", rawId: "AQID", type: "public-key", response: { clientDataJSON: "e30", attestationObject: "oA" } };
+      nextCreate = async () => ({ toJSON: () => l3Reg });
+      calls.length = 0;
+      const rCreate = await run(cmdCreate(bigId, '{"challenge":"AQ","rp":{"id":"example.com","name":"Ex"}}'));
+      assert.equal(rCreate.id, bigId);
+      assert.equal(rCreate.status, 0);
+      assert.deepEqual(JSON.parse(rCreate.json), l3Reg);
+      assert.equal(calls[0][0], "parseCreate");
+      assert.equal(calls[1][0], "create");
+      assert.equal(calls[1][1].publicKey.parsed, "create");
+      assert.ok(calls[1][1].signal instanceof AbortSignal);
+
+      // Native L3 get with all mediation modes (including "conditional").
+      const l3Auth = { id: "AQID", rawId: "AQID", type: "public-key", response: { clientDataJSON: "e30", authenticatorData: "AA", signature: "BB" } };
+      nextGet = async () => ({ toJSON: () => l3Auth });
+      for (const [code, label] of [[0, "optional"], [1, "conditional"], [2, "required"], [3, "silent"]]) {
+        calls.length = 0;
+        const rg = await run(cmdGet(20n + BigInt(code), '{"challenge":"Ag"}', code));
+        assert.equal(rg.status, 0);
+        assert.deepEqual(JSON.parse(rg.json), l3Auth);
+        assert.equal(calls[0][0], "parseGet");
+        assert.equal(calls[1][1].mediation, label);
+      }
+
+      // null credential (e.g. silent mediation miss) -> Cancelled.
+      nextGet = async () => null;
+      assert.deepEqual(await run(cmdGet(30n, '{"challenge":"Ag"}', 3)), { id: 30n, status: 1 });
+
+      // Error mapping.
+      for (const [name, want] of [
+        ["NotAllowedError", 1],
+        ["AbortError", 1],
+        ["InvalidStateError", 3],
+        ["SecurityError", 4],
+        ["TypeError", 5],
+        ["EncodingError", 5],
+      ]) {
+        nextCreate = async () => { throw domErr(name, "boom"); };
+        assert.deepEqual(await run(cmdCreate(40n, '{"challenge":"AQ"}')), { id: 40n, status: 0 + want });
+      }
+      nextCreate = async () => { throw domErr("NotSupportedError", "no alg"); };
+      assert.deepEqual(await run(cmdCreate(41n, '{"challenge":"AQ"}')), {
+        id: 41n, status: 6, msg: "NotSupportedError: no alg",
+      });
+
+      // Bad JSON, PK_OP_INVALID, invalid mediation, oversized options (> 64 KiB), oversized response (> 128 KiB).
+      assert.deepEqual(await run(cmdCreate(50n, "{bad")), { id: 50n, status: 5 });
+      assert.deepEqual(await run(cmdCreate(51n, "[]")), { id: 51n, status: 5 });
+      assert.deepEqual(await run(cmdInvalid(52n)), { id: 52n, status: 5 });
+      assert.deepEqual(await run(cmdGet(53n, '{"challenge":"AQ"}', 9)), { id: 53n, status: 5 });
+      assert.deepEqual(await run(cmdCreate(54n, "x".repeat(65_537))), { id: 54n, status: 5 });
+      nextCreate = async () => ({ toJSON: () => ({ id: "a".repeat(131_072), response: { clientDataJSON: "e30", attestationObject: "oA" } }) });
+      const rBig = await run(cmdCreate(55n, '{"challenge":"AQ"}'));
+      assert.equal(rBig.status, 6);
+      assert.match(rBig.msg, /too large/);
+
+      // Throwing or incomplete toJSON() (e.g. password-manager extension wrapper) falls back to manual encoder.
+      nextCreate = async () => ({
+        id: "YQ",
+        rawId: new Uint8Array([97]).buffer,
+        type: "public-key",
+        toJSON() { throw new TypeError("Illegal invocation"); },
+        response: {
+          clientDataJSON: new Uint8Array([97]).buffer,
+          attestationObject: new Uint8Array([1, 2, 3, 4]).buffer,
+          getTransports: () => ["internal"],
+        },
+      });
+      const rThrow = await run(cmdCreate(56n, '{"challenge":"AQ"}'));
+      assert.equal(rThrow.status, 0);
+      assert.deepEqual(JSON.parse(rThrow.json), {
+        id: "YQ", rawId: "YQ", type: "public-key",
+        response: { clientDataJSON: "YQ", attestationObject: "AQIDBA", transports: ["internal"] },
+        clientExtensionResults: {},
+      });
+
+      // Post-ceremony serialization failure reports status 6 (Failed), never 5 (InvalidOptions).
+      nextCreate = async () => ({
+        id: "YQ",
+        toJSON() { throw new TypeError("Illegal invocation"); },
+        response: {},
+      });
+      const rSerFail = await run(cmdCreate(57n, '{"challenge":"AQ"}'));
+      assert.equal(rSerFail.status, 6);
+
+      // L3 parseCreationOptionsFromJSON throwing EncodingError maps to status 5 (InvalidOptions).
+      const origParse = globalThis.PublicKeyCredential.parseCreationOptionsFromJSON;
+      globalThis.PublicKeyCredential.parseCreationOptionsFromJSON = () => { throw domErr("EncodingError", "bad b64"); };
+      try {
+        assert.deepEqual(await run(cmdCreate(58n, '{"challenge":"!!!"}')), { id: 58n, status: 5 });
+      } finally {
+        globalThis.PublicKeyCredential.parseCreationOptionsFromJSON = origParse;
+      }
+
+      // User-initiated abort cancels in-flight conditional get via AbortController.
+      let seenSignal = null;
+      nextGet = (opts) => new Promise((_resolve, reject) => {
+        seenSignal = opts.signal;
+        opts.signal.addEventListener("abort", () => reject(domErr("AbortError", "aborted")));
+      });
+      sent.length = 0;
+      hx.exec(36, cmdGet(60n, '{"challenge":"AQ"}', 1), 1);
+      assert.equal(seenSignal.aborted, false);
+      hx.exec(36, cmdAbort(60n), 1);
+      assert.equal(seenSignal.aborted, true);
+      await flush();
+      assert.equal(sent.length, 1);
+      assert.deepEqual(decodePk(sent[0].pl), { id: 60n, status: 1 });
+      // Aborting an unknown id is a safe no-op.
+      sent.length = 0;
+      hx.exec(36, cmdAbort(999n), 1);
+      await flush();
+      assert.equal(sent.length, 0);
+    }
+
+    // 43c. L2 base64url fallback (no parse*FromJSON, no cred.toJSON) matching web.auth JSON shapes.
+    setGlobal("PublicKeyCredential", { value: {}, writable: true });
+    {
+      const { hx, sent } = mkHost();
+      const run = async (frame) => {
+        sent.length = 0;
+        hx.exec(36, frame, 1);
+        await flush();
+        assert.equal(sent.length, 1);
+        return decodePk(sent[0].pl);
+      };
+
+      // Bytes [0xfb, 0xff, 0xfe] -> unpadded base64url "-__-" (tests '-', '_', and no '=' padding).
+      const special = new Uint8Array([0xfb, 0xff, 0xfe]);
+      const oneByte = new Uint8Array([0x61]); // "YQ" (would be "YQ==" if padded)
+      const regOpts = {
+        rp: { id: "example.com", name: "Example" },
+        user: { id: "YQ", name: "alice", displayName: "Alice" },
+        challenge: "-__-",
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        timeout: 60000,
+        excludeCredentials: [{ type: "public-key", id: "AQID", transports: ["internal"] }],
+        authenticatorSelection: { residentKey: "preferred", requireResidentKey: false, userVerification: "preferred" },
+        attestation: "none",
+      };
+      let gotCreateOpts = null;
+      nextCreate = async (opts) => {
+        gotCreateOpts = opts;
+        return {
+          id: "-__-",
+          rawId: special.buffer,
+          type: "public-key",
+          authenticatorAttachment: "platform",
+          response: {
+            clientDataJSON: oneByte.buffer,
+            attestationObject: new Uint8Array([1, 2, 3, 4]).buffer, // "AQIDBA"
+            getTransports: () => ["internal", "hybrid"],
+          },
+        };
+      };
+      const rc = await run(cmdCreate(70n, JSON.stringify(regOpts)));
+      assert.equal(rc.status, 0);
+      assert.deepEqual(gotCreateOpts.publicKey.challenge, special);
+      assert.deepEqual(gotCreateOpts.publicKey.user.id, oneByte);
+      assert.deepEqual(gotCreateOpts.publicKey.excludeCredentials[0].id, new Uint8Array([1, 2, 3]));
+      assert.deepEqual(JSON.parse(rc.json), {
+        id: "-__-",
+        rawId: "-__-",
+        type: "public-key",
+        authenticatorAttachment: "platform",
+        response: {
+          clientDataJSON: "YQ",
+          attestationObject: "AQIDBA",
+          transports: ["internal", "hybrid"],
+        },
+        clientExtensionResults: {},
+      });
+
+      const authOpts = {
+        challenge: "YQ",
+        timeout: 60000,
+        rpId: "example.com",
+        allowCredentials: [{ type: "public-key", id: "-__-" }],
+        userVerification: "preferred",
+      };
+      let gotGetOpts = null;
+      nextGet = async (opts) => {
+        gotGetOpts = opts;
+        return {
+          id: "-__-",
+          rawId: special.buffer,
+          type: "public-key",
+          authenticatorAttachment: null,
+          response: {
+            clientDataJSON: oneByte.buffer,
+            authenticatorData: new Uint8Array([1, 2]).buffer, // "AQI"
+            signature: special.buffer,
+            userHandle: oneByte.buffer,
+          },
+        };
+      };
+      const rg = await run(cmdGet(71n, JSON.stringify(authOpts), 0));
+      assert.equal(rg.status, 0);
+      assert.deepEqual(gotGetOpts.publicKey.challenge, oneByte);
+      assert.deepEqual(gotGetOpts.publicKey.allowCredentials[0].id, special);
+      assert.deepEqual(JSON.parse(rg.json), {
+        id: "-__-",
+        rawId: "-__-",
+        type: "public-key",
+        response: {
+          clientDataJSON: "YQ",
+          authenticatorData: "AQI",
+          signature: "-__-",
+          userHandle: "YQ",
+        },
+        clientExtensionResults: {},
+      });
+
+      // userHandle: null is omitted; padded/invalid base64url in options -> InvalidOptions.
+      nextGet = async () => ({
+        id: "YQ",
+        rawId: oneByte.buffer,
+        type: "public-key",
+        response: {
+          clientDataJSON: oneByte.buffer,
+          authenticatorData: oneByte.buffer,
+          signature: oneByte.buffer,
+          userHandle: null,
+        },
+      });
+      const rg2 = await run(cmdGet(72n, '{"challenge":"YQ"}', 0));
+      assert.equal("userHandle" in JSON.parse(rg2.json).response, false);
+      assert.deepEqual(await run(cmdGet(73n, '{"challenge":"YQ=="}', 0)), { id: 73n, status: 5 });
+      assert.deepEqual(await run(cmdGet(74n, '{"challenge":"a"}', 0)), { id: 74n, status: 5 });
+      assert.deepEqual(await run(cmdCreate(75n, '{"challenge":"YQ"}')), { id: 75n, status: 5 });
+
+      // L2 available with missing static probe methods -> supported: true, platform/conditional: false.
+      assert.deepEqual(await run(cmdAvail(76n)), {
+        id: 76n, status: 7, avail: { supported: true, platform: false, conditional: false, raw: 1 },
+      });
+    }
+
+    // 43d. Island close (stop), HMR teardown (stopSubs), and stale gen abort pending & suppress replies.
+    {
+      const { hx, sent } = mkHost();
+      const signals = [];
+      let resolveLate;
+      nextGet = (opts) => new Promise((resolve, reject) => {
+        signals.push(opts.signal);
+        resolveLate = resolve;
+        opts.signal.addEventListener("abort", () => reject(domErr("AbortError")));
+      });
+      hx.exec(36, cmdGet(80n, '{"challenge":"YQ"}', 1), 1);
+      hx.stopSubs(); // HMR teardown (even without bumping gen)
+      assert.equal(signals[0].aborted, true);
+      resolveLate?.(null);
+      await flush();
+      assert.equal(sent.length, 0, "no reply delivered after stopSubs()");
+
+      hx.exec(36, cmdGet(81n, '{"challenge":"YQ"}', 1), 1);
+      hx.stop(); // island close
+      assert.equal(signals[1].aborted, true);
+      await flush();
+      assert.equal(sent.length, 0, "no reply delivered after stop()");
+    }
+    {
+      const { hx, sent, ctrl } = mkHost();
+      let resolveGet;
+      nextGet = () => new Promise((resolve) => { resolveGet = resolve; });
+      hx.exec(36, cmdGet(82n, '{"challenge":"YQ"}', 0), 1);
+      ctrl.gen = 2;
+      resolveGet({ toJSON: () => ({ id: "YQ" }) });
+      await flush();
+      assert.equal(sent.length, 0, "no reply delivered for stale gen");
+      hx.stop();
+    }
+  } finally {
+    restoreGlobal("PublicKeyCredential", origPkc);
+    restoreGlobal("navigator", origNav);
+    restoreGlobal("isSecureContext", origSec);
+  }
+}
+
+console.log("ok: test-v4.mjs (43/43 groups passed)");

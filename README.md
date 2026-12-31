@@ -42,7 +42,7 @@ Measured Dec 31, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.29`, `--opt z --lto f
 | `blood-boot.min.js` | Tier 2 dev/HMR (boot + core + HMR swap + `bw:trace`) | 34,665 B | 12,747 B | **11,391 B** |
 | `blood-motion.min.js` | Lazy, when an island uses motion | 2,283 B | 1,019 B | **912 B** |
 | `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes/timers | 6,809 B | 2,712 B | **2,412 B** |
-| `blood-host.min.js` | Lazy, when an island uses browser hooks/observers | 33,389 B | 11,769 B | **10,589 B** |
+| `blood-host.min.js` | Lazy, when an island uses browser hooks/observers | 38,588 B | 13,514 B | **12,145 B** |
 | `blood-canvas2d.min.js` | Optional Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
 | `blood-gpu.min.js` | Optional WebGL2 | 9,221 B | 3,018 B | **2,716 B** |
 | `blood-audio.min.js` | Optional Web Audio | 11,966 B | 4,342 B | **3,966 B** |
