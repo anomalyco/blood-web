@@ -12,8 +12,20 @@ pub struct RequestId {
 
 pub fn RequestId.raw(id: RequestId) -> u64 { id.raw }
 
+priv fn show_redacted_headers(headers: [(str, str)], mut s: str) {
+    s.push("[")
+    for i in 0..headers.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push("(")
+        std.Show.show(headers[i].0, mut s)
+        s.push(", \"<redacted>\")")
+    }
+    s.push("]")
+}
+
 /// Pure HTTP request description passed to `Cmds.fetch`.
-@derive(Eq, Show, Wire)
+/// Header values are redacted in `Show` output.
+@derive(Eq, Wire)
 pub struct Request {
     pub method: Method = .Get
     pub url: str
@@ -21,6 +33,22 @@ pub struct Request {
     pub headers: Vec<(str, str)> = []
     /// Per-request timeout in milliseconds; `0` means no timeout.
     pub timeout_ms: u32 = 0u32
+}
+
+impl std.Show for Request {
+    fn show(x: Self, mut s: str) {
+        s.push("Request { method: ")
+        std.Show.show(x.method, mut s)
+        s.push(", url: ")
+        std.Show.show(x.url, mut s)
+        s.push(", body: ")
+        std.Show.show(x.body, mut s)
+        s.push(", headers: ")
+        show_redacted_headers(x.headers, mut s)
+        s.push(", timeout_ms: ")
+        std.Show.show(x.timeout_ms, mut s)
+        s.push(" }")
+    }
 }
 
 pub fn Request.get(url: str) -> Request {

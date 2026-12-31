@@ -68,12 +68,12 @@ pub fn Reconciler.take_spare(mut r: Reconciler) -> Tree {
 }
 
 priv struct DiffContext {
-    next_id: u32
-    ns: u8 = web.internal.NS_HTML
-    tpls: TplCache
-    memos: MemoStore
-    subs: Vec<Option<MemoSub>>
-    hooks: Option<DiffHooks> = .None
+    priv next_id: u32
+    priv ns: u8 = web.internal.NS_HTML
+    priv tpls: TplCache
+    priv memos: MemoStore
+    priv subs: Vec<Option<MemoSub>>
+    priv hooks: Option<DiffHooks> = .None
 }
 
 priv fn alloc_id(mut ctx: DiffContext) -> u32 {

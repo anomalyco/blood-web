@@ -17,7 +17,7 @@ priv enum PassMode {
 
 @derive(Copy)
 priv enum RouteTarget {
-    None
+    Idle
     Dom { handler_id: u64, ev_code: u8 }
 }
 
@@ -70,7 +70,7 @@ pub fn ViewCore.new_render_with(move store: Store, move tree: Tree, move memos: 
         route_memo_owner: 0u64,
         aims: [],
         faults: [],
-        target: .None,
+        target: .Idle,
         payload: [],
         local_dirty: false,
         pending_cmds: [],
@@ -97,7 +97,7 @@ pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
             route_memo_owner: 0u64,
             aims: [],
             faults: [],
-            target: .None,
+            target: .Idle,
             payload: [],
             local_dirty: false,
             pending_cmds: [],
@@ -125,7 +125,7 @@ pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
         route_memo_owner: 0u64,
         aims: [],
         faults: [],
-        target: .None,
+        target: .Idle,
         payload: [],
         local_dirty: false,
         pending_cmds: [],

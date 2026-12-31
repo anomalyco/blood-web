@@ -352,7 +352,7 @@ priv fn copy_dir_recursive(
     dst: str,
     rel_prefix: str,
     mut tracked: Vec<TrackedFile>,
-    mut emitted: std.Set<str>,
+    mut emitted: std.BTreeSet<str>,
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dst)?
     let entries = std.sys.Fs.list(src)?

@@ -7,7 +7,7 @@ namespace web
 
 @derive(Copy, Eq, Show)
 priv enum QMutant {
-    None
+    Baseline
     AbortAlwaysStops
     NoClearOnChange
     HeaderInIdentity
@@ -466,7 +466,7 @@ impl verify.Sut<QState, QAct> for QSut {
 }
 
 test "verify: Query exhaustive safety, liveness, conformance, and 6 mutation gates" {
-    let sp = verify.spec<QModel, QState, QAct>(QModel { mutant: .None })
+    let sp = verify.spec<QModel, QState, QAct>(QModel { mutant: .Baseline })
     let found = sp.try_explore(verify.ExploreOptions { name: "query-safety" })
     found.verdict.assert_proved()
     if found.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {

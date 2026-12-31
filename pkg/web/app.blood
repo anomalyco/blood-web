@@ -326,7 +326,7 @@ priv fn run_commit_with_state<S, M, P>(
         rf(mut next_store, entry.rec.current, mut ops)
     }
     emit_effects(mut next_store, aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
-    emit_extra_effects(mut next_store, sc.wants_visible, sc.wants_online, cmds, mut ops)
+    emit_extra_effects(mut next_store, sc, cmds, mut ops)
     emit_host_subs(mut next_store, sc.host_decls, mut ops)
     if app.tick_fn is .Some(_) {
         entry.has_tick = true
@@ -436,7 +436,7 @@ priv fn run_event<S: Storable, M: Storable, P>(
         ops.clear(entry.rec.epoch)
         let no_aims: [AimReq; 0] = []
         emit_effects(mut entry.store, no_aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
-        emit_extra_effects(mut entry.store, sc.wants_visible, sc.wants_online, cmds, mut ops)
+        emit_extra_effects(mut entry.store, sc, cmds, mut ops)
         emit_host_subs(mut entry.store, sc.host_decls, mut ops)
         if wake_tick {
             entry.tick_active = true
@@ -491,18 +491,17 @@ priv fn reconcile_in_flight<S: Storable, M: Storable, P>(
 /// altering `emit_effects` or `OP_CMD_FETCH` framing.
 priv fn emit_extra_effects(
     mut store: Store,
-    wants_visible: bool,
-    wants_online: bool,
+    sc: SubCore,
     cmds: [HostCmd],
     mut ops: OpBuffer,
 ) {
-    if wants_visible != store.active_visible {
-        store.active_visible = wants_visible
-        ops.cmd_visible_sub(wants_visible)
+    if sc.wants_visible != store.active_visible {
+        store.active_visible = sc.wants_visible
+        ops.cmd_visible_sub(sc.wants_visible)
     }
-    if wants_online != store.active_online {
-        store.active_online = wants_online
-        ops.cmd_online_sub(wants_online)
+    if sc.wants_online != store.active_online {
+        store.active_online = sc.wants_online
+        ops.cmd_online_sub(sc.wants_online)
     }
     for i in 0..cmds.len() {
         if cmds[i].kind == 1u8 && cmds[i].timeout_ms > 0u32 {

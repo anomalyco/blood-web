@@ -179,7 +179,7 @@ priv fn write_site_into(
     std.sys.Fs.make_dir_all(write_dir)?
 
     let tracked: Vec<TrackedFile> = []
-    let emitted: std.Set<str> = std.Set.new()
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
 
     // 1. Copy public/ directory recursively if configured and present.
     let copied: u64 = 0u64

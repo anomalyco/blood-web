@@ -413,3 +413,20 @@ test "Mutation.listen routes through TestApp, claims over Subs.responses, and re
     assert t.aborted().len() == 2u64 && t.aborted()[1u64] == id3
     assert !t.state().save.is_running()
 }
+
+test "Show redacts header values on Request and RpcOptions" {
+    let secret = "SENTINEL_BEARER_SECRET_8a5c"
+    let req = Request.get("/api/items").with_header("Authorization", secret)
+    let req_s = "${req}"
+    assert req_s.contains("Authorization")
+    assert req_s.contains("<redacted>")
+    assert !req_s.contains(secret)
+    assert !std.text.show(req).contains(secret)
+
+    let opts = RpcOptions { headers: [("X-Api-Key", secret.clone())], timeout_ms: 500u32 }
+    let opts_s = "${opts}"
+    assert opts_s.contains("X-Api-Key")
+    assert opts_s.contains("<redacted>")
+    assert !opts_s.contains(secret)
+    assert !std.text.show(opts).contains(secret)
+}

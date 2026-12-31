@@ -18,7 +18,7 @@ pub enum StreamEvent {
 }
 
 priv enum SubTarget {
-    None
+    Collect
     Fetch { id: RequestId }
     Sse { key: str }
     Timer { key: str }
@@ -51,7 +51,7 @@ priv fn sub_core_collect(is_ssr: bool) -> SubCore {
     SubCore {
         is_route: false,
         is_ssr,
-        target: .None,
+        target: .Collect,
         payload: [],
         prefix: "",
         sse_decls: [],

@@ -97,11 +97,22 @@ priv fn map_status_error<E>(code: u16, body: str) -> RpcError<E> {
 }
 
 /// Per-call overrides for `Endpoint.request_*`.
-@derive(Eq, Show)
+/// Header values are redacted in `Show` output.
+@derive(Eq)
 pub struct RpcOptions {
     pub headers: Vec<(str, str)> = []
     /// Overrides `Endpoint.timeout_ms` when non-zero.
     pub timeout_ms: u32 = 0u32
+}
+
+impl std.Show for RpcOptions {
+    fn show(x: Self, mut s: str) {
+        s.push("RpcOptions { headers: ")
+        show_redacted_headers(x.headers, mut s)
+        s.push(", timeout_ms: ")
+        std.Show.show(x.timeout_ms, mut s)
+        s.push(" }")
+    }
 }
 
 /// Typed RPC endpoint descriptor with phantom `In`, `Out`, and `Err` contract types.

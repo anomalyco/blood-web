@@ -197,7 +197,7 @@ test "tampered .bw-manifest rejects traversal, absolute paths, and public/ poiso
 test "prune never follows symlinks and cleans empty dirs on real host filesystem" {
     provide { std.sys.Host } {
         let flavor = std.path.host_flavor()
-        let tmp = std.r#test.TempDir.with_prefix("bw-prune-")?
+        let tmp = std.test.TempDir.with_prefix("bw-prune-")?
         let root = tmp.path()
         defer tmp.close_quiet()
 
@@ -350,7 +350,7 @@ test "per-page RuntimeKind and Site.route_island mix runtimes and dedup shared b
 test "prune preserves case-only rename and same-inode aliases on real host filesystem" {
     provide { std.sys.Host } {
         let flavor = std.path.host_flavor()
-        let tmp = std.r#test.TempDir.with_prefix("bw-prune-case-")?
+        let tmp = std.test.TempDir.with_prefix("bw-prune-case-")?
         let root = tmp.path()
         defer tmp.close_quiet()
 
@@ -388,7 +388,7 @@ test "prune preserves case-only rename and same-inode aliases on real host files
             std.sys.Fs.link_os(std.path.OsPath.from_str(lower_html), std.path.OsPath.from_str(upper_html))?
             let man = std.path.join_in(flavor, dist, ".bw-manifest")
             std.sys.write_text(man, "# bw-manifest v1\nAbout/index.html\n")?
-            let emitted: std.Set<str> = std.Set.new()
+            let emitted: std.BTreeSet<str> = std.BTreeSet.new()
             let _ = emitted.insert("about/index.html")
             let warnings: Vec<str> = []
             let retained = prune_stale_outputs(flavor, dist, [], emitted, mut warnings)?
@@ -426,7 +426,7 @@ test "prune Windows dot out_dir, zero-inode fallback, and retained manifest entr
     // Retained (failed-to-remove) entries are written and deduplicated in `.bw-manifest`.
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("dist")?
-        let emitted: std.Set<str> = std.Set.new()
+        let emitted: std.BTreeSet<str> = std.BTreeSet.new()
         let _ = emitted.insert("index.html")
         let retained: [str; 3] = ["locked.html", "locked.html", "index.html"]
         let warnings: Vec<str> = []
@@ -448,10 +448,11 @@ test "entry.blood generates slots entries and strictly rejects invalid identifie
     assert src.contains("namespace counter.wasm")
     assert src.contains("@export(\"bw_call\")")
     assert src.contains("web.slots.dispatch<counter.State, counter.Msg>(counter.init, counter.mount, counter.on_event, op, h, arg, input, mut out)")
-    assert EntryMode.Slots.runtime_kind() == .SlotsPure
+    let slots_mode = EntryMode.Slots(st.clone())
+    assert slots_mode.runtime_kind() == .SlotsPure
     assert EntryMode.App.runtime_kind() == .Prod
 
-    let pkg = try_render_entry_package("counter.wasm", "counter", .Slots)?
+    let pkg = render_entry_package("counter.wasm", "counter", slots_mode)?
     assert pkg.contains("Dep { name: \"web\" }")
     assert pkg.contains("Dep { name: \"web.slots\" }")
     assert pkg.contains("Dep { name: \"counter\" }")
@@ -463,9 +464,9 @@ test "entry.blood generates slots entries and strictly rejects invalid identifie
     ]
     for i in 0..bad_ns.len() {
         let ns = bad_ns[i].clone()
-        assert (try { try_render_entry(EntryOptions { ns: ns.clone(), target: "app()" })? }).is_err()
-        assert (try { try_render_entry_package(ns, "app")? }).is_err()
-        assert (try { try_render_entry_package("app.wasm", ns)? }).is_err()
+        assert (try { render_entry(EntryOptions { ns: ns.clone(), target: "app()" })? }).is_err()
+        assert (try { render_entry_package(ns, "app")? }).is_err()
+        assert (try { render_entry_package("app.wasm", ns)? }).is_err()
     }
 
     // Invalid targets for App / Bare / Mounts / Slots.
@@ -474,12 +475,11 @@ test "entry.blood generates slots entries and strictly rejects invalid identifie
     ]
     for i in 0..bad_targets.len() {
         let tgt = bad_targets[i].clone()
-        assert (try { try_render_entry(EntryOptions { ns: "ok", target: tgt.clone() })? }).is_err()
-        assert (try { try_render_entry(EntryOptions { ns: "ok", target: tgt, mode: .Bare })? }).is_err()
+        assert (try { render_entry(EntryOptions { ns: "ok", target: tgt.clone() })? }).is_err()
+        assert (try { render_entry(EntryOptions { ns: "ok", target: tgt, mode: .Bare })? }).is_err()
     }
-    assert (try { try_render_entry(EntryOptions { ns: "ok", target: "site.mounts()", mode: .Mounts })? }).is_err()
-    assert (try { try_render_entry(EntryOptions { ns: "ok", mode: .Slots })? }).is_err()
-    assert (try { try_render_entry(EntryOptions { ns: "ok", target: "extra", mode: .Slots, slots: .Some(st.clone()) })? }).is_err()
+    assert (try { render_entry(EntryOptions { ns: "ok", target: "site.mounts()", mode: .Mounts })? }).is_err()
+    assert (try { render_entry(EntryOptions { ns: "ok", target: "extra", mode: .Slots(st.clone()) })? }).is_err()
     let bad_st = SlotsTarget {
         state: "State, u64>(x); //",
         msg: "Msg",
@@ -490,24 +490,36 @@ test "entry.blood generates slots entries and strictly rejects invalid identifie
     assert (try { render_slots_entry("ok", bad_st)? }).is_err()
 
     provide { std.sys.MemFs } {
-        let opts = EntryOptions { ns: "counter.wasm", mode: .Slots, slots: .Some(st) }
+        let opts = EntryOptions { ns: "counter.wasm", mode: .Slots(st) }
         write_entry_package("target/bw-entries/counter", opts, "counter")?
         assert std.sys.Fs.read_text("target/bw-entries/counter/entry.blood")? == src
         assert std.sys.Fs.read_text("target/bw-entries/counter/package.blood")? == pkg
 
         // Reject self or duplicate built-in `app_dep` in both render and write paths.
-        assert (try { try_render_entry_package("app.wasm", "app.wasm")? }).is_err()
-        assert (try { try_render_entry_package("app.wasm", "web")? }).is_err()
-        assert (try { try_render_entry_package("app.wasm", "web.slots", .Slots)? }).is_err()
-        assert (try { try_render_entry_package("app.wasm", "web.slots", .App)? }).is_ok()
+        assert (try { render_entry_package("app.wasm", "app.wasm")? }).is_err()
+        assert (try { render_entry_package("app.wasm", "web")? }).is_err()
+        assert (try { render_entry_package("app.wasm", "web.slots", slots_mode)? }).is_err()
+        assert (try { render_entry_package("app.wasm", "web.slots", .App)? }).is_ok()
         let dup_opts = EntryOptions { ns: "counter.wasm", target: "counter.app()" }
-        assert (try { write_entry_package("target/bw-entries/dup", dup_opts, "web")? }).is_err()
+        let dup_web = try { write_entry_package("target/bw-entries/dup", dup_opts, "web")?; false } catch {
+            EntryError.InvalidDep { .. } => true,
+            e => fail e,
+        }
+        assert dup_web
         assert !std.sys.Fs.exists("target/bw-entries/dup/entry.blood")?
-        assert (try { write_entry_package("target/bw-entries/dup", dup_opts, "counter.wasm")? }).is_err()
+        let dup_self = try { write_entry_package("target/bw-entries/dup", dup_opts, "counter.wasm")?; false } catch {
+            EntryError.InvalidDep { .. } => true,
+            e => fail e,
+        }
+        assert dup_self
         assert !std.sys.Fs.exists("target/bw-entries/dup/package.blood")?
 
         let bad_opts = EntryOptions { ns: "bad;ns", target: "app()" }
-        assert (try { write_entry("target/bw-entries/bad/entry.blood", bad_opts)? }).is_err()
+        let bad_ns_err = try { write_entry("target/bw-entries/bad/entry.blood", bad_opts)?; false } catch {
+            EntryError.InvalidIdent { .. } => true,
+            e => fail e,
+        }
+        assert bad_ns_err
         assert !std.sys.Fs.exists("target/bw-entries/bad/entry.blood")?
     }
 }
