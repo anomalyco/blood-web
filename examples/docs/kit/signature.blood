@@ -41,13 +41,17 @@ priv fn first_sentence(lines: [str], decl: u64) -> str {
     wrap_comment(text[..sentence_end(text)])
 }
 
-/// Just past the first full stop that is outside backticks and followed by a space.
+/// Just past the first full stop that a space follows, outside backticks and brackets.
 priv fn sentence_end(text: str) -> u64 {
     let quoted = false
+    let depth: u64 = 0
     for i in 0..text.len() {
         let b = text.byte(i)
         if b == '`' { quoted = !quoted }
-        if b == ' ' && i > 0 && text.byte(i - 1) == '.' && !quoted { return i }
+        if quoted { continue }
+        if b == '(' { depth += 1 }
+        if b == ')' && depth > 0 { depth -= 1 }
+        if b == ' ' && i > 0 && text.byte(i - 1) == '.' && depth == 0 { return i }
     }
     text.len()
 }
@@ -111,6 +115,11 @@ test "signature keeps rows and defaults, drops bodies" {
 test "signature keeps code with dots in it whole" {
     let src = "/// Options: `v.div(..) { v => ... }`. More.\npub fn a() {\n}\n"
     assert signature(src, "a") == .Some("/// Options: `v.div(..) { v => ... }`.\npub fn a()\n")
+}
+
+test "signature doesn't stop at an abbreviation in brackets" {
+    let src = "/// Clicks `path` (e.g. `a/b`), then waits. More.\npub fn a() {\n}\n"
+    assert signature(src, "a") == .Some("/// Clicks `path` (e.g. `a/b`), then waits.\npub fn a()\n")
 }
 
 test "signature shows public fields only" {

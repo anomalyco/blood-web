@@ -49,7 +49,6 @@ priv fn filters() -> Vec<web.ui.SegmentedItem> {
 }
 
 priv fn dialog_id() -> web.Id { web.Id.root().child("empty") }
-priv fn menu_id() -> web.Id { web.Id.root().child("more").child("panel") }
 
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     match move msg {
@@ -82,7 +81,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .GotAll => {
             for i in 0..s.items.len() { s.items[i].got = true }
-            s.more.hide_id(menu_id(), mut c)
+            s.more.hide(mut c)
         },
         .More(ev) => s.more.step(ev, mut c),
         .AskToEmpty => s.empty.show_modal(dialog_id(), mut c),

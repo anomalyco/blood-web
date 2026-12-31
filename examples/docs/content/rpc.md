@@ -48,7 +48,9 @@ If the server drew the list, pass the same list to the component and start from 
 
 Loading something different cancels the previous request, so a slow old answer can't replace a new one. `keep_previous` leaves the last results on screen until then.
 
-```blood sample=samples/ui/notes.blood#search
+```blood sample=samples/ui/notes.blood#search tab=Search
+```
+```blood sample=samples/ui/notes.blood#find tab=Contract
 ```
 
 ## Saving a change
@@ -58,10 +60,9 @@ Loading something different cancels the previous request, so a slow old answer c
 ```blood sample=samples/ui/notes.blood#saved tab=Receive
 ```
 
-A second `run` is ignored while the first is still going, which is what you want when someone clicks Save twice. If every click counts, pass `single_flight: false`, and the newest one wins.
+`receive` takes the endpoint, so it knows how to read both answers, the saved note and your `NoteError`. It returns `true` once the note is saved. `refresh` then asks for the list again. If an older request is still on its way, `refresh` drops it, because that answer may have left before your note was saved.
 
-> [!WARNING]
-> Call `cancel` before `refresh`. On its own, `refresh` does nothing while a request is running, and that request may have left before your change was saved.
+A second `run` is ignored while the first is still going, which is what you want when someone clicks Save twice. If every click counts, pass `single_flight: false`, and the newest one wins.
 
 For changes that should show up before the server answers, use a [synced room](/sync/).
 
@@ -78,7 +79,7 @@ For changes that should show up before the server answers, use a [synced room](/
 | `.NotFound`, `.Conflict`, `.RateLimited` | 404, 409 and 429 |
 | `.BadRequest` | 400, 413, 415 and 422 |
 | `.Server` | Any 5xx |
-| `.Net` | Offline, timed out, cancelled or unreadable |
+| `.Net` | Offline, timed out, cancelled, unreadable, or any other status |
 
 ## Answering on the server
 
@@ -89,28 +90,36 @@ For changes that should show up before the server answers, use a [synced room](/
 ```blood sample=samples/server/notes.blood#routes tab=Routes
 ```
 
-`decode_json_req` turns bad requests away before your code runs:
+`serve` takes the same endpoint as the browser. The compiler checks what your code gets, what it returns and the type of its errors, so the two sides can't drift apart. `serve_empty` does the same for a request without a body.
 
-| It refuses | With |
+Answer with `.Ok(…)`, with `.created(…)` for a 201, or with `.err(409, …)` and one of your own errors. Anything that shouldn't happen, such as a lost database, ends up in `catch`. Here, `failed` keeps the details in your log and tells the visitor only that something went wrong.
+
+Bad requests never reach your code:
+
+| `serve` refuses | With |
 | --- | ---: |
+| The wrong method | 405 |
 | A request from another website | 403 |
 | A body over 1 MB | 413 |
 | The wrong content type | 415 |
 | Broken JSON or a missing field | 400 |
 
-Change the limits with options, such as `.{ max_body_bytes: 5_000_000 }`. Every reply says `no-store`, so nobody's data ends up in a cache.
+`serve` tells other websites apart by the `Origin` header, which browsers add to every save. `curl` and your own tests have to send it too, or they get the 403.
+
+Change the limits with options, such as `web.http.serve(notes.create_note(), req, .{ max_body_bytes: 5_000_000 })`. Every reply says `no-store`, so nobody's data ends up in a cache.
 
 > [!WARNING]
-> Only the types are shared. The compiler doesn't know which handler answers `create_note()`, so the method, the input type and the reply type are yours to match. A test that calls the endpoint catches a mismatch.
+> In `routes`, you still write the method and pick the handler yourself. If they don't match the endpoint, every request gets a 405 or a 400. One test that sends a real request finds that.
 
 ## JSON or Wire
 
-Endpoints use JSON unless you ask for `web.Wire`, blood-web's own binary format. Derive `web.Wire` on your types, add `.wire()` to the endpoint and use the `wire` version of each call.
+Endpoints use JSON unless you ask for `web.Wire`, blood-web's own binary format. Derive `web.Wire` on your types and add `.wire()` to the endpoint. The one-line helpers only speak JSON, so Wire takes a few more calls.
 
 | | JSON | Wire |
 | --- | --- | --- |
-| In the browser | `request_json`, `decode_json` | `request_wire`, `decode_wire` |
-| On the server | `decode_json_req`, `encode_json_reply` | `decode_wire_req`, `encode_wire_reply` |
+| Send | `request_json` | `request_wire` |
+| Read the answer | `receive` | `receive_with` and `decode_wire` |
+| Answer on the server | `serve` | `decode_wire_req` and `encode_wire_reply` |
 | Readable in the network panel | Yes | No |
 | Old page, new server | Depends on what changed | Refused with 426 |
 
@@ -121,6 +130,8 @@ Stay with JSON when anyone else calls your API. Wire suits large or frequent mes
 ```blood sample=samples/ui/notes.blood#test tab=Browser
 ```
 ```blood sample=samples/server/notes.blood#test tab=Server
+```
+```blood sample=samples/server/notes.blood#post tab="Sending a request"
 ```
 
 `blood test` runs both. The first needs no browser, and the second sends real requests to your routes without opening a port, with a database in memory.

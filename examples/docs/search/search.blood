@@ -65,7 +65,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .Go => {
             if s.at < s.hits.len() {
                 c.hide_popover(panel())
-                c.load(s.index.entries[s.hits[s.at]].url)
+                c.load(s.index.url(s.hits[s.at]))
             }
         },
         .Picked => c.hide_popover(panel()),
@@ -116,17 +116,18 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
             ],
         ) { move text => .Type(move text) }
         v.ul(id: "docs_hits", class: "hits", role: "listbox", label: "Results") { v =>
-            for i in 0..s.hits.len() { draw_hit(s.index.entries[s.hits[i]], i, i == s.at, mut v) }
+            for i in 0..s.hits.len() { draw_hit(s, i, mut v) }
         }
         v.p(class: "search-note", role: "status") { v => v.text(note(s)) }
     }
 }
 
-priv fn draw_hit(e: docs.Entry, i: u64, active: bool, mut v: web.View<Msg>) {
+priv fn draw_hit(s: State, i: u64, mut v: web.View<Msg>) {
+    let e = s.index.entries[s.hits[i]]
     let id = "docs_hit_${i}"
-    v.li(key: e.url, id: id, class: "hit", role: "option") { v =>
-        v.aria(.Selected(active))
-        v.link(e.url, tab: .Skip) { v =>
+    v.li(key: e.path, id: id, class: "hit", role: "option") { v =>
+        v.aria(.Selected(i == s.at))
+        v.link(s.index.url(s.hits[i]), tab: .Skip) { v =>
             v.on_click(.Picked)
             v.cls("span", "hit-title") { v =>
                 if e.heading.is_empty() {
@@ -158,9 +159,9 @@ pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
     web.host.dispatch_prod(app(""), op, h, arg, input, mut out)
 }
 
-priv fn hit(url: str, page: str) -> docs.Entry {
+priv fn hit(path: str, page: str) -> docs.Entry {
     docs.Entry {
-        url: url.clone(), page: page.clone(), heading: "", text: "", terms: "", words: "",
+        path: path.clone(), page: page.clone(), heading: "", text: "", terms: "", words: "",
     }
 }
 
@@ -168,13 +169,17 @@ test "arrows wrap around the results and Enter opens one" {
     let t = web.TestApp.new(app("/search.bin"), Props { index_url: "/search.bin" })?
     t.send(.Open)
     assert t.pending_fetches().len() == 1
-    let index = docs.Index { entries: [hit("/sync/", "Sync"), hit("/slots/", "Slots")] }
+    let index = docs.Index {
+        base: "/docs/web",
+        entries: [hit("/sync/", "Sync"), hit("/slots/", "Slots")],
+    }
     let id = t.pending_fetches()[0].0
     t.reply(id, .Ok(web.Response { body: web.encode(index) }))
 
     t.send(.Type("s"))
     assert t.state().hits.len() == 2
-    let last = t.state().index.entries[t.state().hits[1]].url.clone()
+    let last = t.state().index.url(t.state().hits[1])
+    assert last.starts_with("/docs/web/s")
     t.send(.Move(-1))
     t.send(.Go)
     assert t.loads().len() == 1

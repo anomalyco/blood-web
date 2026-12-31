@@ -8,14 +8,25 @@ blood-web has the pieces of a sign-in system. You write the routes that put them
 
 ## Set up
 
-```blood sample=samples/server/auth.blood#tables
+```blood sample=samples/auth/main.blood#main tab=main
+```
+```blood sample=samples/server/auth.blood#tables tab=Tables
+```
+```blood sample=samples/server/package.blood#auth tab=package.blood
 ```
 
-`web.auth.sql` keeps sessions and tokens in your database. The table of users is yours.
+`web.auth.sql.Store` keeps sessions and tokens in your database. Everything below finds it there by itself. The table of users is yours.
+
+The three packages come on top of [the ones in the tutorial](/tutorial/#set-up). Only passwords need `crypto`, so leave it out if people [sign in with another service](#signing-in-with-another-service).
+
+> [!WARNING]
+> `crypto.Unaudited` is Blood's own cryptography, and no outside expert has checked it. Use it while you build. On a real site, add the `crypto.awslc` package with `allow_ffi: true` and provide `crypto.awslc.Sys` and `crypto.awslc.Live` instead. They call Amazon's AWS-LC library. The code that connects Blood to it is new and hasn't been audited either.
 
 ## Passwords
 
-```blood sample=samples/server/auth.blood#sign-up
+```blood sample=samples/server/auth.blood#sign-up tab="Add a user"
+```
+```blood sample=samples/server/auth.blood#helpers tab=Helpers
 ```
 
 Passwords are hashed with Argon2id. Every attempt takes 19 MB of memory and a moment of work, which makes guessing expensive. A password needs at least 8 characters.
@@ -32,20 +43,20 @@ The browser gets a random token in a cookie, and the database keeps only a hash 
 The cookie is called `__Host-bw_session`. Browsers accept a name that starts with `__Host-` only over HTTPS and only from your exact address. Scripts can't read it, and other websites can't send it along with a form.
 
 > [!NOTE]
-> Some browsers refuse this cookie on `http://localhost`. While you develop, pass `.{ name: "bw_session", secure: false }` and give `extract_credential` the same name.
+> Some browsers refuse this cookie on `http://localhost`. While you develop, pass `.{ name: "bw_session", secure: false }` here and `.{ cookie_name: "bw_session" }` to `require`.
 
 ## Who is asking
 
-Start every route that needs a person with this:
+Start every route that needs a person with `require`:
 
-```blood sample=samples/server/auth.blood#who
+```blood sample=samples/server/auth.blood#guard
 ```
 
-1. `extract_credential` finds the token. If there is an `Authorization` header, it counts and the cookie doesn't, even when the header is wrong.
-2. `check_mutation_csrf` refuses a change that another website started with your visitor's cookie. Reads and API tokens pass, because neither can be abused that way.
-3. `authenticate_credential` looks the token up and returns the person.
+1. It finds the token. If there is an `Authorization` header, it counts and the cookie doesn't, even when the header is wrong.
+2. It refuses a change that another website started with your visitor's cookie. Reads and API tokens pass, because neither can be abused that way.
+3. It looks the token up, and checks that the person has the permission you named. Leave the name out to let in anyone who is signed in.
 
-If people reach your site at several addresses, list them with `.{ allowed_origin: "https://app.example, https://admin.example" }`.
+If people reach your site at several addresses, name them all in the options, as in `.{ csrf: .{ allowed_origin: "https://app.example, https://admin.example" } }`.
 
 You get back a `Principal`:
 
@@ -54,14 +65,13 @@ You get back a `Principal`:
 
 `actor_kind` tells you whether a person, an AI agent or another program is asking.
 
-## What they may do
+### More rules
 
-```blood sample=samples/server/auth.blood#guard
-```
+These take the `Principal` and fail if the answer is no:
 
 | Guard | Lets through |
 | --- | --- |
-| `require_scope`, `require_any_scope` | Someone with that permission |
+| `require_any_scope` | Someone with one of several permissions |
 | `require_role` | Someone with that role |
 | `require_cookie` | A person in a browser, never an API token |
 

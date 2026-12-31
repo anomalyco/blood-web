@@ -14,19 +14,27 @@ description: Build a folder of files for any host, run your own server, or run o
 
 Describe the site in a small Blood program and run it. You get a folder that any web host can serve. This site is built the same way.
 
-```blood sample=samples/server/site.blood#build title=build.blood
+```blood sample=samples/site/build.blood#build tab=build.blood
+```
+```blood sample=samples/site/package.blood tab=package.blood
+```
+
+Build [the counter's WebAssembly](/islands/#build-the-webassembly-file) first, then run the program. It writes everything to `target/site`.
+
+```sh
+blood run site.main
 ```
 
 `add_asset` puts a fingerprint of the contents into the file name. Browsers can then keep the file for a year, and a new version gets a new name. `build` adds the framework's scripts to the pages that need them. Here the home page gets one and the About page gets none.
 
-It also writes `sitemap.xml`, `robots.txt` and `_headers`, removes files from earlier builds and returns a table with the size of every page.
+It also writes `robots.txt` and `_headers`, removes files from earlier builds and returns a table with the size of every page. Once `origin` is set, you get a `sitemap.xml` as well.
 
-### Choices for one page
+### Load an island's code early
 
 ```blood sample=samples/server/site.blood#routes
 ```
 
-`route_island` tells browsers to fetch the WebAssembly file early on every page under `/admin/`. Use it when the island starts right away. `.SlotsPure` loads a smaller script ({{boot-slots}} instead of {{boot}}) on a page where every island uses [Slots](/slots/).
+`route_island` tells browsers to fetch the WebAssembly file early on every page under `/admin/`. Use it when the island starts right away.
 
 ### Security headers
 
@@ -104,15 +112,40 @@ Build it with the same flags as an [island](/islands/#build-the-webassembly-file
 
 You can call D1, R2 (including large uploads in parts), Pipelines, other websites and the Worker's signing and hashing functions. `Handler.scheduled` runs a job on a timer.
 
-## Reload while you edit
+## Hot reload
 
-`web.dev` watches your files, builds what changed and swaps it into the open page without losing its state. For now it only knows the layout of the to-do app in `examples/fullstack-todo`. To see it work, clone the repository and run:
+`web.dev` watches your files, builds what changed and swaps it into the open page, usually within a second. A component keeps its state, so a running timer keeps running. If something doesn't compile, the error appears over the page and the last good build carries on.
 
-```sh
-blood build todo.wasm.bw_call -o target/todo.wasm --emit cdylib \
-  --target wasm32-unknown-unknown --dev
-blood build todo.dev.main -o target/todo-dev --dev
-./target/todo-dev
+It's a small program of your own, in a package next to the app:
+
+```blood sample=samples/dev/dev.blood#dev tab=dev.blood
+```
+```blood sample=samples/dev/package.blood tab=package.blood
 ```
 
-In your own app, build again and reload the page.
+`web.dev` starts a new copy of your server after each change. For that, the server has to take its port from the command line and answer `/__health`, and the page has to load two development scripts.
+
+```blood sample=samples/hot/hot.blood#main tab=main
+```
+```blood sample=samples/hot/hot.blood#site tab="Routes and page"
+```
+
+Build it once and leave it running. The app is at [localhost:3000](http://localhost:3000).
+
+```sh
+blood build timer.dev.main -o target/timer-dev --dev
+./target/timer-dev
+```
+
+The name of the folder decides what happens when you save:
+
+| You save… | And get |
+| --- | --- |
+| a `.blood` file in a folder named `ui` | The new component, with its old state |
+| one in a folder named `server` | A new server. Reload the page to see it. |
+| one in a folder named `contract` | Both |
+| a `.css` file | The new styles, if the page loads them from `/assets/app.css` |
+| anything else | Nothing |
+
+> [!WARNING]
+> `web.dev` stands between the page and your server. Pass `.{ trust_forwarded_host: true }` to `serve` and `room_push` while you develop, or they answer every save with 403. Cookies don't get through at all yet. To test pages that need a login, start the server yourself.

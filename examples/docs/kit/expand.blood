@@ -181,6 +181,17 @@ priv fn fill(line: str, value: str -> Option<str>) -> str fails { Unknown } {
     out
 }
 
+/// Puts `base` in front of every link that starts with `/`. Code stays as it is.
+pub fn rebase(source: str, base: str) -> str {
+    let out = ""
+    let in_code = false
+    for line in source.lines() {
+        if line.trim().starts_with("```") { in_code = !in_code }
+        push_line(mut out, if in_code { line.clone() } else { line.replace("](/", "](${base}/") })
+    }
+    out
+}
+
 /// `"views.blood#fields"` -> `("views.blood", "fields")`.
 priv fn split_ref(at: str) -> (str, str) {
     let .Ok(hash) = try at.find("#") else { return (at.clone(), "") }
@@ -244,6 +255,12 @@ test "expand prints declarations for api fences" {
     let src = "/// Opens it.\npub fn Door.open(mut d: Door) {\n}\npub fn Door.shut(mut d: Door) {\n}\n"
     let got = expand("p", "```blood api=pkg/door.blood#Door.open,Door.shut\n```\n", { _ => .Some(src.clone()) }, { _ => .None })?
     assert got == "```blood\n/// Opens it.\npub fn Door.open(mut d: Door)\npub fn Door.shut(mut d: Door)\n```\n"
+}
+
+test "rebase moves links and leaves code and other sites alone" {
+    let page = "[Views](/views/#links) and [B](https://b.test/x)\n```html\n[x](/y)\n```\n[Home](/)\n"
+    assert rebase(page, "") == page
+    assert rebase(page, "/docs/web") == "[Views](/docs/web/views/#links) and [B](https://b.test/x)\n```html\n[x](/y)\n```\n[Home](/docs/web/)\n"
 }
 
 priv fn tap_size(name: str) -> Option<str> { if name == "tap" { .Some("928 B") } else { .None } }

@@ -19,8 +19,11 @@ pub fn install(mut v: web.View<()>) {
 
 priv fn tab(id: str, name: str, open: bool, mut v: web.View<()>) {
     let tap: web.Tap = .Tab {
-            group: "os", panel: id.clone(), selected: open, query: "os",
-        }
+        group: "os",
+        panel: id.clone(),
+        selected: open,
+        query: "os",
+    }
     v.tap_button(move tap) { v => v.text(name) }
 }
 
@@ -35,10 +38,7 @@ priv fn panel(id: str, open: bool, command: str, mut v: web.View<()>) {
 
 // docs:start toggle
 pub fn menu(mut v: web.View<()>) {
-    v.tap_button(.Toggle { target: "menu" }) { v =>
-        v.aria(.Expanded(false))
-        v.text("Menu")
-    }
+    v.tap_button(.Toggle { target: "menu" }) { v => v.text("Menu") }
     v.nav(id: "menu", hidden: true) { v =>
         v.link("/docs/") { v => v.text("Docs") }
     }
@@ -57,6 +57,11 @@ pub fn theme_buttons(mut v: web.View<()>) {
     }
 }
 // docs:end theme
+
+test "the menu button starts closed" {
+    let html = web.render_html { v => menu(mut v) }
+    assert html.contains("aria-expanded=\"false\"")
+}
 
 test "tap buttons are plain HTML" {
     let html = web.render_html { v => copy_link("https://example.com", mut v) }

@@ -113,11 +113,10 @@ priv fn overlay_step(x: i64, title: str, pending: str, base: [str], seen: [str],
 
 /// Brotli-11 bytes of framework JavaScript plus counter Wasm, drawn to scale.
 priv fn ladder(mut v: web.View<()>) {
-    svg(212, mut v) { v =>
+    svg(158, mut v) { v =>
         rung(0, "Plain HTML", "Text, links, forms", 0, mut v)
         rung(54, "Tap", "Tabs, copy, menus, theme", total_of("tap") ?? 0, mut v)
-        rung(108, "Slots", "One small, hand-tuned widget", total_of("slots-counter+boot-slots") ?? 0, mut v)
-        rung(162, "App", "State, forms, data, live updates", total_of(APP) ?? 0, mut v)
+        rung(108, "App", "State, forms, data, live updates", total_of(APP) ?? 0, mut v)
     }
 }
 

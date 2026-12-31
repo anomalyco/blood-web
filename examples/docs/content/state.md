@@ -18,7 +18,7 @@ A click sends a message, `on` updates the state, `draw` runs again and the brows
 
 `on` can't reach the browser or the network by itself. It asks through `c`, and the framework does the work after `on` returns. The timer above uses `c.focus` to move the keyboard focus. You'll use the same `c` to [fetch data](/rpc/), [open a dialog](/browser/#dialogs-and-popovers) or [save a draft](/browser/#storage-and-clipboard).
 
-To send another message from `on`, use `c.send(.Reset)`.
+To send another message from `on`, use `c.send(.Reset)`. If messages keep sending each other, the framework stops after 16 rounds, and `faults()` tells you so in a [test](#testing).
 
 ## Subscriptions
 
@@ -29,14 +29,20 @@ A command asks for one thing now. A subscription listens for as long as you want
 
 `listen` runs after every change and lists what should be active in the current state. When `running` turns false, the timer is no longer on the list, so the framework stops it. You never clean up by hand.
 
+`sub.every` repeats. `sub.after` fires once, and again when its key changes. [Toasts](/components/#toasts) use it to disappear after four seconds.
+
 ## Starting data
 
 Use `App.from` when the component starts from data that the page passes in.
 
-```blood sample=samples/ui/props.blood#props title=inbox.blood
+```blood sample=samples/ui/props.blood#props tab=inbox.blood
+```
+```blood sample=samples/ui/props.blood#page tab="The page"
 ```
 
 `init` runs on the server and again in the browser, so it has to give the same answer in both. `on_mount` runs only in the browser, after the framework has taken over the server's HTML. That makes it the right place to read the clock, the address bar or saved data.
+
+The server writes this data into the page, and the browser reads it from there. That's why `bw_call` passes plain `app()`.
 
 > [!WARNING]
 > `Props` travel inside the page's HTML, where anyone can read them. Don't put secrets there.
@@ -64,12 +70,27 @@ It disappears when the view stops asking for it. Anything you want to save, shar
 
 ## Splitting a screen
 
-A component with its own state and messages can sit inside a bigger one. The parent passes a function that wraps the child's messages in its own.
+A component can have its own state and messages, and know nothing about the screen it's on.
 
-```blood sample=samples/ui/parts.blood#lift
+```blood sample=samples/ui/parts.blood#child title=filter.blood
 ```
 
-The parent's `on` hands `.Filter(m)` to `on_filter`, along with the part of the state it owns.
+The screen around it stores the filter's state, and has one message that carries whatever the filter sends:
+
+```blood sample=samples/ui/parts.blood#parent title=tasks.blood
+```
+
+`v.scope` draws the filter and wraps each of its messages in `.Filter(…)`. The screen's `on` unwraps them and hands them back, along with the part of the state that belongs to the filter. The scope also has a name, so two filters on one screen never mix up their fields.
+
+### A part that loads its own data
+
+Commands and subscriptions have a `scope` too. This screen draws the [notes component](/rpc/) with `v.scope` as above, and lets it fetch its own list:
+
+```blood sample=samples/ui/nested.blood#nested
+```
+
+> [!WARNING]
+> `web.Id.root()` is always the top of the island, even inside a scope. To focus something in the filter, spell out the way there: `web.Id.root().child("filter").child("text")`.
 
 ## Skipping unchanged parts
 
@@ -87,4 +108,19 @@ Raise `rev` whenever the item changes. A `rev` of 0 turns the memo off.
 ```blood sample=samples/ui/state.blood#test
 ```
 
-Send messages with `send`, fire a timer with `tick` and answer a request with `reply_json`. Then check `state()` or `render_html()`. These tests run with `blood test` in milliseconds.
+You find an element by its key. For one inside another, write the path. `filter/clear` is a button in a scope, and `add/title` is a field in a form. If nothing there reacts, you get `false`, so a button that lost its message fails the test.
+
+| To… | Call |
+| --- | --- |
+| press a button | `click("filter/clear")` |
+| type into a field | `input("add/title", "Milk")` |
+| tick a checkbox | `toggle("7/done", true)` |
+| submit a form | `submit("add", [("title", "Milk")])` |
+| let a timer fire | `tick("tick")` |
+| press a shortcut | `shortcut("n")` |
+| answer a request | `reply_json(id, 200, value)` |
+| send a message yourself | `send(.Reset)` |
+
+Then look at `state()` or `render_html()`. A request waits in `pending_fetches()` until you answer it. Commands for the browser, such as `c.focus` or `c.storage_get`, do nothing in a test, so send the message that their answer would bring.
+
+These tests run with `blood test` in milliseconds.

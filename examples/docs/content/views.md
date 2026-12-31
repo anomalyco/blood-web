@@ -63,24 +63,48 @@ A button's first argument names it among its siblings. Its second is the text, a
 
 For a copy button, tab or menu that needs no WebAssembly, use [`tap_button`](/tap/).
 
-## Form fields
+## Forms
+
+Say what a finished form gives you, then draw its fields.
+
+```blood sample=samples/ui/views.blood#form title=booking.blood
+```
+
+When someone submits the form, `on` receives `.Book(booking)` with everything filled in. `v.input` draws a field with its label, and its first argument is also the name that `form.get` looks for.
+
+The form works before WebAssembly has loaded, and without it. The browser then posts the same fields to `/bookings`, and your server reads them with the same code:
+
+```blood sample=samples/server/form.blood#post title=server.blood
+```
+
+`check_csrf` turns away a form that another website sent in your visitor's name. `see_other` moves the visitor on to another page, so a reload doesn't book the table twice.
+
+## Fields your code can see
+
+`v.input` keeps its text to itself until the form is submitted. Use `v.field` when your code needs every keystroke, or has to change the text.
 
 ```blood sample=samples/ui/views.blood#fields
 ```
 
-Each keystroke sends a message with the new text. `kind` sets the type of input: `.Text`, `.Area`, `.Email`, `.Password`, `.Number`, `.Search`, `.Tel`, `.Url` or `.Date`.
+The second argument names the field for screen readers and draws nothing. Put the field inside `v.label` to show a label.
 
-The second argument names the field for screen readers and draws nothing. Put the field inside `v.label` to show a label. In the same way, `error: "…"` marks a field as invalid, and you draw the message.
+### Field options
 
-## Forms
-
-```blood sample=samples/ui/views.blood#form
+```blood api=pkg/web/types.blood#FieldOptions tab=v.field
+```
+```blood api=pkg/web/form.blood#InputOptions tab=v.input
 ```
 
-This form works before WebAssembly loads, and without it. The browser posts to `/tasks` as it would with any HTML form. Once the component is running, submitting sends `.Save(form)` instead and the page stays where it is.
+`kind` is `.Text`, `.Area`, `.Email`, `.Password`, `.Number`, `.Search`, `.Tel`, `.Url` or `.Date`. `name` is what the form sends. It's the same as the key unless you change it.
 
-> [!WARNING]
-> `v.checkbox` writes no `name`, so its value isn't in the submitted form. Read it from your state.
+For anything else, `v.field` takes a list, such as `attrs: [("maxlength", "200")]`. `v.input` can't do that yet.
+
+### Showing a mistake
+
+```blood sample=samples/ui/views.blood#error
+```
+
+`error` marks the field as invalid. `hint` ties it to the paragraph below, so a screen reader reads that text together with the field. You draw the text yourself, and `dom_id` is the `id` to give it.
 
 ## SVG
 

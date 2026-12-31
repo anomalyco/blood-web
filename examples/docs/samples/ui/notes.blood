@@ -24,7 +24,11 @@ pub fn create_note() -> web.Endpoint<NewNote, Note, NoteError> {
 }
 // docs:end contract
 
-pub fn find_notes() -> web.Endpoint<(), Vec<Note>> { web.Endpoint.get("/api/notes/find") }
+// docs:start find
+pub fn find_notes() -> web.Endpoint<(), Vec<Note>> {
+    web.Endpoint.get("/api/notes/find")
+}
+// docs:end find
 
 // docs:start state
 pub struct State {
@@ -88,12 +92,8 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         // docs:end search
         // docs:start saved
         .Saved(reply) => {
-            let worked = s.save.receive_with(move reply) { move r =>
-                create_note().decode_json(r)
-            }
-            if worked == .Some(true) {
+            if s.save.receive(create_note(), move reply) { //!hl
                 s.title = ""
-                s.notes.cancel(mut c)
                 s.notes.refresh(mut c)
             }
         },
@@ -152,7 +152,7 @@ pub fn app() -> web.App<State, Msg, Props> {
 test "a taken title shows why" {
     let t = web.TestApp.new(app(), Props { notes: .Some([]) })?
     t.send(.Save("Groceries"))
-    let .Some(id) = t.state().save.active_request() else { return }
+    let id = t.pending_fetches()[0].0
     t.reply_json(id, 409, NoteError.TitleTaken)
     assert t.render_html().contains("You already have a note with that title.")
 }

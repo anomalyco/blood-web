@@ -18,6 +18,16 @@ blood build docs.site.main -o target/docs-site-build
 
 The site is now in `target/docs-dist/`. To look at it, run `bun js/serve.mjs target/docs-dist 4173`.
 
+### As part of a bigger site
+
+Name the folder to write, the path the docs will have and the address of the site:
+
+```sh
+./target/docs-site-build dist/docs/web --base-path /docs/web --origin https://example.com
+```
+
+Every link, script and search result then starts with `/docs/web`, and the sidebar links back to `/`. The bigger site keeps its own `robots.txt` and headers. It has to allow WebAssembly (`script-src 'self' 'wasm-unsafe-eval'`), and it can cache `/docs/web/assets/*` forever, since those names contain a hash.
+
 ## What is where
 
 | Folder | |

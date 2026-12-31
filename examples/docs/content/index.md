@@ -30,7 +30,6 @@ Every page picks its own level, so an article can stay at 0 B on a site whose ed
 | --- | --- | --- |
 | shows text, links and forms that post to a server | HTML | [Views](/views/) |
 | needs tabs, copy buttons, a menu or a theme switch | Tap | [Without Wasm](/tap/) |
-| has one small widget, or a list with thousands of rows | Slots | [Direct mode](/slots/) |
 | has state, forms, data or live updates | App | [State and events](/state/) |
 
 ## Start here

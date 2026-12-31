@@ -22,18 +22,24 @@ The room keeps the two apart, which makes undoing simple. It drops the refused c
 ```
 ```blood sample=tutorial/step6/store.blood#pull tab="Reading"
 ```
+```blood sample=tutorial/step6/server.blood#handlers tab="Routes"
+```
 
 `apply` says what a change does to the list. In the browser, `submit` shows a change and queues it, and `step` handles whatever comes back.
 
-On the server, `begin_push` locks the room so two people can't save at the same moment. Each change then gets one of three answers:
+On the server, `apply_push` calls your function once for every new change. It skips the ones that arrived before, and it locks the room so two people can't save at the same moment. You save the change and answer:
 
-| Call | Use it when |
+| Answer | What happens |
 | --- | --- |
-| `is_seen` | The change arrived before, so you skip it |
-| `record_accepted` | You saved it, and everyone should hear about it |
-| `record_rejected` | You refuse it, with a reason the person can read |
+| `.Accept` | Everyone hears about the change |
+| `.Refuse("…")` | The change is undone in the browser, and your reason is there to show |
 
 Your data and the answer are saved in one transaction, so you never get one without the other.
+
+`room_push` and `room_pull` connect this to your routes. They check the request, call your code and send the reply. After a save, `room_push` also tells the other tabs to fetch what's new.
+
+> [!WARNING]
+> Check a change before you save it. `.Refuse` turns the change down, but it doesn't undo what your function has already written to the database.
 
 ## When something goes wrong
 
@@ -94,21 +100,20 @@ Mount the room only once the copy has arrived, and call `save_copy` at the end o
 
 ## Let the server fill in details
 
-The server may know something the browser doesn't, such as when a note was saved. Give the room another type for what the server decided.
+The server may know something the browser doesn't, such as when a note was saved. Give the room another type for what the server decided, and use `apply_push_events` to answer with it.
 
 ```blood sample=samples/ui/sync.blood#event tab=Types
 ```
-```blood sample=samples/server/sync.blood#decide tab=Server
+```blood sample=samples/server/sync.blood#decide tab="What the server decides"
+```
+```blood sample=samples/server/sync.blood#push tab="Saving"
 ```
 
-The browser applies `Change` while it waits and `Event` once the answer is in.
+The browser applies `Change` while it waits and `Event` once the answer is in. To refuse a change here, return `.Err("…")`.
 
 ## A room for each person
 
-Name the room after the person who [signed in](/auth/#who-is-asking), never after something the browser sent.
-
-```blood sample=samples/server/sync.blood#push
-```
+The example above does this already. It names the room after the person who [signed in](/auth/#who-is-asking), never after something the browser sent. Do the same when you read the list and in the topic you give to `room_push`.
 
 ## Signing in again
 

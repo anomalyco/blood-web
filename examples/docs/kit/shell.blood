@@ -11,13 +11,14 @@ pub struct Chrome {
 /// Hands `body` the page's `Head`. A `Head` borrows its strings, so it cannot be returned.
 pub fn with_head(site: Site, page: Page, stylesheet: str, body: web.Head -> ()) {
     let title = if page.slug == "index" { "${site.name}: ${page.title}" } else { "${page.title} · ${site.name}" }
-    let canonical = if site.origin.is_empty() { "" } else { "${site.origin}${page.url()}" }
-    let alt = web.Head.Tag.link("alternate", page.markdown_url())
+    let canonical = if site.origin.is_empty() { "" } else { "${site.origin}${site.url(page.path())}" }
+    let alt = web.Head.Tag.link("alternate", site.url(page.markdown_path()))
+    let icon = site.url("/favicon.svg")
     let head = web.Head {
         title,
         description: page.description,
         canonical,
-        icons: web.Icons { svg: "/favicon.svg" },
+        icons: web.Icons { svg: icon },
         color_scheme: "dark light",
         styles: [stylesheet.clone()],
         more: [web.Head.Tag.attr(move alt, "type", "text/markdown")],
@@ -50,7 +51,7 @@ pub fn draw_page(site: Site, pages: [Page], at: u64, chrome: Chrome, mut v: web.
 priv fn draw_top(site: Site, mut v: web.View<()>) {
     v.header(class: "top") { v =>
         v.tap_button(.Toggle { target: "docs_nav" }, class: "menu", label: "Toggle navigation") { v => v.text("Menu") }
-        v.link("/", class: "brand") { v =>
+        v.link(site.url("/"), class: "brand") { v =>
             v.cls("span", "brand-mark") { _ => () }
             v.text(site.name)
         }
@@ -87,6 +88,9 @@ priv fn page_at(pages: [Page], slug: str) -> Option<u64> {
 priv fn draw_sidebar(site: Site, pages: [Page], current: str, mut v: web.View<()>) {
     // `hidden` collapses it on phones; the desktop stylesheet shows it regardless.
     v.nav(id: "docs_nav", class: "side", label: "Documentation", hidden: true) { v =>
+        if !site.parent.is_empty() {
+            v.link("/", class: "side-back") { v => v.text("← ${site.parent}") }
+        }
         for g in site.groups {
             v.cls("section", "side-group") { v =>
                 v.cls_text("p", "side-title", g.title)
@@ -94,7 +98,7 @@ priv fn draw_sidebar(site: Site, pages: [Page], current: str, mut v: web.View<()
                     for slug in g.slugs {
                         if page_at(pages, slug) is .Some(i) {
                             v.li { v =>
-                                v.link(pages[i].url()) { v =>
+                                v.link(site.url(pages[i].path())) { v =>
                                     if slug == current { v.aria(.Current("page")) }
                                     v.text(pages[i].nav)
                                 }
@@ -118,7 +122,7 @@ priv fn draw_intro(site: Site, page: Page, mut v: web.View<()>) {
     let group = group_of(site, page.slug)
     if !group.is_empty() {
         v.nav(class: "crumbs", label: "Breadcrumb") { v =>
-            v.link("/") { v => v.text("Docs") }
+            v.link(site.url("/")) { v => v.text("Docs") }
             v.cls_text("span", "sep", "/")
             v.span { v => v.text(group) }
         }
@@ -153,14 +157,16 @@ priv fn draw_pager(site: Site, pages: [Page], current: str, mut v: web.View<()>)
         if order[i] == current { break i }
     } else { return }
     v.nav(class: "pager", label: "Previous and next page") { v =>
-        if here > 0 { pager_link(pages, order[here - 1], "Previous", "prev", mut v) }
-        if here + 1 < order.len() { pager_link(pages, order[here + 1], "Next", "next", mut v) }
+        if here > 0 { pager_link(site, pages, order[here - 1], "Previous", "prev", mut v) }
+        if here + 1 < order.len() { pager_link(site, pages, order[here + 1], "Next", "next", mut v) }
     }
 }
 
-priv fn pager_link(pages: [Page], slug: str, label: str, class: str, mut v: web.View<()>) {
+priv fn pager_link(
+    site: Site, pages: [Page], slug: str, label: str, class: str, mut v: web.View<()>,
+) {
     if page_at(pages, slug) is .Some(i) {
-        v.link(pages[i].url(), class: class) { v =>
+        v.link(site.url(pages[i].path()), class: class) { v =>
             v.cls_text("span", "pager-label", label)
             v.cls_text("span", "pager-title", pages[i].nav)
         }
@@ -169,8 +175,8 @@ priv fn pager_link(pages: [Page], slug: str, label: str, class: str, mut v: web.
 
 priv fn draw_foot(site: Site, page: Page, mut v: web.View<()>) {
     v.footer(class: "foot") { v =>
-        v.link(page.markdown_url()) { v => v.text("This page as Markdown") }
-        v.link("/llms.txt") { v => v.text("llms.txt") }
+        v.link(site.url(page.markdown_path())) { v => v.text("This page as Markdown") }
+        v.link(site.url("/llms.txt")) { v => v.text("llms.txt") }
         if !site.repo.is_empty() { v.link(site.repo) { v => v.text("Source") } }
     }
 }

@@ -56,41 +56,63 @@ pub fn actions(id: u64, mut v: web.View<Msg>) {
 pub enum Msg {
     Done(u64)
     Remove(u64)
-    Title(str)
-    Name(str)
-    Email(str)
-    News(bool)
-    Save(web.Form)
+    Book(Booking)
+    Search(str)
+    OnlyOpen(bool)
+    Password(str)
 }
 
+// docs:start form
+pub struct Booking { pub name: str, pub email: str, pub guests: u32 }
+
+impl web.FromForm for Booking {
+    fn from_form(form: web.Form) -> Self {
+        Booking {
+            name: form.get("name") ?? "",
+            email: form.get("email") ?? "",
+            guests: std.num.parse_u32(form.get("guests") ?? "") ?? 1,
+        }
+    }
+}
+
+pub fn book_a_table(mut v: web.View<Msg>) {
+    v.typed_form("book", "/bookings", { move booking => .Book(booking) }) { v => //!hl
+        v.input("name", "Name", required: true, autocomplete: "name")
+        v.input("email", "Email", kind: .Email, required: true)
+        v.input("guests", "Guests", kind: .Number, value: "2")
+        v.submit("Book a table")
+    }
+}
+// docs:end form
+
 // docs:start fields
-pub fn settings(name: str, email: str, news: bool, mut v: web.View<Msg>) {
+pub fn filters(query: str, only_open: bool, mut v: web.View<Msg>) {
     v.label { v =>
-        v.text("Name")
-        v.field("name", "Name", name, required: true) { move text => .Name(text) }
+        v.text("Search")
+        v.field("query", "Search", query, kind: .Search) { move text => .Search(text) }
     }
     v.label { v =>
-        v.text("Email")
-        v.field("email", "Email", email, kind: .Email) { move text => .Email(text) }
-    }
-    v.label { v =>
-        v.checkbox("news", "Send me news", news, { on => .News(on) })
-        v.text("Send me news")
+        v.checkbox("open", "Only open tasks", only_open) { on => .OnlyOpen(on) }
+        v.text("Only open tasks")
     }
 }
 // docs:end fields
 
-// docs:start form
-pub fn add_task(draft: str, mut v: web.View<Msg>) {
-    v.form("add", "/tasks", { move form => .Save(form) }) { v =>
-        v.label { v =>
-            v.text("Task")
-            v.field("title", "Task", draft, required: true) { move t => .Title(t) }
-        }
-        v.submit("Add")
+// docs:start error
+pub fn choose_password(text: str, problem: str, mut v: web.View<Msg>) {
+    let help = v.child_id("password-help") //!hl
+    v.label { v =>
+        v.text("Password")
+        v.field(
+            "password", "Password", text, kind: .Password, error: problem, hint: help, //!hl
+        ) { move t => .Password(t) }
+    }
+    let help_id = help.dom_id() //!hl
+    v.p(id: help_id) { v =>
+        v.text(if problem.is_empty() { "At least 8 characters." } else { problem })
     }
 }
-// docs:end form
+// docs:end error
 
 // docs:start svg
 pub fn check_icon(mut v: web.View<()>) {
@@ -150,4 +172,32 @@ test "elements carry their classes" {
     let html = web.render_html { v => elements(3, mut v) }
     assert html.contains("<div class=\"row row-3\">One class, any tag</div>")
     assert html.contains("<p class=\"note\">One class and only text inside</p>")
+}
+
+test "a submitted form arrives as a Booking" {
+    let t = web.TestApp.new(web.App.new("book", draw_booking, on_booking), ())?
+    assert t.submit("book", [("name", "Ada"), ("email", "ada@app.test"), ("guests", "4")])
+    let .Some(got) = t.state().booking else { assert false; return }
+    assert got.name == "Ada" && got.guests == 4
+
+    // Without WebAssembly the browser posts the same fields itself.
+    let html = t.render_html()
+    assert html.contains("<form method=\"post\" action=\"/bookings\">")
+    assert html.contains("<label>Guests<input type=\"number\" name=\"guests\" value=\"2\"></label>")
+}
+
+@derive(Default)
+priv struct Bookings { pub booking: Option<Booking> }
+
+priv fn draw_booking(_s: Bookings, mut v: web.View<Msg>) { book_a_table(mut v) }
+
+priv fn on_booking(mut s: Bookings, move msg: Msg, mut _c: web.Cmds<Msg>) {
+    if move msg is .Book(b) { s.booking = .Some(move b) }
+}
+
+test "a mistake is tied to its field" {
+    let html = web.render_view<Msg>() { v => choose_password("abc", "Too short.", mut v) }
+    let id = web.Id.root().child("password-help").dom_id()
+    assert html.contains("aria-invalid=\"true\" aria-describedby=\"${id}\"")
+    assert html.contains("<p id=\"${id}\">Too short.</p>")
 }

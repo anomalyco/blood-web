@@ -7,6 +7,10 @@ pub struct Site {
     pub description: str = ""
     pub repo: str = ""
     pub origin: str = ""
+    /// Folder the docs sit in on their domain, such as `/docs/web`. Empty at the root.
+    pub base: str = ""
+    /// Name of the site around the docs. Adds a link back to `/`.
+    pub parent: str = ""
     pub groups: Vec<Group> = []
     /// Hashed URLs, looked up by name with `Site.asset`.
     pub assets: Vec<(str, str)> = []
@@ -84,11 +88,14 @@ pub struct BadPage {
     pub why: str
 }
 
-pub fn Page.url(p: Page) -> str {
+/// Address inside the docs. `Site.url` adds the folder they sit in.
+pub fn Page.path(p: Page) -> str {
     if p.slug == "index" { "/" } else { "/${p.slug}/" }
 }
 
-pub fn Page.markdown_url(p: Page) -> str { "/${p.slug}.md" }
+pub fn Page.markdown_path(p: Page) -> str { "/${p.slug}.md" }
+
+pub fn Site.url(s: Site, path: str) -> str { "${s.base}${path}" }
 
 pub fn Site.asset(s: Site, name: str) -> str {
     for (key, url) in s.assets {

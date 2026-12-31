@@ -9,7 +9,7 @@ An island is a component mounted on a page that is otherwise plain HTML.
 ```blood sample=samples/ui/islands.blood#mount title=product.blood
 ```
 
-The server writes the island's HTML into the page along with everything else. `src` is the address of its WebAssembly file, and `boot` says when to load it.
+The server writes the island's HTML into the page along with everything else. `src` is the address of its WebAssembly file, and `boot` says when to load it. To hand it data from the page, see [Starting data](/state/#starting-data).
 
 ## When the code loads
 
@@ -44,7 +44,7 @@ An island's package exports one function, `bw_call`, and the framework calls it 
 Compile it with these flags:
 
 ```sh
-blood build demo.app.bw_call -o target/counter.wasm --emit cdylib \
+blood build counter.bw_call -o target/counter.wasm --emit cdylib \
   --target wasm32-unknown-unknown --opt z --lto full
 ```
 
@@ -52,16 +52,27 @@ blood build demo.app.bw_call -o target/counter.wasm --emit cdylib \
 
 Three functions can sit inside `bw_call`. Choose the smallest one that covers what the island uses.
 
-| Function | What it adds | This counter |
+| Function | What it adds | `counter.wasm` |
 | --- | --- | ---: |
-| `web.host.dispatch_bare` | State, events, forms and focus | {{bare}} |
-| `web.host.dispatch_prod` | Requests, timers, shortcuts and browser features | {{prod}} |
-| `web.host.dispatch` | Animation and hot reload. Use it while you develop. | {{dev}} |
+| `web.host.dispatch_bare` | State, events, forms and focus | {{app-counter}} |
+| `web.host.dispatch_prod` | Requests, timers, shortcuts and browser features | {{app-counter-prod}} |
+| `web.host.dispatch` | Animation and hot reload. Use it while you develop. | {{app-counter-dev}} |
+
+Sizes are for a release build compressed with Brotli. The framework's own script adds {{boot}} to the page.
 
 If an island animates, you can stay on `dispatch_prod` and pass `true` as its last argument.
 
 > [!WARNING]
 > `dispatch_bare` ignores everything it doesn't support, without an error. If a timer never fires or a request never leaves, check this first.
+
+### Let the build write it
+
+`bw_call` looks the same in every app. A build program can write it for you, in a package of its own:
+
+```blood sample=samples/server/site.blood#entry title=build.blood
+```
+
+The result uses `dispatch_prod`. Add `motion: true` if the island animates, `mode: .Bare` for the smallest one, or `profile: .Dev` while you develop. List the new folder under `members` in `workspace.blood` and build it like any other island.
 
 ## Several islands in one file
 
@@ -70,7 +81,9 @@ Islands that appear on the same page can share a file, and with it most of their
 ```blood sample=samples/many/many.blood#many
 ```
 
-Give each mount the same `src`. The name you passed to `App.new` tells them apart.
+Give each mount the same `src`. The name you passed to `App.new` tells them apart. While you develop, use `dispatch_all` for [hot reload](#keeping-state-while-you-edit).
+
+You can also mount one component twice. Each copy keeps its own state, and the browser downloads the file once.
 
 ## Browser-only islands
 
@@ -90,4 +103,6 @@ A chat panel mounted with `.Manual` costs nothing until someone opens it. When i
 
 ## Keeping state while you edit
 
-With `dispatch`, the dev server can replace the running WebAssembly after each save and keep the current state, so a half-filled form stays half-filled. `State` has to derive `web.Wire` for this. If you change the fields of `State`, the island starts over, unless you convert the old value with `App.migrate`.
+[Hot reload](/deploy/#hot-reload) replaces the running WebAssembly each time you save and keeps the current state, so a half-filled form stays half-filled. It needs two things: `State` has to derive `web.Wire`, and `bw_call` has to use `dispatch`. With another dispatcher, the island stops responding after the first swap.
+
+If you change the fields of `State`, the island starts over, unless you convert the old value with `App.migrate`.

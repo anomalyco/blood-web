@@ -22,15 +22,12 @@ pub fn push(
 {
     let room = "notes:${user.user_id}" //!hl
     let who = sync.UserId.new(std.num.parse_u64(user.user_id)?) //!hl
-    sql.tx_write { mut tx =>
-        let log = sync.sql.begin_push(tx, room, who, req, SCHEMA)?
-        for item in req.ops {
-            if log.is_seen(item.id) { continue }
-            let event = decide(item.op)
-            save(tx, user.user_id, event)?
-            log.record_accepted(tx, item.id, [event.clone()])?
-        }
-        log.finish(tx)?
+    sync.sql.apply_push_events<samples.sync.Change, samples.sync.Event>(
+        room, who, req, SCHEMA,
+    ) { mut tx, change =>
+        let event = decide(change)
+        save(tx, user.user_id, event)?
+        .Ok([event])
     }?
 }
 // docs:end push

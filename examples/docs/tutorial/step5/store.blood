@@ -11,8 +11,8 @@ pub fn all_tasks() -> Vec<Task> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, title, done FROM tasks ORDER BY id".query_as<Task>()?
 }
 
-pub fn save(change: Change) needs { sql.Db } fails { sql.Error } {
-    let _ = match change {
+pub fn save(change: Change) -> i64 needs { sql.Db } fails { sql.Error } {
+    match change {
         .Add(title) => sql"INSERT INTO tasks (title) VALUES (${title})".exec()?,
         .SetDone(id, done) => {
             sql"UPDATE tasks SET done = ${done} WHERE id = ${id}".exec()?
@@ -25,10 +25,11 @@ pub fn save(change: Change) needs { sql.Db } fails { sql.Error } {
 test "changes are saved" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         create_table()?
-        save(.Add("Buy milk"))?
-        save(.Add("Call mum"))?
-        save(.SetDone(1, true))?
-        save(.Remove(2))?
+        assert save(.Add("Buy milk"))? == 1
+        assert save(.Add("Call mum"))? == 1
+        assert save(.SetDone(1, true))? == 1
+        assert save(.Remove(2))? == 1
+        assert save(.Remove(2))? == 0
         let tasks = all_tasks()?
         assert tasks.len() == 1
         assert tasks[0].title == "Buy milk"

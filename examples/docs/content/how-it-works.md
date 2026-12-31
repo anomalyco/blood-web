@@ -39,15 +39,13 @@ WebAssembly can't touch the page. It can only compute and write to its own memor
 
 blood-web writes all the changes for an update into one compact list in WebAssembly's memory. Then a small script, which ships with the framework, reads the list and applies it in one pass. The list never leaves the browser tab.
 
-The `.wasm` file imports nothing and exports one function. An event goes in and a list of changes comes out.
+The `.wasm` file imports nothing, and the framework talks to it through one function. An event goes in and a list of changes comes out.
 
-## Two ways to find the changes
+## Finding what changed
 
-![One click on the counter, in each style.](diagram:diff-vs-direct)
+You never say what changed. After each message, the framework calls `draw` again, compares the result with the last one and puts only the differences on the list. All of that happens in WebAssembly's own memory, and the page is touched once, at the end.
 
-With **App**, you describe the whole component and never say what changed. The framework calls `draw` again and compares the result with the last one. Most components should [start here](/state/).
-
-With **Slots**, you name the parts that can change and write to them directly. There is nothing to compare, so it is smaller and does less work, but keeping the page correct is your job. Use [Slots](/slots/) for one tiny widget, or for a list with thousands of rows.
+When a long list makes `draw` slow, [`v.memo`](/state/#skipping-unchanged-parts) skips the rows that stayed the same.
 
 ## A save: one typed request
 

@@ -30,7 +30,7 @@ The two highlighted attributes connect a panel to its tab. The arrow keys, `Home
 ```blood sample=samples/ui/tap.blood#toggle
 ```
 
-`target` is the `id` of the element to show or hide. The script updates `aria-expanded` after each click, so set the starting value yourself.
+`target` is the `id` of the element to show or hide. The button also tells screen readers whether that element is open, and it starts out as closed. If yours starts open, add `v.attr("aria-expanded", "true")` inside the button.
 
 ## Theme
 

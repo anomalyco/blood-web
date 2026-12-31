@@ -4,20 +4,27 @@ namespace samples.parts
 @derive(Eq, Show, Default, web.Wire)
 pub struct Task { pub id: u64, pub title: str, pub rev: u64 }
 
+// docs:start parent
 @derive(Eq, Show, Default, web.Wire)
-pub struct State { pub tasks: web.Keyed<u64, Task>, pub filter: Filter }
+pub struct State { pub tasks: web.Keyed<u64, Task>, pub filter: Filter } //!hl
 
 pub enum Msg {
     Remove(u64)
-    Filter(FilterMsg)
+    Filter(FilterMsg) //!hl
 }
 
 pub fn on(mut s: State, move msg: Msg, mut _c: web.Cmds<Msg>) {
     match move msg {
         .Remove(id) => { let _ = s.tasks.remove(id) },
-        .Filter(m) => on_filter(mut s.filter, move m),
+        .Filter(m) => on_filter(mut s.filter, move m), //!hl
     }
 }
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.scope("filter", { move m => .Filter(m) }) { v => draw_filter(s.filter, mut v) } //!hl
+    draw_titles(s.tasks, mut v)
+}
+// docs:end parent
 
 // docs:start each
 pub fn draw_tasks(tasks: [Task], mut v: web.View<Msg>) {
@@ -37,6 +44,14 @@ pub fn rename(mut tasks: web.Keyed<u64, Task>, id: u64, title: str) {
     tasks.edit(id) { t => t.title = title.clone() }
     tasks.upsert(9, Task { id: 9, title: "New task", rev: 1 })
     let _ = tasks.remove(4)
+}
+
+pub fn draw_titles(tasks: web.Keyed<u64, Task>, mut v: web.View<Msg>) {
+    v.ul { v =>
+        v.each(tasks.as_slice(), { e => "${e.key}" }) { e, v =>
+            v.li { v => v.text(e.value.title) }
+        }
+    }
 }
 // docs:end keyed
 
@@ -59,7 +74,7 @@ pub fn draw_row(t: Task, mut v: web.View<Msg>) {
 }
 // docs:end memo
 
-// docs:start lift
+// docs:start child
 @derive(Eq, Show, Default, web.Wire)
 pub struct Filter { pub text: str }
 
@@ -72,21 +87,21 @@ pub fn on_filter(mut f: Filter, move msg: FilterMsg) {
     }
 }
 
-/// Works inside any app: `lift` wraps a filter message in the caller's own message.
-pub fn draw_filter<M>(f: Filter, mut v: web.View<M>, lift: (move FilterMsg) -> M) {
-    v.field("filter", "Filter", f.text) { move text => lift(.Type(move text)) }
-    v.button("clear", "Clear", lift(.Clear))
+/// Knows nothing about the screen it's on.
+pub fn draw_filter(f: Filter, mut v: web.View<FilterMsg>) {
+    v.field("text", "Filter", f.text) { move text => .Type(text) }
+    v.button("clear", "Clear", .Clear)
 }
-
-pub fn draw(s: State, mut v: web.View<Msg>) {
-    draw_filter(s.filter, mut v, { move m => .Filter(move m) })
-}
-// docs:end lift
+// docs:end child
 
 pub fn app() -> web.App<State, Msg> { web.App.new("tasks", draw, on) }
 
-test "filter messages reach the child" {
+// docs:start scope-test
+test "the filter works inside the bigger screen" {
     let t = web.TestApp.new(app(), ())?
-    t.send(.Filter(.Type("milk")))
+    assert t.input("filter/text", "milk")
     assert t.state().filter.text == "milk"
+    assert t.click("filter/clear")
+    assert t.state().filter.text == ""
 }
+// docs:end scope-test

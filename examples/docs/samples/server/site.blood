@@ -1,26 +1,5 @@
-/// The static site on the deploy page.
+/// More of the static site builder, for the deploy, components, islands and Slots pages.
 namespace samples.server.site
-
-// docs:start build
-pub fn build(out_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let site = web.build.Site.new(out_dir)
-    site.origin = "https://example.com"
-    site.public_dir = "public"
-
-    let css = site.add_asset("styles.css", "styles.css")?
-    let counter = site.add_asset("counter.wasm", "target/counter.wasm")?
-
-    let head = web.Head { title: "Hello", styles: [css.clone()] }
-    site.add_page("/", head) { v =>
-        v.h1 { v => v.text("Hello") }
-        v.mount(samples.intro.app(), src: counter)
-    }
-    site.add_page("/about", web.Head { title: "About", styles: [css] }) { v =>
-        v.p { v => v.text("This page has no script at all.") }
-    }
-    site.build()?.format_table()
-}
-// docs:end build
 
 // docs:start kit
 priv fn add_shop(mut site: web.build.Site)
@@ -43,7 +22,7 @@ priv fn add_headers(mut site: web.build.Site) {
 // docs:end headers
 
 // docs:start routes
-priv fn add_more(mut site: web.build.Site)
+priv fn add_admin(mut site: web.build.Site)
     needs { std.sys.Fs }
     fails { std.sys.IoError }
 {
@@ -51,18 +30,46 @@ priv fn add_more(mut site: web.build.Site)
     site.add_page("/admin/users", web.Head { title: "Users" }) { v =>
         v.mount(samples.state.app(), src: admin)
     }
-
-    let head = web.Head { title: "Prices" }
-    site.add_page("/prices", head, .{ runtime: .Some(.SlotsPure) }) { v =>
-        draw_ticker(mut v)
-    }
 }
 // docs:end routes
 
-priv fn draw_ticker(mut v: web.View<()>) {
+// docs:start slots-page
+priv fn add_counter(mut site: web.build.Site)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let wasm = site.add_asset("counter.wasm", "target/counter.wasm")?
+    let head = web.Head { title: "Counter" }
+    site.add_page("/counter", head, .{ runtime: .Some(.SlotsPure) }) { v => //!hl
+        slots_counter(wasm, mut v)
+    }
+}
+// docs:end slots-page
+
+// docs:start slots-script
+priv fn counter_page() -> http.Response {
+    let script = web.runtime.slots_boot_url() //!hl
+    let head = web.Head { title: "Counter", more: [web.Head.Tag.script(script)] }
+    web.http.page(head, .Island) { v => slots_counter("/counter.wasm", mut v) }
+}
+// docs:end slots-script
+
+// docs:start entry
+/// Writes `wasm/entry.blood` and `wasm/package.blood` for the `shop` package.
+pub fn write_entry()
+    needs { std.sys.Fs }
+    fails { web.build.EntryError, std.sys.IoError }
+{
+    let entry = web.build.EntryOptions { ns: "shop.wasm", target: "shop.app()" }
+    web.build.write_entry_package("wasm", entry, "shop")?
+}
+// docs:end entry
+
+/// The page shows the real one, from `site/diagrams.blood`.
+priv fn slots_counter(src: str, mut v: web.View<()>) {
     v.div { v =>
-        v.attr("data-bw-island", "ticker")
-        v.attr("data-bw-src", "/assets/ticker.wasm")
+        v.attr("data-bw-island", "counter")
+        v.attr("data-bw-src", src)
     }
 }
 
@@ -70,40 +77,36 @@ test "an island page can load its code early or use the smaller script" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("target")?
         std.sys.write_text("target/admin.wasm", "wasm")?
+        std.sys.write_text("target/counter.wasm", "wasm")?
         let site = web.build.Site.new("dist")
-        add_more(mut site)?
+        add_admin(mut site)?
+        add_counter(mut site)?
         let _ = site.build()?
         let users = std.sys.Fs.read_text("dist/admin/users/index.html")?
-        let prices = std.sys.Fs.read_text("dist/prices/index.html")?
+        let written = std.sys.Fs.read_text("dist/counter/index.html")?
         assert users.contains("rel=\"preload\"")
         assert users.contains("blood-boot.")
-        assert prices.contains("slots-pure")
+        assert written.contains("slots-pure")
+        assert std.text.from_utf8_lossy(counter_page().body.as_bytes()).contains("slots-pure")
     }
 }
 
-test "each page loads only what it needs" {
+test "headers and the component stylesheet end up in the site" {
     provide { std.sys.MemFs } {
         std.sys.write_text("styles.css", "body{margin:0}")?
-        std.sys.Fs.make_dir_all("target")?
-        std.sys.write_text("target/counter.wasm", "wasm")?
-        std.sys.Fs.make_dir_all("public")?
-        std.sys.write_text("public/favicon.svg", "<svg/>")?
-        let table = build("dist")?
-        let home = std.sys.Fs.read_text("dist/index.html")?
-        let about = std.sys.Fs.read_text("dist/about/index.html")?
-        assert home.contains("<script")
-        assert !about.contains("<script")
-        for file in ["robots.txt", "sitemap.xml", "_headers", "build-manifest.json", "favicon.svg"] {
-            let found: Option<str> = try std.sys.Fs.read_text("dist/${file}")
-            assert found is .Some(_)
-        }
-        assert table.contains("/about")
+        let site = web.build.Site.new("dist")
+        add_headers(mut site)
+        add_shop(mut site)?
+        let _ = site.build()?
+        assert std.sys.Fs.read_text("dist/_headers")?.contains("wasm-unsafe-eval")
+        assert std.sys.Fs.read_text("dist/shop/index.html")?.contains("/ui.")
+    }
+}
 
-        let other = web.build.Site.new("other")
-        add_headers(mut other)
-        add_shop(mut other)?
-        let _ = other.build()?
-        assert std.sys.Fs.read_text("other/_headers")?.contains("wasm-unsafe-eval")
-        assert std.sys.Fs.read_text("other/shop/index.html")?.contains("/ui.")
+test "a written entry uses the release dispatcher" {
+    provide { std.sys.MemFs } {
+        write_entry()?
+        assert std.sys.Fs.read_text("wasm/entry.blood")?.contains("web.host.dispatch_prod(shop.app(),")
+        assert std.sys.Fs.read_text("wasm/package.blood")?.contains("name: \"shop.wasm\"")
     }
 }

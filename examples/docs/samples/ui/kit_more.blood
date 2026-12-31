@@ -17,6 +17,7 @@ pub struct State {
 pub enum Msg {
     AskToDelete
     Delete
+    SortByTitle
     Dialog(web.ui.Dialog.Event)
     More(web.ui.Popover.Event)
     Sort(web.ui.Sortable.Event)
@@ -49,12 +50,23 @@ pub fn draw_delete(s: State, mut v: web.View<Msg>) {
 // docs:end dialog
 
 // docs:start popover
+pub fn on_more(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .More(ev) => s.more.step(ev, mut c),
+        .SortByTitle => {
+            s.notes.sort_by({ a, b => a.title.cmp(b.title) })
+            s.more.hide(mut c) //!hl
+        },
+        _ => (),
+    }
+}
+
 pub fn draw_more(s: State, mut v: web.View<Msg>) {
     let options = web.ui.Popover.Options { label: "Note actions", align: .End }
     let _ = s.more.draw(
         mut v, "more", { ev => .More(ev) }, options, { v => v.text("More") },
     ) { v =>
-        v.button("delete", "Delete all", .AskToDelete)
+        v.button("sort", "Sort by title", .SortByTitle)
     }
 }
 // docs:end popover
@@ -158,6 +170,18 @@ test "a name that is taken keeps the field open" {
     on_rename(mut s, .Key(web.KeyEvent { key: "Enter" }), mut c)
     assert s.notes[1].title == "Ideas"
     assert !s.rename.is_active()
+}
+
+test "sorting closes the menu" {
+    let s = State.default()
+    s.notes = [Note { id: 1, title: "Plan" }, Note { id: 2, title: "Draft" }]
+    let c = web.Cmds.new<Msg>()
+    let panel = web.Id.root().child("more").child("panel")
+    on_more(mut s, .More(.Toggle { open: true, id: panel }), mut c)
+    assert s.more.is_open()
+    on_more(mut s, .SortByTitle, mut c)
+    assert !s.more.is_open()
+    assert s.notes[0].title == "Draft"
 }
 
 test "each part draws" {

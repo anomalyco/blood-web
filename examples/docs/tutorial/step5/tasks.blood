@@ -35,10 +35,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .Send(change) => { let _ = c.fetch(change_tasks().request_json(change)) },
         .Listed(reply) => { let _ = s.tasks.receive(reply) },
-        .Saved => {
-            s.tasks.cancel(mut c)
-            s.tasks.refresh(mut c)
-        },
+        .Saved => s.tasks.refresh(mut c),
     }
 }
 // docs:end on

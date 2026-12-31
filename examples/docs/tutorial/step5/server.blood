@@ -19,7 +19,7 @@ pub layer Site: http.App needs { std.sys.Fs, std.sys.Stdio, sql.Db } { //!hl
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(r) { return r }
         match req.route_id() {
-            LIST => list_route(), //!hl
+            LIST => list_route(req), //!hl
             CHANGE => change_route(req), //!hl
             WASM => web.http.serve_file_request(req, "target/tasks.wasm", true),
             SCRIPT => web.http.serve_runtime_prefix(req) ?? http.Response.status(404),
@@ -30,23 +30,23 @@ pub layer Site: http.App needs { std.sys.Fs, std.sys.Stdio, sql.Db } { //!hl
 // docs:end routes
 
 // docs:start handlers
-priv fn list_route() -> http.Response needs { sql.Db, std.sys.Stdio } {
-    let tasks = all_tasks() catch { e => return failed("${e}") }
-    web.http.json_response(200, std.json.encode(tasks))
+priv fn list_route(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Stdio }
+{
+    web.http.serve_empty(list_tasks(), req) { .Ok(all_tasks()?) } catch {
+        e => failed("${e}"),
+    }
 }
 
 priv fn change_route(req: http.Request) -> http.Response
     needs { sql.Db, std.sys.Stdio }
 {
-    let change = match web.http.decode_json_req<Change>(req) {
-        .Ok(change) => change,
-        .Err(refused) => return refused,
-    }
-    if change is .Add(title) && title.trim().is_empty() {
-        return web.http.rpc_error_response(400, "a task needs a title")
-    }
-    save(change) catch { e => return failed("${e}") }
-    web.http.json_response(200, "null")
+    web.http.serve(change_tasks(), req) { move change =>
+        if change is .Add(title) && title.trim().is_empty() {
+            return .err(400, "A task needs a title.")
+        }
+        .Ok(save(change)?)
+    } catch { e => failed("${e}") }
 }
 
 /// Keeps the details in the server's log and out of the reply.

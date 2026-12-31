@@ -1,10 +1,10 @@
 /// The server half of the one-way stream.
 namespace samples.server.live
 
+// docs:start server
 priv const LIVE: u32 = 1
 priv const JOIN: u32 = 2
 
-// docs:start server
 pub layer Queue: http.Exchange needs { http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_stream(.Get, "/live/queue", LIVE)?

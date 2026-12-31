@@ -46,7 +46,7 @@ With `filter: .External` the list shows what you give it. Use that when the matc
 ```blood sample=samples/ui/kit_more.blood#popover
 ```
 
-The browser opens the panel itself, and closes it on `Esc` or a click outside. To close it from `on`, call `s.more.hide_id` with the panel's id.
+The browser opens the panel itself, and closes it on `Esc` or a click outside. `step` keeps track of both, which is how `hide` knows what to close. To do something when the panel opens, such as loading its contents, look for `.Toggle { open, .. }` before you pass the event on.
 
 ## Sorting
 

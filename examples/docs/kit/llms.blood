@@ -8,7 +8,7 @@ pub fn llms_txt(site: Site, pages: [Page], cheatsheet: str) -> str {
         out.push("\n## ${g.title}\n\n")
         for slug in g.slugs {
             for p in pages {
-                if p.slug == slug { out.push("- [${p.title}](${site.origin}${p.markdown_url()}): ${p.description}\n") }
+                if p.slug == slug { out.push("- [${p.title}](${site.origin}${site.url(p.markdown_path())}): ${p.description}\n") }
             }
         }
     }

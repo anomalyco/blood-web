@@ -44,7 +44,7 @@ test "the timer only runs while started" {
     t.tick("tick")
     assert t.state().seconds == 0
 
-    t.send(.Toggle)
+    assert t.click("toggle")
     t.tick("tick")
     assert t.state().seconds == 1
     assert t.render_html().contains("1 seconds")

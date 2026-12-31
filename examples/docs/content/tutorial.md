@@ -34,11 +34,7 @@ Describe your app in `examples/tasks/package.blood`. This lists everything the f
 
 `caps` is what the app is allowed to touch: the network, files, a clock and so on. A package that uses something it didn't ask for won't compile.
 
-Add `"examples/tasks"` to `members` in `workspace.blood`, then update the lock file:
-
-```sh
-blood pkg lock
-```
+Then add `"examples/tasks"` to `members` in `workspace.blood`.
 
 > [!TIP]
 > Every step is also in the repository, finished, under `examples/docs/tutorial`. To try one, use its package name in the commands below, such as `tasks4` instead of `tasks`.
@@ -54,7 +50,7 @@ blood run tasks.main
 
 Open [localhost:8080](http://localhost:8080). `v` is the page being written, and each call on it adds an element. `.Static` sends a security policy that forbids scripts, and there are none to forbid.
 
-When you change something, stop the server with `Ctrl+C` and run it again.
+When you change something, stop the server with `Ctrl+C` and run it again. Once you're building your own app, [hot reload](/deploy/#hot-reload) does that for you.
 
 ## 2. A copy button
 
@@ -114,10 +110,12 @@ Build and run again, or try it here:
 
 `v.each` needs a key for every row, here the task's id. The key tells the framework which row is which when the list changes, so it can keep a row's focus and its half-typed text.
 
-You can test all of this without a browser:
+You can test all of this without a browser. The test types, submits and clicks the way a visitor would:
 
 ```blood sample=tutorial/step4/tasks.blood#test title=examples/tasks/tasks.blood
 ```
+
+`1/done` is the checkbox `done` inside the row with key `1`. If nothing there reacts, the call returns `false` and the test fails.
 
 ```sh
 blood test examples/tasks
@@ -147,7 +145,7 @@ Put the queries in a new file, `store.blood`. The other three tabs go in `server
 
 Inside `sql"…"`, `${title}` is sent to the database separately from the query, so nobody can type their way out of it.
 
-`decode_json_req` turns away requests from other websites, oversized bodies and broken JSON before your code sees them. It can't know that a title of only spaces is no title, so you check that yourself. The page doesn't show the reason yet. That comes in step 6.
+`serve` connects a function to an endpoint from the contract. It turns away requests from other websites, oversized bodies and broken JSON before your code sees them, and it won't compile if you answer with the wrong type. It can't know that a title of only spaces is no title, so you check that yourself. The page doesn't show the reason yet. That comes in step 6.
 
 ### The browser
 
@@ -162,7 +160,7 @@ Replace these parts of `tasks.blood`. `Task` now comes from the contract. Delete
 ```blood sample=tutorial/step5/tasks.blood#app tab=App
 ```
 
-A [`Query`](/rpc/) holds a value that lives on the server. `on_mount` asks for the list once the page is running, and `listen` turns each answer into a message. After a save, the app drops any list that's still on its way, since it may be out of date, and asks again.
+A [`Query`](/rpc/) holds a value that lives on the server. `on_mount` asks for the list once the page is running, and `listen` turns each answer into a message. After a save, `refresh` asks for the list again. If an older one is still on its way, `refresh` drops it, since it may be out of date.
 
 `bw_call` changes too. `dispatch_bare` can't make requests and doesn't warn you, so switch to `dispatch_prod`.
 
@@ -194,9 +192,9 @@ A change now knows how to apply itself to the list, which is how the browser can
 ```blood sample=tutorial/step6/server.blood#main tab=main
 ```
 
-A phone that loses its connection sends the same change again. `is_seen` skips it, so nothing is saved twice. `record_rejected` refuses a change and says why.
+A phone that loses its connection sends the same change again. `apply_push` skips it, so nothing is saved twice. `.Refuse` turns a change down and says why.
 
-The new `/live` route keeps a connection open to each tab. After every save, the server sends a small message down it, and the tabs fetch what's new.
+The new `/live` route keeps a connection open to each tab. After every save, `room_push` sends a small message down it, and the tabs fetch what's new.
 
 ### The browser
 
@@ -228,22 +226,25 @@ rm tasks.db*
 
 ## Your own project
 
-Outside this repository, blood-web comes from Git. For an island on its own, two commands are enough:
+Outside this repository, blood-web comes from Git. An island on its own needs one package:
 
 ```sh
 blood new app && cd app
 blood pkg add https://github.com/anomalyco/blood-web.git --branch dev --path pkg/web
 ```
 
+Then add `ffi: Ffi { symbols: ["bw_call"] }` to `package.blood`, so the island may export its entry function.
+
 An app with a server needs a few more packages, and permission for the ones they bring along. Start from this `package.blood`, then run `blood pkg lock`.
 
 ```blood sample=content/own-package.txt#file title=package.blood
 ```
 
-Add the other packages from [step 6](#set-up) in the same way when you need them. `package.lock` keeps you on one commit until you run `blood pkg update`.
+Add the other packages from the [list above](#set-up) in the same way when you need them. `package.lock` keeps you on one commit until you run `blood pkg update`.
 
 ## Where to go next
 
 - Everyone shares one list so far. [Auth & security](/auth/) gives each person their own.
+- [Hot reload](/deploy/#hot-reload) shows your changes as soon as you save.
 - [Offline-first sync](/sync/) explains what the room does when two people edit at once.
 - [Static sites & servers](/deploy/) covers release builds and going live.

@@ -3,7 +3,7 @@ Package {
     name: "docs.site"
     src: "."
     entry: "docs.site.main"
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Process, .Stdio]
     deps: [
         Dep { name: "web" }
         Dep { name: "web.build", caps: [.Fs, .Stdio] }

@@ -1,39 +1,46 @@
 ---
 title: Direct mode (Slots)
 nav: Direct mode (Slots)
-description: Skip the comparison and write to the page yourself, for tiny widgets and very long lists.
+description: A lower-level way to write one component, for a widget that has to be tiny or a list with thousands of rows.
 ---
 
-These two counters do the same thing in different ways. Click them.
+> [!NOTE]
+> You don't need this page to build an app. The rest of these docs use [App](/state/) for everything.
+
+With App, you describe a component and the framework finds what changed. With Slots, you name the parts that can change and write to them yourself. There is nothing to compare, so it is smaller and does less work. In return, keeping the page correct is your job.
+
+![One click on a counter, in each style.](diagram:diff-vs-direct)
+
+These two counters do the same thing. Click them.
 
 ![Each counter loads its code when you first touch it.](demo:counters)
 
-```blood sample=demos/app/app.blood#counter tab=App
-```
 ```blood sample=demos/slots/slots.blood#counter tab=Slots
 ```
-
-With App, you describe the counter and the framework finds what changed. With Slots, you do that part:
+```blood sample=demos/app/app.blood#counter tab=App
+```
 
 1. `mount` builds the HTML once. `text_slot` and `element_slot` mark the places you will come back to.
 2. `on` changes the state and then writes to those places.
 
 Nothing else runs. If you forget to write, the page keeps showing the old value.
 
-## Which one to use
+## When it's worth it
+
+- **One tiny widget on a page that needs nothing else.** The framework script and the smallest counter are {{slots-counter+boot-slots}} together, instead of {{app-counter+boot}}.
+- **One flat list with thousands of rows**, when drawing them all is measurably slow. Try [`v.memo`](/state/#skipping-unchanged-parts) first.
+
+> [!NOTE]
+> The smallest counter writes its template as an HTML string. The builder shown above is easier to read and brings the total to {{slots-builder+boot-slots}}.
+
+## What you give up
 
 | | App | Slots |
 | --- | --- | --- |
-| Framework script plus the smallest counter | {{app-counter+boot}} | {{slots-counter+boot-slots}} |
-| Work for one changed row | Draw the component and compare it | Write that row |
 | Keeping the page in step with the state | The framework does it | You do it |
 | Requests, timers, animation, browser features | Yes | No, only events on elements |
-| Mounting on a page | `v.mount` | [By hand](#mounting) |
-
-Start with App. Move a component to Slots when its size matters more than its code, or when it shows thousands of rows and drawing them all is measurably slow.
-
-> [!NOTE]
-> The smallest Slots counter writes its template as an HTML string. The builder shown above is easier to read and brings the total to {{slots-builder+boot-slots}}.
+| [Ready-made components](/components/) | Yes | No |
+| Putting it on a page | `v.mount` | [By hand](#mounting) |
 
 ## Lists
 
@@ -61,4 +68,11 @@ The entry function has the same shape as for an App, with the three functions pa
 `v.mount` only accepts an App, so write the element around the island yourself:
 
 ```blood sample=site/diagrams.blood#slots-island
+```
+
+On a page where every island uses Slots, load the smaller framework script. It is {{boot-slots}} instead of {{boot}}:
+
+```blood sample=samples/server/site.blood#slots-page tab="Static site"
+```
+```blood sample=samples/server/site.blood#slots-script tab="Your own server"
 ```

@@ -195,7 +195,7 @@ pub fn on_upload(move msg: Msg, mut c: web.Cmds<Msg>) {
             for f in files { form.file("photo", f.name, f.mime, f.bytes.clone()) }
             let _ = c.fetch(form.to_request("/api/photos"))
         },
-        .Export => c.download_text("tasks.csv", "id,title\\n1,Milk\\n", "text/csv"),
+        .Export => c.download_text("tasks.csv", "id,title\n1,Milk\n", "text/csv"),
         _ => (),
     }
 }

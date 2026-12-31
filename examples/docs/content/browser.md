@@ -58,7 +58,7 @@ These are the browser's own dialogs, so focus, `Esc` and the backdrop already wo
 ```blood sample=samples/ui/browser.blood#keys
 ```
 
-A shortcut stays quiet while someone is typing. `in_widget` is true when the focused element needs the key itself, such as a slider, a menu or a text field.
+A single key works too, as in `sub.shortcut("n", .New)`. A shortcut stays quiet while someone is typing. The page doesn't see the key, so an `n` that moves the focus to a field won't end up in it. `in_widget` is true when the focused element needs the key itself, such as a slider, a menu or a text field.
 
 ## Watching the page
 
@@ -74,9 +74,11 @@ A shortcut stays quiet while someone is typing. `in_widget` is true when the foc
 
 A question and its answer are separate. `c.storage_get("draft")` asks, and `sub.storage("draft")` receives the answer. The key ties them together, so it has to match exactly.
 
+`storage_set` takes text. To keep a struct, derive `std.Json`, store `std.json.encode(draft)` and read it back with `std.json.decode`.
+
 ### Larger data
 
-`storage_set` holds text, about 5 MB for the whole site, and drops a write that doesn't fit without an error. For bytes or bigger data, use IndexedDB, the browser's own database.
+`storage_set` has room for about 5 MB on the whole site, and drops a write that doesn't fit without an error. For bytes or bigger data, use IndexedDB, the browser's own database.
 
 ```blood sample=samples/ui/browser.blood#idb
 ```

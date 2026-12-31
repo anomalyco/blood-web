@@ -1,13 +1,6 @@
 /// Everything the auth page shows. The tests at the end sign in over real requests.
 namespace samples.server.auth
 
-priv const WEEK_MS: i64 = 604_800_000
-
-priv const SIGN_IN: u32 = 1
-priv const SIGN_OUT: u32 = 2
-priv const CLEAR: u32 = 3
-priv const NEW_TOKEN: u32 = 4
-
 // docs:start tables
 pub fn create_tables() needs { sql.Db } fails { sql.Error } {
     web.auth.sql.migrate()?
@@ -29,15 +22,14 @@ pub fn add_user(email: str, password: str)
 }
 // docs:end sign-up
 
-@derive(sql.Row)
-priv struct User { pub id: str, pub password: str }
-
+// docs:start sign-in
 @derive(std.Json)
 pub struct SignIn { pub email: str, pub password: str }
 
-// docs:start sign-in
+priv const WEEK_MS: i64 = 604_800_000
+
 priv fn sign_in(req: http.Request) -> http.Response
-    needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random }
+    needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random }
     fails { web.auth.Error }
 {
     let form = match web.http.decode_json_req<SignIn>(req) {
@@ -47,14 +39,14 @@ priv fn sign_in(req: http.Request) -> http.Response
     let user = check_password(form)?
     let token = web.auth.mint_token(random(32)?)?
     let (id, now) = (new_id()?, now_ms())
-    web.auth.sql.put_session(web.auth.Session {
+    web.auth.Store.put_session(.{
         id,
         user_id: user.id.clone(),
         token_hash: token.hash_hex.clone(),
         scopes: ["notes:write"],
         created_at_ms: now,
         expires_at_ms: now + WEEK_MS,
-    }) catch { e => fail broken("${e}") }
+    })?
 
     let cookie = web.http.session_cookie_header(token.raw) ?? ""
     http.Response.status(204).with_header("Set-Cookie", cookie)
@@ -62,6 +54,9 @@ priv fn sign_in(req: http.Request) -> http.Response
 // docs:end sign-in
 
 // docs:start check
+@derive(sql.Row)
+priv struct User { pub id: str, pub password: str }
+
 priv fn check_password(form: SignIn) -> User
     needs { sql.Db, crypto.Crypto, std.sys.Random }
     fails { web.auth.Error }
@@ -80,24 +75,12 @@ priv fn check_password(form: SignIn) -> User
 }
 // docs:end check
 
-// docs:start who
-priv fn who(req: http.Request) -> web.auth.Principal
-    needs { sql.Db, std.sys.Clock }
-    fails { web.auth.Error }
-{
-    let cred = web.http.extract_credential(req)
-    if !web.http.check_mutation_csrf(req, cred) { fail .CsrfRejected }
-    web.auth.sql.authenticate_credential(cred, now_ms())?
-}
-// docs:end who
-
 // docs:start guard
 priv fn clear_notes(req: http.Request) -> http.Response
-    needs { sql.Db, std.sys.Clock }
+    needs { sql.Db, web.auth.Store, std.sys.Clock }
     fails { web.auth.Error }
 {
-    let user = who(req)?
-    web.auth.require_scope(user, "notes:write")?
+    let user = web.http.require(req, "notes:write")? //!hl
     let _ = sql"DELETE FROM notes WHERE owner = ${user.user_id}".exec() catch {
         e => fail broken("${e}"),
     }
@@ -107,13 +90,11 @@ priv fn clear_notes(req: http.Request) -> http.Response
 
 // docs:start sign-out
 priv fn sign_out(req: http.Request) -> http.Response
-    needs { sql.Db, std.sys.Clock }
+    needs { web.auth.Store, std.sys.Clock }
     fails { web.auth.Error }
 {
-    let user = who(req)?
-    let _ = web.auth.sql.delete_session(user.session_id) catch {
-        e => fail broken("${e}"),
-    }
+    let user = web.http.require(req)?
+    let _ = web.auth.Store.delete_session(user.session_id)?
     let gone = web.http.clear_session_cookie_header() ?? ""
     http.Response.status(204).with_header("Set-Cookie", gone)
 }
@@ -121,14 +102,14 @@ priv fn sign_out(req: http.Request) -> http.Response
 
 // docs:start token
 priv fn new_token(req: http.Request) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    needs { web.auth.Store, std.sys.Clock, std.sys.Random }
     fails { web.auth.Error }
 {
-    let user = who(req)?
+    let user = web.http.require(req)?
     web.auth.require_cookie(user)?
     let token = web.auth.mint_token(random(32)?, .{ prefix: "notes_" })?
     let id = new_id()?
-    web.auth.sql.put_token(web.auth.ApiToken {
+    web.auth.Store.put_token(.{
         id,
         user_id: user.user_id.clone(),
         name: "Nightly export",
@@ -136,14 +117,19 @@ priv fn new_token(req: http.Request) -> http.Response
         token_hash: token.hash_hex.clone(),
         scopes: ["notes:read"],
         created_at_ms: now_ms(),
-    }) catch { e => fail broken("${e}") }
+    })?
     http.Response.text(201, token.raw)
 }
 // docs:end token
 
 // docs:start routes
+priv const SIGN_IN: u32 = 1
+priv const SIGN_OUT: u32 = 2
+priv const CLEAR: u32 = 3
+priv const NEW_TOKEN: u32 = 4
+
 pub layer AuthApi: http.App
-    needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random }
+    needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, "/sign-in", SIGN_IN)?
@@ -166,6 +152,7 @@ pub layer AuthApi: http.App
 }
 // docs:end routes
 
+// docs:start helpers
 priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { web.auth.Error } {
     std.sys.Random.bytes(n) catch { e => fail broken("${e}") }
 }
@@ -176,12 +163,14 @@ priv fn new_id() -> str needs { std.sys.Random } fails { web.auth.Error } {
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
+/// Something is wrong with the database, not with the visitor. The reply is a 500.
 priv fn broken(why: str) -> web.auth.Error { .StoreFailed(why.clone()) }
+// docs:end helpers
 
 test "sign in, clear the notes and sign out" {
     provide {
-        std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, crypto.Unaudited,
-        AuthApi, http.Call.Loopback,
+        std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, web.auth.sql.Store,
+        crypto.Unaudited, AuthApi, http.Call.Loopback,
     } {
         create_tables()?
         let _ = sql"CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT NOT NULL)".exec()?

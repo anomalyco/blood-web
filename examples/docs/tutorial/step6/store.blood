@@ -17,18 +17,12 @@ pub fn push(req: sync.PushRequest<Change>) -> sync.PushOutcome
     needs { sql.Db }
     fails { sql.Error, sync.ServerError, sync.sql.BatchTooLarge }
 {
-    sql.tx_write { mut tx =>
-        let log = sync.sql.begin_push(tx, ROOM, USER, req, SCHEMA)?
-        for item in req.ops {
-            if log.is_seen(item.id) { continue }
-            if item.op is .Add(_, title) && title.trim().is_empty() {
-                log.record_rejected(tx, item.id, "A task needs a title.")?
-                continue
-            }
-            save(tx, item.op)?
-            log.record_accepted(tx, item.id, [item.op.clone()])?
+    sync.sql.apply_push(ROOM, USER, req, SCHEMA) { mut tx, change =>
+        if change is .Add(_, title) && title.trim().is_empty() {
+            return .Refuse("A task needs a title.")
         }
-        log.finish(tx)?
+        save(tx, change)?
+        .Accept
     }?
 }
 // docs:end push

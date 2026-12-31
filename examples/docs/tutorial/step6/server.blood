@@ -48,38 +48,29 @@ pub layer Site: http.Exchange //!hl
 priv fn push_route(req: http.Request) -> http.Response
     needs { sql.Db, std.sys.Stdio, http.SseHub }
 {
-    let changes = match web.http.decode_sync_push<Change>(req, SCHEMA) {
-        .Ok(changes) => changes,
-        .Err(refused) => return refused,
-    }
-    let done = push(changes) catch {
-        sync.ServerError.Gap { expected, got } => {
-            return web.http.sync_error_response(.Gap { expected, got })
+    web.http.room_push<Change>(req, SCHEMA, TOPIC) { move changes =>
+        .Ok(push(changes)?)
+    } catch {
+        sync.ServerError.Gap { .. } | sync.ServerError.SchemaMismatch { .. } => {
+            http.Response.status(409)
         },
-        sync.ServerError.SchemaMismatch { .. } | sync.sql.BatchTooLarge { .. } => {
-            return http.Response.status(400)
-        },
-        e => return failed("${e}"),
+        sync.sql.BatchTooLarge { .. } => http.Response.status(413),
+        e => failed("${e}"),
     }
-    if done.poke is .Some(poke) { let _ = web.http.sync_poke(TOPIC, poke.seq) }
-    web.http.sync_json_response(200, done.response)
 }
 
 priv fn pull_route(req: http.Request) -> http.Response
     needs { sql.Db, std.sys.Stdio }
 {
-    let since = match web.http.decode_sync_pull(req, SCHEMA) {
-        .Ok(since) => since,
-        .Err(refused) => return refused,
-    }
-    let news = pull(since) catch {
+    web.http.room_pull<Vec<Task>, Change>(req, SCHEMA) { move since =>
+        .Ok(pull(since)?)
+    } catch {
         sync.ServerError.Gap { .. } | sync.ServerError.SchemaMismatch { .. } => {
-            return http.Response.status(400)
+            http.Response.status(409)
         },
-        std.json.Bad { .. } => return failed("a saved change can't be read"),
-        e => return failed("${e}"),
+        std.json.Bad { .. } => failed("a saved change can't be read"),
+        e => failed("${e}"),
     }
-    web.http.sync_json_response(200, news)
 }
 
 priv fn failed(why: str) -> http.Response needs { std.sys.Stdio } {
