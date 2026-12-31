@@ -35,6 +35,10 @@ priv const HC_SET_ATTR_ALL: u8 = 25u8
 priv const HC_STYLE_LINK: u8 = 26u8
 priv const HC_TEXT_WORDS: u8 = 27u8
 priv const HC_RAF_ONCE: u8 = 28u8
+// 29..30 reserved for WebSocket commands.
+priv const HC_READ_FILES: u8 = 31u8
+priv const HC_DOWNLOAD: u8 = 32u8
+priv const HC_SANDBOX_HTML: u8 = 33u8
 
 // Inbound `IN_HOST` / `HostSubDecl` kinds (must match `js/blood-host.js`).
 priv const HK_RESIZE: u8 = 1u8
@@ -63,6 +67,7 @@ priv const HK_AUDIO_MSG: u8 = 38u8
 priv const HK_GPU_CONTEXT: u8 = 39u8
 priv const HK_TEXT_WORDS: u8 = 40u8
 priv const HK_RAF_ONCE: u8 = 41u8
+priv const HK_FILES_REPLY: u8 = 42u8
 
 // ── Element targeting & options ──────────────────────────────────────────────
 
@@ -452,18 +457,23 @@ pub fn Cmds.release_pointer_capture<M>(mut c: Cmds<M>, target: Target, pointer_i
     cmd_pointer_capture(mut c, target, pointer_id, false)
 }
 
+priv fn is_safe_cmd_attr_name(name: str) -> bool {
+    is_safe_attr_name(name) && !eq_ci(name, "sandbox")
+}
+
 /// Sets an attribute on `document.documentElement` (e.g. `data-color-scheme`).
-/// Refuses `on*` event handlers, `srcdoc`, and invalid attribute names.
+/// Refuses `on*` event handlers, `srcdoc`, `sandbox`, and invalid attribute names.
 pub fn Cmds.set_doc_attr<M>(mut c: Cmds<M>, name: str, value: str) {
-    if !is_safe_attr_name(name) { return }
+    if !is_safe_cmd_attr_name(name) { return }
     let w = WireOut.with_capacity(12u64 + name.len() + value.len())
     w.str(name); w.bool(true); w.str(value)
     push_host_cmd(mut c, HC_DOC_ATTR, w.into_vec())
 }
 
 /// Removes an attribute from `document.documentElement`.
+/// Refuses `on*` event handlers, `srcdoc`, `sandbox`, and invalid attribute names.
 pub fn Cmds.remove_doc_attr<M>(mut c: Cmds<M>, name: str) {
-    if !is_safe_attr_name(name) { return }
+    if !is_safe_cmd_attr_name(name) { return }
     let w = WireOut.with_capacity(12u64 + name.len())
     w.str(name); w.bool(false); w.str("")
     push_host_cmd(mut c, HC_DOC_ATTR, w.into_vec())
@@ -600,27 +610,27 @@ pub fn Cmds.set_style_all<M>(mut c: Cmds<M>, selector: str, prop: str, value: st
     push_host_cmd(mut c, HC_SET_STYLE_ALL, w.into_vec())
 }
 
-/// Sets an attribute on `target`. Refuses `on*`, `srcdoc`, invalid names, and unsafe URL values.
+/// Sets an attribute on `target`. Refuses `on*`, `srcdoc`, `sandbox`, invalid names, and unsafe URL values.
 pub fn Cmds.set_attr<M>(mut c: Cmds<M>, target: Target, name: str, value: str) {
-    if !is_safe_attr_name(name) { return }
+    if !is_safe_cmd_attr_name(name) { return }
     if is_url_attr(name) && !is_safe_url(value) { return }
     let w = WireOut.with_capacity(21u64 + name.len() + value.len())
     put_target(mut w, target); w.str(name); w.bool(true); w.str(value)
     push_host_cmd(mut c, HC_SET_ATTR, w.into_vec())
 }
 
-/// Removes an attribute from `target`. Refuses `on*`, `srcdoc`, and invalid names.
+/// Removes an attribute from `target`. Refuses `on*`, `srcdoc`, `sandbox`, and invalid names.
 pub fn Cmds.remove_attr<M>(mut c: Cmds<M>, target: Target, name: str) {
-    if !is_safe_attr_name(name) { return }
+    if !is_safe_cmd_attr_name(name) { return }
     let w = WireOut.with_capacity(21u64 + name.len())
     put_target(mut w, target); w.str(name); w.bool(false); w.str("")
     push_host_cmd(mut c, HC_SET_ATTR, w.into_vec())
 }
 
 /// Sets an attribute on every element matching `selector` (island root unless `doc: true`).
-/// Refuses `on*`, `srcdoc`, invalid names, and unsafe URL values.
+/// Refuses `on*`, `srcdoc`, `sandbox`, invalid names, and unsafe URL values.
 pub fn Cmds.set_attr_all<M>(mut c: Cmds<M>, selector: str, name: str, value: str, o: QueryOptions = QueryOptions {}) {
-    if selector.is_empty() || !is_safe_attr_name(name) { return }
+    if selector.is_empty() || !is_safe_cmd_attr_name(name) { return }
     if is_url_attr(name) && !is_safe_url(value) { return }
     let w = WireOut.with_capacity(14u64 + selector.len() + name.len() + value.len())
     w.str(selector); w.bool(o.doc); w.str(name); w.bool(true); w.str(value)
@@ -628,8 +638,9 @@ pub fn Cmds.set_attr_all<M>(mut c: Cmds<M>, selector: str, name: str, value: str
 }
 
 /// Removes an attribute from every element matching `selector` (island root unless `doc: true`).
+/// Refuses `on*`, `srcdoc`, `sandbox`, and invalid names.
 pub fn Cmds.remove_attr_all<M>(mut c: Cmds<M>, selector: str, name: str, o: QueryOptions = QueryOptions {}) {
-    if selector.is_empty() || !is_safe_attr_name(name) { return }
+    if selector.is_empty() || !is_safe_cmd_attr_name(name) { return }
     let w = WireOut.with_capacity(14u64 + selector.len() + name.len())
     w.str(selector); w.bool(o.doc); w.str(name); w.bool(false); w.str("")
     push_host_cmd(mut c, HC_SET_ATTR_ALL, w.into_vec())

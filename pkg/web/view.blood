@@ -371,7 +371,7 @@ pub fn View.bind_text<M>(mut v: View<M>, cell: TextCell, initial: str = "", lane
 /// Unsafe attribute names record a `Fault`; URL attributes are checked on each write.
 pub fn View.bind_attr<M>(mut v: View<M>, name: str, cell: TextCell, lane: Lane = .Essential) {
     if cell.is_none() || ViewCore.is_route(v.core) { return }
-    if !is_safe_attr_name(name) {
+    if !is_safe_attr_name(name) || eq_ci(name, "sandbox") {
         v.core.faults.push(Fault { what: "unsafe attr: ${name}", path: "", part: "" })
         return
     }

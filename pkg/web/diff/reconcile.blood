@@ -343,7 +343,7 @@ priv fn same_shape(ot: Tree, oi: u64, nt: Tree, ni: u64) -> bool {
     let b = nt.nodes[ni]
     if a.kind != b.kind || a.key_id != b.key_id { return false }
     match a.kind {
-        .Elem => tree_span_eq(ot, a.text, nt, b.text) && tree_span_eq(ot, island_name(ot, a), nt, island_name(nt, b)),
+        .Elem => tree_span_eq(ot, a.text, nt, b.text) && tree_span_eq(ot, island_name(ot, a), nt, island_name(nt, b)) && same_iframe_sandbox(ot, a, nt, b),
         .RawHtml => tree_span_eq(ot, a.text, nt, b.text),
         .Text | .Memo => true,
     }

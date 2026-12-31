@@ -281,6 +281,28 @@ test "sync_* helpers, style/event mapping, and Instance safety gates" {
     assert pps == "y" && count_opcode(ops, web.internal.OP_SET_PROP_STR) == 1u32
     ops.clear(10u32)
 
+    // Unsafe DOM property names are dropped (case-insensitive); `value` remains allowed.
+    for bad in ["sandbox", "SANDBOX", "srcdoc", "innerHTML", "innerhtml", "outerHTML", "onclick", "onError"] {
+        inst.set_prop_str(rs.a, bad, "x", mut ops)
+    }
+    let bad_prev = ""
+    sync_prop_str(mut bad_prev, "<b>x</b>", inst, rs.a, "innerHTML", mut ops)
+    assert ops.is_empty()
+    inst.set_prop_str(rs.a, "value", "ok", mut ops)
+    assert count_opcode(ops, web.internal.OP_SET_PROP_STR) == 1u32
+    ops.clear(11u32)
+
+    // `sandbox` attribute is sanitized on both Instance.set_attr and Template.Builder.attr.
+    inst.set_attr(rs.a, "SANDBOX", "allow-scripts allow-same-origin", mut ops)
+    assert count_opcode(ops, web.internal.OP_SET_ATTR) == 1u32
+    let sb_strs = std.text.from_utf8_lossy(ops.strs.view_of())
+    assert sb_strs.contains("sandbox") && sb_strs.contains("allow-scripts") && !sb_strs.contains("allow-same-origin")
+    ops.clear(12u32)
+    let tb = Template.Builder.new(99u32)
+    tb.open("iframe"); tb.attr("sandbox", "allow-same-origin"); tb.close()
+    let ftpl = tb.finish()
+    assert ftpl.html == "<iframe sandbox=\"\"></iframe>"
+
     inst.set_style(rs.a, "color", "red", mut ops)
     inst.remove_style(rs.a, "color", mut ops)
     assert count_opcode(ops, web.internal.OP_SET_STYLE) == 2u32

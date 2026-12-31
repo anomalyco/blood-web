@@ -144,6 +144,38 @@ pub fn is_safe_attr_name(name: str) -> bool {
     true
 }
 
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+/// Sanitizes an HTML `sandbox` attribute value to the opaque-origin allowlist:
+/// `allow-scripts`, `allow-forms`, `allow-popups`, and `allow-modals` (deduplicated,
+/// lowercase, space-joined). Origin-escaping and unknown tokens are dropped; `""` stays `""`.
+pub fn sanitize_sandbox(value: str) -> str {
+    let n = value.len()
+    let i: u64 = 0u64
+    let seen: u8 = 0u8
+    let out = ""
+    while i < n {
+        while i < n && is_ascii_ws(value.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && !is_ascii_ws(value.byte(i)) { i += 1u64 }
+        if i == start { break }
+        let tok = value[start..i]
+        let (bit, canon) = if eq_ci(tok, "allow-scripts") { (1u8, "allow-scripts") }
+            else if eq_ci(tok, "allow-forms") { (2u8, "allow-forms") }
+            else if eq_ci(tok, "allow-popups") { (4u8, "allow-popups") }
+            else if eq_ci(tok, "allow-modals") { (8u8, "allow-modals") }
+            else { (0u8, "") }
+        if bit != 0u8 && (seen & bit) == 0u8 {
+            seen = seen | bit
+            if !out.is_empty() { out.push(" ") }
+            out.push(canon)
+        }
+    }
+    out
+}
+
 pub fn is_url_attr(name: str) -> bool {
     eq_ci(name, "href") || eq_ci(name, "src") || eq_ci(name, "action")
         || eq_ci(name, "formaction") || eq_ci(name, "poster") || eq_ci(name, "cite")

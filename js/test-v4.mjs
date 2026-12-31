@@ -5067,4 +5067,354 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (35/35 groups passed)");
+// ── 36. blood-host: HC_READ_FILES (31), HC_DOWNLOAD (32), HC_SANDBOX_HTML (33) ──
+{
+  const { createHost } = await import("./blood-host.js");
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const mkW = () => {
+    const buf = [];
+    const push = (u8) => { for (const b of u8) buf.push(b); };
+    const api = {
+      u8(v) { buf.push(v & 255); return api; },
+      u32(v) { const a = new Uint8Array(4); new DataView(a.buffer).setUint32(0, v >>> 0, true); push(a); return api; },
+      u64(v) { const a = new Uint8Array(8); new DataView(a.buffer).setBigUint64(0, BigInt(v), true); push(a); return api; },
+      bytes(u8) { api.u32(u8.byteLength); push(u8); return api; },
+      str(s) { return api.bytes(te.encode(s)); },
+      done() { return new Uint8Array(buf); },
+    };
+    return api;
+  };
+  const mkR = (u8) => {
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    let p = 0;
+    return {
+      u8: () => u8[p++],
+      u32: () => { const v = dv.getUint32(p, true); p += 4; return v; },
+      u64: () => { const v = dv.getBigUint64(p, true); p += 8; return v; },
+      i64: () => { const v = dv.getBigInt64(p, true); p += 8; return v; },
+      bytes() { const n = this.u32(); const s = u8.subarray(p, p + n); p += n; return s; },
+      str() { return td.decode(this.bytes()); },
+      rem: () => u8.byteLength - p,
+    };
+  };
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+
+  const origDoc = globalThis.document;
+  const origURL = globalThis.URL;
+  const origSetTimeout = globalThis.setTimeout;
+  const origWin = globalThis.window;
+
+  let readCalls = 0;
+  const mkFile = (name, type, bytes, opts = {}) => ({
+    name,
+    type,
+    size: opts.reportedSize ?? bytes.byteLength,
+    lastModified: opts.lastModified ?? 1700000000000,
+    async arrayBuffer() {
+      readCalls++;
+      if (opts.fail) throw new Error(opts.fail);
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    },
+  });
+
+  const fileInput = { tagName: "INPUT", type: "file", files: [] };
+  const textInput = { tagName: "INPUT", type: "text", files: [mkFile("a", "text/plain", te.encode("x"))] };
+  const divEl = { tagName: "DIV", files: [], attrs: new Map(), setAttribute(k, v) { this.attrs.set(k, v); } };
+
+  const mkIframe = () => {
+    const ops = [];
+    const attrs = new Map();
+    let srcdocVal = null;
+    return {
+      tagName: "IFRAME",
+      ops,
+      attrs,
+      setAttribute(k, v) { ops.push(["attr", k, v]); attrs.set(k, v); },
+      removeAttribute(k) { ops.push(["rm", k]); attrs.delete(k); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      get srcdoc() { return srcdocVal; },
+      set srcdoc(v) { ops.push(["srcdoc", v]); srcdocVal = v; },
+    };
+  };
+  const iframe = mkIframe();
+  const outsideIframe = mkIframe();
+  const insideSet = new Set([fileInput, textInput, divEl, iframe]);
+  const root = {
+    contains: (el) => insideSet.has(el),
+    querySelector: (sel) => {
+      if (sel === "#f") return fileInput;
+      if (sel === "#t") return textInput;
+      if (sel === "#d") return divEl;
+      if (sel === "#fr") return iframe;
+      return null;
+    },
+    querySelectorAll: (sel) => (sel === "iframe" ? [iframe] : []),
+  };
+
+  const createdAnchors = [];
+  const createdBlobs = [];
+  const revokedUrls = [];
+  const timers = [];
+  const navCalls = [];
+  let blobSeq = 0;
+  let supportDownload = true;
+
+  globalThis.document = {
+    querySelector: (sel) => (sel === "#outside" ? outsideIframe : null),
+    createElement: (tag) => {
+      const attrs = new Map();
+      const a = {
+        tagName: tag.toUpperCase(),
+        attrs,
+        clicks: 0,
+        parentNode: null,
+        setAttribute(k, v) { attrs.set(k, v); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        click() { this.clicks++; },
+      };
+      if (supportDownload) a.download = "";
+      createdAnchors.push(a);
+      return a;
+    },
+  };
+  globalThis.window = {
+    location: { assign: (u) => navCalls.push(u), replace: (u) => navCalls.push(u) },
+    open: (u) => navCalls.push(u),
+  };
+  globalThis.URL = Object.assign(function () {}, {
+    createObjectURL(blob) {
+      createdBlobs.push(blob);
+      return `blob:test/${++blobSeq}`;
+    },
+    revokeObjectURL(u) { revokedUrls.push(u); },
+  });
+  globalThis.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+
+  try {
+    const sent = [];
+    let gen = 1;
+    const hx = createHost({
+      root,
+      nodeByKey: () => null,
+      isMounted: () => true,
+      isCurrentGen: (g) => g === gen,
+      sendHost: (kind, key, pl) => sent.push({ kind, key, pl: pl.slice() }),
+    });
+
+    // 1. HC_READ_FILES: ok (2 files)
+    fileInput.files = [
+      mkFile("hello.txt", "text/plain", te.encode("hello"), { lastModified: 123456 }),
+      mkFile("bin.dat", "application/octet-stream", new Uint8Array([1, 2, 3]), { lastModified: -5 }),
+    ];
+    hx.exec(31, mkW().str("k1").u8(2).str("#f").u64(1024n).u32(4).done(), 1);
+    assert.equal(sent.length, 0); // always async
+    await flush();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].kind, 42);
+    assert.equal(sent[0].key, "k1");
+    {
+      const r = mkR(sent[0].pl);
+      assert.equal(r.u8(), 0);
+      assert.equal(r.u32(), 2);
+      assert.equal(r.str(), "hello.txt");
+      assert.equal(r.str(), "text/plain");
+      assert.equal(r.u64(), 5n);
+      assert.equal(r.i64(), 123456n);
+      assert.deepEqual(r.bytes(), te.encode("hello"));
+      assert.equal(r.str(), "bin.dat");
+      assert.equal(r.str(), "application/octet-stream");
+      assert.equal(r.u64(), 3n);
+      assert.equal(r.i64(), -5n);
+      assert.deepEqual(r.bytes(), new Uint8Array([1, 2, 3]));
+      assert.equal(r.rem(), 0);
+    }
+
+    // 2. HC_READ_FILES: TooMany (before arrayBuffer)
+    sent.length = 0; readCalls = 0;
+    hx.exec(31, mkW().str("k2").u8(2).str("#f").u64(1024n).u32(1).done(), 1);
+    await flush();
+    assert.equal(readCalls, 0);
+    {
+      const r = mkR(sent[0].pl);
+      assert.equal(r.u8(), 3);
+      assert.equal(r.u32(), 2);
+      assert.equal(r.u32(), 1);
+    }
+
+    // 3. HC_READ_FILES: TooLarge (single & combined total, before arrayBuffer) + lying size re-check
+    sent.length = 0; readCalls = 0;
+    hx.exec(31, mkW().str("k3").u8(2).str("#f").u64(6n).u32(4).done(), 1);
+    await flush();
+    assert.equal(readCalls, 0);
+    {
+      const r = mkR(sent[0].pl);
+      assert.equal(r.u8(), 2);
+      assert.equal(r.str(), "bin.dat");
+      assert.equal(r.u64(), 8n);
+      assert.equal(r.u64(), 6n);
+    }
+
+    sent.length = 0; readCalls = 0;
+    fileInput.files = [mkFile("lie.bin", "", new Uint8Array(10), { reportedSize: 2 })];
+    hx.exec(31, mkW().str("k3b").u8(2).str("#f").u64(5n).u32(4).done(), 1);
+    await flush();
+    assert.equal(readCalls, 1);
+    {
+      const r = mkR(sent[0].pl);
+      assert.equal(r.u8(), 2);
+      assert.equal(r.str(), "lie.bin");
+      assert.equal(r.u64(), 10n);
+      assert.equal(r.u64(), 5n);
+    }
+
+    // 4. HC_READ_FILES: NotFound (missing, input[type=text], non-input)
+    sent.length = 0;
+    hx.exec(31, mkW().str("nf1").u8(2).str("#missing").u64(100n).u32(4).done(), 1);
+    hx.exec(31, mkW().str("nf2").u8(2).str("#t").u64(100n).u32(4).done(), 1);
+    hx.exec(31, mkW().str("nf3").u8(2).str("#d").u64(100n).u32(4).done(), 1);
+    await flush();
+    assert.equal(sent.length, 3);
+    for (const s of sent) assert.deepEqual(s.pl, new Uint8Array([1]));
+
+    // 5. HC_READ_FILES: ReadFailed + stale gen suppressed
+    sent.length = 0;
+    fileInput.files = [mkFile("bad.txt", "text/plain", new Uint8Array(0), { fail: "boom" })];
+    hx.exec(31, mkW().str("rf").u8(2).str("#f").u64(100n).u32(4).done(), 1);
+    await flush();
+    {
+      const r = mkR(sent[0].pl);
+      assert.equal(r.u8(), 4);
+      assert.equal(r.str(), "boom");
+    }
+
+    sent.length = 0;
+    fileInput.files = [mkFile("ok.txt", "text/plain", te.encode("ok"))];
+    hx.exec(31, mkW().str("stale").u8(2).str("#f").u64(100n).u32(4).done(), 1);
+    gen = 2;
+    await flush();
+    assert.equal(sent.length, 0);
+
+    // 5b. HC_READ_FILES: out-of-order replies on the same key drop the stale read
+    {
+      sent.length = 0;
+      let resolveSlow;
+      const slowFile = {
+        name: "slow.txt", type: "text/plain", size: 4, lastModified: 0,
+        arrayBuffer: () => new Promise((res) => { resolveSlow = res; }),
+      };
+      fileInput.files = [slowFile];
+      hx.exec(31, mkW().str("ooo").u8(2).str("#f").u64(100n).u32(4).done(), 2);
+      await flush();
+      fileInput.files = [mkFile("fast.txt", "text/plain", te.encode("fast"))];
+      hx.exec(31, mkW().str("ooo").u8(2).str("#f").u64(100n).u32(4).done(), 2);
+      await flush();
+      const slowBytes = te.encode("slow");
+      resolveSlow(slowBytes.buffer.slice(slowBytes.byteOffset, slowBytes.byteOffset + slowBytes.byteLength));
+      await flush();
+      assert.equal(sent.length, 1);
+      const r = mkR(sent[0].pl);
+      assert.equal(r.u8(), 0);
+      assert.equal(r.u32(), 1);
+      assert.equal(r.str(), "fast.txt");
+    }
+
+    // 5c. HC_READ_FILES: throw inside sendHost does not emit a second ReadFailed reply
+    {
+      const calls = [];
+      const caught = [];
+      const onRej = (e) => caught.push(e);
+      process.on("unhandledRejection", onRej);
+      const hxThrow = createHost({
+        root,
+        nodeByKey: () => null,
+        isMounted: () => true,
+        isCurrentGen: () => true,
+        sendHost: (kind, key, pl) => {
+          calls.push({ kind, key, tag: pl[0] });
+          throw new Error("applyPatch boom");
+        },
+      });
+      try {
+        fileInput.files = [mkFile("ok.txt", "text/plain", te.encode("ok"))];
+        hxThrow.exec(31, mkW().str("once").u8(2).str("#f").u64(100n).u32(4).done(), 1);
+        await flush();
+        await new Promise((r) => origSetTimeout(r, 0));
+        assert.deepEqual(calls, [{ kind: 42, key: "once", tag: 0 }]);
+        assert.equal(caught.length, 1);
+      } finally {
+        process.off("unhandledRejection", onRej);
+        hxThrow.stop();
+      }
+    }
+
+    // 6. HC_DOWNLOAD: filename/bidi & MIME sanitization, detached <a download>, 40s revoke, no-download guard
+    hx.exec(32, mkW().str("../../etc/passwd").str("text/plain;charset=utf-8").bytes(te.encode("data")).done(), 2);
+    hx.exec(32, mkW().str("..\\..\\.secret\r\n.txt ").str("text/html\r\nX-Evil: 1").bytes(new Uint8Array([1])).done(), 2);
+    hx.exec(32, mkW().str(".../").str("").bytes(new Uint8Array([2])).done(), 2);
+    hx.exec(32, mkW().str("report\u202Efdp\u200F.exe").str("application/octet-stream").bytes(new Uint8Array([3])).done(), 2);
+    supportDownload = false;
+    hx.exec(32, mkW().str("skip.txt").str("text/plain").bytes(new Uint8Array([4])).done(), 2);
+    supportDownload = true;
+    assert.equal(createdAnchors.length, 5);
+    assert.equal(createdAnchors[0].getAttribute("download"), "passwd");
+    assert.equal(createdAnchors[0].getAttribute("href"), "blob:test/1");
+    assert.equal(createdAnchors[0].parentNode, null);
+    assert.equal(createdAnchors[0].clicks, 1);
+    assert.equal(createdBlobs[0].type, "text/plain;charset=utf-8");
+    assert.equal(createdAnchors[1].getAttribute("download"), "secret.txt");
+    assert.equal(createdBlobs[1].type, "application/octet-stream");
+    assert.equal(createdAnchors[2].getAttribute("download"), "download");
+    assert.equal(createdBlobs[2].type, "application/octet-stream");
+    assert.equal(createdAnchors[3].getAttribute("download"), "reportfdp.exe");
+    assert.equal(createdAnchors[3].clicks, 1);
+    assert.equal(createdAnchors[4].clicks, 0);
+    assert.equal(navCalls.length, 0);
+    assert.equal(timers.length, 5);
+    for (const t of timers) { assert.equal(t.ms, 40000); t.fn(); }
+    assert.deepEqual(revokedUrls, ["blob:test/1", "blob:test/2", "blob:test/3", "blob:test/4", "blob:test/5"]);
+
+    // 7. HC_SANDBOX_HTML: sets sandbox + referrerpolicy BEFORE srcdoc, strict allowlist, ignores non-IFRAME & outside
+    hx.exec(33, mkW().u8(2).str("#fr").u8(0).str("<p>safe</p>").done(), 2);
+    assert.deepEqual(iframe.ops, [
+      ["attr", "sandbox", ""],
+      ["attr", "referrerpolicy", "no-referrer"],
+      ["srcdoc", "<p>safe</p>"],
+    ]);
+
+    iframe.ops.length = 0;
+    // Even with all 8 bits set (0xff), only the 4 allowlisted tokens are emitted; never allow-same-origin.
+    hx.exec(33, mkW().u8(2).str("#fr").u8(0xff).str("<b>x</b>").done(), 2);
+    assert.deepEqual(iframe.ops, [
+      ["attr", "sandbox", "allow-scripts allow-forms allow-popups allow-modals"],
+      ["attr", "referrerpolicy", "no-referrer"],
+      ["srcdoc", "<b>x</b>"],
+    ]);
+    assert.equal(iframe.getAttribute("sandbox").includes("allow-same-origin"), false);
+
+    // Non-IFRAME and iframe outside island root are ignored.
+    hx.exec(33, mkW().u8(2).str("#d").u8(1).str("<p>no</p>").done(), 2);
+    assert.equal(divEl.attrs.size, 0);
+    assert.equal(divEl.srcdoc, undefined);
+    hx.exec(33, mkW().u8(3).str("#outside").u8(1).str("<p>no</p>").done(), 2);
+    assert.equal(outsideIframe.ops.length, 0);
+
+    // HC_SET_ATTR (24) and HC_SET_ATTR_ALL (25) cannot overwrite or remove sandbox.
+    const before = iframe.getAttribute("sandbox");
+    hx.exec(24, mkW().u8(2).str("#fr").str("sandbox").u8(1).str("allow-same-origin allow-scripts").done(), 2);
+    hx.exec(24, mkW().u8(2).str("#fr").str("SANDBOX").u8(0).str("").done(), 2);
+    hx.exec(25, mkW().str("iframe").u8(0).str("sandbox").u8(1).str("allow-same-origin").done(), 2);
+    assert.equal(iframe.getAttribute("sandbox"), before);
+
+    hx.stop();
+  } finally {
+    if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
+    if (origURL === undefined) delete globalThis.URL; else globalThis.URL = origURL;
+    if (origSetTimeout === undefined) delete globalThis.setTimeout; else globalThis.setTimeout = origSetTimeout;
+    if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+  }
+}
+
+console.log("ok: test-v4.mjs (36/36 groups passed)");

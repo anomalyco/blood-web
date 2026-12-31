@@ -8,6 +8,14 @@ const SAFE_ATTR_RE = /^[A-Za-z0-9._-]+$/;
 const SAFE_COLON_ATTR_RE = /^(?:data-|xml:|xlink:)[A-Za-z0-9._:-]+$/i;
 const URL_ATTRS = new Set(["href", "src", "action", "formaction", "poster", "cite", "data", "xlink:href"]);
 const CTRL_RE = /[\x00-\x1f\x7f]/;
+const BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+const MIME_RE = /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+(?:\s*;[\x20-\x7e]*)?$/;
+const SANDBOX_FLAGS = [
+  [1, "allow-scripts"],
+  [2, "allow-forms"],
+  [4, "allow-popups"],
+  [8, "allow-modals"],
+];
 const SCHEME_RE = /^([^/?#]*):/;
 const MAX_MEASURED = 4096;
 const WIDGET_SEL = '[role="slider"],[role="spinbutton"],[role="radio"],[role="listbox"],[role="combobox"],[role="menu"],[role="menubar"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="tree"],[role="treeitem"],[role="treegrid"],[role="grid"],[role="gridcell"],[role="img"],[role="application"],[role="scrollbar"],[role="separator"][tabindex],video[controls],audio[controls],svg[role="button"],canvas[role="button"],svg [role="button"],[data-bw-keys]';
@@ -17,7 +25,7 @@ let activeRafTs = null;
 function isSafeAttrName(name) {
   if (typeof name !== "string" || !name) return false;
   const lo = name.toLowerCase();
-  if (lo.startsWith("on") || lo === "srcdoc") return false;
+  if (lo.startsWith("on") || lo === "srcdoc" || lo === "sandbox") return false;
   return SAFE_ATTR_RE.test(name) || SAFE_COLON_ATTR_RE.test(name);
 }
 
@@ -94,11 +102,42 @@ function applyStyle(el, prop, val) {
 }
 
 function applyAttr(el, name, set, val) {
-  if (!el) return;
+  if (!el || typeof name !== "string") return;
+  const lo = name.toLowerCase();
+  if (lo === "sandbox" || lo === "srcdoc") return;
   try {
     if (set) el.setAttribute?.(name, val);
     else el.removeAttribute?.(name);
   } catch {}
+}
+
+function sanitizeFilename(raw) {
+  if (typeof raw !== "string") return "download";
+  const parts = raw.replace(/[\x00-\x1f\x7f]/g, "").replace(BIDI_RE, "").split(/[\\/]+/);
+  const base = (parts[parts.length - 1] || "").replace(/^[.\s]+|[.\s]+$/g, "");
+  return base || "download";
+}
+
+function sanitizeMime(raw) {
+  if (typeof raw !== "string" || CTRL_RE.test(raw)) return "application/octet-stream";
+  const s = raw.trim();
+  return MIME_RE.test(s) ? s : "application/octet-stream";
+}
+
+function sandboxTokens(flags) {
+  const out = [];
+  for (const [bit, tok] of SANDBOX_FLAGS) {
+    if (flags & bit) out.push(tok);
+  }
+  return out.join(" ");
+}
+
+function toU64(n) {
+  return BigInt(typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0);
+}
+
+function toI64(n) {
+  return BigInt.asIntN(64, BigInt(typeof n === "number" && Number.isFinite(n) ? Math.trunc(n) : 0));
 }
 
 class R {
@@ -135,17 +174,18 @@ class W {
   u16(v) { this.grow(2); this.dv.setUint16(this.p, v, true); this.p += 2; return this; }
   i16(v) { this.grow(2); this.dv.setInt16(this.p, v, true); this.p += 2; return this; }
   u32(v) { this.grow(4); this.dv.setUint32(this.p, v >>> 0, true); this.p += 4; return this; }
+  u64(v) { this.grow(8); this.dv.setBigUint64(this.p, v, true); this.p += 8; return this; }
   i64(v) { this.grow(8); this.dv.setBigInt64(this.p, v, true); this.p += 8; return this; }
   f32(v) { this.grow(4); this.dv.setFloat32(this.p, v, true); this.p += 4; return this; }
   f64(v) { this.grow(8); this.dv.setFloat64(this.p, v, true); this.p += 8; return this; }
-  str(s) {
-    const eb = te.encode(s);
-    this.u32(eb.byteLength);
-    this.grow(eb.byteLength);
-    this.b.set(eb, this.p);
-    this.p += eb.byteLength;
+  bytes(u8) {
+    this.u32(u8.byteLength);
+    this.grow(u8.byteLength);
+    this.b.set(u8, this.p);
+    this.p += u8.byteLength;
     return this;
   }
+  str(s) { return this.bytes(te.encode(s)); }
   done() { return this.b.subarray(0, this.p); }
 }
 
@@ -190,6 +230,7 @@ function encodeFrame(now, dt) {
 export function createHost(host) {
   const subs = new Map(); // `${kind}:${key}` -> { closed, stop }
   const onceRafs = new Set();
+  const fileSeq = new Map();
   let wordState = null;
 
   function queryAll(sel, isDoc) {
@@ -816,6 +857,127 @@ export function createHost(host) {
         if (rid !== null && rid !== undefined) onceRafs.add(rid);
         break;
       }
+      case 31: { // HC_READ_FILES
+        const key = r.str(), el = resolveTarget(r), maxBytes = r.u64(), maxFiles = r.u32();
+        const seq = (fileSeq.get(key) || 0) + 1;
+        fileSeq.set(key, seq);
+        const current = () => alive(gen) && fileSeq.get(key) === seq;
+        const deferFile = (payload) => {
+          queueMicrotask(() => {
+            if (current()) host.sendHost(42, key, payload);
+          });
+        };
+        const isFileInput = el
+          && el.tagName === "INPUT"
+          && String(el.type ?? el.getAttribute?.("type") ?? "").toLowerCase() === "file"
+          && el.files != null
+          && typeof el.files.length === "number";
+        if (!isFileInput) {
+          deferFile(new Uint8Array([1]));
+          break;
+        }
+        const list = Array.from(el.files);
+        if (list.length > maxFiles) {
+          deferFile(new W(9).u8(3).u32(list.length).u32(maxFiles).done());
+          break;
+        }
+        let total = 0n;
+        let tooLarge = null;
+        for (const f of list) {
+          const sz = toU64(f?.size);
+          const name = typeof f?.name === "string" ? f.name : "";
+          if (sz > maxBytes) { tooLarge = [name, sz]; break; }
+          total += sz;
+          if (total > maxBytes) { tooLarge = [name, total]; break; }
+        }
+        if (tooLarge) {
+          const [name, sz] = tooLarge;
+          deferFile(new W(21 + name.length * 3).u8(2).str(name).u64(sz).u64(maxBytes).done());
+          break;
+        }
+        (async () => {
+          await Promise.resolve();
+          if (!current()) return;
+          let reply = null;
+          try {
+            const items = [];
+            let actualTotal = 0n;
+            let est = 5;
+            for (const f of list) {
+              if (!f || typeof f.arrayBuffer !== "function") throw new Error("unreadable file");
+              const ab = await f.arrayBuffer();
+              if (!current()) return;
+              const u8 = new Uint8Array(ab);
+              const sz = BigInt(u8.byteLength);
+              const name = typeof f.name === "string" ? f.name : "";
+              if (sz > maxBytes) {
+                reply = new W(21 + name.length * 3).u8(2).str(name).u64(sz).u64(maxBytes).done();
+                break;
+              }
+              actualTotal += sz;
+              if (actualTotal > maxBytes) {
+                reply = new W(21 + name.length * 3).u8(2).str(name).u64(actualTotal).u64(maxBytes).done();
+                break;
+              }
+              if (u8.byteLength > 0xffffffff) throw new Error("file exceeds wire limit");
+              const mime = typeof f.type === "string" ? f.type : "";
+              const lm = toI64(f.lastModified);
+              items.push({ name, mime, sz, lm, u8 });
+              est += 28 + name.length * 3 + mime.length * 3 + u8.byteLength;
+            }
+            if (reply === null) {
+              if (!current()) return;
+              const w = new W(est).u8(0).u32(items.length);
+              for (const it of items) {
+                w.str(it.name).str(it.mime).u64(it.sz).i64(it.lm).bytes(it.u8);
+              }
+              reply = w.done();
+            }
+          } catch (err) {
+            if (!current()) return;
+            const msg = err && typeof err.message === "string" && err.message ? err.message : String(err ?? "read failed");
+            reply = new W(5 + msg.length * 3).u8(4).str(msg).done();
+          }
+          if (reply !== null && current()) host.sendHost(42, key, reply);
+        })();
+        break;
+      }
+      case 32: { // HC_DOWNLOAD
+        const filename = sanitizeFilename(r.str());
+        const mime = sanitizeMime(r.str());
+        const data = r.bytes();
+        if (typeof document === "undefined" || typeof document.createElement !== "function") break;
+        if (typeof Blob !== "function" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") break;
+        let url = null;
+        try {
+          const blob = new Blob([data], { type: mime });
+          url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          if (!("download" in a)) return;
+          a.setAttribute("href", url);
+          a.setAttribute("download", filename);
+          a.setAttribute("rel", "noopener");
+          a.click?.();
+        } catch {} finally {
+          if (url !== null && typeof URL.revokeObjectURL === "function") {
+            const u = url;
+            setTimeout(() => { try { URL.revokeObjectURL(u); } catch {} }, 40000);
+          }
+        }
+        break;
+      }
+      case 33: { // HC_SANDBOX_HTML
+        const el = resolveTarget(r), flags = r.u8(), html = r.str();
+        if (!el || el.tagName !== "IFRAME") break;
+        if (!host.root || (typeof host.root.contains === "function" && !host.root.contains(el))) break;
+        const tokens = sandboxTokens(flags);
+        try {
+          el.setAttribute("sandbox", tokens);
+          el.setAttribute("referrerpolicy", "no-referrer");
+          el.srcdoc = html;
+        } catch {}
+        break;
+      }
     }
   }
 
@@ -825,6 +987,7 @@ export function createHost(host) {
       entry.stop?.();
     }
     subs.clear();
+    fileSeq.clear();
     if (onceRafs.size) {
       const caf = getCaf();
       for (const rid of onceRafs) caf?.(rid);
