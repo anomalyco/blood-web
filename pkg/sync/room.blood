@@ -490,6 +490,14 @@ priv fn is_gen_changed<S, Op, Event>(r: Room<S, Op, Event>, resp_gen: u64) -> bo
     )
 }
 
+/// Returns `true` when a `gen`-changed snapshot raced behind an in-flight push acknowledgement
+/// (`pull_dirty` was set while this pull was in flight and `through < pushed_through`). Deferring
+/// and re-pulling a fresh snapshot avoids renumbering a surviving pending op downward onto an
+/// `OpId` that just committed or was rejected on the new generation.
+priv fn should_defer_gen_snapshot<S, Op, Event>(r: Room<S, Op, Event>, through: u64) -> bool {
+    r.pull_dirty && r.pushed_through > r.pulled_through && through < r.pushed_through
+}
+
 /// Returns `true` when [[Room.on_pull_ok]] will apply `resp` to `base` (assuming a matching
 /// in-flight attempt), rather than ignoring it as stale, gapped, or wrong-lineage `Changes`.
 pub fn Room.will_apply_pull<S, Op, Event>(
@@ -497,7 +505,7 @@ pub fn Room.will_apply_pull<S, Op, Event>(
     resp: PullResponse<S, Event>,
 ) -> bool {
     if is_gen_changed(r, resp.gen) {
-        return resp.body is .Snapshot { .. }
+        return resp.body is .Snapshot { .. } && !should_defer_gen_snapshot(r, resp.through)
     }
     if resp.seq < r.base_seq || resp.through < r.pulled_through {
         return false
@@ -529,6 +537,8 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
         return step
     }
     let prev_pull_failures: u32 = r.pull_failures
+    let prev_pull_dirty: bool = r.pull_dirty
+    let prev_pulled: u64 = r.pulled_through
     r.in_flight_pull = .None
     r.pull_failures = 0u32
     r.pull_backoff = false
@@ -538,18 +548,26 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
 
     let gen_changed: bool = is_gen_changed(r, resp.gen)
     let ignored_stale: bool = false
+    let requested_snap: bool = false
     if gen_changed {
         let PullResponse { seq, through, body, gen } = move resp
         match body {
             .Snapshot { state } => {
-                let drop_cap: u64 = pull_drop_cap(r, through)
-                let _ = r.overlay.settle_snapshot(move state, drop_cap)
-                finish_gen_change_snapshot(mut r, gen, seq, through)
-                step.outcomes.push(.SnapshotApplied { seq })
+                if should_defer_gen_snapshot(r, through) {
+                    r.need_snapshot = true
+                    r.pull_dirty = true
+                    requested_snap = true
+                } else {
+                    let drop_cap: u64 = pull_drop_cap(r, through)
+                    let _ = r.overlay.settle_snapshot(move state, drop_cap)
+                    finish_gen_change_snapshot(mut r, gen, seq, through)
+                    step.outcomes.push(.SnapshotApplied { seq })
+                }
             },
             .Changes { .. } => {
                 r.need_snapshot = true
                 r.pull_dirty = true
+                requested_snap = true
             },
         }
     } else if resp.seq >= r.base_seq && resp.through >= r.pulled_through {
@@ -568,6 +586,7 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
                 if from_seq > r.base_seq {
                     r.need_snapshot = true
                     r.pull_dirty = true
+                    requested_snap = true
                 } else {
                     let drop_cap: u64 = pull_drop_cap(r, through)
                     let _ = r.overlay.settle_changes(events.view_of(), r.base_seq, seq, drop_cap)
@@ -594,9 +613,11 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
     if r.wanted_seq > r.base_seq || r.pushed_through > r.pulled_through || r.need_snapshot {
         r.pull_dirty = true
     }
-    if ignored_stale && r.restored_max_op_id > 0u64 && has_restored_ops(r)
-        && r.in_flight_push.is_none() && !has_unpushed_ops(r) && r.pause is .None
-    {
+    let lagging_through: bool = !prev_pull_dirty && !requested_snap
+        && r.pushed_through > r.pulled_through && r.pulled_through == prev_pulled
+    let stale_restored: bool = ignored_stale && r.restored_max_op_id > 0u64 && has_restored_ops(r)
+        && r.in_flight_push.is_none() && !has_unpushed_ops(r)
+    if (lagging_through || stale_restored) && r.pause is .None {
         schedule_stale_pull_retry(mut r, prev_pull_failures, mut step)
     }
     pump(mut r, mut step)

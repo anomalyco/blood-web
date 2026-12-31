@@ -164,14 +164,31 @@ pub fn ServerCore.truncate_tail<S, Op, Event: std.Storable>(mut s: ServerCore<S,
     drop_prefix(mut s.tail, excess)
 }
 
-/// Increments the room lineage `gen`, clears the retained event tail, and increments `seq`
-/// (for backup restores or history resets), returning the new `gen`.
-pub fn ServerCore.bump_gen<S, Op, Event>(mut s: ServerCore<S, Op, Event>) -> u64 {
-    s.gen += 1u64
+/// Advances the room lineage `gen` to `max(gen + 1, min_gen)`, advances `seq` to
+/// `max(seq + 1, min_seq)`, and clears the retained event tail (for backup restores or history
+/// resets), returning the new `gen`.
+pub fn ServerCore.bump_gen<S, Op, Event>(
+    mut s: ServerCore<S, Op, Event>,
+    min_seq: u64 = 0u64,
+    min_gen: u64 = 0u64,
+) -> u64 {
+    let next_gen: u64 = s.gen + 1u64
+    s.gen = if min_gen > next_gen { min_gen } else { next_gen }
     s.tail.clear()
-    s.seq += 1u64
+    let next_seq: u64 = s.seq + 1u64
+    s.seq = if min_seq > next_seq { min_seq } else { next_seq }
     s.tail_from = s.seq
     s.gen
+}
+
+/// Deletes the deduplication watermark and retained rejection receipts for `(user, client)`,
+/// returning `true` if an entry was removed.
+pub fn ServerCore.delete_client<S, Op, Event>(
+    mut s: ServerCore<S, Op, Event>,
+    user: UserId,
+    client: ClientId,
+) -> bool {
+    s.clients.remove(ClientKey { user, client }).is_some()
 }
 
 /// Updates the server's required schema version (e.g. simulating a deploy).
@@ -215,15 +232,21 @@ pub fn ServerCore.push<S, Op, Event: Apply<S> + std.Storable, P: ServerPolicy<S,
     }
 
     let prev_seq: u64 = s.seq
+    let start_through: u64 = cursor.through
     let out_rejected: Vec<RejectedOp> = []
+    // Replay stored rejection receipts for retried ops before executing new ops (and before
+    // trimming `cursor.rejected`), matching `sync.sql.begin_push` even on out-of-order retries.
     for i in 0u64..req.ops.len() {
         let id: u64 = req.ops[i].id
-        if id <= cursor.through {
+        if id <= start_through && !has_receipt(out_rejected, id) {
             if find_receipt(cursor.rejected, id) is .Some(r) {
-                if !has_receipt(out_rejected, id) {
-                    out_rejected.push(move r)
-                }
+                out_rejected.push(move r)
             }
+        }
+    }
+    for i in 0u64..req.ops.len() {
+        let id: u64 = req.ops[i].id
+        if id <= start_through {
             continue
         }
         let verdict: Result<Vec<Event>, str> = ServerPolicy.execute(
@@ -256,7 +279,9 @@ pub fn ServerCore.push<S, Op, Event: Apply<S> + std.Storable, P: ServerPolicy<S,
 
     s.truncate_tail(s.config.max_tail)
     let final_through: u64 = cursor.through
-    s.clients.insert(key, move cursor)
+    if final_through > 0u64 {
+        s.clients.insert(key, move cursor)
+    }
     let poke: Option<Poke> = if s.seq > prev_seq { .Some(Poke { seq: s.seq }) } else { .None }
     PushOutcome {
         response: PushResponse { through: final_through, rejected: move out_rejected },

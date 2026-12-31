@@ -160,8 +160,9 @@ pub fn Room.save_bytes<S: web.Wire + std.Clone, Op: web.Wire + std.Clone, Event>
     out.u64(s.client_id.lo)
     out.u64(s.gen)
     out.u64(s.base_seq)
+    let eff_pushed = if s.pulled_through > s.pushed_through { s.pulled_through } else { s.pushed_through }
     out.u64(s.pulled_through)
-    out.u64(s.pushed_through)
+    out.u64(eff_pushed)
     out.u64(s.next_op_id)
     out.u64(restored_max)
     out.bool(s.needs_refresh)
@@ -238,6 +239,7 @@ priv fn decode_snapshot_body<S: web.Wire, Op: web.Wire>(
     // unpushed ops (> pushed_through) must be strictly contiguous starting at pushed_through + 1.
     let pending = Vec.with_capacity<sync.Pending<Op>>(np)
     let prev_id: u64 = 0u64
+    let max_pushed_id: u64 = 0u64
     let expected_unpushed: u64 = pushed_through + 1u64
     for _i in 0..np {
         let id_raw = src.u64()?
@@ -247,15 +249,18 @@ priv fn decode_snapshot_body<S: web.Wire, Op: web.Wire>(
         if id_raw > pushed_through {
             if id_raw != expected_unpushed { fail .BadData }
             expected_unpushed += 1u64
+        } else {
+            max_pushed_id = id_raw
         }
         prev_id = id_raw
         let op = web.Wire.take<Op>(mut src)?
         let acked = src.bool()?
         pending.push(sync.Pending { id: sync.OpId.new(id_raw), op: move op, acked })
     }
-    if raw_next_op != expected_unpushed { fail .BadData }
-    if restored_max_op_id > prev_id { fail .BadData }
     let has_pending = !pending.is_empty()
+    if raw_next_op != expected_unpushed { fail .BadData }
+    if restored_max_op_id > prev_id || restored_max_op_id < max_pushed_id { fail .BadData }
+    if has_pending && restored_max_op_id == 0u64 { fail .BadData }
 
     sync.RoomSnapshot<S, Op> {
         client_id: sync.ClientId.new(cid_hi, cid_lo),

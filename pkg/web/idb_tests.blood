@@ -237,3 +237,80 @@ test "Subs.idb sets wants_host and strictly decodes all HK_IDB_REPLY variants" {
     w_bad_err.u8(IDB_ERR_FAILED); w_bad_err.bytes([0x80u8])
     assert route_idb("rk", w_bad_err.into_vec()).is_empty()
 }
+
+priv fn make_seed_idb_reply(kind: u64) -> Vec<u8> {
+    let w = WireOut.new()
+    match kind % 6u64 {
+        0u64 => w.u8(IDB_REP_NONE),
+        1u64 => { w.u8(IDB_REP_SOME); w.bytes([0x00u8, 0x42u8, 0xffu8]) },
+        2u64 => w.u8(IDB_REP_OK),
+        3u64 => { w.u8(IDB_REP_KEYS); w.u32(2u32); w.str("a"); w.str("room:1") },
+        4u64 => w.u8(IDB_ERR_QUOTA),
+        _ => { w.u8(IDB_ERR_FAILED); w.str("disk full") },
+    }
+    w.into_vec()
+}
+
+priv fn fuzz_one_idb_reply(mut t: std.Tape) -> bool {
+    let buf: Vec<u8> = match t.pick(5u64) {
+        0u64 => t.bytes(128u64),
+        1u64 => {
+            let s = make_seed_idb_reply(t.pick(6u64))
+            let n = t.uint_span(0u64, s.len())
+            s[0u64..n].to_vec()
+        },
+        2u64 => {
+            let s = make_seed_idb_reply(t.pick(6u64))
+            let extra = t.uint_span(1u64, 8u64)
+            for _i in 0..extra { s.push(t.pick(256u64).to_u8()) }
+            s
+        },
+        3u64 => {
+            let s = make_seed_idb_reply(t.pick(6u64))
+            if !s.is_empty() {
+                let idx = t.pick(s.len())
+                s[idx] = s[idx] ^ (1u8 << t.pick(8u64).to_u8())
+            }
+            s
+        },
+        _ => {
+            let w = WireOut.new()
+            let tag = match t.pick(4u64) {
+                0u64 => IDB_REP_SOME,
+                1u64 => IDB_REP_KEYS,
+                2u64 => IDB_ERR_FAILED,
+                _ => t.pick(256u64).to_u8(),
+            }
+            w.u8(tag)
+            let len_val: u32 = match t.pick(5u64) {
+                0u64 => 0u32,
+                1u64 => 1u32,
+                2u64 => MAX_IDB_KEYS + 1u32,
+                3u64 => 0x7fff_ffffu32,
+                _ => 0xffff_ffffu32,
+            }
+            w.u32(len_val)
+            let tail = t.bytes(16u64)
+            let out = w.into_vec()
+            for i in 0..tail.len() { out.push(tail[i]) }
+            out
+        },
+    }
+    let decoded = try { decode_idb_reply(buf)? }
+    match decoded {
+        .Ok(.Ok(.Value(.Some(v)))) => v.len() <= MAX_IDB_VALUE_BYTES,
+        .Ok(.Ok(.Keys(ks))) => ks.len() <= MAX_IDB_KEYS.to_u64(),
+        _ => true,
+    }
+}
+
+test "HK_IDB_REPLY decoder handles arbitrary and mutated binary payloads safely" {
+    verify.property(.{ name: "idb_reply_fuzz", seed: 20261230u64, trials: 500u64, shrink_replays: 64u64 }) { mut t =>
+        fuzz_one_idb_reply(mut t)
+    }
+}
+
+test "HK_IDB_REPLY binary fuzzes a single mutated payload" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert fuzz_one_idb_reply(mut t)
+}

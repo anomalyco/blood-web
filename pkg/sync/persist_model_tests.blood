@@ -1,0 +1,466 @@
+/// `verify.Named`, `verify.Temporal`, exhaustive proofs, conformance, mutation gates,
+/// and deep lockstep `std.Tape` walk for `PersistModel`.
+namespace sync;
+
+impl verify.Named<PMAct> for PersistModel {
+    fn action_name(_m: Self, a: PMAct) -> str {
+        match a {
+            .Mount => "mount",
+            .SubmitGood => "submit_good",
+            .SubmitBad => "submit_bad",
+            .SaveSnapshot => "save_snapshot",
+            .CrashAndReload => "crash_and_reload",
+            .DeliverPush => "deliver_push",
+            .DeliverDeadPush { .. } => "deliver_dead_push",
+            .DupDeadPush { .. } => "dup_dead_push",
+            .DupLivePush => "dup_live_push",
+            .DeliverPushOk => "deliver_push_ok",
+            .DeliverPushGapErr => "deliver_push_gap_err",
+            .DeliverPushErr => "deliver_push_err",
+            .DeliverPull => "deliver_pull",
+            .DeliverPullStale => "deliver_pull_stale",
+            .DeliverPullWrongGenChanges => "deliver_pull_wrong_gen",
+            .DeliverPullOk => "deliver_pull_ok",
+            .DeliverPullErr => "deliver_pull_err",
+            .GenBump => "gen_bump",
+            .PruneClientCursor => "prune_client_cursor",
+            .FirePushRetry => "fire_push_retry",
+            .FirePullRetry => "fire_pull_retry",
+            .FireFallbackPoll => "fire_fallback_poll",
+            .DiscardHead => "discard_head",
+            .HmrRestore => "hmr_restore",
+            .IdleTick => "idle_tick",
+        }
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum PMPred {
+    Converged,
+    ConvergedOrVisibleError,
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum PMLaw {
+    Mount,
+    DeliverPush,
+    DeliverDead0,
+    DeliverDead1,
+    DeliverPushOk,
+    DeliverPushGapErr,
+    DeliverPull,
+    DeliverPullOk,
+    FirePushRetry,
+    FirePullRetry,
+    FireFallback,
+}
+
+impl verify.Temporal<PMState, PMAct, PMPred, PMLaw> for PersistModel {
+    fn holds(_m: Self, p: PMPred, s: PMState) -> bool {
+        match p {
+            .Converged => pm_is_converged(s),
+            .ConvergedOrVisibleError =>
+                pm_is_converged(s) || s.c.push_backoff || s.c.pull_backoff || s.c.push_failed || s.c.pull_failed
+                    || (s.c.cid > 0u8 && (s.srv_pruned & pm_bit(s.c.cid)) != 0u8 && s.c.pending_len == 0u8),
+        }
+    }
+
+    fn law(_m: Self, a: PMAct) -> Option<PMLaw> {
+        match a {
+            .Mount => .Some(.Mount),
+            .DeliverPush => .Some(.DeliverPush),
+            .DeliverDeadPush { idx } => .Some(if idx == 0u8 { .DeliverDead0 } else { .DeliverDead1 }),
+            .DeliverPushOk => .Some(.DeliverPushOk),
+            .DeliverPushGapErr => .Some(.DeliverPushGapErr),
+            .DeliverPull => .Some(.DeliverPull),
+            .DeliverPullOk => .Some(.DeliverPullOk),
+            .FirePushRetry => .Some(.FirePushRetry),
+            .FirePullRetry => .Some(.FirePullRetry),
+            .FireFallbackPoll => .Some(.FireFallback),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, k: PMLaw) -> u8 {
+        match k {
+            .Mount => 0u8,
+            .DeliverPush => 1u8,
+            .DeliverDead0 => 2u8,
+            .DeliverDead1 => 3u8,
+            .DeliverPushOk => 4u8,
+            .DeliverPushGapErr => 5u8,
+            .DeliverPull => 6u8,
+            .DeliverPullOk => 7u8,
+            .FirePushRetry => 8u8,
+            .FirePullRetry => 9u8,
+            .FireFallback => 10u8,
+        }
+    }
+
+    fn properties(m: Self, mut props: Vec<verify.Property<PMPred>>, mut fair: Vec<verify.Fairness<PMLaw>>) {
+        if m.allow_prune {
+            props.push(.AlwaysEventually { pred: .ConvergedOrVisibleError })
+        } else {
+            props.push(.EventuallyAlways { pred: .Converged })
+        }
+        fair.push(.Weak { law: .Mount })
+        fair.push(.Weak { law: .DeliverPush })
+        fair.push(.Weak { law: .DeliverDead0 })
+        fair.push(.Weak { law: .DeliverDead1 })
+        fair.push(.Weak { law: .DeliverPushOk })
+        fair.push(.Weak { law: .DeliverPushGapErr })
+        fair.push(.Weak { law: .DeliverPull })
+        fair.push(.Weak { law: .DeliverPullOk })
+        fair.push(.Weak { law: .FirePushRetry })
+        fair.push(.Weak { law: .FirePullRetry })
+        fair.push(.Weak { law: .FireFallback })
+    }
+}
+
+@timeout(ms: 120000)
+test "persist model proves safety, liveness, and conformance for crash and reload" {
+    provide { std.sys.Host } {
+        // 1. Pre-mount submit + 2 edits + save + crash/reload + dead-tab late push + dup.
+        let m_core = PersistModel {
+            start_mounted: false,
+            max_edits: 2u8,
+            max_crashes: 1u8,
+            max_saves: 1u8,
+            max_faults: 1u8,
+            allow_bad: true,
+            allow_dup: true,
+            allow_fallback: true,
+        }
+        let sp_core = verify.spec<PersistModel, PMState, PMAct>(m_core)
+        let ex_core = sp_core.try_explore(.{ name: "persist_core", max_states: .Some(200_000u64) })
+        std.sys.Stdio.eprintln(fmt_stats("persist_core_safety", ex_core.verdict))
+        ex_core.verdict.assert_proved()
+
+        let lv_core = sp_core.try_liveness(ex_core.space, .{ name: "persist_core_live" })
+        std.sys.Stdio.eprintln(fmt_stats("persist_core_liveness", lv_core))
+        lv_core.assert_proved()
+
+        let sut_core = real_persist_sut_new(m_core)
+        let cf_core = sp_core.try_conform(ex_core.space, mut sut_core, .{ name: "persist_core_conform" })
+        std.sys.Stdio.eprintln(fmt_stats("persist_core_conform", cf_core))
+        cf_core.assert_proved()
+
+        // 2. 3 edits (save op 1, dead tab pushes [1,2] late, new tab submits op 3 while draining!).
+        let m_race = PersistModel {
+            start_mounted: true,
+            max_edits: 3u8,
+            max_crashes: 1u8,
+            max_saves: 1u8,
+            max_faults: 0u8,
+            allow_fallback: true,
+        }
+        let sp_race = verify.spec<PersistModel, PMState, PMAct>(m_race)
+        let ex_race = sp_race.try_explore(.{ name: "persist_3op_race", max_states: .Some(200_000u64) })
+        std.sys.Stdio.eprintln(fmt_stats("persist_3op_race_safety", ex_race.verdict))
+        ex_race.verdict.assert_proved()
+
+        let lv_race = sp_race.try_liveness(ex_race.space, .{ name: "persist_3op_race_live" })
+        std.sys.Stdio.eprintln(fmt_stats("persist_3op_race_liveness", lv_race))
+        lv_race.assert_proved()
+
+        let sut_race = real_persist_sut_new(m_race)
+        let cf_race = sp_race.try_conform(ex_race.space, mut sut_race, .{ name: "persist_3op_race_conform" })
+        std.sys.Stdio.eprintln(fmt_stats("persist_3op_race_conform", cf_race))
+        cf_race.assert_proved()
+    }
+}
+
+@timeout(ms: 120000)
+test "persist model proves safety, liveness, and conformance under faults and pruned cursors" {
+    provide { std.sys.Host } {
+        // 3. Push/pull errors, stale-replica pull, wrong-gen Changes, gen bump, HMR, discard_head.
+        let m_fault = PersistModel {
+            start_mounted: true,
+            max_edits: 2u8,
+            max_crashes: 1u8,
+            max_saves: 1u8,
+            max_faults: 1u8,
+            allow_bad: true,
+            allow_push_err: true,
+            allow_pull_err: true,
+            allow_stale_pull: true,
+            allow_wrong_gen: true,
+            allow_gen_bump: true,
+            allow_discard: true,
+            allow_hmr: true,
+            allow_fallback: true,
+        }
+        let sp_fault = verify.spec<PersistModel, PMState, PMAct>(m_fault)
+        let ex_fault = sp_fault.try_explore(.{ name: "persist_faults", max_states: .Some(300_000u64) })
+        std.sys.Stdio.eprintln(fmt_stats("persist_faults_safety", ex_fault.verdict))
+        if ex_fault.verdict is .Violated { witness: .Trace { steps, .. }, .. } {
+            std.sys.Stdio.eprintln("TRACE: ${steps}")
+        }
+        ex_fault.verdict.assert_proved()
+
+        let lv_fault = sp_fault.try_liveness(ex_fault.space, .{ name: "persist_faults_live" })
+        std.sys.Stdio.eprintln(fmt_stats("persist_faults_liveness", lv_fault))
+        lv_fault.assert_proved()
+
+        let sut_fault = real_persist_sut_new(m_fault)
+        let cf_fault = sp_fault.try_conform(ex_fault.space, mut sut_fault, .{ name: "persist_faults_conform" })
+        std.sys.Stdio.eprintln(fmt_stats("persist_faults_conform", cf_fault))
+        cf_fault.assert_proved()
+
+        // 4. Pruned client cursor: never silently stuck in Syncing (converges or surfaces error/retry).
+        let m_prune = PersistModel {
+            start_mounted: true,
+            max_edits: 2u8,
+            max_crashes: 1u8,
+            max_saves: 1u8,
+            max_faults: 1u8,
+            allow_prune: true,
+            allow_fallback: true,
+        }
+        let sp_prune = verify.spec<PersistModel, PMState, PMAct>(m_prune)
+        let ex_prune = sp_prune.try_explore(.{ name: "persist_prune", max_states: .Some(200_000u64) })
+        std.sys.Stdio.eprintln(fmt_stats("persist_prune_safety", ex_prune.verdict))
+        ex_prune.verdict.assert_proved()
+
+        let lv_prune = sp_prune.try_liveness(ex_prune.space, .{ name: "persist_prune_live" })
+        std.sys.Stdio.eprintln(fmt_stats("persist_prune_liveness", lv_prune))
+        lv_prune.assert_proved()
+
+        let sut_prune = real_persist_sut_new(m_prune)
+        let cf_prune = sp_prune.try_conform(ex_prune.space, mut sut_prune, .{ name: "persist_prune_conform" })
+        std.sys.Stdio.eprintln(fmt_stats("persist_prune_conform", cf_prune))
+        cf_prune.assert_proved()
+    }
+}
+
+test "persist model verify.breaks kills all 6 planted persistence mutants" {
+    let p1 = verify.spec<PersistModel, PMState, PMAct>(PersistModel {
+        max_edits: 2u8, max_crashes: 1u8, max_saves: 1u8,
+        mutant: .PushPostRestoreUnderOldCid,
+    }).try_explore(.{ name: "pm1" }).verdict
+
+    let p2 = verify.spec<PersistModel, PMState, PMAct>(PersistModel {
+        max_edits: 3u8, max_crashes: 1u8, max_saves: 1u8,
+        mutant: .NoRotateAfterDrain,
+    }).try_explore(.{ name: "pm2" }).verdict
+
+    let p3 = verify.spec<PersistModel, PMState, PMAct>(PersistModel {
+        max_edits: 3u8, max_crashes: 1u8, max_saves: 1u8,
+        mutant: .DropPostRestoreOnPull,
+    }).try_explore(.{ name: "pm3" }).verdict
+
+    let p4 = verify.spec<PersistModel, PMState, PMAct>(PersistModel {
+        start_mounted: false, max_edits: 1u8, max_crashes: 0u8, max_saves: 0u8,
+        mutant: .AllowZeroCidPush,
+    }).try_explore(.{ name: "pm4" }).verdict
+
+    let sp5 = verify.spec<PersistModel, PMState, PMAct>(PersistModel {
+        max_edits: 2u8, max_crashes: 1u8, max_saves: 1u8, max_faults: 1u8,
+        allow_stale_pull: true, allow_fallback: true,
+        mutant: .StalePullHangsReconcile,
+    })
+    let ex5 = sp5.try_explore(.{ name: "pm5_space" })
+    ex5.verdict.assert_proved()
+    let p5 = sp5.try_liveness(ex5.space, .{ name: "pm5_live" })
+
+    let sp6 = verify.spec<PersistModel, PMState, PMAct>(PersistModel {
+        max_edits: 2u8, max_crashes: 1u8, max_saves: 1u8, max_faults: 1u8,
+        allow_push_err: true, allow_fallback: true,
+        mutant: .SkipRotateOnPushErr,
+    })
+    let ex6 = sp6.try_explore(.{ name: "pm6_space" })
+    ex6.verdict.assert_proved()
+    let p6 = sp6.try_liveness(ex6.space, .{ name: "pm6_live" })
+
+    let verdicts: Vec<verify.BreakVerdict> = [
+        verify.breaks("pm1_push_post_restore_under_old_cid", p1, .{ kind: .Some(.Custom("no_post_restore_under_old_cid")) }),
+        verify.breaks("pm2_no_rotate_after_drain", p2, .{ kind: .Some(.Custom("no_lost_saved_or_post_reload_edit")) }),
+        verify.breaks("pm3_drop_post_restore_on_pull", p3, .{ kind: .Some(.Custom("no_lost_saved_or_post_reload_edit")) }),
+        verify.breaks("pm4_allow_zero_cid_push", p4, .{ kind: .Some(.Custom("no_zero_cid_push")) }),
+        verify.breaks("pm5_stale_pull_hangs_reconcile", p5, .{ kind: .Some(.Liveness) }),
+        verify.breaks("pm6_skip_rotate_on_push_err", p6, .{ kind: .Some(.Liveness) }),
+    ]
+    provide { std.sys.Host } {
+        for i in 0u64..verdicts.len() {
+            std.sys.Stdio.eprintln(verdicts[i].render())
+        }
+    }
+    verify.assert_all_break(verdicts)
+}
+
+test "persist model fuzzes a deep lockstep walk against real Room and ServerCore" (seed: u64, mut t: std.Tape) {
+    let m = PersistModel {
+        start_mounted: false,
+        max_edits: 6u8,
+        max_crashes: 3u8,
+        max_saves: 5u8,
+        max_faults: 4u8,
+        allow_bad: true,
+        allow_push_err: true,
+        allow_pull_err: true,
+        allow_stale_pull: true,
+        allow_wrong_gen: true,
+        allow_gen_bump: true,
+        allow_prune: t.pick(4u64) == 0u64,
+        allow_dup: true,
+        allow_discard: true,
+        allow_hmr: true,
+        allow_fallback: true,
+    }
+    let roots: Vec<PMState> = []
+    verify.Model.init(m, mut roots)
+    let st = roots[0u64].clone()
+    let sut = real_persist_sut_new(m)
+    let acts: Vec<PMAct> = []
+    let broken: Vec<verify.FailureId> = []
+    let hist: Vec<PMAct> = []
+    let steps = t.uint_span(20u64, 80u64)
+    for i in 0..steps {
+        acts.clear()
+        verify.Model.actions(m, st, mut acts)
+        if acts.is_empty() { break }
+        let a = acts[t.pick(acts.len())]
+        hist.push(a)
+        let .Some(next) = verify.Model.step(m, st, a) else {
+            std.test.fail_msg("seed=${seed} step=${i} model step returned None for ${a}")
+            return
+        }
+        let ok = try { verify.Sut.apply(mut sut, a)?; true } catch { verify.Refused {} => false }
+        if !ok {
+            std.test.fail_msg("seed=${seed} step=${i} SUT refused ${a}")
+            return
+        }
+        let obs = verify.Sut.observe(sut)
+        if obs != next {
+            std.test.fail_msg("seed=${seed} step=${i} SUT drift after ${a}")
+            return
+        }
+        broken.clear()
+        verify.Model.check(m, next, mut broken)
+        if !broken.is_empty() {
+            std.test.fail_msg("seed=${seed} step=${i} invariant ${broken[0u64].text()} after ${a} hist=${hist}")
+            return
+        }
+        st = move next
+    }
+    assert steps >= 20u64
+}
+
+test "gen-change snapshot racing behind a rejected push does not drop the next pending op" {
+    let user = UserId.new(1u64)
+    let cid = ClientId.new(77u64, 88u64)
+    let srv = ServerCore.new<PMDoc, PMOp, PMOp>(PMDoc { mask: 0u8, dup: false })
+    let r = Room.new<PMDoc, PMOp, PMOp>(cid, PMDoc { mask: 0u8, dup: false })
+
+    // 1-2. Submit 1:Bad (pushed) and 2:Good (queued).
+    let (_, st1) = r.submit(PMOp { uid: 1u8, kind: .Bad })
+    let push1 = r.in_flight_push_id() ?? fail std.NotFound {}
+    let req1_opt: Option<PushRequest<PMOp>> = for i in 0u64..st1.effects.len() {
+        if st1.effects[i] is .Push { request, .. } { break .Some(request.clone()) }
+    } else { .None }
+    let req1 = req1_opt ?? fail std.NotFound {}
+    let _ = r.submit(PMOp { uid: 2u8, kind: .Good })
+
+    // 3-5. Observe gen 1.
+    let _ = r.on_timer(.FallbackPoll)
+    let p1 = r.in_flight_pull_id() ?? fail std.NotFound {}
+    let resp1 = srv.pull(PMPolicy {}, user, PullRequest { client: cid, schema: 1u32, since: 0u64 })?
+    let _ = r.on_pull_ok(p1, move resp1)
+    assert r.gen() == 1u64
+
+    // 6-8. Server bumps to gen 2; pull #2 is served BEFORE push #1 arrives (through = 0).
+    assert srv.bump_gen() == 2u64
+    let _ = r.on_timer(.FallbackPoll)
+    let p2 = r.in_flight_pull_id() ?? fail std.NotFound {}
+    let resp2 = srv.pull(PMPolicy {}, user, PullRequest { client: cid, schema: 1u32, since: 0u64, gen: 1u64 })?
+    assert resp2.gen == 2u64 && resp2.through == 0u64
+
+    // 9-10. Push #1 (1:Bad) lands on gen 2 and is rejected (server through = 1, receipt for id 1).
+    let out1 = srv.push(PMPolicy {}, user, req1)?
+    assert out1.response.through == 1u64 && out1.response.rejected.len() == 1u64
+    let st_ack1 = r.on_push_ok(push1, out1.response)
+    let push2 = r.in_flight_push_id() ?? fail std.NotFound {}
+    let req2_opt: Option<PushRequest<PMOp>> = for i in 0u64..st_ack1.effects.len() {
+        if st_ack1.effects[i] is .Push { request, .. } { break .Some(request.clone()) }
+    } else { .None }
+    let req2 = req2_opt ?? fail std.NotFound {}
+    assert req2.ops.len() == 1u64 && req2.ops[0u64].id == 2u64
+
+    // 11. Stale gen-2 snapshot (through = 0 < pushed_through = 1) is deferred, NOT renumbering 2:Good to 1.
+    assert !r.will_apply_pull(resp2)
+    let _ = r.on_pull_ok(p2, move resp2)
+    assert r.gen() == 1u64
+    assert r.needs_snapshot()
+    assert r.in_flight_push_id() == .Some(push2)
+
+    // 12-13. Push #2 (2:Good) commits cleanly at id 2, and follow-up snapshot converges at gen 2.
+    let out2 = srv.push(PMPolicy {}, user, req2)?
+    assert out2.response.through == 2u64 && out2.response.rejected.is_empty()
+    let _ = r.on_push_ok(push2, out2.response)
+    let p3 = r.in_flight_pull_id() ?? fail std.NotFound {}
+    let resp3 = srv.pull(PMPolicy {}, user, PullRequest { client: cid, schema: 1u32, since: 0u64, force_snapshot: true, gen: 1u64 })?
+    let _ = r.on_pull_ok(p3, move resp3)
+    assert r.gen() == 2u64
+    assert r.pending_len() == 0u64
+    assert r.base().mask == pm_bit(2u8)
+    assert srv.state().mask == pm_bit(2u8)
+}
+
+test "pull returning lagging through after push ack backs off instead of spinning in Syncing" {
+    let cid = ClientId.new(91u64, 92u64)
+    let r = Room.new<PMDoc, PMOp, PMOp>(cid, PMDoc { mask: 0u8, dup: false }, RoomConfig { stall_after: 2u32 })
+    let _ = r.submit(PMOp { uid: 1u8, kind: .Good })
+    let push1 = r.in_flight_push_id() ?? fail std.NotFound {}
+    let _ = r.on_push_ok(push1, PushResponse { through: 1u64, rejected: [] })
+    let p1 = r.in_flight_pull_id() ?? fail std.NotFound {}
+
+    // Server cursor was pruned (or replica lagged): returns through = 0 < pushed_through = 1.
+    let _ = r.on_pull_ok(p1, PullResponse {
+        seq: 1u64, through: 0u64, body: .Snapshot { state: PMDoc { mask: 1u8, dup: false } }, gen: 1u64,
+    })
+    assert r.in_flight_pull_id().is_none()
+    assert r.is_pull_backoff()
+    assert r.status() is .Retrying { attempts: 1u32, .. }
+
+    // Second lagging pull transitions to Stalled instead of spinning at 0ms in Syncing.
+    let _ = r.on_timer(.PullRetry)
+    let p2 = r.in_flight_pull_id() ?? fail std.NotFound {}
+    let _ = r.on_pull_ok(p2, PullResponse {
+        seq: 1u64, through: 0u64, body: .Changes { from_seq: 1u64, events: [] }, gen: 1u64,
+    })
+    assert r.in_flight_pull_id().is_none()
+    assert r.status() is .Stalled { attempts: 2u32, .. }
+}
+
+test "ServerCore.push skips empty cursor insert and replays retried rejections before new ones" {
+    let user = UserId.new(1u64)
+    let cid = ClientId.new(12u64, 34u64)
+    let srv = ServerCore.new<PMDoc, PMOp, PMOp>(
+        PMDoc { mask: 0u8, dup: false },
+        ServerConfig { schema: 1u32, max_tail: 8u64, max_receipts_per_client: 1u64 },
+    )
+    // Empty push on unseen client must not insert a phantom through=0 cursor.
+    let empty_out = srv.push(PMPolicy {}, user, PushRequest { client: cid, schema: 1u32, ops: [] })?
+    assert empty_out.response.through == 0u64
+    assert !srv.delete_client(user, cid)
+
+    // Reject op 1, then send out-of-order [2:Bad, 1:Bad] with max_receipts_per_client = 1:
+    // receipt for 1 must be replayed before 2 is executed and evicts 1, matching sync.sql.
+    let _ = srv.push(PMPolicy {}, user, PushRequest {
+        client: cid, schema: 1u32, ops: [PushOp { id: 1u64, op: PMOp { uid: 1u8, kind: .Bad } }],
+    })?
+    let out = srv.push(PMPolicy {}, user, PushRequest {
+        client: cid,
+        schema: 1u32,
+        ops: [
+            PushOp { id: 2u64, op: PMOp { uid: 2u8, kind: .Bad } },
+            PushOp { id: 1u64, op: PMOp { uid: 1u8, kind: .Bad } },
+        ],
+    })?
+    assert out.response.rejected == [
+        RejectedOp { id: 1u64, reason: "bad" },
+        RejectedOp { id: 2u64, reason: "bad" },
+    ]
+    assert srv.delete_client(user, cid)
+    assert !srv.delete_client(user, cid)
+}
