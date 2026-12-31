@@ -277,6 +277,24 @@ test "max_receipts trimming, max_tail snapshot fallback, and bump_gen clearing t
             assert events.is_empty()
         } else { assert false }
 
+        // Mismatched non-zero req.gen forces NeedSnapshot even when since == seq, and pull_from populates gen.
+        let wrong_gen = sql.tx { mut tx =>
+            read_pull<TestEvent>(tx, "r", u1, .{ client: c1, schema: SCHEMA, since: 4u64, gen: 1u64 }, SCHEMA)?
+        }?
+        assert wrong_gen is .NeedSnapshot { gen: 2u64, seq: 4u64, through: 7u64 }
+
+        let pf_snap = sql.tx { mut tx =>
+            pull_from<str, TestEvent>(tx, "r", u1, .{ client: c1, schema: SCHEMA, since: 4u64, gen: 1u64 }, SCHEMA, "snap")?
+        }?
+        assert pf_snap.gen == 2u64
+        assert pf_snap.body is .Snapshot { .. }
+
+        let pf_chg = sql.tx { mut tx =>
+            pull_from<str, TestEvent>(tx, "r", u1, .{ client: c1, schema: SCHEMA, since: 4u64, gen: 2u64 }, SCHEMA, "snap")?
+        }?
+        assert pf_chg.gen == 2u64
+        assert pf_chg.body is .Changes { from_seq: 4u64, .. }
+
         // bump_gen with min_seq jumps above a pre-restore high-water mark, and ignores smaller min_seq.
         assert bump_gen("r", 10u64)? == 3u64
         assert ensure_room("r")? == (3u64, 10u64)
@@ -300,6 +318,23 @@ test "max_receipts trimming, max_tail snapshot fallback, and bump_gen clearing t
         assert bump_overflow
         assert ensure_room("r")? == (4u64, 11u64)
 
+        // bump_gen with min_gen jumps above a pre-restore live gen, ignores smaller min_gen,
+        // and rejects values above i64::MAX without mutating the room.
+        assert bump_gen("r", 0u64, 20u64)? == 20u64
+        assert ensure_room("r")? == (20u64, 12u64)
+        assert bump_gen("r", 0u64, 10u64)? == 21u64
+        assert ensure_room("r")? == (21u64, 13u64)
+        let gen_overflow = false
+        let _ = bump_gen("r", 0u64, 0xffff_ffff_ffff_ffffu64) catch {
+            sql.Error.Usage => {
+                gen_overflow = true
+                0u64
+            },
+            e => fail e,
+        }
+        assert gen_overflow
+        assert ensure_room("r")? == (21u64, 13u64)
+
         // Other room's tail is untouched.
         let other_tail = sql.tx { mut tx => load_tail<TestEvent>(tx, "other", 0u64)? }?
         assert other_tail.len() == 1u64
@@ -308,7 +343,7 @@ test "max_receipts trimming, max_tail snapshot fallback, and bump_gen clearing t
         let pk = sql.tx_write { mut tx =>
             append_events(tx, "r", [TestEvent { text: "srv", owner: 0u64 }], 2u64)?
         }?
-        assert pk == .Some(sync.Poke { seq: 12u64 })
+        assert pk == .Some(sync.Poke { seq: 14u64 })
     }
 }
 

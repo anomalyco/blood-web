@@ -197,6 +197,28 @@ test "decode_sync_pull parses GET query, POST JSON, 400, 426, and sync_error_res
         assert bad_since.status == 400u16
         check_sync_headers(bad_since)
 
+        // Optional gen query param: absent/empty -> 0, valid u64 parsed, invalid/overflow -> 400.
+        let with_gen = http.call_req(http.TestReq.get("/sync/room?schema=2&gen=5"))
+        assert with_gen.status == 200u16
+        let with_gen_d = std.json.decode<sync.PullRequest>(std.text.from_utf8_lossy(with_gen.body))?
+        assert with_gen_d.gen == 5u64
+
+        let empty_gen = http.call_req(http.TestReq.get("/sync/room?schema=2&gen="))
+        assert empty_gen.status == 200u16
+        let empty_gen_d = std.json.decode<sync.PullRequest>(std.text.from_utf8_lossy(empty_gen.body))?
+        assert empty_gen_d.gen == 0u64
+
+        let bad_gen_urls = [
+            "/sync/room?schema=2&gen=abc",
+            "/sync/room?schema=2&gen=-1",
+            "/sync/room?schema=2&gen=18446744073709551616",
+        ]
+        for i in 0..bad_gen_urls.len() {
+            let r = http.call_req(http.TestReq.get(bad_gen_urls[i]))
+            assert r.status == 400u16
+            check_sync_headers(r)
+        }
+
         let bad_schema = http.call_req(http.TestReq.get("/sync/room?schema=9"))
         assert bad_schema.status == 426u16
         check_sync_headers(bad_schema)

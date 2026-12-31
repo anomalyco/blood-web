@@ -405,3 +405,18 @@ pub fn Overlay.discard_head_and_renumber<S: std.Clone, Op: Apply<S> + std.Storab
     refold(mut o)
     discarded
 }
+
+/// Renumbers all remaining pending operations sequentially starting at `start_id` (clearing
+/// `acked`) and sets `next_id` to `start_id + pending.len()` (or `start_id` when empty).
+///
+/// Used by [[Room]] after adopting a snapshot from a new server lineage (`gen` change) so
+/// surviving pending operations and subsequent submissions stay contiguous after `through`.
+pub fn Overlay.renumber_from<S, Op>(mut o: Overlay<S, Op>, start_id: u64) {
+    let next: u64 = start_id
+    for i in 0u64..o.pending.len() {
+        o.pending[i].id = OpId { raw: next }
+        o.pending[i].acked = false
+        next += 1u64
+    }
+    o.next_id = next
+}

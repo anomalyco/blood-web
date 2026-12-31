@@ -116,6 +116,7 @@ pub struct Room<S, Op, Event = Op> {
     priv entity_counter: u64,
     priv config: RoomConfig,
     priv overlay: Overlay<S, Op>,
+    priv gen: u64,
     priv base_seq: u64,
     priv pulled_through: u64,
     priv pushed_through: u64,
@@ -147,6 +148,7 @@ pub fn Room.new<S, Op, Event>(
         entity_counter: 0u64,
         config,
         overlay: Overlay.new(move initial),
+        gen: 0u64,
         base_seq: 0u64,
         pulled_through: 0u64,
         pushed_through: 0u64,
@@ -197,6 +199,12 @@ pub fn Room.base<S, Op, Event>(r: Room<S, Op, Event>) -> view S from { r } {
 @inline
 pub fn Room.client_id<S, Op, Event>(r: Room<S, Op, Event>) -> ClientId {
     r.client_id
+}
+
+/// Returns the last observed server lineage generation (`0` before the first valid pull).
+@inline
+pub fn Room.gen<S, Op, Event>(r: Room<S, Op, Event>) -> u64 {
+    r.gen
 }
 
 /// Returns the highest server `seq` applied to `base`.
@@ -432,8 +440,14 @@ pub fn Room.on_push_err<S, Op: std.Clone, Event>(
 /// Handles a successful `Pull` response.
 ///
 /// This is the ONLY transition that mutates `base` and drops accepted operations (`<= through`).
-/// Stale responses (`resp.seq < base_seq || resp.through < pulled_through`) are ignored.
-/// Gapped `Changes` (`from_seq > base_seq`) are ignored and schedule a full snapshot pull.
+/// When `resp.gen` is non-zero and either differs from a previously observed non-zero `gen` or
+/// arrives on a room seeded at `base_seq > 0` with unknown lineage (`gen == 0`), a `Snapshot` is
+/// accepted even if `resp.seq < base_seq` (backup restore / history reset): remaining pending ops
+/// are renumbered starting at `through + 1`, `pushed_through` and `pulled_through` reset to
+/// `through`, and any in-flight push is cleared so late old-lineage replies are ignored. `Changes`
+/// from a different or unverified lineage are ignored and schedule a full snapshot pull. Within the
+/// same lineage, stale responses (`resp.seq < base_seq || resp.through < pulled_through`) are
+/// ignored, and gapped `Changes` (`from_seq > base_seq`) schedule a full snapshot pull.
 pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Event: Apply<S>>(
     mut r: Room<S, Op, Event>,
     attempt: AttemptId,
@@ -450,11 +464,39 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
         r.last_error = .None
     }
 
-    if resp.seq >= r.base_seq && resp.through >= r.pulled_through {
-        let PullResponse { seq, through, body } = move resp
+    let gen_changed: bool = resp.gen != 0u64 && (
+        (r.gen != 0u64 && resp.gen != r.gen) || (r.gen == 0u64 && r.base_seq > 0u64)
+    )
+    if gen_changed {
+        let PullResponse { seq, through, body, gen } = move resp
         match body {
             .Snapshot { state } => {
                 let _ = r.overlay.settle_snapshot(move state, through)
+                r.overlay.renumber_from(through.saturating_add(1u64))
+                r.gen = gen
+                r.base_seq = seq
+                r.wanted_seq = seq
+                r.pulled_through = through
+                r.pushed_through = through
+                r.in_flight_push = .None
+                r.push_failures = 0u32
+                r.push_backoff = false
+                r.last_error = .None
+                r.pull_dirty = false
+                r.need_snapshot = false
+                step.outcomes.push(.SnapshotApplied { seq })
+            },
+            .Changes { .. } => {
+                r.need_snapshot = true
+                r.pull_dirty = true
+            },
+        }
+    } else if resp.seq >= r.base_seq && resp.through >= r.pulled_through {
+        let PullResponse { seq, through, body, gen } = move resp
+        match body {
+            .Snapshot { state } => {
+                let _ = r.overlay.settle_snapshot(move state, through)
+                if r.gen == 0u64 && gen != 0u64 { r.gen = gen }
                 r.base_seq = seq
                 r.pulled_through = through
                 r.need_snapshot = false
@@ -466,6 +508,7 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
                     r.pull_dirty = true
                 } else {
                     let _ = r.overlay.settle_changes(events.view_of(), r.base_seq, seq, through)
+                    if r.gen == 0u64 && gen != 0u64 { r.gen = gen }
                     r.base_seq = seq
                     r.pulled_through = through
                 }

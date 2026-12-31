@@ -200,16 +200,22 @@ pub fn room_meta_tx(tx: sql.Tx, room_id: str) -> (u64, u64) needs { sql.Db } fai
     }
 }
 
-/// Atomically increments `gen`, advances `seq` to `max(seq + 1, min_seq)`, and clears `sync_tail`
-/// for `room_id` (for backup restores or history resets), returning the new `gen`.
+/// Atomically advances `gen` to `max(gen + 1, min_gen)`, advances `seq` to `max(seq + 1, min_seq)`,
+/// and clears `sync_tail` for `room_id` (for backup restores or history resets), returning the new
+/// `gen`.
 ///
 /// Advancing `seq` forces clients already at `since == old_seq` to receive `NeedSnapshot` on
-/// their next pull. For backup restores to a lower `seq`, callers must pass `min_seq` strictly
-/// above the pre-restore high-water mark until `gen` is carried on the sync wire protocol.
-pub fn bump_gen(room_id: str, min_seq: u64 = 0u64) -> u64 needs { sql.Db } fails { sql.Error } {
+/// their next pull, and `gen` is carried on the sync wire protocol so `sync.Room` accepts a
+/// `Snapshot` with a new `gen` even if `seq` dropped (e.g. after a backup restore). When restoring
+/// a backup whose `gen` is lower than the previously live `gen`, callers MUST pass `min_gen`
+/// strictly above the pre-restore live `gen` (for example a timestamp/epoch or `old_live_gen + 1`)
+/// so clients never see a reused `gen`. Pass `min_seq` only when you also want to preserve a
+/// monotonic `seq` above a prior high-water mark.
+pub fn bump_gen(room_id: str, min_seq: u64 = 0u64, min_gen: u64 = 0u64) -> u64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx =>
         let (gen, seq) = ensure_room_tx(tx, room_id)?
-        let next_gen = gen.checked_add(1u64) ?? (fail sql.Error.Usage)
+        let bumped_gen = gen.checked_add(1u64) ?? (fail sql.Error.Usage)
+        let next_gen = if min_gen > bumped_gen { min_gen } else { bumped_gen }
         let bumped_seq = seq.checked_add(1u64) ?? (fail sql.Error.Usage)
         let next_seq = if min_seq > bumped_seq { min_seq } else { bumped_seq }
         let _ = tx.exec(mk_q(
@@ -575,7 +581,7 @@ pub fn read_pull<Event: std.Json>(
     }
     let (gen, seq) = room_meta_tx(tx, room_id)?
     let through = last_mut_id(tx, room_id, user, req.client)?
-    if req.force_snapshot || req.since > seq {
+    if req.force_snapshot || (req.gen != 0u64 && req.gen != gen) || req.since > seq {
         return .NeedSnapshot { gen, seq, through }
     }
     let tail_from: u64 = if seq == 0u64 {
@@ -616,9 +622,9 @@ pub fn pull_from<S, Event: std.Json>(
     move snapshot: S,
 ) -> sync.PullResponse<S, Event> needs { sql.Db } fails { sql.Error, sync.ServerError, std.json.Bad } {
     match read_pull<Event>(tx, room_id, user, req, expected_schema)? {
-        .NeedSnapshot { seq, through, .. } =>
-            sync.PullResponse { seq, through, body: .Snapshot { state: move snapshot } },
-        .Changes { seq, through, from_seq, events, .. } =>
-            sync.PullResponse { seq, through, body: .Changes { from_seq, events: move events } },
+        .NeedSnapshot { gen, seq, through } =>
+            sync.PullResponse { seq, through, body: .Snapshot { state: move snapshot }, gen },
+        .Changes { gen, seq, through, from_seq, events } =>
+            sync.PullResponse { seq, through, body: .Changes { from_seq, events: move events }, gen },
     }
 }

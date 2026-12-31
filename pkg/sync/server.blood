@@ -82,6 +82,7 @@ pub struct PushOutcome {
 /// (`pkg/sql`) or `std.SecureMap.with_key`.
 pub struct ServerCore<S, Op, Event = Op> {
     priv state: S,
+    priv gen: u64,
     priv seq: u64,
     /// Sequence number immediately preceding the oldest event still in `tail`.
     /// Invariant: `tail` holds every event with `seq` in `(tail_from, seq]`.
@@ -98,6 +99,7 @@ pub fn ServerCore.new<S, Op, Event>(
 ) -> ServerCore<S, Op, Event> {
     ServerCore {
         state: initial,
+        gen: 1u64,
         seq: 0u64,
         tail_from: 0u64,
         tail: [],
@@ -110,6 +112,12 @@ pub fn ServerCore.new<S, Op, Event>(
 @inline
 pub fn ServerCore.state<S, Op, Event>(s: ServerCore<S, Op, Event>) -> view S from { s } {
     s.state
+}
+
+/// Returns the current room lineage generation (starts at `1`).
+@inline
+pub fn ServerCore.gen<S, Op, Event>(s: ServerCore<S, Op, Event>) -> u64 {
+    s.gen
 }
 
 /// Returns the current monotonic room sequence number.
@@ -154,6 +162,16 @@ pub fn ServerCore.truncate_tail<S, Op, Event: std.Storable>(mut s: ServerCore<S,
     let excess: u64 = s.tail.len() - keep
     s.tail_from = s.tail[excess - 1u64].seq
     drop_prefix(mut s.tail, excess)
+}
+
+/// Increments the room lineage `gen`, clears the retained event tail, and increments `seq`
+/// (for backup restores or history resets), returning the new `gen`.
+pub fn ServerCore.bump_gen<S, Op, Event>(mut s: ServerCore<S, Op, Event>) -> u64 {
+    s.gen += 1u64
+    s.tail.clear()
+    s.seq += 1u64
+    s.tail_from = s.seq
+    s.gen
 }
 
 /// Updates the server's required schema version (e.g. simulating a deploy).
@@ -249,8 +267,8 @@ pub fn ServerCore.push<S, Op, Event: Apply<S> + std.Storable, P: ServerPolicy<S,
 /// Atomically serves a per-user authenticated [[PullRequest]].
 ///
 /// Returns `Changes` filtered through `policy.visible` when `req.since` is still within
-/// `[tail_from, seq]` and `!req.force_snapshot`; otherwise returns a `Snapshot` projected through
-/// `policy.project`.
+/// `[tail_from, seq]`, `!req.force_snapshot`, and `req.gen` matches (or is `0`); otherwise returns
+/// a `Snapshot` projected through `policy.project`.
 pub fn ServerCore.pull<S, Op, Event: std.Clone, P: ServerPolicy<S, Op, Event>>(
     s: ServerCore<S, Op, Event>,
     policy: P,
@@ -261,12 +279,14 @@ pub fn ServerCore.pull<S, Op, Event: std.Clone, P: ServerPolicy<S, Op, Event>>(
         fail ServerError.SchemaMismatch { expected: s.config.schema, got: req.schema }
     }
     let through: u64 = s.through_for(user, req.client)
-    if req.force_snapshot || req.since < s.tail_from || req.since > s.seq {
+    let gen_mismatch: bool = req.gen != 0u64 && req.gen != s.gen
+    if req.force_snapshot || gen_mismatch || req.since < s.tail_from || req.since > s.seq {
         let projected: S = ServerPolicy.project(policy, user, s.state)
         return PullResponse {
             seq: s.seq,
             through,
             body: .Snapshot { state: move projected },
+            gen: s.gen,
         }
     }
     let events: Vec<StampedEvent<Event>> = []
@@ -279,6 +299,7 @@ pub fn ServerCore.pull<S, Op, Event: std.Clone, P: ServerPolicy<S, Op, Event>>(
         seq: s.seq,
         through,
         body: .Changes { from_seq: req.since, events: move events },
+        gen: s.gen,
     }
 }
 

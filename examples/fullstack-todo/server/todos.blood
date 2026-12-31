@@ -161,15 +161,16 @@ pub fn sync_pull(
     let policy = TodoPolicy { now_ms: 0i64 }
     sql.tx { mut tx =>
         match sync.sql.read_pull<todo.Event>(tx, ROOM_ID, user, req, todo.SYNC_SCHEMA)? {
-            .NeedSnapshot { seq, through, .. } => {
+            .NeedSnapshot { gen, seq, through } => {
                 let state = load_state_tx(tx)?
                 sync.PullResponse {
                     seq,
                     through,
                     body: .Snapshot { state: sync.ServerPolicy.project(policy, user, state) },
+                    gen,
                 }
             },
-            .Changes { seq, through, from_seq, events, .. } => {
+            .Changes { gen, seq, through, from_seq, events } => {
                 let visible: Vec<sync.StampedEvent<todo.Event>> = []
                 for ev in move events {
                     if sync.ServerPolicy.visible(policy, user, ev.event) {
@@ -180,6 +181,7 @@ pub fn sync_pull(
                     seq,
                     through,
                     body: .Changes { from_seq, events: move visible },
+                    gen,
                 }
             },
         }
@@ -204,20 +206,20 @@ pub fn sync_apply_form_op(op: todo.Op) -> Option<sync.Poke> needs { sql.Db, std.
     }?
 }
 
-/// Reads a consistent `(seq, todos)` snapshot for SSR and `/api/meta`.
-pub fn db_snapshot() -> (u64, Vec<todo.Todo>) needs { sql.Db } {
-    let res: Result<(u64, Vec<todo.Todo>), sql.Error> = try {
+/// Reads a consistent `(gen, seq, todos)` snapshot for SSR and `/api/meta`.
+pub fn db_snapshot() -> (u64, u64, Vec<todo.Todo>) needs { sql.Db } {
+    let res: Result<(u64, u64, Vec<todo.Todo>), sql.Error> = try {
         sql.tx { mut tx =>
-            let (_gen, seq) = sync.sql.room_meta_tx(tx, ROOM_ID)?
+            let (gen, seq) = sync.sql.room_meta_tx(tx, ROOM_ID)?
             let raw = tx.scalar_opt<str>(mk_q(
                 "SELECT state_json FROM todo_rooms WHERE room_id = ?",
                 [sql.text(ROOM_ID)],
             ))? ?? "[]"
             let st = std.json.decode<todo.State>(raw) ?? todo.State.from_vec([])
-            (seq, st.to_vec())
+            (gen, seq, st.to_vec())
         }?
     }
-    match res { .Ok(v) => v, .Err(_) => (0u64, []) }
+    match res { .Ok(v) => v, .Err(_) => (0u64, 0u64, []) }
 }
 
 /// Monotonic SSE event sequence + immutable server configuration.
@@ -271,7 +273,7 @@ pub service Todos {
 
 pub layer SqliteTodos: Todos needs { sql.Db, AppConfig } {
     fn meta() -> todo.ServerMeta {
-        let (_seq, items) = db_snapshot()
+        let (_gen, _seq, items) = db_snapshot()
         .{
             greeting: SERVER_GREETING,
             build_tag: "blood 0.0.28",

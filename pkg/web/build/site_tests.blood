@@ -442,3 +442,61 @@ test "Site.build falls back to embedded web.runtime when js files are absent" {
         assert rh.warnings[1u64].contains(web.runtime.BOOT_PROD_HASHED_NAME)
     }
 }
+
+test "Site.build skips stale on-disk lazy siblings when boot resolves from embedded web.runtime" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        let stale_m = "export const stale_motion=1;"
+        let stale_n = "export const stale_net=1;"
+        let stale_h = "export const stale_host=1;"
+        std.sys.write_text("js/blood-motion.min.js", stale_m)?
+        std.sys.write_text("js/blood-net.min.js", stale_n)?
+        std.sys.write_text("js/blood-host.min.js", stale_h)?
+
+        let s = Site.new("dist-nomix")
+        s.add_page("/", web.Head { title: "NoMix" }) { v =>
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let rep = s.build()?
+        assert rep.boot_emitted
+        assert rep.boot_bytes == web.runtime.BOOT_PROD_HASHED_LEN
+        assert rep.lazy_js.raw == web.runtime.MOTION_LEN + web.runtime.NET_LEN + web.runtime.HOST_LEN
+        assert rep.warnings.len() == 3u64
+        assert rep.warnings[0u64].contains("js/blood-motion.min.js")
+        assert rep.warnings[1u64].contains("js/blood-net.min.js")
+        assert rep.warnings[2u64].contains("js/blood-host.min.js")
+
+        let m_hash = content_hash(std.bytes.of_str(web.runtime.MOTION_JS))
+        let n_hash = content_hash(std.bytes.of_str(web.runtime.NET_JS))
+        let h_hash = content_hash(std.bytes.of_str(web.runtime.HOST_JS))
+        assert std.sys.Fs.exists("dist-nomix/assets/blood-motion.${m_hash}.js")?
+        assert std.sys.Fs.exists("dist-nomix/assets/blood-net.${n_hash}.js")?
+        assert std.sys.Fs.exists("dist-nomix/assets/blood-host.${h_hash}.js")?
+
+        let sm_hash = content_hash(std.bytes.of_str(stale_m))
+        let sn_hash = content_hash(std.bytes.of_str(stale_n))
+        let sh_hash = content_hash(std.bytes.of_str(stale_h))
+        assert !std.sys.Fs.exists("dist-nomix/assets/blood-motion.${sm_hash}.js")?
+        assert !std.sys.Fs.exists("dist-nomix/assets/blood-net.${sn_hash}.js")?
+        assert !std.sys.Fs.exists("dist-nomix/assets/blood-host.${sh_hash}.js")?
+    }
+}
+
+test "Site.build warns when on-disk boot mixes with an embedded lazy sibling" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/blood-boot-prod.min.js", "export const b=()=>import(\"./blood-motion.min.js\");")?
+
+        let s = Site.new("dist-mix")
+        s.add_page("/", web.Head { title: "Mix" }) { v =>
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let rep = s.build()?
+        assert rep.boot_emitted
+        assert rep.lazy_js.raw == web.runtime.MOTION_LEN
+        assert rep.warnings.len() == 1u64
+        assert rep.warnings[0u64].contains("js/blood-boot-prod.min.js")
+        assert rep.warnings[0u64].contains("blood-motion.min.js")
+        assert rep.warnings[0u64].contains("embedded web.runtime")
+    }
+}

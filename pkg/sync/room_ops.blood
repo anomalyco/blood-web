@@ -172,15 +172,19 @@ pub fn Room.reset_with_config<S, Op: std.Clone + std.Storable, Event>(
     Room.reset(mut r, new_client_id, move initial)?
 }
 
-/// Constructs a [[Room]] pre-seeded from an SSR snapshot at `base_seq`.
+/// Constructs a [[Room]] pre-seeded from an SSR snapshot at `base_seq` and lineage `gen`
+/// (`0` when unknown; if `base_seq > 0` and `gen == 0`, the first pull carrying a non-zero `gen`
+/// requires a full snapshot before applying deltas).
 pub fn Room.seeded<S, Op, Event>(
     client_id: ClientId,
     move initial: S,
     base_seq: u64,
     config: RoomConfig = RoomConfig {},
+    gen: u64 = 0u64,
 ) -> Room<S, Op, Event> {
     let r: Room<S, Op, Event> = Room.new(client_id, move initial, config)
     r.base_seq = base_seq
+    r.gen = gen
     r
 }
 
@@ -197,6 +201,7 @@ pub struct RoomSnapshot<S, Op> {
     pub pending: Vec<Pending<Op>>,
     pub next_op_id: u64,
     pub needs_refresh: bool,
+    pub gen: u64,
     pub base_seq: u64,
     pub pulled_through: u64,
     pub pushed_through: u64,
@@ -245,6 +250,7 @@ pub fn Room.to_snapshot<S: std.Clone, Op: std.Clone, Event>(r: Room<S, Op, Event
         pending: r.overlay.pending.clone(),
         next_op_id: r.overlay.next_id,
         needs_refresh: r.overlay.needs_refresh,
+        gen: r.gen,
         base_seq: r.base_seq,
         pulled_through: r.pulled_through,
         pushed_through: r.pushed_through,
@@ -303,6 +309,7 @@ pub fn Room.from_snapshot<S: std.Clone, Op: Apply<S>, Event>(
         entity_counter: snap.entity_counter,
         config: snap.config,
         overlay: move ov,
+        gen: snap.gen,
         base_seq: snap.base_seq,
         pulled_through: snap.pulled_through,
         pushed_through: snap.pushed_through,
@@ -452,6 +459,7 @@ priv fn pump<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Event>, 
                 schema: r.config.schema,
                 since,
                 force_snapshot: force,
+                gen: r.gen,
             },
         })
     }

@@ -182,6 +182,7 @@ pub struct ServerMeta {
 pub struct InitialProps {
     pub todos: Vec<Todo> = []
     pub seq: u64 = 0u64
+    pub gen: u64 = 0u64
     pub filter: Filter = .All
     pub greeting: str = "SQLite WAL · pure Blood"
     pub nojs: bool = false

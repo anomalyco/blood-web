@@ -87,9 +87,10 @@ pub fn decode_sync_push<Op: std.Json>(
 }
 
 /// Decodes a `sync.PullRequest` from `GET` query parameters
-/// (`since`, `client`, `schema`, `snapshot`) or from a `POST` JSON body. On `GET`, `schema`
-/// is required (`400` when missing or empty) and `snapshot` accepts only absent/empty/`0`/`false`
-/// or `1`/`true` (`400` otherwise). Rejects `schema != expected_schema` with `426 Upgrade Required`.
+/// (`since`, `client`, `schema`, `snapshot`, `gen`) or from a `POST` JSON body. On `GET`, `schema`
+/// is required (`400` when missing or empty), `snapshot` accepts only absent/empty/`0`/`false`
+/// or `1`/`true` (`400` otherwise), and optional `gen` must be a valid `u64` (`400` otherwise).
+/// Rejects `schema != expected_schema` with `426 Upgrade Required`.
 pub fn decode_sync_pull(
     req: http.Request,
     expected_schema: u32,
@@ -138,6 +139,12 @@ pub fn decode_sync_pull(
             _ => return .Err(rpc_error_response(400u16, "invalid snapshot")),
         },
     }
+    let gen: u64 = match web.query(q, "gen") {
+        .Some(raw) if !raw.is_empty() => std.num.parse_u64(raw) catch {
+            _ => return .Err(rpc_error_response(400u16, "invalid gen")),
+        },
+        _ => 0u64,
+    }
     let chex = web.query(q, "client") ?? ""
     let client = if chex.is_empty() {
         sync.ClientId.new(0u64, 0u64)
@@ -149,7 +156,7 @@ pub fn decode_sync_pull(
     if schema != expected_schema {
         return .Err(sync_schema_mismatch_response(expected_schema, schema))
     }
-    .Ok(sync.PullRequest { client, schema, since, force_snapshot })
+    .Ok(sync.PullRequest { client, schema, since, force_snapshot, gen })
 }
 
 /// Publishes a `sync.Poke { seq }` SSE frame (`event: poke`) to `topic` on `http.SseHub`,

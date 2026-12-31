@@ -7,11 +7,41 @@
 /// serializing the derived `Overlay` cache.
 namespace web.sync
 
+priv fn show_redacted_headers(headers: [(str, str)], mut s: str) {
+    s.push("[")
+    for i in 0..headers.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push("(")
+        std.Show.show(headers[i].0, mut s)
+        s.push(", \"<redacted>\")")
+    }
+    s.push("]")
+}
+
 /// Configuration for `web.sync.Room`.
-@derive(Copy, Eq, Show)
+@derive(Eq)
 pub struct Options {
     pub config: sync.RoomConfig = sync.RoomConfig {}
     pub request_timeout: std.time.Duration = std.time.seconds(15)
+    /// Extra HTTP headers attached to outgoing push and pull requests (e.g. `Authorization`).
+    /// `Content-Type` entries (case-insensitive) are skipped on both push and pull requests
+    /// (avoiding duplicate headers on JSON `POST` and unnecessary CORS preflight on `GET`).
+    /// Note: browser `EventSource` (SSE) does not send custom headers, so bearer-only apps fall
+    /// back to polling unless authenticated another way (e.g. cookies). Header values are
+    /// redacted in `Show` output.
+    pub headers: Vec<(str, str)> = []
+}
+
+impl std.Show for Options {
+    fn show(x: Self, mut s: str) {
+        s.push("Options { config: ")
+        std.Show.show(x.config, mut s)
+        s.push(", request_timeout: ")
+        std.Show.show(x.request_timeout, mut s)
+        s.push(", headers: ")
+        show_redacted_headers(x.headers, mut s)
+        s.push(" }")
+    }
 }
 
 /// Transport message routed through `Room.listen` and handled by `Room.step`.
@@ -78,11 +108,12 @@ priv fn classify_net_error(e: web.NetError) -> sync.Error {
 
 /// Stateful `blood-web` wrapper around `sync.Room<S, Op, Event>`.
 /// Contains no closures or `fn` pointers (`std.Storable` + `web.Wire`).
-@derive(Eq, Show)
+@derive(Eq)
 pub struct Room<S, Op, Event = Op> {
     priv base_url: str
     priv timeout_ms: u32
     priv config: sync.RoomConfig
+    priv headers: Vec<(str, str)>
     priv inner: sync.Room<S, Op, Event>
     priv push_req: Option<(sync.AttemptId, web.RequestId)>
     priv pull_req: Option<(sync.AttemptId, web.RequestId)>
@@ -92,19 +123,49 @@ pub struct Room<S, Op, Event = Op> {
     priv started: bool
 }
 
-/// Creates a room seeded from SSR state at `base_seq` (with a zero placeholder `ClientId`
-/// until `Room.mount` supplies the browser's 128-bit `Env.seed`).
+impl<S: std.Show, Op: std.Show, Event: std.Show> std.Show for Room<S, Op, Event> {
+    fn show(x: Self, mut s: str) {
+        s.push("Room { base_url: ")
+        std.Show.show(x.base_url, mut s)
+        s.push(", timeout_ms: ")
+        std.Show.show(x.timeout_ms, mut s)
+        s.push(", config: ")
+        std.Show.show(x.config, mut s)
+        s.push(", headers: ")
+        show_redacted_headers(x.headers, mut s)
+        s.push(", inner: ")
+        std.Show.show(x.inner, mut s)
+        s.push(", push_req: ")
+        std.Show.show(x.push_req, mut s)
+        s.push(", pull_req: ")
+        std.Show.show(x.pull_req, mut s)
+        s.push(", live_attempt: ")
+        std.Show.show(x.live_attempt, mut s)
+        s.push(", timers: ")
+        std.Show.show(x.timers, mut s)
+        s.push(", timer_seq: ")
+        std.Show.show(x.timer_seq, mut s)
+        s.push(", started: ")
+        std.Show.show(x.started, mut s)
+        s.push(" }")
+    }
+}
+
+/// Creates a room seeded from SSR state at `base_seq` and lineage `gen` (with a zero placeholder
+/// `ClientId` until `Room.mount` supplies the browser's 128-bit `Env.seed`).
 pub fn Room.seeded<S, Op, Event>(
     base_url: str,
     move initial: S,
     base_seq: u64 = 0u64,
+    gen: u64 = 0u64,
     o: Options = Options {},
 ) -> Room<S, Op, Event> {
     Room {
         base_url: base_url.clone(),
         timeout_ms: clamp_timeout_ms(o.request_timeout),
         config: o.config,
-        inner: sync.Room.seeded<S, Op, Event>(sync.ClientId.new(0u64, 0u64), move initial, base_seq, o.config),
+        headers: o.headers.clone(),
+        inner: sync.Room.seeded<S, Op, Event>(sync.ClientId.new(0u64, 0u64), move initial, base_seq, o.config, gen),
         push_req: .None,
         pull_req: .None,
         live_attempt: .None,
@@ -139,6 +200,25 @@ priv fn take_timer_slot(mut timers: Vec<TimerSlot>, kind: sync.TimerKind, seq: u
     false
 }
 
+priv fn is_content_type(name: str) -> bool {
+    let want = "content-type"
+    if name.len() != want.len() { return false }
+    for i in 0u64..want.len() {
+        if web.to_lower_ascii(name.byte(i)) != want.byte(i) { return false }
+    }
+    true
+}
+
+priv fn attach_headers(move req: web.Request, headers: [(str, str)]) -> web.Request {
+    let out = move req
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if is_content_type(k) { continue }
+        out = out.with_header(k, v)
+    }
+    out
+}
+
 priv fn apply_step<S, Op: std.Json, Event, M>(
     mut r: Room<S, Op, Event>,
     move st: sync.Step<Op>,
@@ -150,15 +230,16 @@ priv fn apply_step<S, Op: std.Json, Event, M>(
         match move eff {
             .Push { attempt, request } => {
                 if r.push_req is .Some((_, old_id)) { c.abort(old_id) }
-                let req = web.Request.post_json(r.base_url, request).with_timeout(wait)
+                let req = attach_headers(web.Request.post_json(r.base_url, request).with_timeout(wait), r.headers)
                 let id = c.fetch(move req)
                 r.push_req = .Some((attempt, id))
             },
             .Pull { attempt, request } => {
                 if r.pull_req is .Some((_, old_id)) { c.abort(old_id) }
                 let snap = if request.force_snapshot { "1" } else { "0" }
-                let url = "${r.base_url}?since=${request.since}&client=${request.client.to_hex()}&schema=${request.schema}&snapshot=${snap}"
-                let req = web.Request.get(url).with_timeout(wait)
+                let gen_q = if request.gen > 0u64 { "&gen=${request.gen}" } else { "" }
+                let url = "${r.base_url}?since=${request.since}&client=${request.client.to_hex()}&schema=${request.schema}&snapshot=${snap}${gen_q}"
+                let req = attach_headers(web.Request.get(url).with_timeout(wait), r.headers)
                 let id = c.fetch(move req)
                 r.pull_req = .Some((attempt, id))
             },
@@ -191,8 +272,9 @@ pub fn Room.mount<S: std.Clone, Op: std.Clone + std.Storable + std.Json, Event, 
     let cid = client_id_from_env(env)
     let base = r.inner.to_snapshot().base
     let seq = r.inner.base_seq()
+    let gen = r.inner.gen()
     let cfg = r.config
-    r.inner = sync.Room.seeded<S, Op, Event>(cid, move base, seq, cfg)
+    r.inner = sync.Room.seeded<S, Op, Event>(cid, move base, seq, cfg, gen)
     r.started = true
     let st = r.inner.start()
     apply_step(mut r, move st, mut c)
@@ -342,6 +424,13 @@ pub fn Room.retry_now<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
     apply_step(mut r, move st, mut c)
 }
 
+/// Replaces the extra HTTP headers attached to subsequent push and pull requests (for example to
+/// refresh an `Authorization: Bearer` token after a `401` before calling [[Room.resume]]) without
+/// discarding the outbox.
+pub fn Room.set_headers<S, Op, Event>(mut r: Room<S, Op, Event>, move headers: Vec<(str, str)>) {
+    r.headers = move headers
+}
+
 /// Resumes after `Status.AuthPaused` (e.g. once an auth token is refreshed).
 pub fn Room.resume<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
     mut r: Room<S, Op, Event>,
@@ -388,6 +477,7 @@ pub fn Room.base<S, Op, Event>(r: Room<S, Op, Event>) -> view S from { r } { r.i
 pub fn Room.status<S, Op, Event>(r: Room<S, Op, Event>) -> sync.Status { r.inner.status() }
 pub fn Room.is_live_open<S, Op, Event>(r: Room<S, Op, Event>) -> bool { r.inner.is_live_open() }
 pub fn Room.pending_len<S, Op, Event>(r: Room<S, Op, Event>) -> u64 { r.inner.pending_len() }
+pub fn Room.gen<S, Op, Event>(r: Room<S, Op, Event>) -> u64 { r.inner.gen() }
 pub fn Room.base_seq<S, Op, Event>(r: Room<S, Op, Event>) -> u64 { r.inner.base_seq() }
 pub fn Room.client_id<S, Op, Event>(r: Room<S, Op, Event>) -> sync.ClientId { r.inner.client_id() }
 pub fn Room.push_request<S, Op, Event>(r: Room<S, Op, Event>) -> Option<web.RequestId> {

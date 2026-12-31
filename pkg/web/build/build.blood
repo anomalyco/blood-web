@@ -285,9 +285,9 @@ priv fn resolve_tap_file(configured: str) -> str needs { std.sys.Fs } fails { st
     ""
 }
 
-priv fn read_runtime_bytes(path: str, configured: str, embedded_name: str, mut warnings: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn read_runtime_bytes(path: str, configured: str, embedded_name: str, mut warnings: Vec<str>) -> Option<(Vec<u8>, bool)> needs { std.sys.Fs } fails { std.sys.IoError } {
     if !path.is_empty() && std.sys.Fs.exists(path)? {
-        return .Some(std.sys.Fs.read(path)?)
+        return .Some((std.sys.Fs.read(path)?, false))
     }
     if !embedded_name.is_empty() {
         if web.runtime.lookup(embedded_name) is .Some(m) {
@@ -295,7 +295,7 @@ priv fn read_runtime_bytes(path: str, configured: str, embedded_name: str, mut w
                 if !configured.is_empty() && configured != m.name && configured != "js/${m.name}" {
                     warnings.push("runtime file \"${configured}\" not found on disk; using embedded web.runtime ${m.name}")
                 }
-                return .Some(std.bytes.of_str(m.body))
+                return .Some((std.bytes.of_str(m.body), true))
             }
         }
     }
@@ -471,7 +471,7 @@ priv fn write_site_into(
     let tap_size = ByteSize {}
     if needs_tap && !s.tap_file.is_empty() {
         let tap_src = resolve_tap_file(s.tap_file)?
-        if read_runtime_bytes(tap_src, s.tap_file, asset_leaf_name(s.tap_file), mut warnings)? is .Some(tb) {
+        if read_runtime_bytes(tap_src, s.tap_file, asset_leaf_name(s.tap_file), mut warnings)? is .Some((tb, _)) {
             tap_size = ByteSize.of(tb)
             let (u, _h) = push_asset(mut s, "blood-tap.js", move tb, true)
             tap_url = u
@@ -486,7 +486,7 @@ priv fn write_site_into(
     let boot_size = ByteSize {}
     let lazy_js_total = ByteSize {}
     if needs_boot && !s.runtime_file.is_empty() {
-        if read_runtime_bytes(s.runtime_file, s.runtime_file, asset_leaf_name(s.runtime_file), mut warnings)? is .Some(raw_boot) {
+        if read_runtime_bytes(s.runtime_file, s.runtime_file, asset_leaf_name(s.runtime_file), mut warnings)? is .Some((raw_boot, boot_embedded)) {
             let sibs: [(str, str); 3] = [
                 ("blood-motion.min.js", "blood-motion.js"),
                 ("blood-net.min.js", "blood-net.js"),
@@ -500,7 +500,17 @@ priv fn write_site_into(
                     let referenced = boot_text.contains("\"./${src_name}\"") || boot_text.contains("'./${src_name}'")
                     if referenced {
                         let src = sibling_path(s.runtime_file, src_name)
-                        if read_runtime_bytes(src, src, src_name, mut warnings)? is .Some(bytes) {
+                        let sib_path = if boot_embedded { "" } else { src.clone() }
+                        let sib_cfg = if boot_embedded && !src.is_empty() && std.sys.Fs.exists(src)? {
+                            warnings.push("skipping on-disk runtime sibling \"${src}\" because boot came from embedded web.runtime; using embedded ${src_name}")
+                            ""
+                        } else {
+                            src
+                        }
+                        if read_runtime_bytes(sib_path, sib_cfg, src_name, mut warnings)? is .Some((bytes, sib_embedded)) {
+                            if !boot_embedded && sib_embedded {
+                                warnings.push("runtime boot \"${s.runtime_file}\" came from disk, but lazy sibling \"${src_name}\" was missing on disk; using embedded web.runtime ${src_name}")
+                            }
                             lazy_js_total.add(ByteSize.of(bytes))
                             let (_u, hashed_leaf) = push_asset(mut s, logical, move bytes, true)
                             rewrites.push((src_name.clone(), hashed_leaf))

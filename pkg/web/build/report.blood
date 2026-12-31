@@ -39,7 +39,7 @@ pub struct PageReport {
     pub js_bytes: u64
     /// Eager framework runtime JS injected on this page (`blood-tap` and/or `blood-boot`).
     pub runtime_js: ByteSize
-    /// Lazy framework runtime JS chunks reachable from this page (`blood-motion`, `blood-net`).
+    /// Lazy framework runtime JS chunks reachable from this page (`blood-motion`, `blood-net`, `blood-host`).
     pub lazy_js: ByteSize
     /// User-supplied JS/MJS files referenced by this page.
     pub user_js: ByteSize
@@ -65,7 +65,7 @@ pub struct Report {
     pub boot_bytes: u64
     /// Eager framework runtime JS emitted (`blood-tap` + `blood-boot`).
     pub runtime_js: ByteSize
-    /// Lazy framework runtime JS chunks emitted (`blood-motion` + `blood-net`).
+    /// Lazy framework runtime JS chunks emitted (`blood-motion` + `blood-net` + `blood-host`).
     pub lazy_js: ByteSize
     /// User-supplied JS/MJS files emitted (from `add_asset*`, `add_raw*`, and `public_dir`).
     pub user_js: ByteSize

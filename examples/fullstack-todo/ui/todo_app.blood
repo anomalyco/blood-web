@@ -59,6 +59,7 @@ pub fn init(move p: todo.InitialProps) -> State {
         todo.SYNC_PATH,
         move initial,
         p.seq,
+        p.gen,
         config: sync.RoomConfig { schema: todo.SYNC_SCHEMA },
     )
     .{
@@ -142,10 +143,11 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .SetFilter(f) => { s.filter = f },
         .Sync(sm) => {
             let prev_seq = s.room.base_seq()
+            let prev_gen = s.room.gen()
             let was_live = s.room.is_live_open()
             let outs = s.room.step(move sm, mut c)
             handle_outcomes(mut s, move outs)
-            if s.room.base_seq() > prev_seq || (!was_live && s.room.is_live_open()) {
+            if s.room.base_seq() != prev_seq || s.room.gen() != prev_gen || (!was_live && s.room.is_live_open()) {
                 s.meta.refresh(mut c)
             }
         },

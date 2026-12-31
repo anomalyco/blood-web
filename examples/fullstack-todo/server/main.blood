@@ -172,8 +172,8 @@ pub layer TodoExchange: http.Exchange needs {
             let nojs = (web.query(q, "nojs") ?? "") == "1"
             let src = web.query(q, "src") ?? "ui"
             let gzip = web.http.accepts_gzip(req)
-            let (seq, items) = db_snapshot()
-            return .Reply(render_showcase(items, filter, .{ seq, nojs, active_src: src, gzip }))
+            let (gen, seq, items) = db_snapshot()
+            return .Reply(render_showcase(items, filter, .{ gen, seq, nojs, active_src: src, gzip }))
         }
         // 0-JS progressive HTML form POSTs (CSRF-checked), routed through the atomic sync log.
         if rid == R_FORM_ADD || rid == R_FORM_TOGGLE || rid == R_FORM_DELETE || rid == R_FORM_CLEAR {
@@ -190,7 +190,7 @@ pub layer TodoExchange: http.Exchange needs {
             } else if rid == R_FORM_TOGGLE {
                 match todo.Id.from_hex(req.param(0u64) ?? "") {
                     .Some(id) => {
-                        let (_seq, items) = db_snapshot()
+                        let (_gen, _seq, items) = db_snapshot()
                         let cur: Option<bool> = for i in 0..items.len() {
                             if items[i].id == id { break .Some(items[i].done) }
                         } else { .None }
