@@ -328,3 +328,95 @@ test "Site.build skips unreferenced sibling lazy JS chunks" {
         assert !std.sys.Fs.exists("dist-partial/assets/blood-net.${n_hash}.js")?
     }
 }
+
+test "render_headers and cloudflare_headers emit a single /*.wasm Content-Type rule" {
+    let empty_rules: [HeaderRule; 0] = []
+    let def = render_headers(true, empty_rules)
+    assert def == cloudflare_headers()
+    assert def.contains("/*.wasm\n  Content-Type: application/wasm\n")
+    assert !def.contains("/assets/*.wasm")
+    assert def.split("application/wasm").len() == 2u64
+
+    let custom: [HeaderRule; 1] = [HeaderRule { pattern: "/fonts/*", name: "Cache-Control", value: "public, max-age=60" }]
+    let merged = render_headers(true, custom)
+    assert merged.contains("/*.wasm\n  Content-Type: application/wasm\n")
+    assert !merged.contains("/assets/*.wasm")
+    assert merged.split("application/wasm").len() == 2u64
+    assert merged.contains("/fonts/*\n  Cache-Control: public, max-age=60\n")
+}
+
+test "Site.build falls back to embedded web.runtime when js files are absent" {
+    provide { std.sys.MemFs } {
+        let s = Site.new("dist-embed")
+        s.add_page("/", web.Head { title: "Embed" }) { v =>
+            v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) }
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let rep = s.build()?
+        assert rep.warnings.is_empty()
+        assert rep.tap_emitted
+        assert rep.boot_emitted
+        assert rep.tap_bytes == web.runtime.TAP_LEN
+        assert rep.lazy_js.raw == web.runtime.MOTION_LEN + web.runtime.NET_LEN + web.runtime.HOST_LEN
+
+        let boot_rel = "dist-embed${rep.boot_url}"
+        let boot_out = std.sys.Fs.read_text(boot_rel)?
+        assert !boot_out.contains("./blood-motion.min.js")
+        assert !boot_out.contains("./blood-net.min.js")
+        assert !boot_out.contains("./blood-host.min.js")
+
+        let m_hash = content_hash(std.bytes.of_str(web.runtime.MOTION_JS))
+        let n_hash = content_hash(std.bytes.of_str(web.runtime.NET_JS))
+        let h_hash = content_hash(std.bytes.of_str(web.runtime.HOST_JS))
+        assert boot_out.contains("./blood-motion.${m_hash}.js")
+        assert boot_out.contains("./blood-net.${n_hash}.js")
+        assert boot_out.contains("./blood-host.${h_hash}.js")
+        assert std.sys.Fs.exists("dist-embed/assets/blood-motion.${m_hash}.js")?
+        assert std.sys.Fs.exists("dist-embed/assets/blood-net.${n_hash}.js")?
+        assert std.sys.Fs.exists("dist-embed/assets/blood-host.${h_hash}.js")?
+
+        // Pure slots boot falls back cleanly with zero lazy chunks.
+        let pure = Site.new("dist-embed-pure")
+        pure.runtime_file = "js/blood-boot-slots-pure.min.js"
+        pure.add_page("/", web.Head { title: "Pure" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let rp = pure.build()?
+        assert rp.boot_emitted
+        assert rp.boot_bytes == web.runtime.BOOT_SLOTS_PURE_LEN
+        assert rp.lazy_js.raw == 0u64
+
+        // Explicit on-disk files take precedence over embedded bytes.
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/blood-tap.min.js", "export const disk=1;")?
+        let disk = Site.new("dist-disk")
+        disk.add_page("/", web.Head { title: "Disk" }) { v => v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) } }
+        let rd = disk.build()?
+        assert rd.tap_emitted
+        assert rd.tap_bytes == 20u64
+        assert rd.warnings.is_empty()
+
+        // Non-default missing path warns when falling back to embedded web.runtime.
+        let custom = Site.new("dist-custom-warn")
+        custom.tap_file = "vendor/blood-tap.min.js"
+        custom.add_page("/", web.Head { title: "Warn" }) { v => v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) } }
+        let rc = custom.build()?
+        assert rc.tap_emitted
+        assert rc.tap_bytes == web.runtime.TAP_LEN
+        assert rc.warnings.len() == 1u64
+        assert rc.warnings[0u64].contains("vendor/blood-tap.min.js")
+
+        // Pre-hashed runtime names are rejected by embedded fallback (and missing paths warn).
+        let hashed = Site.new("dist-hashed-reject")
+        hashed.tap_file = "js/does-not-exist.js"
+        hashed.runtime_file = "js/${web.runtime.BOOT_PROD_HASHED_NAME}"
+        hashed.add_page("/", web.Head { title: "Reject" }) { v =>
+            v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) }
+            v.div { v => v.attr("data-bw-island", "x") }
+        }
+        let rh = hashed.build()?
+        assert !rh.tap_emitted
+        assert !rh.boot_emitted
+        assert rh.warnings.len() == 2u64
+        assert rh.warnings[0u64].contains("does-not-exist.js")
+        assert rh.warnings[1u64].contains(web.runtime.BOOT_PROD_HASHED_NAME)
+    }
+}

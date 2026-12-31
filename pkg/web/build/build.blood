@@ -69,11 +69,13 @@ pub struct Site {
     /// When `true`, builds into a sibling staging directory and swaps it into `out_dir`,
     /// removing stale files from prior builds. Refuses empty paths, `.`, `..`, roots, and symlinks.
     pub clean: bool
-    /// Tier 1 declarative runtime (`blood-tap.min.js`, falling back to `blood-tap.js`).
+    /// Tier 1 declarative runtime (`blood-tap.min.js`, falling back to `blood-tap.js` on disk,
+    /// then the unhashed embedded `web.runtime` bundle; warns on non-default fallback or miss).
     pub tap_file: str
-    /// Tier 2 single-request boot+core bundle (`blood-boot.min.js`). Sibling
-    /// `blood-motion.min.js` and `blood-net.min.js` are content-hashed into `assets/` when present and referenced
-    /// and their relative `import(...)` specifiers inside `blood-boot` are rewritten before hashing.
+    /// Tier 2 single-request boot+core bundle (`blood-boot.min.js`), falling back to the unhashed
+    /// embedded `web.runtime` bundle when absent on disk (pre-hashed names are rejected; warns on
+    /// non-default fallback or miss). Referenced sibling `blood-motion.min.js`, `blood-net.min.js`,
+    /// and `blood-host.min.js` are content-hashed into `assets/` and rewritten before hashing.
     pub runtime_file: str
     pub emit_sitemap: bool
     pub emit_robots: bool
@@ -282,6 +284,23 @@ priv fn resolve_tap_file(configured: str) -> str needs { std.sys.Fs } fails { st
     ""
 }
 
+priv fn read_runtime_bytes(path: str, configured: str, embedded_name: str, mut warnings: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !path.is_empty() && std.sys.Fs.exists(path)? {
+        return .Some(std.sys.Fs.read(path)?)
+    }
+    if !embedded_name.is_empty() {
+        if web.runtime.lookup(embedded_name) is .Some(m) {
+            if !m.immutable {
+                if !configured.is_empty() && configured != m.name && configured != "js/${m.name}" {
+                    warnings.push("runtime file \"${configured}\" not found on disk; using embedded web.runtime ${m.name}")
+                }
+                return .Some(std.bytes.of_str(m.body))
+            }
+        }
+    }
+    .None
+}
+
 priv fn rewrite_lazy_imports(move boot_bytes: Vec<u8>, rewrites: [(str, str)]) -> Vec<u8> {
     if rewrites.is_empty() { return boot_bytes }
     let text = std.text.from_utf8_slice(boot_bytes) catch {
@@ -441,17 +460,23 @@ priv fn write_site_into(
         if p.island_count > 0u64 { needs_boot = true }
     }
 
+    let warnings: Vec<str> = []
+    for i in 0..s.page_warnings.len() {
+        warnings.push(s.page_warnings[i].clone())
+    }
+
     let tap_emitted = false
     let tap_url = ""
     let tap_size = ByteSize {}
-    if needs_tap {
+    if needs_tap && !s.tap_file.is_empty() {
         let tap_src = resolve_tap_file(s.tap_file)?
-        if !tap_src.is_empty() {
-            let tb = std.sys.Fs.read(tap_src)?
+        if read_runtime_bytes(tap_src, s.tap_file, asset_leaf_name(s.tap_file), mut warnings)? is .Some(tb) {
             tap_size = ByteSize.of(tb)
             let (u, _h) = push_asset(mut s, "blood-tap.js", move tb, true)
             tap_url = u
             tap_emitted = true
+        } else {
+            warnings.push("tap_file \"${s.tap_file}\" not found (no matching unhashed embedded web.runtime bundle); skipped blood-tap")
         }
     }
 
@@ -459,35 +484,39 @@ priv fn write_site_into(
     let boot_url = ""
     let boot_size = ByteSize {}
     let lazy_js_total = ByteSize {}
-    if needs_boot && !s.runtime_file.is_empty() && std.sys.Fs.exists(s.runtime_file)? {
-        let raw_boot = std.sys.Fs.read(s.runtime_file)?
-        let sibs: [(str, str); 3] = [
-            ("blood-motion.min.js", "blood-motion.js"),
-            ("blood-net.min.js", "blood-net.js"),
-            ("blood-host.min.js", "blood-host.js"),
-        ]
-        let rewrites: Vec<(str, str)> = []
-        let boot_utf8: Result<str, std.Malformed> = try { std.text.from_utf8_slice(raw_boot)? }
-        if boot_utf8 is .Ok(boot_text) {
-            for i in 0..sibs.len() {
-                let (src_name, logical) = sibs[i]
-                let referenced = boot_text.contains("\"./${src_name}\"") || boot_text.contains("'./${src_name}'")
-                let src = sibling_path(s.runtime_file, src_name)
-                if referenced && std.sys.Fs.exists(src)? {
-                    let bytes = std.sys.Fs.read(src)?
-                    lazy_js_total.add(ByteSize.of(bytes))
-                    let (_u, hashed_leaf) = push_asset(mut s, logical, move bytes, true)
-                    rewrites.push((src_name.clone(), hashed_leaf))
+    if needs_boot && !s.runtime_file.is_empty() {
+        if read_runtime_bytes(s.runtime_file, s.runtime_file, asset_leaf_name(s.runtime_file), mut warnings)? is .Some(raw_boot) {
+            let sibs: [(str, str); 3] = [
+                ("blood-motion.min.js", "blood-motion.js"),
+                ("blood-net.min.js", "blood-net.js"),
+                ("blood-host.min.js", "blood-host.js"),
+            ]
+            let rewrites: Vec<(str, str)> = []
+            let boot_utf8: Result<str, std.Malformed> = try { std.text.from_utf8_slice(raw_boot)? }
+            if boot_utf8 is .Ok(boot_text) {
+                for i in 0..sibs.len() {
+                    let (src_name, logical) = sibs[i]
+                    let referenced = boot_text.contains("\"./${src_name}\"") || boot_text.contains("'./${src_name}'")
+                    if referenced {
+                        let src = sibling_path(s.runtime_file, src_name)
+                        if read_runtime_bytes(src, src, src_name, mut warnings)? is .Some(bytes) {
+                            lazy_js_total.add(ByteSize.of(bytes))
+                            let (_u, hashed_leaf) = push_asset(mut s, logical, move bytes, true)
+                            rewrites.push((src_name.clone(), hashed_leaf))
+                        }
+                    }
                 }
             }
+            // Rewrite relative lazy imports before hashing blood-boot so a lazy chunk change
+            // automatically busts blood-boot's immutable content hash without editing blood-core.js.
+            let rb = rewrite_lazy_imports(move raw_boot, rewrites)
+            boot_size = ByteSize.of(rb)
+            let (u, _h) = push_asset(mut s, "blood-boot.js", move rb, true)
+            boot_url = u
+            boot_emitted = true
+        } else {
+            warnings.push("runtime_file \"${s.runtime_file}\" not found (no matching unhashed embedded web.runtime bundle); skipped blood-boot")
         }
-        // Rewrite relative lazy imports before hashing blood-boot so a lazy chunk change
-        // automatically busts blood-boot's immutable content hash without editing blood-core.js.
-        let rb = rewrite_lazy_imports(move raw_boot, rewrites)
-        boot_size = ByteSize.of(rb)
-        let (u, _h) = push_asset(mut s, "blood-boot.js", move rb, true)
-        boot_url = u
-        boot_emitted = true
     }
 
     // 3. Write content-hashed assets (including hashed runtime and lazy chunks).
@@ -579,10 +608,6 @@ priv fn write_site_into(
         }
     }
 
-    let warnings: Vec<str> = []
-    for i in 0..s.page_warnings.len() {
-        warnings.push(s.page_warnings[i].clone())
-    }
     let bp = s.base_path.trim()
     if !bp.is_empty() && bp != "/" {
         let root_files = std.bytes.Bytes.new()

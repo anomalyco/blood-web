@@ -290,6 +290,63 @@ pub fn web.host.dispatch_all_prod(
     }
 }
 
+/// Decoded inbound `HOST_EVENT` frame; every required field is validated before touching state.
+priv enum InEvent {
+    Dom { ev_code: u8, handler_id: u64, payload: Vec<u8> }
+    Fetch { raw_id: u64, payload: Vec<u8> }
+    Sse { key: str, payload: Vec<u8> }
+    Timer { key: str }
+    Route { path: str }
+    Shortcut { id: str, payload: Vec<u8> }
+    Visible { on: bool }
+    Online { on: bool }
+    Host { kind: u8, key: str, payload: Vec<u8> }
+}
+
+priv fn decode_dom_event(mut r: WireIn) -> (u8, u64, Vec<u8>) fails { WireError } {
+    let _epoch = r.u32()?
+    let ev_code = r.u8()?
+    let handler_id = r.u64()?
+    let payload = r.bytes()?
+    (ev_code, handler_id, move payload)
+}
+
+priv fn decode_in_event(input: [u8]) -> InEvent fails { WireError } {
+    let r = WireIn.new(input)
+    let kind = r.u8()?
+    if kind == web.internal.IN_DOM {
+        let (ev_code, handler_id, payload) = decode_dom_event(mut r)?
+        .Dom { ev_code, handler_id, payload: move payload }
+    } else if kind == web.internal.IN_FETCH {
+        let raw_id = r.u64()?
+        let payload = r.bytes()?
+        .Fetch { raw_id, payload: move payload }
+    } else if kind == web.internal.IN_SSE {
+        let key = r.str()?
+        let payload = r.bytes()?
+        .Sse { key: move key, payload: move payload }
+    } else if kind == web.internal.IN_TIMER {
+        .Timer { key: r.str()? }
+    } else if kind == web.internal.IN_ROUTE {
+        .Route { path: r.str()? }
+    } else if kind == web.internal.IN_SHORTCUT {
+        let id = r.str()?
+        let payload = r.bytes()?
+        .Shortcut { id: move id, payload: move payload }
+    } else if kind == web.internal.IN_VISIBLE {
+        .Visible { on: r.bool()? }
+    } else if kind == web.internal.IN_ONLINE {
+        .Online { on: r.bool()? }
+    } else if kind == web.internal.IN_HOST {
+        let hk = r.u8()?
+        let key = r.str()?
+        let payload = r.bytes()?
+        .Host { kind: hk, key: move key, payload: move payload }
+    } else {
+        fail .BadTag
+    }
+}
+
 /// Persistent `std.hot` state for `web.host.dispatch_bare` (no `fn` pointers).
 priv struct BareEntry<S> {
     pub state: Option<S>
@@ -464,12 +521,13 @@ priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default +
             e.state = .Some(move st)
         }
     } else if op == web.internal.HOST_EVENT {
+        e.last_out = []
         let r = WireIn.new(input)
-        if (r.u8() ?? 0u8) == web.internal.IN_DOM {
-            let _ep = r.u32() ?? 0u32
-            let ev_code = r.u8() ?? 0u8
-            let handler_id = r.u64() ?? 0u64
-            let pl = r.bytes() ?? []
+        let decoded: Result<(u8, u64, Vec<u8>), WireError> = try {
+            if r.u8()? != web.internal.IN_DOM { fail WireError.BadTag }
+            decode_dom_event(mut r)?
+        }
+        if move decoded is .Ok((ev_code, handler_id, pl)) {
             if std.mem.replace(mut e.state, .None) is .Some(st) {
                 let store = std.mem.replace(mut e.store, Store.new())
                 let memos = std.mem.replace(mut e.rec.memos, MemoStore.new())

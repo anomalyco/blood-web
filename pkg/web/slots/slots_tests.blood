@@ -715,3 +715,30 @@ test "List randomized BWOP v4 DOM-replay fuzz (500 steps across 2 seeds)" {
     run_fuzz_seed(0x9e37_79b9_7f4a_7c15u64, 250u64)
     run_fuzz_seed(0x243f_6a88_85a3_08d3u64, 250u64)
 }
+
+test "Host.settle drains queued messages in FIFO order across re-enqueue" {
+    let h = Host.new<Vec<u64>, u64>([])
+    h.queued.push(1u64)
+    h.queued.push(2u64)
+    let changed = h.settle(false) { st, move m, q =>
+        st.push(m)
+        if m == 1u64 { q.push(3u64) }
+        m == 3u64
+    }
+    assert changed
+    assert h.state == [1u64, 2u64, 3u64]
+    assert h.queued.is_empty()
+}
+
+test "Host.settle caps drain at 64 messages and clears remaining queue" {
+    let h = Host.new<u32, u32>(0u32)
+    for i in 0u32..80u32 { h.queued.push(i) }
+    let changed = h.settle(false) { st, move _m, q =>
+        st += 1u32
+        q.push(st)
+        false
+    }
+    assert !changed
+    assert h.state == 64u32
+    assert h.queued.is_empty()
+}

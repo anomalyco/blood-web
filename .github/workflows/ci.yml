@@ -16,7 +16,7 @@ concurrency:
 jobs:
   linux:
     name: Linux x64 (ubuntu-24.04)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.repository == 'anomalyco/blood-web' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -157,7 +157,7 @@ jobs:
 
   windows:
     name: Windows x64 (windows-2025)
-    runs-on: windows-2025
+    runs-on: ${{ github.repository == 'anomalyco/blood-web' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-windows-2025' || 'windows-2025' }}
     timeout-minutes: 25
     permissions:
       contents: read

@@ -85,6 +85,8 @@ pub fn View.void_tag<M>(mut v: View<M>, tag: str, class: str = "") {
 
 // ── Tables ───────────────────────────────────────────────────────────────────
 
+/// Emits `<table>`. Inside hydrated islands, wrap rows in explicit `View.thead`, `View.tbody`, or
+/// `View.tfoot` so the HTML parser does not insert an unexpected `<tbody>` during hydration.
 pub fn View.table<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("table", a, body) }
 pub fn View.thead<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("thead", a, body) }
 pub fn View.tbody<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("tbody", a, body) }
@@ -98,12 +100,15 @@ pub fn View.td<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()
 pub fn View.select<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("select", a, body) }
 
 /// Emits `<option value="...">label</option>`, setting the `selected` property (and SSR `selected`
-/// attribute) when `selected` is true.
+/// attribute) when `selected` is true. Diffed against the previous tree, matching `View.checkbox`
+/// and `View.field`.
 pub fn View.option<M>(mut v: View<M>, value: str, label: str, selected: bool = false) {
     emit_option(mut v.core, value, label, selected)
 }
 
 /// Sends `send(value)` when the open element fires a `change` event (such as `<select>` or `<input>`).
+/// Reports `value` only; use `View.checkbox` for checkboxes. For `<select multiple>`, reports only
+/// the first selected option's value.
 pub fn View.on_change<M>(mut v: View<M>, send: (move str) -> M) {
     if ViewCore.register_handler(mut v.core, EV_CHANGE, 0u8) {
         let ev = decode_raw<InputEvent>(v.core.payload) ?? InputEvent { value: std.text.from_utf8_lossy(v.core.payload) }
@@ -113,7 +118,8 @@ pub fn View.on_change<M>(mut v: View<M>, send: (move str) -> M) {
 
 // ── Disclosure & lists ───────────────────────────────────────────────────────
 
-/// Emits `<details>`, adding the boolean `open` attribute when `open` is true.
+/// Emits `<details>`, adding the boolean `open` attribute when `open` is true. Diffed against the
+/// previous tree, matching `View.checkbox` and `View.field`.
 pub fn View.details<M>(mut v: View<M>, a: Attrs = Attrs {}, open: bool = false, body: (mut View<M>) -> ()) {
     if v.route_done() { return }
     let had_key = ViewCore.open_el(mut v.core, "details", a)

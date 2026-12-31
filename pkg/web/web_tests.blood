@@ -428,10 +428,10 @@ test "keyed diff handles unchanged, reorder, insert, and delete in O(N)" {
 
 test "Num.sub and Num.add preserve 3+ distinct springs and cancel matching terms" {
     let st = Store.new()
-    Store.touch_spring(mut st, 1u64, 100.0, motion.SETTLE.enter, .Geometry, .None, false)
-    Store.touch_spring(mut st, 2u64, 30.0, motion.SETTLE.enter, .Geometry, .None, false)
-    Store.touch_spring(mut st, 3u64, 12.0, motion.SETTLE.enter, .Geometry, .None, false)
-    Store.touch_spring(mut st, 4u64, 5.0, motion.SETTLE.enter, .Geometry, .None, false)
+    Store.touch_spring(mut st, 1u64, 100.0, motion.SETTLE.enter, .Geometry, .None)
+    Store.touch_spring(mut st, 2u64, 30.0, motion.SETTLE.enter, .Geometry, .None)
+    Store.touch_spring(mut st, 3u64, 12.0, motion.SETTLE.enter, .Geometry, .None)
+    Store.touch_spring(mut st, 4u64, 5.0, motion.SETTLE.enter, .Geometry, .None)
 
     let a = Num.spring(1u64)
     let b = Num.spring(2u64)
