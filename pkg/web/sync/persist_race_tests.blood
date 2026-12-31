@@ -331,3 +331,46 @@ test "P2 #4: discard_head is a no-op while awaiting_reconcile" {
     assert r.inner.restored_max_op_id() == 0u64
     assert r.inner.to_snapshot().fresh_client_id.is_zero()
 }
+
+test "deferred client_id rotation on push timeout bumps persist_rev" {
+    let c = web.Cmds.new<()>()
+    let old_cid = sync.ClientId.new(0xa1u64, 0xa2u64)
+    let bytes = craft_snap("user:1", "/sync/rot-err", (old_cid.hi, old_cid.lo), 0u64, 0u64, 2u64, 1u64, [1u64])
+    let r = Room.seeded<Counter, CounterOp, CounterOp>("/sync/rot-err", Counter { n: 0i64 })
+    assert r.restore_bytes(bytes, mut c, opts()) == .Ok(.Applied)
+    let _ = r.mount(web.Env { seed: (0xb1u64, 0xb2u64) }, mut c)
+    let _ = r.submit(CounterOp.Add(9i64), mut c)
+
+    // First pull (through=0) clears awaiting_reconcile and puts push [1] in flight.
+    let pull_att1 = r.inner.in_flight_pull_id() ?? fail NotFound {}
+    let pull0: sync.PullResponse<Counter, CounterOp> = .{
+        seq: 0u64,
+        through: 0u64,
+        body: .Changes { from_seq: 0u64, events: [] },
+        gen: 1u64,
+    }
+    let _ = r.step(.PullReply { attempt: pull_att1, result: .Ok(json_resp(pull0)) }, mut c)
+    let push_att = r.inner.in_flight_push_id() ?? fail NotFound {}
+
+    // A poke triggers a pull returning through=1 while push [1] is still in flight;
+    // op 1 is dropped and rotation is deferred until the push finishes.
+    let live_att = r.live_attempt ?? fail NotFound {}
+    let _ = r.step(.Live { attempt: live_att, event: .Event { name: "poke", data: "{\"seq\":1}", id: "" } }, mut c)
+    let pull_att2 = r.inner.in_flight_pull_id() ?? fail NotFound {}
+    let pull1: sync.PullResponse<Counter, CounterOp> = .{
+        seq: 1u64,
+        through: 1u64,
+        body: .Changes { from_seq: 0u64, events: [sync.StampedEvent { seq: 1u64, event: CounterOp.Add(1i64) }] },
+        gen: 1u64,
+    }
+    let _ = r.step(.PullReply { attempt: pull_att2, result: .Ok(json_resp(pull1)) }, mut c)
+    assert r.inner.client_id() == old_cid
+    r.mark_saved(r.persist_rev())
+    assert !r.is_dirty()
+
+    // Push [1] times out: rotation to the fresh client_id must mark the room dirty.
+    let _ = r.step(.PushReply { attempt: push_att, result: .Err(.Timeout) }, mut c)
+    assert r.inner.client_id() != old_cid
+    assert r.inner.restored_max_op_id() == 0u64
+    assert r.is_dirty()
+}

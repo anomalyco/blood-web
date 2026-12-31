@@ -377,6 +377,9 @@ pub fn Room.step<S: std.Clone + std.Storable + std.Json, Op: sync.Apply<S> + std
     move msg: Msg,
     mut c: web.Cmds<M>,
 ) -> Vec<sync.Outcome<Op>> {
+    let step_prev_rev = r.persist_rev
+    let step_prev_cid = r.inner.client_id()
+    let step_prev_rmax = r.inner.restored_max_op_id()
     let st: sync.Step<Op> = match move msg {
         .PushReply { attempt, result } => {
             if r.push_req is .Some((a, _)) && a == attempt { r.push_req = .None }
@@ -477,7 +480,21 @@ pub fn Room.step<S: std.Clone + std.Storable + std.Json, Op: sync.Apply<S> + std
             if on && r.started { r.inner.retry_now() } else { sync.Step.empty<Op>() }
         },
     }
+    bump_if_rotated(mut r, step_prev_rev, step_prev_cid, step_prev_rmax)
     apply_step(mut r, move st, mut c)
+}
+
+priv fn bump_if_rotated<S, Op, Event>(
+    mut r: Room<S, Op, Event>,
+    prev_rev: u64,
+    prev_cid: sync.ClientId,
+    prev_rmax: u64,
+) {
+    if r.persist_rev == prev_rev
+        && (r.inner.client_id() != prev_cid || r.inner.restored_max_op_id() != prev_rmax)
+    {
+        r.persist_rev = r.persist_rev.saturating_add(1u64)
+    }
 }
 
 /// Explicitly reconciles active `RequestId`s after an HMR state-preserving swap.
@@ -498,7 +515,11 @@ pub fn Room.restore<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
     }
     r.live_attempt = .None
     r.timers.clear()
+    let prev_rev = r.persist_rev
+    let prev_cid = r.inner.client_id()
+    let prev_rmax = r.inner.restored_max_op_id()
     let st = r.inner.restore(keep)
+    bump_if_rotated(mut r, prev_rev, prev_cid, prev_rmax)
     apply_step(mut r, move st, mut c)
 }
 
@@ -532,7 +553,11 @@ pub fn Room.retry_now<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
     mut c: web.Cmds<M>,
 ) -> Vec<sync.Outcome<Op>> {
     if !r.started { return [] }
+    let prev_rev = r.persist_rev
+    let prev_cid = r.inner.client_id()
+    let prev_rmax = r.inner.restored_max_op_id()
     let st = r.inner.retry_now()
+    bump_if_rotated(mut r, prev_rev, prev_cid, prev_rmax)
     apply_step(mut r, move st, mut c)
 }
 
@@ -549,7 +574,11 @@ pub fn Room.resume<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
     mut c: web.Cmds<M>,
 ) -> Vec<sync.Outcome<Op>> {
     if !r.started { return [] }
+    let prev_rev = r.persist_rev
+    let prev_cid = r.inner.client_id()
+    let prev_rmax = r.inner.restored_max_op_id()
     let st = r.inner.resume()
+    bump_if_rotated(mut r, prev_rev, prev_cid, prev_rmax)
     apply_step(mut r, move st, mut c)
 }
 
