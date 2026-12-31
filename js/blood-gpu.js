@@ -152,7 +152,7 @@ function uniformLoc(progEntry, name) {
 }
 
 function currentEntry(st) {
-  return st.currentProgram ? st.programs.get(st.currentProgram) || null : null;
+  return st.currentProgram !== null ? st.programs.get(st.currentProgram) || null : null;
 }
 
 function setBlend(gl, mode) {
@@ -221,6 +221,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
   let count = 0;
   while (p < opsEnd) {
     const op = bytes[p++];
+    count++;
     if (op === OP_RESIZE) {
       const cssW = f(), cssH = f(), dpr = f();
       const w = Math.max(1, Math.round(cssW * dpr));
@@ -240,7 +241,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
         if (st.currentProgram === id) gl.useProgram(prog);
       } else {
         st.programs.delete(id);
-        if (st.currentProgram === id) st.currentProgram = null;
+        if (st.currentProgram === id) { st.currentProgram = null; gl.useProgram(null); }
       }
     } else if (op === OP_USE_PROGRAM) {
       const id = u();
@@ -250,6 +251,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
         gl.useProgram(entry.prog);
       } else {
         st.currentProgram = null;
+        gl.useProgram(null);
       }
     } else if (op === OP_CREATE_BUFFER) {
       const id = u();
@@ -417,14 +419,17 @@ export function applyGpu(canvas, bytes, onContextEvent) {
     } else if (op === OP_DRAW_ARRAYS) {
       const mode = MODES[bytes[p++]] ?? gl.TRIANGLES;
       const first = u(), cnt = u();
+      if (st.currentProgram === null) continue;
       gl.bindVertexArray(null);
       gl.drawArrays(mode, first, cnt);
     } else if (op === OP_DRAW_ARRAYS_INSTANCED) {
       const mode = MODES[bytes[p++]] ?? gl.TRIANGLES;
       const first = u(), cnt = u(), instances = u();
+      if (st.currentProgram === null) continue;
       gl.bindVertexArray(null);
       gl.drawArraysInstanced(mode, first, cnt, instances);
     } else if (op === OP_DRAW_FULLSCREEN) {
+      if (st.currentProgram === null) continue;
       gl.bindVertexArray(st.emptyVAO);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.bindVertexArray(null);
@@ -466,7 +471,6 @@ export function applyGpu(canvas, bytes, onContextEvent) {
     } else {
       throw new Error("blood-gpu: unknown BWGL op " + op);
     }
-    count++;
   }
   return count;
 }

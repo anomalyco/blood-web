@@ -353,6 +353,16 @@ if (existsSync(dist)) {
         draws.push(ok ? [...enabled].map((loc) => `${loc}:${bound.get(loc).data}`).join(" ") : "rejected");
       },
       drawArraysInstanced() { gl.drawArrays(); },
+      createShader: () => ({}),
+      shaderSource() {},
+      compileShader() {},
+      getShaderParameter: () => true,
+      deleteShader() {},
+      createProgram: () => ({}),
+      attachShader() {},
+      linkProgram() {},
+      getProgramParameter: () => true,
+      useProgram() {},
     };
     const canvas = { getContext: () => gl, addEventListener() {} };
     return { canvas, enabled, draws };
@@ -379,11 +389,12 @@ if (existsSync(dist)) {
   const del = (id) => ({ op: [25, id] });
   const bind = (id, loc) => ({ op: [21, id, loc, 2, 8, 0] });
   const bindInstanced = (id, loc) => ({ op: [29, id, loc, 2, 8, 0, 1] });
+  const program = [{ op: [3, 1], bytes: [] }, { op: [4, 1] }]; // draws are skipped without one
   const draw = { op: [22, 0, 0, 3] };
   const drawInstanced = { op: [30, 0, 0, 3, 1] };
 
   for (const [kind, bindOp, drawOp] of [["plain", bind, draw], ["instanced", bindInstanced, drawInstanced]]) {
-    const setup = frame(create(1, 10), create(2, 20), bind(1, 0), bindOp(2, 1), bindOp(2, 2), drawOp);
+    const setup = frame(...program, create(1, 10), create(2, 20), bind(1, 0), bindOp(2, 1), bindOp(2, 2), drawOp);
 
     const deleted = makeCanvas();
     applyGpu(deleted.canvas, setup);
@@ -404,7 +415,7 @@ if (existsSync(dist)) {
 
   // An attribute that has moved to another buffer stays enabled when its old buffer goes.
   const moved = makeCanvas();
-  applyGpu(moved.canvas, frame(create(1, 10), create(2, 20), bind(2, 0), bind(1, 0), del(2), draw));
+  applyGpu(moved.canvas, frame(...program, create(1, 10), create(2, 20), bind(2, 0), bind(1, 0), del(2), draw));
   assert(moved.draws.join("|") === "0:10", `gpu moved attribute: ${moved.draws.join("|")}`);
   console.log("PASS blood-gpu.js vertex attributes after buffer delete/replace");
 }

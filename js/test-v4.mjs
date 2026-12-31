@@ -6918,4 +6918,104 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   }
 }
 
-console.log("ok: test-v4.mjs (41/41 groups passed)");
+// 42. blood-gpu: draws are skipped while no working program is active, never run with a previous one.
+for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
+  const { applyGpu } = await import(file);
+
+  // WebGL2 stub: sources containing "BROKEN" fail to compile, "UNLINKABLE" fail to link.
+  // As in real WebGL, a deleted program stays active until useProgram replaces it.
+  const mkCanvas = () => {
+    const draws = [], uniforms = [];
+    let active = null;
+    const base = {
+      COMPILE_STATUS: 1, LINK_STATUS: 2,
+      isContextLost: () => false,
+      createShader: () => ({ src: "" }),
+      shaderSource(sh, src) { sh.src = src; },
+      getShaderParameter: (sh) => !sh.src.includes("BROKEN"),
+      getShaderInfoLog: () => "bad shader",
+      createProgram: () => ({ shaders: [] }),
+      attachShader(prog, sh) { prog.shaders.push(sh.src); },
+      getProgramParameter: (prog) => !prog.shaders.some((src) => src.includes("UNLINKABLE")),
+      getProgramInfoLog: () => "bad link",
+      useProgram(prog) { active = prog; },
+      drawArrays() { draws.push(frag()); },
+      drawArraysInstanced() { draws.push(frag()); },
+      getUniformLocation: (_prog, name) => name,
+      uniform1f(loc, x) { uniforms.push([frag(), loc, x]); },
+      uniform1i(loc, x) { uniforms.push([frag(), loc, x]); },
+    };
+    const frag = () => active && active.shaders[1];
+    const gl = new Proxy(base, { get: (o, k) => (k in o ? o[k] : () => null) });
+    return { draws, uniforms, frag, canvas: { width: 1, height: 1, addEventListener() {}, getContext: () => gl } };
+  };
+
+  const te = new TextEncoder();
+  const mkFrame = (...cmds) => {
+    const ops = [], data = [];
+    for (const [op, ...args] of cmds) {
+      ops.push(op);
+      for (const a of args) {
+        if (typeof a === "number") { ops.push(a); continue; }
+        const raw = te.encode(a);
+        ops.push(data.length, raw.length);
+        data.push(...raw);
+      }
+    }
+    const out = new Uint8Array(16 + ops.length + data.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x4c475742, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, ops.length, true);
+    dv.setUint32(12, data.length, true);
+    out.set(ops, 16);
+    out.set(data, 16 + ops.length);
+    return out;
+  };
+  const create = (id, src) => [3, id, src];
+  const use = (id) => [4, id];
+  const del = (id) => [24, id];
+  const drawAll = [[22, 0, 0, 3], [23], [30, 0, 0, 3, 2]];
+  const run = (...cmds) => {
+    const { canvas, draws, uniforms, frag } = mkCanvas();
+    assert.equal(applyGpu(canvas, mkFrame(...cmds)), cmds.length);
+    return { active: frag(), draws, uniforms };
+  };
+
+  // uniform_1f "u" = 1.0, uniform_1i "i" = 5, bind_texture unit 2 "t", bind_texture_3d unit 3 "v".
+  const setUniforms = [[14, "u", 0, 0, 128, 63], [18, "i", 5, 0, 0, 0], [20, 2, 1, "t"], [32, 3, 1, "v"]];
+  const inactive = { active: null, draws: [], uniforms: [] };
+  const drawnBy = (src) => ({
+    active: src,
+    draws: [src, src, src],
+    uniforms: [[src, "u", 1], [src, "i", 5], [src, "t", 2], [src, "v", 3]],
+  });
+
+  const origError = console.error;
+  const errors = [];
+  console.error = (msg) => errors.push(msg);
+  try {
+    // Selecting a program that failed to compile or link, or was never created.
+    assert.deepEqual(run(create(1, "A"), create(2, "BROKEN"), use(1), use(2), ...setUniforms, ...drawAll), inactive);
+    assert.deepEqual(run(create(1, "A"), create(2, "UNLINKABLE"), use(1), use(2), ...setUniforms, ...drawAll), inactive);
+    assert.deepEqual(run(create(1, "A"), use(1), use(9), ...setUniforms, ...drawAll), inactive);
+    assert.equal(errors.length, 2);
+    // Replacing the active program with one that fails, then with one that works.
+    assert.deepEqual(run(create(1, "A"), use(1), create(1, "BROKEN"), ...setUniforms, ...drawAll), inactive);
+    assert.deepEqual(run(create(1, "A"), use(1), create(1, "BROKEN"), create(1, "B"), use(1), ...setUniforms, ...drawAll), drawnBy("B"));
+    // Deleting the active program.
+    assert.deepEqual(run(create(1, "A"), use(1), del(1), ...setUniforms, ...drawAll), inactive);
+    // A failed program that isn't active changes nothing, and id 0 is a valid program.
+    assert.deepEqual(run(create(1, "A"), use(1), create(2, "BROKEN"), ...setUniforms, ...drawAll), drawnBy("A"));
+    assert.deepEqual(run(create(0, "Z"), use(0), ...setUniforms, ...drawAll), drawnBy("Z"));
+    // A later frame on the same canvas draws again once a working program is selected.
+    const { canvas, draws } = mkCanvas();
+    applyGpu(canvas, mkFrame(create(1, "A"), create(2, "BROKEN"), use(2), [23]));
+    applyGpu(canvas, mkFrame(use(1), [23]));
+    assert.deepEqual(draws, ["A"]);
+  } finally {
+    console.error = origError;
+  }
+}
+
+console.log("ok: test-v4.mjs (42/42 groups passed)");
