@@ -120,8 +120,10 @@ pub struct Room<S, Op, Event = Op> {
     priv base_seq: u64,
     priv pulled_through: u64,
     priv pushed_through: u64,
+    priv pushed_gen: u64,
     priv wanted_seq: u64,
     priv pull_dirty: bool,
+    priv push_acked_during_pull: bool,
     priv need_snapshot: bool,
     priv next_attempt: u64,
     priv in_flight_push: Option<InFlightPush<Op>>,
@@ -155,8 +157,10 @@ pub fn Room.new<S, Op, Event>(
         base_seq: 0u64,
         pulled_through: 0u64,
         pushed_through: 0u64,
+        pushed_gen: 0u64,
         wanted_seq: 0u64,
         pull_dirty: false,
+        push_acked_during_pull: false,
         need_snapshot: false,
         next_attempt: 1u64,
         in_flight_push: .None,
@@ -440,12 +444,19 @@ pub fn Room.on_push_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
     let ack_through: u64 = if resp.through > max_ack { max_ack } else { resp.through }
     if ack_through > r.pushed_through {
         r.pushed_through = ack_through
+        r.pushed_gen = resp.gen
+    } else if ack_through == r.pushed_through && r.pushed_gen == 0u64 && resp.gen != 0u64 {
+        r.pushed_gen = resp.gen
     }
     if r.pulled_through > r.pushed_through {
         r.pushed_through = r.pulled_through
+        r.pushed_gen = r.gen
     }
     if r.pushed_through > r.pulled_through {
         r.pull_dirty = true
+        if r.pushed_through > prev_through && r.in_flight_pull.is_some() {
+            r.push_acked_during_pull = true
+        }
     }
     maybe_rotate_after_restore(mut r)
     pump(mut r, mut step)
@@ -465,6 +476,7 @@ pub fn Room.on_push_err<S, Op: std.Clone, Event>(
     r.in_flight_push = .None
     if r.pulled_through > r.pushed_through {
         r.pushed_through = r.pulled_through
+        r.pushed_gen = r.gen
     }
     if r.in_flight_pull.is_none() {
         maybe_rotate_after_restore(mut r)
@@ -484,20 +496,6 @@ pub fn Room.on_push_err<S, Op: std.Clone, Event>(
     step
 }
 
-priv fn is_gen_changed<S, Op, Event>(r: Room<S, Op, Event>, resp_gen: u64) -> bool {
-    resp_gen != 0u64 && (
-        (r.gen != 0u64 && resp_gen != r.gen) || (r.gen == 0u64 && r.base_seq > 0u64)
-    )
-}
-
-/// Returns `true` when a `gen`-changed snapshot raced behind an in-flight push acknowledgement
-/// (`pull_dirty` was set while this pull was in flight and `through < pushed_through`). Deferring
-/// and re-pulling a fresh snapshot avoids renumbering a surviving pending op downward onto an
-/// `OpId` that just committed or was rejected on the new generation.
-priv fn should_defer_gen_snapshot<S, Op, Event>(r: Room<S, Op, Event>, through: u64) -> bool {
-    r.pull_dirty && r.pushed_through > r.pulled_through && through < r.pushed_through
-}
-
 /// Returns `true` when [[Room.on_pull_ok]] will apply `resp` to `base` (assuming a matching
 /// in-flight attempt), rather than ignoring it as stale, gapped, or wrong-lineage `Changes`.
 pub fn Room.will_apply_pull<S, Op, Event>(
@@ -505,7 +503,7 @@ pub fn Room.will_apply_pull<S, Op, Event>(
     resp: PullResponse<S, Event>,
 ) -> bool {
     if is_gen_changed(r, resp.gen) {
-        return resp.body is .Snapshot { .. } && !should_defer_gen_snapshot(r, resp.through)
+        return resp.body is .Snapshot { .. } && !should_defer_gen_snapshot(r, resp.gen, resp.through)
     }
     if resp.seq < r.base_seq || resp.through < r.pulled_through {
         return false
@@ -537,9 +535,11 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
         return step
     }
     let prev_pull_failures: u32 = r.pull_failures
-    let prev_pull_dirty: bool = r.pull_dirty
+    let prev_push_acked: bool = r.push_acked_during_pull
     let prev_pulled: u64 = r.pulled_through
+    let defer_gen_snap: bool = should_defer_gen_snapshot(r, resp.gen, resp.through)
     r.in_flight_pull = .None
+    r.push_acked_during_pull = false
     r.pull_failures = 0u32
     r.pull_backoff = false
     if r.push_failures == 0u32 {
@@ -553,10 +553,10 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
         let PullResponse { seq, through, body, gen } = move resp
         match body {
             .Snapshot { state } => {
-                if should_defer_gen_snapshot(r, through) {
+                if defer_gen_snap {
                     r.need_snapshot = true
                     r.pull_dirty = true
-                    requested_snap = true
+                    requested_snap = prev_push_acked
                 } else {
                     let drop_cap: u64 = pull_drop_cap(r, through)
                     let _ = r.overlay.settle_snapshot(move state, drop_cap)
@@ -608,12 +608,13 @@ pub fn Room.on_pull_ok<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, Ev
 
     if r.in_flight_push.is_none() && r.pulled_through > r.pushed_through {
         r.pushed_through = r.pulled_through
+        r.pushed_gen = r.gen
     }
     maybe_rotate_after_restore(mut r)
     if r.wanted_seq > r.base_seq || r.pushed_through > r.pulled_through || r.need_snapshot {
         r.pull_dirty = true
     }
-    let lagging_through: bool = !prev_pull_dirty && !requested_snap
+    let lagging_through: bool = !prev_push_acked && !requested_snap
         && r.pushed_through > r.pulled_through && r.pulled_through == prev_pulled
     let stale_restored: bool = ignored_stale && r.restored_max_op_id > 0u64 && has_restored_ops(r)
         && r.in_flight_push.is_none() && !has_unpushed_ops(r)
@@ -640,6 +641,7 @@ pub fn Room.on_pull_err<S, Op: std.Clone, Event>(
         return step
     }
     r.in_flight_pull = .None
+    r.push_acked_during_pull = false
     r.pull_dirty = true
     if apply_pause_if_fatal(mut r, err, mut step) {
         return step

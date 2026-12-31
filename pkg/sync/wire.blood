@@ -31,6 +31,9 @@ pub struct RejectedOp {
 pub struct PushResponse {
     pub through: u64,
     pub rejected: Vec<RejectedOp>,
+    /// Authoritative room lineage generation that processed the push (`0` when omitted/unknown
+    /// by an adapter).
+    pub gen: u64 = 0u64,
 }
 
 /// `GET /sync/<room>?since=...&client=...` request parameters.

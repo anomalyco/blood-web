@@ -185,6 +185,8 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         out.u64(s.restored_max_op_id)
         out.u64(s.fresh_client_id.hi)
         out.u64(s.fresh_client_id.lo)
+        out.bool(s.push_acked_during_pull)
+        out.u64(s.pushed_gen)
     }
 
     fn take(mut src: web.WireIn) -> Self fails { web.WireError } {
@@ -273,6 +275,8 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
         let awaiting_reconcile = src.bool()?
         let restored_max_op_id = src.u64()?
         let fresh_client_id = sync.ClientId.new(src.u64()?, src.u64()?)
+        let push_acked_during_pull = src.bool()?
+        let pushed_gen = src.u64()?
         let snap = sync.RoomSnapshot<S, Op> {
             client_id: cid,
             entity_counter,
@@ -305,6 +309,8 @@ impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Stor
             awaiting_reconcile,
             restored_max_op_id,
             fresh_client_id,
+            push_acked_during_pull,
+            pushed_gen,
         }
         let inner = sync.Room.from_snapshot<S, Op, Event>(move snap)
         Room {

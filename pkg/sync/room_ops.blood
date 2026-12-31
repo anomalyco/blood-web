@@ -61,8 +61,10 @@ pub fn Room.discard_head<S: std.Clone, Op: Apply<S> + std.Clone + std.Storable, 
     r.entity_counter = 0u64
     r.in_flight_push = .None
     r.in_flight_pull = .None
+    r.push_acked_during_pull = false
     r.pulled_through = 0u64
     r.pushed_through = 0u64
+    r.pushed_gen = 0u64
     r.awaiting_reconcile = false
     r.restored_max_op_id = 0u64
     r.fresh_client_id = ClientId.new(0u64, 0u64)
@@ -95,12 +97,14 @@ pub fn Room.restore<S, Op: std.Clone + std.Storable, Event>(
             r.push_backoff = false
             if r.pulled_through > r.pushed_through {
                 r.pushed_through = r.pulled_through
+                r.pushed_gen = r.gen
             }
         }
     }
     if r.in_flight_pull is .Some(aid) {
         if !contains_attempt(live_attempts, aid) {
             r.in_flight_pull = .None
+            r.push_acked_during_pull = false
             r.pull_backoff = false
             r.pull_dirty = true
         }
@@ -237,6 +241,8 @@ pub struct RoomSnapshot<S, Op> {
     pub awaiting_reconcile: bool = false,
     pub restored_max_op_id: u64 = 0u64,
     pub fresh_client_id: ClientId = ClientId { hi: 0u64, lo: 0u64 },
+    pub push_acked_during_pull: bool = false,
+    pub pushed_gen: u64 = 0u64,
 }
 
 /// Captures a [[RoomSnapshot]] without copying the derived optimistic cache.
@@ -287,6 +293,8 @@ pub fn Room.to_snapshot<S: std.Clone, Op: std.Clone, Event>(r: Room<S, Op, Event
         awaiting_reconcile: r.awaiting_reconcile,
         restored_max_op_id: r.restored_max_op_id,
         fresh_client_id: r.fresh_client_id,
+        push_acked_during_pull: r.push_acked_during_pull,
+        pushed_gen: r.pushed_gen,
     }
 }
 
@@ -329,8 +337,10 @@ pub fn Room.from_snapshot<S: std.Clone, Op: Apply<S>, Event>(
         base_seq: snap.base_seq,
         pulled_through: snap.pulled_through,
         pushed_through: snap.pushed_through,
+        pushed_gen: snap.pushed_gen,
         wanted_seq: snap.wanted_seq,
         pull_dirty: snap.pull_dirty,
+        push_acked_during_pull: snap.in_flight_pull.is_some() && snap.push_acked_during_pull,
         need_snapshot: snap.need_snapshot,
         next_attempt: if snap.next_attempt == 0u64 { 1u64 } else { snap.next_attempt },
         in_flight_push: move ifp,
@@ -472,6 +482,68 @@ priv fn finish_pull_reconcile<S, Op, Event>(mut r: Room<S, Op, Event>, through: 
     }
 }
 
+priv fn is_gen_changed<S, Op, Event>(r: Room<S, Op, Event>, resp_gen: u64) -> bool {
+    resp_gen != 0u64 && (
+        (r.gen != 0u64 && resp_gen != r.gen) || (r.gen == 0u64 && r.base_seq > 0u64)
+    )
+}
+
+/// Returns `true` when a `gen`-changed snapshot lags behind an acknowledged push on the same or
+/// newer lineage (`gen <= pushed_gen`, since `gen` is strictly monotonic across bumps/restores), or
+/// — when the push ack carried no `gen` — raced behind a push
+/// acknowledged while this pull was in flight (`push_acked_during_pull`, NOT generic `pull_dirty`,
+/// so SSE pokes and fallback polls cannot defer a genuine backup restore indefinitely).
+priv fn should_defer_gen_snapshot<S, Op, Event>(r: Room<S, Op, Event>, gen: u64, through: u64) -> bool {
+    if !(r.pushed_through > r.pulled_through && through < r.pushed_through) {
+        return false
+    }
+    if r.pushed_gen != 0u64 {
+        gen <= r.pushed_gen
+    } else {
+        r.push_acked_during_pull
+    }
+}
+
+/// Derives a distinct, non-zero 128-bit [[ClientId]] without `Random` when rotating away from a
+/// `client_id` whose `OpId` space may already hold a rejection receipt on a new generation.
+@overflow(wrap)
+priv fn derive_rotated_client_id(cur: ClientId, gen: u64, salt: u64) -> ClientId {
+    let k: u64 = splitmix64(gen ^ splitmix64(salt ^ 0x9e37_79b9_7f4a_7c15u64))
+    let hi: u64 = splitmix64(cur.hi ^ k)
+    let lo: u64 = splitmix64(cur.lo ^ splitmix64(k))
+    let cand: ClientId = ClientId.new(hi, lo)
+    if cand.is_zero() || cand == cur {
+        let alt: ClientId = ClientId.new(hi ^ 1u64, lo ^ 0x9e37_79b9_7f4a_7c15u64)
+        if alt.is_zero() || alt == cur { ClientId.new(hi ^ 2u64, lo ^ 1u64) } else { alt }
+    } else {
+        cand
+    }
+}
+
+/// Returns `(renumbers_down, keep_pushed)` for surviving pending ops after a `gen`-changed snapshot
+/// at `through`. `keep_pushed` counts the leading already-pushed ops that stay at their exact
+/// `OpId` (`through + 1, through + 2, ...`) without shifting onto a previously used/rejected `OpId`.
+priv fn gen_change_renumber_fence<S, Op, Event>(
+    r: Room<S, Op, Event>,
+    through: u64,
+    prev_pushed: u64,
+) -> (bool, u64) {
+    let pv: [Pending<Op>] = r.overlay.pending_view()
+    if pv.is_empty() || pv[pv.len() - 1u64].id.raw <= through.saturating_add(pv.len()) {
+        return (false, 0u64)
+    }
+    let keep: u64 = 0u64
+    while keep < pv.len() {
+        let id: u64 = pv[keep].id.raw
+        let want: u64 = through.saturating_add(keep).saturating_add(1u64)
+        if id != want || id > prev_pushed {
+            break
+        }
+        keep += 1u64
+    }
+    (true, keep)
+}
+
 priv fn finish_gen_change_snapshot<S, Op, Event>(
     mut r: Room<S, Op, Event>,
     gen: u64,
@@ -479,6 +551,23 @@ priv fn finish_gen_change_snapshot<S, Op, Event>(
     through: u64,
 ) {
     let surviving_restored: u64 = count_restored_ops(r)
+    let had_fresh: bool = !r.fresh_client_id.is_zero()
+    let prev_pushed: u64 = r.pushed_through
+    // When `pushed_gen == 0` (adapter omitted `PushResponse.gen` or restored from BWSY v1), a
+    // snapshot with `through < pushed_through` may be a lagging replica of `gen` where a dropped
+    // (rejected) op already holds an `OpId` in `(through, prev_pushed]`. Never renumber a surviving
+    // op downward onto that `OpId` under the same `client_id`.
+    let unknown_lag: bool = r.pushed_gen == 0u64
+        && prev_pushed > r.pulled_through
+        && through < prev_pushed
+    let (renumbers_down, keep_pushed): (bool, u64) = if unknown_lag {
+        gen_change_renumber_fence(r, through, prev_pushed)
+    } else {
+        (false, 0u64)
+    }
+    if renumbers_down && !had_fresh {
+        r.fresh_client_id = derive_rotated_client_id(r.client_id, gen, r.next_attempt)
+    }
     r.awaiting_reconcile = false
     r.gen = gen
     r.base_seq = seq
@@ -489,17 +578,23 @@ priv fn finish_gen_change_snapshot<S, Op, Event>(
     r.last_error = .None
     r.pull_dirty = false
     r.need_snapshot = false
-    if !r.fresh_client_id.is_zero() && surviving_restored == 0u64 {
+    let fence_count: u64 = if renumbers_down {
+        if had_fresh && surviving_restored < keep_pushed { surviving_restored } else { keep_pushed }
+    } else {
+        surviving_restored
+    }
+    if !r.fresh_client_id.is_zero() && fence_count == 0u64 {
         rotate_to_fresh_client(mut r)
     } else {
         r.overlay.renumber_from(through.saturating_add(1u64))
         r.restored_max_op_id = if !r.fresh_client_id.is_zero() {
-            through.saturating_add(surviving_restored)
+            through.saturating_add(fence_count)
         } else {
             0u64
         }
         r.pulled_through = through
         r.pushed_through = through
+        r.pushed_gen = gen
     }
 }
 
@@ -508,6 +603,7 @@ priv fn rotate_to_fresh_client<S, Op, Event>(mut r: Room<S, Op, Event>) {
     r.fresh_client_id = ClientId.new(0u64, 0u64)
     r.pulled_through = 0u64
     r.pushed_through = 0u64
+    r.pushed_gen = 0u64
     r.restored_max_op_id = 0u64
     r.awaiting_reconcile = false
     r.push_failures = 0u32
@@ -519,6 +615,7 @@ priv fn rotate_to_fresh_client<S, Op, Event>(mut r: Room<S, Op, Event>) {
     if r.in_flight_pull.is_some() {
         // Discard any pull keyed to the old `client_id` so its `through` cannot drop fresh ops.
         r.in_flight_pull = .None
+        r.push_acked_during_pull = false
         r.pull_dirty = true
     }
 }
@@ -621,6 +718,7 @@ priv fn pump<S, Op: std.Clone + std.Storable, Event>(mut r: Room<S, Op, Event>, 
     // 2. At most one Pull in flight at a time.
     if r.in_flight_pull.is_none() && !r.pull_backoff && r.pull_dirty {
         r.pull_dirty = false
+        r.push_acked_during_pull = false
         let attempt: AttemptId = alloc_attempt(mut r)
         let force: bool = r.need_snapshot
         let since: u64 = if force { 0u64 } else { r.base_seq }

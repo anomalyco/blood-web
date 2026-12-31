@@ -44,6 +44,7 @@ priv struct RealPersistSut {
     priv cfg: PersistModel,
     priv srv: ServerCore<PMDoc, PMOp, PMOp>,
     priv srv_hist: [u8; 10],
+    priv srv_gen_through: [u8; 6],
     priv srv_rej: [u8; 6],
     priv srv_pruned: u8,
     priv room: Room<PMDoc, PMOp>,
@@ -79,6 +80,7 @@ priv fn real_persist_sut_new(cfg: PersistModel) -> RealPersistSut {
         cfg,
         srv: ServerCore.new(PMDoc { mask: 0u8, dup: false }),
         srv_hist: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        srv_gen_through: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
         srv_rej: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
         srv_pruned: 0u8,
         room: Room.new(pm_cid(cid), PMDoc { mask: 0u8, dup: false }),
@@ -431,6 +433,21 @@ impl verify.Sut<PMState, PMAct> for RealPersistSut {
                 }
                 sut.pull_resp = .Some((att, req, move resp, meta))
             },
+            .DeliverPullStaleGen => {
+                sut.faults_left -= 1u8
+                let .Some((att, req)) = std.mem.replace(mut sut.pull_req, .None) else { fail verify.Refused {} }
+                let seq = sut.srv.tail_from()
+                let th = sut.srv_gen_through[pm_cid_tag(req.client).to_u64()].to_u64()
+                let doc = sut.srv_hist[seq]
+                let g = sut.srv.gen()
+                let resp = PullResponse<PMDoc, PMOp> {
+                    seq, through: th, body: .Snapshot { state: PMDoc { mask: doc, dup: false } }, gen: g,
+                }
+                let meta = PMPullResp {
+                    kind: .Snapshot, gen: g.to_u8(), seq: seq.to_u8(), from_seq: 0u8, through: th.to_u8(), doc,
+                }
+                sut.pull_resp = .Some((att, req, move resp, meta))
+            },
             .DeliverPullWrongGenChanges => {
                 sut.faults_left -= 1u8
                 let .Some((att, req)) = std.mem.replace(mut sut.pull_req, .None) else { fail verify.Refused {} }
@@ -457,6 +474,28 @@ impl verify.Sut<PMState, PMAct> for RealPersistSut {
                 let prev_need = sut.room.needs_snapshot()
                 let prev_next = sut.room.next_op_id()
                 let prev_await = sut.room.is_awaiting_reconcile()
+                let prev_pushed_gen = sut.room.pushed_gen
+                let resp_gen = resp.gen
+                let resp_th = resp.through
+                let is_snap = resp.body is .Snapshot { .. }
+                let will_apply = sut.room.will_apply_pull(resp)
+                let will_fence = if is_snap && will_apply && is_gen_changed(sut.room, resp_gen)
+                    && prev_pushed_gen == 0u64 && prev_pushed > prev_pulled && resp_th < prev_pushed
+                {
+                    let cap = pull_drop_cap(sut.room, resp_th)
+                    let pv = sut.room.overlay.pending_view()
+                    let cnt: u64 = 0u64
+                    let last: u64 = 0u64
+                    for i in 0u64..pv.len() {
+                        if pv[i].id.raw > cap { cnt += 1u64; last = pv[i].id.raw }
+                    }
+                    cnt > 0u64 && last > resp_th.saturating_add(cnt)
+                } else {
+                    false
+                }
+                if will_fence && (sut.dead_len > 0u8 || sut.srv.through_for(user, pm_cid(prev_cid)) > resp_th) {
+                    sut.dup_exempt = true
+                }
                 let st = sut.room.on_pull_ok(att, move resp)
                 sut_absorb(mut sut, move st)
                 if sut.room.base_seq() != prev_seq || sut.room.gen() != prev_gen
@@ -488,6 +527,9 @@ impl verify.Sut<PMState, PMAct> for RealPersistSut {
                 let _ = sut.srv.bump_gen()
                 let seq = sut.srv.seq()
                 if seq < 10u64 { sut.srv_hist[seq] = sut.srv.state().mask }
+                for i in 0u8..6u8 {
+                    sut.srv_gen_through[i.to_u64()] = sut.srv.through_for(user, pm_cid(i)).to_u8()
+                }
             },
             .PruneClientCursor => {
                 sut.faults_left -= 1u8
@@ -589,13 +631,13 @@ impl verify.Sut<PMState, PMAct> for RealPersistSut {
                 kind: sn.pending[i].op.kind,
             }
         }
-        let (pstage, ppkt, prth, prrej): (PMPushStage, PMPkt, u8, u8) = match sut.push_resp {
-            .Some((_a, pkt, resp)) => (.RespOk, pkt, resp.through.to_u8(), pm_rej_mask(resp)),
+        let (pstage, ppkt, prth, prrej, prgen): (PMPushStage, PMPkt, u8, u8, u8) = match sut.push_resp {
+            .Some((_a, pkt, resp)) => (.RespOk, pkt, resp.through.to_u8(), pm_rej_mask(resp), resp.gen.to_u8()),
             .None => match sut.push_gap {
-                .Some((_a, pkt)) => (.RespGap, pkt, 0u8, 0u8),
+                .Some((_a, pkt)) => (.RespGap, pkt, 0u8, 0u8, 0u8),
                 .None => match sut.push_req {
-                    .Some((_a, req)) => (.Req, pm_req_to_pkt(req), 0u8, 0u8),
-                    .None => (.Idle, pm_pkt_empty(), 0u8, 0u8),
+                    .Some((_a, req)) => (.Req, pm_req_to_pkt(req), 0u8, 0u8, 0u8),
+                    .None => (.Idle, pm_pkt_empty(), 0u8, 0u8, 0u8),
                 },
             },
         }
@@ -616,18 +658,21 @@ impl verify.Sut<PMState, PMAct> for RealPersistSut {
             view_doc: sut.room.get().mask,
             pulled: sn.pulled_through.to_u8(),
             pushed: sn.pushed_through.to_u8(),
+            pushed_gen: sn.pushed_gen.to_u8(),
             next_op: sn.next_op_id.to_u8(),
             pending_len: sn.pending.len().to_u8(),
             pending: pend,
             awaiting_reconcile: sn.awaiting_reconcile,
             restored_max: sn.restored_max_op_id.to_u8(),
             pull_dirty: sn.pull_dirty,
+            push_acked_during_pull: sn.push_acked_during_pull,
             need_snap: sn.need_snapshot,
             wanted_seq: sn.wanted_seq.to_u8(),
             push_stage: pstage,
             push_pkt: ppkt,
             push_resp_through: prth,
             push_resp_rej: prrej,
+            push_resp_gen: prgen,
             pull_stage: qstage,
             pull_req_cid: qcid,
             pull_req_since: qsince,
@@ -656,6 +701,7 @@ impl verify.Sut<PMState, PMAct> for RealPersistSut {
             srv_dup: sut.srv.state().dup,
             srv_hist: sut.srv_hist,
             srv_through: th,
+            srv_gen_through: sut.srv_gen_through,
             srv_rej: sut.srv_rej,
             srv_pruned: sut.srv_pruned,
             saved: sut.saved,
@@ -672,7 +718,6 @@ impl verify.Sut<PMState, PMAct> for RealPersistSut {
             saw_post_restore_push: sut.saw_post_restore_push,
             saw_zero_cid_net: sut.saw_zero_cid_net,
             saw_flicker: sut.saw_flicker,
-            missed_rotate_dirty: false,
             crashes_left: sut.crashes_left,
             faults_left: sut.faults_left,
             saves_left: sut.saves_left,

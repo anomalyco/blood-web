@@ -558,7 +558,7 @@ pub fn PushTx.finish(move p: PushTx, tx: sql.Tx) -> sync.PushOutcome needs { sql
     }
     let poke: Option<sync.Poke> = if p.seq > p.start_seq { .Some(sync.Poke { seq: p.seq }) } else { .None }
     sync.PushOutcome {
-        response: sync.PushResponse { through: p.through, rejected: p.rejected },
+        response: sync.PushResponse { through: p.through, rejected: p.rejected, gen: p.gen },
         poke,
     }
 }

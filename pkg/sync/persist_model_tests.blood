@@ -19,6 +19,7 @@ impl verify.Named<PMAct> for PersistModel {
             .DeliverPushErr => "deliver_push_err",
             .DeliverPull => "deliver_pull",
             .DeliverPullStale => "deliver_pull_stale",
+            .DeliverPullStaleGen => "deliver_pull_stale_gen",
             .DeliverPullWrongGenChanges => "deliver_pull_wrong_gen",
             .DeliverPullOk => "deliver_pull_ok",
             .DeliverPullErr => "deliver_pull_err",
@@ -230,6 +231,35 @@ test "persist model proves safety, liveness, and conformance under faults and pr
         let cf_prune = sp_prune.try_conform(ex_prune.space, mut sut_prune, .{ name: "persist_prune_conform" })
         std.sys.Stdio.eprintln(fmt_stats("persist_prune_conform", cf_prune))
         cf_prune.assert_proved()
+
+        // 5. Cross-gen stale-replica snapshots (1 GenBump + up to 2 consecutive lagging snapshots).
+        let m_gs = PersistModel {
+            start_mounted: true,
+            max_edits: 2u8,
+            max_crashes: 0u8,
+            max_saves: 0u8,
+            max_faults: 3u8,
+            allow_bad: true,
+            allow_gen_bump: true,
+            allow_stale_gen_snap: true,
+            allow_fallback: true,
+        }
+        let sp_gs = verify.spec<PersistModel, PMState, PMAct>(m_gs)
+        let ex_gs = sp_gs.try_explore(.{ name: "persist_gen_stale", max_states: .Some(200_000u64) })
+        std.sys.Stdio.eprintln(fmt_stats("persist_gen_stale_safety", ex_gs.verdict))
+        if ex_gs.verdict is .Violated { witness: .Trace { steps, .. }, .. } {
+            std.sys.Stdio.eprintln("GS_TRACE: ${steps}")
+        }
+        ex_gs.verdict.assert_proved()
+
+        let lv_gs = sp_gs.try_liveness(ex_gs.space, .{ name: "persist_gen_stale_live" })
+        std.sys.Stdio.eprintln(fmt_stats("persist_gen_stale_liveness", lv_gs))
+        lv_gs.assert_proved()
+
+        let sut_gs = real_persist_sut_new(m_gs)
+        let cf_gs = sp_gs.try_conform(ex_gs.space, mut sut_gs, .{ name: "persist_gen_stale_conform" })
+        std.sys.Stdio.eprintln(fmt_stats("persist_gen_stale_conform", cf_gs))
+        cf_gs.assert_proved()
     }
 }
 
@@ -299,6 +329,7 @@ test "persist model fuzzes a deep lockstep walk against real Room and ServerCore
         allow_push_err: true,
         allow_pull_err: true,
         allow_stale_pull: true,
+        allow_stale_gen_snap: true,
         allow_wrong_gen: true,
         allow_gen_bump: true,
         allow_prune: t.pick(4u64) == 0u64,
@@ -463,4 +494,195 @@ test "ServerCore.push skips empty cursor insert and replays retried rejections b
     ]
     assert srv.delete_client(user, cid)
     assert !srv.delete_client(user, cid)
+}
+
+test "SSE pokes during every in-flight pull neither defer backup restore forever nor suppress backoff" {
+    // (a) Genuine backup restore (gen 2, through 0) after push ack on gen 1 (and unknown gen 0).
+    let cid = ClientId.new(101u64, 102u64)
+    let r = Room.new<PMDoc, PMOp, PMOp>(cid, PMDoc { mask: 0u8, dup: false })
+    let _ = r.start()
+    let p0 = r.in_flight_pull_id() ?? fail std.NotFound {}
+    let _ = r.on_pull_ok(p0, PullResponse {
+        seq: 1u64, through: 0u64, body: .Snapshot { state: PMDoc { mask: 0u8, dup: false } }, gen: 1u64,
+    })
+    let _ = r.submit(PMOp { uid: 1u8, kind: .Good })
+    let push1 = r.in_flight_push_id() ?? fail std.NotFound {}
+    let _ = r.on_timer(.FallbackPoll)
+    let p1 = r.in_flight_pull_id() ?? fail std.NotFound {}
+    // Push ack with gen=0 (unknown lineage) arrives while p1 is in flight -> p1 defers once.
+    let _ = r.on_push_ok(push1, PushResponse { through: 1u64, rejected: [] })
+    let _ = r.on_poke(Poke { seq: 10u64 })
+    let _ = r.on_pull_ok(p1, PullResponse {
+        seq: 0u64, through: 0u64, body: .Snapshot { state: PMDoc { mask: 0u8, dup: false } }, gen: 2u64,
+    })
+    assert r.gen() == 1u64
+    // During the forced re-pull p2, both an SSE poke and a fallback poll set pull_dirty = true,
+    // yet no push was acked during p2, so the genuine backup-restore snapshot MUST apply.
+    let p2 = r.in_flight_pull_id() ?? fail std.NotFound {}
+    let _ = r.on_poke(Poke { seq: 11u64 })
+    let _ = r.on_timer(.FallbackPoll)
+    assert r.is_pull_dirty()
+    let snap2 = PullResponse<PMDoc, PMOp> {
+        seq: 0u64, through: 0u64, body: .Snapshot { state: PMDoc { mask: 0u8, dup: false } }, gen: 2u64,
+    }
+    assert r.will_apply_pull(snap2)
+    let _ = r.on_pull_ok(p2, move snap2)
+    assert r.gen() == 2u64
+    assert r.base_seq() == 0u64
+    assert r.pending_len() == 1u64
+
+    // With explicit PushResponse.gen = 2, a backup restore to gen 3 applies immediately even when
+    // the push ack and an SSE poke both arrive during the in-flight pull.
+    let push2 = r.in_flight_push_id() ?? fail std.NotFound {}
+    let _ = r.on_timer(.FallbackPoll)
+    let p3 = r.in_flight_pull_id() ?? fail std.NotFound {}
+    let _ = r.on_push_ok(push2, PushResponse { through: 1u64, rejected: [], gen: 2u64 })
+    let _ = r.on_poke(Poke { seq: 20u64 })
+    let _ = r.on_pull_ok(p3, PullResponse {
+        seq: 0u64, through: 0u64, body: .Snapshot { state: PMDoc { mask: 0u8, dup: false } }, gen: 3u64,
+    })
+    assert r.gen() == 3u64
+
+    // (b) Lagging-through backoff is NOT suppressed by SSE pokes or fallback polls during pulls.
+    let rb = Room.new<PMDoc, PMOp, PMOp>(
+        ClientId.new(103u64, 104u64),
+        PMDoc { mask: 0u8, dup: false },
+        RoomConfig { stall_after: 2u32 },
+    )
+    let _ = rb.submit(PMOp { uid: 1u8, kind: .Good })
+    let bp1 = rb.in_flight_push_id() ?? fail std.NotFound {}
+    let _ = rb.on_push_ok(bp1, PushResponse { through: 1u64, rejected: [], gen: 1u64 })
+    let q1 = rb.in_flight_pull_id() ?? fail std.NotFound {}
+    let _ = rb.on_poke(Poke { seq: 5u64 })
+    let _ = rb.on_timer(.FallbackPoll)
+    let _ = rb.on_pull_ok(q1, PullResponse {
+        seq: 1u64, through: 0u64, body: .Snapshot { state: PMDoc { mask: 1u8, dup: false } }, gen: 1u64,
+    })
+    assert rb.is_pull_backoff()
+    assert rb.status() is .Retrying { attempts: 1u32, .. }
+
+    let _ = rb.on_timer(.PullRetry)
+    let q2 = rb.in_flight_pull_id() ?? fail std.NotFound {}
+    let _ = rb.on_poke(Poke { seq: 6u64 })
+    let _ = rb.on_pull_ok(q2, PullResponse {
+        seq: 1u64, through: 0u64, body: .Changes { from_seq: 1u64, events: [] }, gen: 1u64,
+    })
+    assert rb.is_pull_backoff()
+    assert rb.status() is .Stalled { attempts: 2u32, .. }
+}
+
+priv fn pm_find_push(st: Step<PMOp>) -> Option<PushRequest<PMOp>> {
+    for i in 0u64..st.effects.len() {
+        if st.effects[i] is .Push { request, .. } {
+            return .Some(request.clone())
+        }
+    }
+    .None
+}
+
+test "second lagging-replica gen-change snapshot after rejected push does not drop next op" {
+    let user = UserId.new(1u64)
+    let cid = ClientId.new(111u64, 112u64)
+    let srv = ServerCore.new<PMDoc, PMOp, PMOp>(PMDoc { mask: 0u8, dup: false })
+    let r = Room.new<PMDoc, PMOp, PMOp>(cid, PMDoc { mask: 0u8, dup: false })
+
+    // Observe gen 1, submit 1:Bad (in flight) and 2:Good (queued).
+    let _ = r.start()
+    let p0 = r.in_flight_pull_id() ?? fail std.NotFound {}
+    let _ = r.on_pull_ok(p0, srv.pull(PMPolicy {}, user, PullRequest { client: cid, schema: 1u32, since: 0u64 })?)
+    let (_, st1) = r.submit(PMOp { uid: 1u8, kind: .Bad })
+    let push1 = r.in_flight_push_id() ?? fail std.NotFound {}
+    let req1 = pm_find_push(st1) ?? fail std.NotFound {}
+    let _ = r.submit(PMOp { uid: 2u8, kind: .Good })
+
+    // Server bumps to gen 2; capture lagging replica snapshot (gen=2, through=0) before push1.
+    assert srv.bump_gen() == 2u64
+    let stale_a = srv.pull(PMPolicy {}, user, PullRequest { client: cid, schema: 1u32, since: 0u64, gen: 1u64 })?
+    let stale_b = srv.pull(PMPolicy {}, user, PullRequest { client: cid, schema: 1u32, since: 0u64, gen: 1u64 })?
+    assert stale_a.gen == 2u64 && stale_a.through == 0u64
+
+    let _ = r.on_timer(.FallbackPoll)
+    let p1 = r.in_flight_pull_id() ?? fail std.NotFound {}
+
+    // 1:Bad is rejected on gen 2 (PushResponse carries gen=2, through=1, receipt for id=1).
+    let out1 = srv.push(PMPolicy {}, user, req1)?
+    assert out1.response.gen == 2u64 && out1.response.through == 1u64
+    let st_ack1 = r.on_push_ok(push1, out1.response)
+    let push2 = r.in_flight_push_id() ?? fail std.NotFound {}
+    let req2 = pm_find_push(st_ack1) ?? fail std.NotFound {}
+
+    // 1st lagging snapshot defers and re-pulls immediately; 2nd lagging snapshot defers WITH backoff.
+    let _ = r.on_pull_ok(p1, move stale_a)
+    assert r.gen() == 1u64 && !r.is_pull_backoff()
+    let p2 = r.in_flight_pull_id() ?? fail std.NotFound {}
+    assert !r.will_apply_pull(stale_b)
+    let _ = r.on_pull_ok(p2, move stale_b)
+    assert r.gen() == 1u64 && r.is_pull_backoff()
+    assert r.in_flight_push_id() == .Some(push2)
+
+    // 2:Good commits on primary at id=2 (zero collision, zero duplicate), then caught-up pull converges.
+    let out2 = srv.push(PMPolicy {}, user, req2)?
+    assert out2.response.through == 2u64 && out2.response.rejected.is_empty()
+    let _ = r.on_push_ok(push2, out2.response)
+    let _ = r.on_timer(.PullRetry)
+    let p3 = r.in_flight_pull_id() ?? fail std.NotFound {}
+    let fresh = srv.pull(PMPolicy {}, user, PullRequest { client: cid, schema: 1u32, since: 0u64, force_snapshot: true, gen: 1u64 })?
+    let _ = r.on_pull_ok(p3, move fresh)
+    assert r.gen() == 2u64 && r.pending_len() == 0u64
+    assert srv.state().mask == pm_bit(2u8) && !srv.state().dup
+
+    // Also verify unknown-lineage adapter (PushResponse.gen == 0): 2nd lagging snapshot rotates to
+    // a fresh client_id instead of renumbering 2:Good onto 1:Bad's rejection receipt.
+    let cid2 = ClientId.new(121u64, 122u64)
+    let srv2 = ServerCore.new<PMDoc, PMOp, PMOp>(PMDoc { mask: 0u8, dup: false })
+    let r2 = Room.new<PMDoc, PMOp, PMOp>(cid2, PMDoc { mask: 0u8, dup: false })
+    let _ = r2.start()
+    let q0 = r2.in_flight_pull_id() ?? fail std.NotFound {}
+    let _ = r2.on_pull_ok(q0, srv2.pull(PMPolicy {}, user, PullRequest { client: cid2, schema: 1u32, since: 0u64 })?)
+    let (_, rst1) = r2.submit(PMOp { uid: 1u8, kind: .Bad })
+    let rp1 = r2.in_flight_push_id() ?? fail std.NotFound {}
+    let rreq1 = pm_find_push(rst1) ?? fail std.NotFound {}
+    let _ = r2.submit(PMOp { uid: 2u8, kind: .Good })
+    assert srv2.bump_gen() == 2u64
+    let lag1 = srv2.pull(PMPolicy {}, user, PullRequest { client: cid2, schema: 1u32, since: 0u64, gen: 1u64 })?
+    let lag2 = srv2.pull(PMPolicy {}, user, PullRequest { client: cid2, schema: 1u32, since: 0u64, gen: 1u64 })?
+    let _ = r2.on_timer(.FallbackPoll)
+    let q1 = r2.in_flight_pull_id() ?? fail std.NotFound {}
+    let rout1 = srv2.push(PMPolicy {}, user, rreq1)?
+    // Strip gen to simulate an adapter omitting PushResponse.gen.
+    let _ = r2.on_push_ok(rp1, PushResponse { through: rout1.response.through, rejected: rout1.response.rejected, gen: 0u64 })
+    let _ = r2.on_pull_ok(q1, move lag1)
+    let q2 = r2.in_flight_pull_id() ?? fail std.NotFound {}
+    let st_rot = r2.on_pull_ok(q2, move lag2)
+    assert r2.gen() == 2u64
+    assert !r2.client_id().is_zero() && r2.client_id() != cid2
+    let rreq2 = pm_find_push(st_rot) ?? fail std.NotFound {}
+    assert rreq2.client == r2.client_id() && rreq2.ops.len() == 1u64 && rreq2.ops[0u64].id == 1u64
+    let rout2 = srv2.push(PMPolicy {}, user, rreq2)?
+    assert rout2.response.through == 1u64 && rout2.response.rejected.is_empty()
+    assert srv2.state().mask == pm_bit(2u8)
+}
+
+test "ServerCore.bump_gen and push saturate at u64.MAX without trapping" {
+    let user = UserId.new(1u64)
+    let cid = ClientId.new(131u64, 132u64)
+    let srv = ServerCore.new<PMDoc, PMOp, PMOp>(PMDoc { mask: 0u8, dup: false })
+
+    assert srv.bump_gen(std.u64.MAX, std.u64.MAX) == std.u64.MAX
+    assert srv.gen() == std.u64.MAX
+    assert srv.seq() == std.u64.MAX
+    assert srv.tail_from() == std.u64.MAX
+
+    // Subsequent bump_gen and push at u64.MAX must saturate cleanly instead of trapping.
+    assert srv.bump_gen() == std.u64.MAX
+    assert srv.seq() == std.u64.MAX
+    let out = srv.push(PMPolicy {}, user, PushRequest {
+        client: cid,
+        schema: 1u32,
+        ops: [PushOp { id: 1u64, op: PMOp { uid: 1u8, kind: .Good } }],
+    })?
+    assert out.response.through == 1u64
+    assert out.response.gen == std.u64.MAX
+    assert srv.seq() == std.u64.MAX
+    assert srv.state().mask == pm_bit(1u8)
 }

@@ -174,18 +174,21 @@ priv struct PMClient {
     priv view_doc: u8,
     priv pulled: u8,
     priv pushed: u8,
+    priv pushed_gen: u8,
     priv next_op: u8,
     priv pending_len: u8,
     priv pending: [PMEntry; 4],
     priv awaiting_reconcile: bool,
     priv restored_max: u8,
     priv pull_dirty: bool,
+    priv push_acked_during_pull: bool,
     priv need_snap: bool,
     priv wanted_seq: u8,
     priv push_stage: PMPushStage,
     priv push_pkt: PMPkt,
     priv push_resp_through: u8,
     priv push_resp_rej: u8,
+    priv push_resp_gen: u8,
     priv pull_stage: PMPullStage,
     priv pull_req_cid: u8,
     priv pull_req_since: u8,
@@ -203,13 +206,13 @@ priv fn pm_client_new(mounted: bool, cid: u8) -> PMClient {
     PMClient {
         mounted, cid, fresh_cid: 0u8,
         gen: 0u8, base_seq: 0u8, base_doc: 0u8, view_doc: 0u8,
-        pulled: 0u8, pushed: 0u8, next_op: 1u8,
+        pulled: 0u8, pushed: 0u8, pushed_gen: 0u8, next_op: 1u8,
         pending_len: 0u8,
         pending: [pm_entry_zero(), pm_entry_zero(), pm_entry_zero(), pm_entry_zero()],
         awaiting_reconcile: false, restored_max: 0u8,
-        pull_dirty: false, need_snap: false, wanted_seq: 0u8,
+        pull_dirty: false, push_acked_during_pull: false, need_snap: false, wanted_seq: 0u8,
         push_stage: .Idle, push_pkt: pm_pkt_empty(),
-        push_resp_through: 0u8, push_resp_rej: 0u8,
+        push_resp_through: 0u8, push_resp_rej: 0u8, push_resp_gen: 0u8,
         pull_stage: .Idle, pull_req_cid: 0u8, pull_req_since: 0u8,
         pull_req_gen: 0u8, pull_req_force: false, pull_resp: pm_pull_resp_empty(),
         push_backoff: false, pull_backoff: false,
@@ -227,6 +230,7 @@ priv struct PMState {
     priv srv_dup: bool,
     priv srv_hist: [u8; 10],
     priv srv_through: [u8; 6],
+    priv srv_gen_through: [u8; 6],
     priv srv_rej: [u8; 6],
     priv srv_pruned: u8,
     priv saved: PMSnap,
@@ -243,7 +247,6 @@ priv struct PMState {
     priv saw_post_restore_push: bool,
     priv saw_zero_cid_net: bool,
     priv saw_flicker: bool,
-    priv missed_rotate_dirty: bool,
     priv crashes_left: u8,
     priv faults_left: u8,
     priv saves_left: u8,
@@ -265,6 +268,7 @@ priv enum PMAct {
     DeliverPushErr,
     DeliverPull,
     DeliverPullStale,
+    DeliverPullStaleGen,
     DeliverPullWrongGenChanges,
     DeliverPullOk,
     DeliverPullErr,
@@ -289,6 +293,7 @@ priv struct PersistModel {
     priv allow_push_err: bool = false,
     priv allow_pull_err: bool = false,
     priv allow_stale_pull: bool = false,
+    priv allow_stale_gen_snap: bool = false,
     priv allow_wrong_gen: bool = false,
     priv allow_gen_bump: bool = false,
     priv allow_prune: bool = false,
@@ -389,6 +394,7 @@ priv fn pm_rotate(mut c: PMClient) {
     c.fresh_cid = 0u8
     c.pulled = 0u8
     c.pushed = 0u8
+    c.pushed_gen = 0u8
     c.restored_max = 0u8
     c.awaiting_reconcile = false
     c.push_failed = false
@@ -401,6 +407,7 @@ priv fn pm_rotate(mut c: PMClient) {
         c.pull_req_gen = 0u8
         c.pull_req_force = false
         c.pull_resp = pm_pull_resp_empty()
+        c.push_acked_during_pull = false
         c.pull_dirty = true
     }
 }
@@ -452,10 +459,12 @@ priv fn pm_pump(mut s: PMState, mutant: PMMutant) {
             s.c.push_pkt = pkt
             s.c.push_resp_through = 0u8
             s.c.push_resp_rej = 0u8
+            s.c.push_resp_gen = 0u8
         }
     }
     if s.c.pull_stage is .Idle && !s.c.pull_backoff && s.c.pull_dirty {
         s.c.pull_dirty = false
+        s.c.push_acked_during_pull = false
         if s.c.cid == 0u8 { s.saw_zero_cid_net = true }
         let force = s.c.need_snap
         s.c.pull_stage = .Req
@@ -534,4 +543,30 @@ priv fn pm_check_flicker(mut s: PMState) {
     if (s.c.view_doc & want) != want {
         s.saw_flicker = true
     }
+}
+
+priv fn pm_should_defer_gen_snap(c: PMClient, gen: u8, through: u8) -> bool {
+    if !(c.pushed > c.pulled && through < c.pushed) {
+        return false
+    }
+    if c.pushed_gen != 0u8 {
+        gen <= c.pushed_gen
+    } else {
+        c.push_acked_during_pull
+    }
+}
+
+priv fn pm_gen_change_fence(c: PMClient, through: u8, prev_pushed: u8) -> (bool, u8) {
+    if c.pending_len == 0u8 || c.pending[(c.pending_len - 1u8).to_u64()].id <= through + c.pending_len {
+        return (false, 0u8)
+    }
+    let keep: u8 = 0u8
+    while keep < c.pending_len {
+        let id = c.pending[keep.to_u64()].id
+        if id != through + keep + 1u8 || id > prev_pushed {
+            break
+        }
+        keep += 1u8
+    }
+    (true, keep)
 }
