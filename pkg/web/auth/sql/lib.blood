@@ -83,7 +83,8 @@ priv fn store_err(e: sql.Error) -> web.auth.Error {
     .StoreFailed(std.text.show(e))
 }
 
-/// Creates the `auth_sessions` and `auth_tokens` tables and their indexes if absent.
+/// Creates the `auth_sessions`, `auth_tokens`, `auth_passkeys`, and
+/// `auth_passkey_challenges` tables and their indexes if absent.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(
         "CREATE TABLE IF NOT EXISTS auth_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, roles_json TEXT NOT NULL, scopes_json TEXT NOT NULL, actor_kind TEXT NOT NULL, created_at_ms BIGINT NOT NULL, expires_at_ms BIGINT NOT NULL, max_expires_at_ms BIGINT NOT NULL DEFAULT 0)",
@@ -105,6 +106,7 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
         "CREATE INDEX IF NOT EXISTS idx_auth_tokens_user_id ON auth_tokens (user_id)",
         [],
     )?
+    migrate_passkeys()?
 }
 
 /// Inserts or replaces a session record by `id`.

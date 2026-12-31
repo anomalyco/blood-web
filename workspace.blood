@@ -27,6 +27,7 @@ Workspace {
         "examples/fullstack-todo/wasm",
         "examples/fullstack-todo/server",
         "examples/fullstack-todo/dev",
+        "tests/webauthn",
     ]
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }

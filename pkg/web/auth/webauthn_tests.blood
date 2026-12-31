@@ -1,0 +1,475 @@
+/// Pure, capability-free unit tests for `web.auth` WebAuthn / passkeys: `RelyingParty`
+/// validation, Level 3 JSON wire serialization, `Show` redaction, strict base64url,
+/// `clientDataJSON`, ASN.1 DER, COSE_Key, `authenticatorData`, `attestationObject`, and
+/// pure-Blood EdDSA E2E via `crypto.Unaudited` + `PasskeyStore.Memory`.
+///
+/// Real `crypto.awslc.Live` tests (ES256, ES384, RS256, EdDSA, off-curve EC validation,
+/// and SQL E2E) live in `tests/webauthn/`.
+namespace web.auth
+
+priv fn wa_entropy(seed: u8, len: u64 = 32u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0u64..len {
+        out.push(((seed.to_u64() * 17u64 + i * 31u64 + 7u64) & 255u64).to_u8())
+    }
+    out
+}
+
+priv fn wa_rp() -> RelyingParty {
+    RelyingParty {
+        id: "example.com",
+        name: "Example App",
+        origins: ["https://example.com", "https://app.example.com:8443"],
+    }
+}
+
+priv fn wa_user(id: str = "user-alice-1") -> PasskeyUser {
+    PasskeyUser {
+        id: id.clone(),
+        name: "alice@example.com",
+        display_name: "Alice",
+    }
+}
+
+priv fn wa_push_der_uint(mut out: std.bytes.Bytes, raw: [u8]) {
+    let start: u64 = 0u64
+    while start + 1u64 < raw.len() && raw[start] == 0u8 {
+        start += 1u64
+    }
+    let need_pad = (raw[start] & 0x80u8) != 0u8
+    let vlen = raw.len() - start + (if need_pad { 1u64 } else { 0u64 })
+    out.push_byte(0x02u8)
+    out.push_byte(vlen.to_u8())
+    if need_pad { out.push_byte(0x00u8) }
+    out.push_bytes(raw[start..raw.len()])
+}
+
+priv fn wa_encode_ecdsa_der(rs: [u8], coord_len: u64) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(coord_len * 2u64 + 6u64)
+    wa_push_der_uint(mut body, rs[0u64..coord_len])
+    wa_push_der_uint(mut body, rs[coord_len..coord_len * 2u64])
+    let out = std.bytes.Bytes.with_capacity(body.len() + 2u64)
+    out.push_byte(0x30u8)
+    out.push_byte(body.len().to_u8())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wa_auth_data_reg(
+    rp_id: str,
+    flags: u8,
+    sign_count: u32,
+    aaguid: [u8; 16],
+    cred_id: [u8],
+    cose_key: [u8],
+    ext_cbor: [u8] = b"",
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(55u64 + cred_id.len() + cose_key.len() + ext_cbor.len())
+    let h: [u8; 32] = std.crypto.sha256(rp_id)
+    b.push_bytes(h)
+    b.push_byte(flags)
+    b.push_u32_be(sign_count)
+    b.push_bytes(aaguid)
+    b.push_u16_be(cred_id.len().to_u16())
+    b.push_bytes(cred_id)
+    b.push_bytes(cose_key)
+    if !ext_cbor.is_empty() { b.push_bytes(ext_cbor) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wa_auth_data_auth(rp_id: str, flags: u8, sign_count: u32, ext_cbor: [u8] = b"") -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(37u64 + ext_cbor.len())
+    let h: [u8; 32] = std.crypto.sha256(rp_id)
+    b.push_bytes(h)
+    b.push_byte(flags)
+    b.push_u32_be(sign_count)
+    if !ext_cbor.is_empty() { b.push_bytes(ext_cbor) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wa_attestation_none(auth_data: [u8]) -> Vec<u8> {
+    let enc = cbor.Encoder.with_capacity(auth_data.len() + 32u64)
+    enc.map(3u64)
+    enc.text("fmt"); enc.text("none")
+    enc.text("attStmt"); enc.map(0u64)
+    enc.text("authData"); enc.bytes(auth_data)
+    enc.finish()
+}
+
+priv fn wa_client_data_str(data_type: str, challenge_b64: str, origin: str, extra: str = "") -> str {
+    "{\"type\":\"${data_type}\",\"challenge\":\"${challenge_b64}\",\"origin\":\"${origin}\"${extra}}"
+}
+
+priv fn wa_encode_raw_cose_ec(kty: i64, alg: i64, crv: i64, x: [u8], y: [u8]) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.map(5u64)
+    enc.i64(1i64); enc.i64(kty)
+    enc.i64(3i64); enc.i64(alg)
+    enc.i64(-1i64); enc.i64(crv)
+    enc.i64(-2i64); enc.bytes(x)
+    enc.i64(-3i64); enc.bytes(y)
+    enc.finish()
+}
+
+priv fn wa_encode_raw_cose_rsa(n: [u8], e: [u8]) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.map(4u64)
+    enc.i64(1i64); enc.i64(3i64)
+    enc.i64(3i64); enc.i64(-257i64)
+    enc.i64(-1i64); enc.bytes(n)
+    enc.i64(-2i64); enc.bytes(e)
+    enc.finish()
+}
+
+priv fn wa_ed_pub(seed: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.ed25519.SecretKey.from_bytes(seed)?
+    let r: Result<crypto.ed25519.PublicKey, crypto.Error> = try sk.public_key()
+    sk.wipe()
+    r?.to_bytes()
+}
+
+priv fn wa_ed_sign(seed: [u8], msg: [u8]) -> [u8; 64] needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.ed25519.SecretKey.from_bytes(seed)?
+    let r: Result<crypto.ed25519.Signature, crypto.Error> = try sk.sign(msg)
+    sk.wipe()
+    r?.to_bytes()
+}
+
+test "webauthn: RelyingParty validation and exact origin matching" {
+    let rp = wa_rp()
+    rp.validate()?
+    assert rp.matches_origin("https://example.com")
+    assert rp.matches_origin("https://app.example.com:8443")
+    assert !rp.matches_origin("https://example.com/")
+    assert !rp.matches_origin("https://sub.example.com")
+    assert !rp.matches_origin("https://example.com.evil.test")
+    assert !rp.matches_origin("https://notexample.com")
+    assert !rp.matches_origin("http://example.com")
+    assert !rp.matches_origin("https://example.com:443")
+    assert !rp.matches_origin("https://example.com/login")
+    assert !rp.matches_origin("")
+
+    let bad_rps: Vec<RelyingParty> = [
+        RelyingParty { id: "", name: "X", origins: ["https://example.com"] },
+        RelyingParty { id: "https://example.com", name: "X", origins: ["https://example.com"] },
+        RelyingParty { id: "example.com:443", name: "X", origins: ["https://example.com"] },
+        RelyingParty { id: "example.com/a", name: "X", origins: ["https://example.com"] },
+        RelyingParty { id: "example.com", name: "", origins: ["https://example.com"] },
+        RelyingParty { id: "example.com", name: "X", origins: [] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://example.com/"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://example.com/path"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://example.com?a=1"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://example.com#frag"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["ftp://example.com"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://"] },
+        RelyingParty { id: "example.com", name: "X", origins: ["https://example.com "] },
+    ]
+    for i in 0u64..bad_rps.len() {
+        let r: Result<(), WebAuthnError> = try bad_rps[i].validate()
+        assert r == .Err(.InvalidRelyingParty)
+    }
+
+    let local = RelyingParty { id: "localhost", name: "Dev", origins: ["http://localhost:3000"] }
+    local.validate()?
+}
+
+test "webauthn: begin_registration and begin_authentication L3 JSON and redacted Show" {
+    let rp = wa_rp()
+    let user = wa_user()
+    let ent = wa_entropy(3u8, 32u64)
+
+    let short_r: Result<(RegistrationOptions, Challenge), WebAuthnError> =
+        try begin_registration(rp, user, wa_entropy(1u8, 31u64), 1000i64)
+    assert short_r == .Err(.InvalidChallenge)
+
+    let (reg, ch) = begin_registration(rp, user, ent, 1000i64)?
+    assert ch.kind == .Register
+    assert ch.user_id == .Some("user-alice-1")
+    assert ch.expires_at_ms == 301_000i64
+    assert ch.hash_hex == hash_challenge_bytes(ent)
+    assert ch.matches_bytes(ent)
+    assert !ch.matches_bytes(wa_entropy(4u8, 32u64))
+
+    let ch_show = std.text.show(ch)
+    assert ch_show.contains("<redacted>") && !ch_show.contains(ch.encoded)
+    let reg_show = std.text.show(reg)
+    assert reg_show.contains("<redacted>") && !reg_show.contains(ch.encoded)
+
+    let reg_json = std.json.encode(reg)
+    assert reg_json.contains("\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-8},{\"type\":\"public-key\",\"alg\":-35},{\"type\":\"public-key\",\"alg\":-257}]")
+    assert reg_json.contains("\"displayName\":\"Alice\"")
+    assert reg_json.contains("\"timeout\":300000")
+    assert reg_json.contains("\"attestation\":\"none\"")
+    assert reg_json.contains("\"residentKey\":\"preferred\"")
+    assert reg_json.contains("\"requireResidentKey\":false")
+    assert reg_json.contains("\"userVerification\":\"preferred\"")
+    assert !reg_json.contains("excludeCredentials")
+    assert !reg_json.contains("authenticatorAttachment")
+    assert std.json.decode<RegistrationOptions>(reg_json)? == reg
+    assert base64url_decode_strict(reg.user.id, 64u64)? == std.bytes.of_str("user-alice-1")
+
+    let desc = CredentialDescriptor { id: base64url_encode(b"cred-1"), transports: ["internal", "hybrid"] }
+    let (reg2, _) = begin_registration(rp, user, wa_entropy(5u8), 1000i64, BeginRegistrationOptions {
+        exclude_credentials: [desc.clone()],
+        authenticator_attachment: .Some(.Platform),
+        resident_key: .Required,
+        user_verification: .Required,
+    })?
+    let reg2_json = std.json.encode(reg2)
+    assert reg2_json.contains("\"excludeCredentials\":[")
+    assert reg2_json.contains("\"authenticatorAttachment\":\"platform\"")
+    assert reg2_json.contains("\"requireResidentKey\":true")
+
+    let (auth_disc, ach) = begin_authentication(rp, wa_entropy(6u8), 2000i64)?
+    assert ach.kind == .Authenticate && ach.user_id is .None
+    let auth_show = std.text.show(auth_disc)
+    assert auth_show.contains("<redacted>") && !auth_show.contains(ach.encoded)
+    let auth_json = std.json.encode(auth_disc)
+    assert auth_json.contains("\"rpId\":\"example.com\"")
+    assert auth_json.contains("\"userVerification\":\"preferred\"")
+    assert !auth_json.contains("allowCredentials")
+    assert std.json.decode<AuthenticationOptions>(auth_json)? == auth_disc
+
+    let (auth_allow, ach2) = begin_authentication(rp, wa_entropy(7u8), 2000i64, BeginAuthenticationOptions {
+        user_id: .Some("user-alice-1"),
+        allow_credentials: [desc],
+        user_verification: .Required,
+    })?
+    assert ach2.user_id == .Some("user-alice-1")
+    assert std.json.encode(auth_allow).contains("\"allowCredentials\":[")
+
+    assert WebAuthnError.DuplicateCredential.http_status() == 409u16
+    assert WebAuthnError.SignCountRegressed.http_status() == 403u16
+    assert WebAuthnError.SignatureMismatch.http_status() == 401u16
+    assert WebAuthnError.InvalidSignature.http_status() == 400u16
+    assert WebAuthnError.CryptoFailed.http_status() == 500u16
+    assert WebAuthnError.SignCountRegressed.code() == "sign_count_regressed"
+}
+
+test "webauthn: strict base64url and clientDataJSON negative checks" {
+    assert (try base64url_decode_strict("YQ==", 16u64)) == .Err(.InvalidEncoding)
+    assert (try base64url_decode_strict("YQ=", 16u64)) == .Err(.InvalidEncoding)
+    assert (try base64url_decode_strict("ab+c", 16u64)) == .Err(.InvalidEncoding)
+    assert (try base64url_decode_strict("ab/c", 16u64)) == .Err(.InvalidEncoding)
+    assert (try base64url_decode_strict("YQ ", 16u64)) == .Err(.InvalidEncoding)
+    assert (try base64url_decode_strict("YR", 16u64)) == .Err(.InvalidEncoding)
+    assert (try base64url_decode_strict("AAAA", 2u64)) == .Err(.InputTooLarge)
+    assert base64url_decode_strict("YQ", 16u64)? == b"a".to_vec()
+
+    let ch = base64url_encode(wa_entropy(40u8))
+    let ok_cd = parse_client_data_json(wa_client_data_str("webauthn.create", ch, "https://example.com", ",\"tokenBinding\":{\"status\":\"supported\"}"))?
+    assert ok_cd.kind == .Register && !ok_cd.cross_origin
+    assert std.text.show(ok_cd).contains("<redacted>")
+
+    let tb_present = wa_client_data_str("webauthn.create", ch, "https://example.com", ",\"tokenBinding\":{\"status\":\"present\",\"id\":\"abc\"}")
+    assert (try parse_client_data_json(tb_present)) == .Err(.UnsupportedTokenBinding)
+    let tb_bad = wa_client_data_str("webauthn.create", ch, "https://example.com", ",\"tokenBinding\":{\"status\":\"other\"}")
+    assert (try parse_client_data_json(tb_bad)) == .Err(.InvalidClientData)
+
+    assert (try parse_client_data_json(wa_client_data_str("payment.get", ch, "https://example.com"))) == .Err(.InvalidClientDataType)
+    let dup = "{\"type\":\"webauthn.get\",\"type\":\"webauthn.create\",\"challenge\":\"${ch}\",\"origin\":\"https://example.com\"}"
+    assert (try parse_client_data_json(dup)) == .Err(.InvalidClientData)
+    let bad_co = wa_client_data_str("webauthn.create", ch, "https://example.com", ",\"crossOrigin\":\"false\"")
+    assert (try parse_client_data_json(bad_co)) == .Err(.InvalidClientData)
+    let trailing = "${wa_client_data_str("webauthn.create", ch, "https://example.com")} {}"
+    assert (try parse_client_data_json(trailing)) == .Err(.InvalidClientData)
+    assert (try parse_client_data_json([0xffu8, 0xfeu8])) == .Err(.InvalidClientData)
+    assert (try parse_client_data_json(Vec.filled<u8>(MAX_CLIENT_DATA_BYTES + 1u64, ' '))) == .Err(.InputTooLarge)
+}
+
+test "webauthn: strict ASN.1 DER ECDSA-Sig-Value negative and boundary checks" {
+    let min_rs = parse_ecdsa_der([0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8], 32u64)?
+    assert min_rs.len() == 64u64 && min_rs[31u64] == 1u8 && min_rs[63u64] == 1u8
+
+    let hi_rs = parse_ecdsa_der([0x30u8, 0x08u8, 0x02u8, 0x02u8, 0x00u8, 0x80u8, 0x02u8, 0x02u8, 0x00u8, 0xffu8], 32u64)?
+    assert hi_rs[31u64] == 0x80u8 && hi_rs[63u64] == 0xffu8
+
+    let full_rs = Vec.filled<u8>(64u64, 0x80u8)
+    let full_der = wa_encode_ecdsa_der(full_rs, 32u64)
+    assert full_der.len() == 72u64 && parse_ecdsa_der(full_der, 32u64)? == full_rs
+
+    // Long-form/indefinite lengths, trailing bytes, negative r/s, redundant 0x00, zero-len, r=0/s=0, wrong tag, oversized r.
+    assert (try parse_ecdsa_der([0x30u8, 0x81u8, 0x06u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x80u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x07u8, 0x02u8, 0x81u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8, 0x00u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x07u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8, 0x00u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x80u8, 0x02u8, 0x01u8, 0x01u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x80u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x07u8, 0x02u8, 0x02u8, 0x00u8, 0x7fu8, 0x02u8, 0x01u8, 0x01u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x08u8, 0x02u8, 0x03u8, 0x00u8, 0x00u8, 0x80u8, 0x02u8, 0x01u8, 0x01u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x07u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x02u8, 0x00u8, 0x01u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x05u8, 0x02u8, 0x00u8, 0x02u8, 0x01u8, 0x01u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x00u8, 0x02u8, 0x01u8, 0x01u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x00u8], 32u64)) == .Err(.InvalidSignature)
+    assert (try parse_ecdsa_der([0x31u8, 0x06u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8], 32u64)) == .Err(.InvalidSignature)
+    let over = std.bytes.Bytes.new()
+    over.push_byte(0x30u8); over.push_byte(38u8)
+    over.push_byte(0x02u8); over.push_byte(33u8)
+    over.push_bytes(Vec.filled<u8>(33u64, 0x01u8))
+    over.push_byte(0x02u8); over.push_byte(1u8); over.push_byte(1u8)
+    assert (try parse_ecdsa_der(over.view_of(), 32u64)) == .Err(.InvalidSignature)
+}
+
+test "webauthn: COSE_Key, authData, and attestationObject structural negative checks" {
+    let x: [u8; 32] = [0x11u8; 32]
+    let y: [u8; 32] = [0x22u8; 32]
+    let valid_cose = CoseKey.Es256 { x, y }.encode_cbor()
+
+    assert (try CoseKey.decode_cbor(wa_encode_raw_cose_ec(1i64, -7i64, 1i64, x, y))) == .Err(.InvalidPublicKey)
+    assert (try CoseKey.decode_cbor(wa_encode_raw_cose_ec(2i64, -7i64, 2i64, x, y))) == .Err(.InvalidPublicKey)
+    assert (try CoseKey.decode_cbor(wa_encode_raw_cose_ec(2i64, -35i64, 1i64, x, y))) == .Err(.InvalidPublicKey)
+    assert (try CoseKey.decode_cbor(wa_encode_raw_cose_ec(2i64, -36i64, 3i64, x, y))) == .Err(.UnsupportedAlgorithm)
+
+    // Duplicate COSE key label.
+    let dup_enc = cbor.Encoder.new()
+    dup_enc.map(6u64)
+    dup_enc.i64(1i64); dup_enc.i64(2i64)
+    dup_enc.i64(1i64); dup_enc.i64(2i64)
+    dup_enc.i64(3i64); dup_enc.i64(-7i64)
+    dup_enc.i64(-1i64); dup_enc.i64(1i64)
+    dup_enc.i64(-2i64); dup_enc.bytes(x)
+    dup_enc.i64(-3i64); dup_enc.bytes(y)
+    assert (try CoseKey.decode_cbor(dup_enc.finish())) == .Err(.InvalidPublicKey)
+
+    // Private key parameter (-4) rejected.
+    let priv_enc = cbor.Encoder.new()
+    priv_enc.map(6u64)
+    priv_enc.i64(1i64); priv_enc.i64(2i64)
+    priv_enc.i64(3i64); priv_enc.i64(-7i64)
+    priv_enc.i64(-1i64); priv_enc.i64(1i64)
+    priv_enc.i64(-2i64); priv_enc.bytes(x)
+    priv_enc.i64(-3i64); priv_enc.bytes(y)
+    priv_enc.i64(-4i64); priv_enc.bytes(x)
+    assert (try CoseKey.decode_cbor(priv_enc.finish())) == .Err(.InvalidPublicKey)
+
+    // Ed25519 identity point rejected.
+    let ed_id: [u8; 32] = [0u8; 32]
+    ed_id[0u64] = 1u8
+    let ed_enc = cbor.Encoder.new()
+    ed_enc.map(4u64)
+    ed_enc.i64(1i64); ed_enc.i64(1i64)
+    ed_enc.i64(3i64); ed_enc.i64(-8i64)
+    ed_enc.i64(-1i64); ed_enc.i64(6i64)
+    ed_enc.i64(-2i64); ed_enc.bytes(ed_id)
+    assert (try CoseKey.decode_cbor(ed_enc.finish())) == .Err(.InvalidPublicKey)
+
+    // RSA bounds: short 1024-bit, oversized 4104-bit, even modulus, small e=3, even e=65536, and valid 0x00-padded 2048-bit.
+    let n_2048 = Vec.filled<u8>(256u64, 0xffu8)
+    let e_ok = [0x01u8, 0x00u8, 0x01u8]
+    assert (try CoseKey.decode_cbor(wa_encode_raw_cose_rsa(Vec.filled<u8>(128u64, 0xffu8), e_ok))) == .Err(.InvalidPublicKey)
+    assert (try CoseKey.decode_cbor(wa_encode_raw_cose_rsa(Vec.filled<u8>(513u64, 0xffu8), e_ok))) == .Err(.InvalidPublicKey)
+    assert (try CoseKey.decode_cbor(wa_encode_raw_cose_rsa(Vec.filled<u8>(256u64, 0xfeu8), e_ok))) == .Err(.InvalidPublicKey)
+    assert (try CoseKey.decode_cbor(wa_encode_raw_cose_rsa(n_2048, [0x03u8]))) == .Err(.InvalidPublicKey)
+    assert (try CoseKey.decode_cbor(wa_encode_raw_cose_rsa(n_2048, [0x01u8, 0x00u8, 0x00u8]))) == .Err(.InvalidPublicKey)
+    let n_padded = std.bytes.Bytes.new()
+    n_padded.push_byte(0x00u8)
+    n_padded.push_bytes(n_2048)
+    let rsa_ok = CoseKey.decode_cbor(wa_encode_raw_cose_rsa(n_padded.view_of(), e_ok))?
+    if rsa_ok is .Rs256 { n, e } {
+        assert n.len() == 256u64 && e.len() == 3u64
+    } else {
+        assert false
+    }
+
+    // authData checks.
+    let aaguid: [u8; 16] = [0u8; 16]
+    assert (try parse_auth_data(wa_auth_data_auth("example.com", 0x11u8, 0u32), false)) == .Err(.InvalidBackupFlags)
+    assert (try parse_auth_data(wa_auth_data_auth("example.com", 0x01u8, 0u32), true)) == .Err(.MissingAttestedCredentialData)
+    assert (try parse_auth_data(wa_auth_data_reg("example.com", 0x41u8, 0u32, aaguid, b"c", valid_cose), false)) == .Err(.UnexpectedAttestedCredentialData)
+    assert (try parse_auth_data(wa_auth_data_auth("example.com", 0x01u8, 0u32, b"\x00"), false)) == .Err(.InvalidAuthData)
+    assert (try parse_auth_data(wa_auth_data_reg("example.com", 0x41u8, 0u32, aaguid, b"c", valid_cose, b"\xa0"), true)) == .Err(.InvalidAuthData)
+    assert (try parse_auth_data(wa_auth_data_auth("example.com", 0x81u8, 0u32), false)) == .Err(.InvalidAuthData)
+    assert (try parse_auth_data(wa_auth_data_auth("example.com", 0x81u8, 0u32, b"\x80"), false)) == .Err(.InvalidAuthData)
+    assert (try parse_auth_data(wa_auth_data_reg("example.com", 0x41u8, 0u32, aaguid, b"", valid_cose), true)) == .Err(.InvalidAuthData)
+    assert (try parse_auth_data(wa_auth_data_reg("example.com", 0x41u8, 0u32, aaguid, Vec.filled<u8>(1024u64, 1u8), valid_cose), true)) == .Err(.InvalidAuthData)
+    let _ = parse_auth_data(wa_auth_data_reg("example.com", 0x41u8, 0u32, aaguid, Vec.filled<u8>(1023u64, 1u8), valid_cose), true)?
+
+    // attestationObject checks.
+    let good_ad = wa_auth_data_reg("example.com", 0x41u8, 0u32, aaguid, b"c1", valid_cose)
+    let ne = cbor.Encoder.new()
+    ne.map(3u64)
+    ne.text("fmt"); ne.text("none")
+    ne.text("attStmt"); ne.map(1u64); ne.text("alg"); ne.i64(-7i64)
+    ne.text("authData"); ne.bytes(good_ad)
+    assert (try parse_attestation_object(ne.finish())) == .Err(.InvalidAttestationStatement)
+
+    let unk = cbor.Encoder.new()
+    unk.map(4u64)
+    unk.text("fmt"); unk.text("none")
+    unk.text("attStmt"); unk.map(0u64)
+    unk.text("authData"); unk.bytes(good_ad)
+    unk.text("extra"); unk.u64(1u64)
+    assert (try parse_attestation_object(unk.finish())) == .Err(.InvalidAttestationObject)
+
+    let trail = wa_attestation_none(good_ad)
+    trail.push(0x00u8)
+    assert (try parse_attestation_object(trail)) == .Err(.InvalidAttestationObject)
+
+    let packed = cbor.Encoder.new()
+    packed.map(3u64)
+    packed.text("fmt"); packed.text("packed")
+    packed.text("attStmt"); packed.map(1u64); packed.text("alg"); packed.i64(-7i64)
+    packed.text("authData"); packed.bytes(good_ad)
+    let packed_b = packed.finish()
+    assert (try parse_attestation_object(packed_b, .NoneOnly)) == .Err(.UnsupportedAttestationFormat)
+    assert parse_attestation_object(packed_b, .AcceptUntrusted)?.fmt == "packed"
+
+    let bogus = cbor.Encoder.new()
+    bogus.map(3u64)
+    bogus.text("fmt"); bogus.text("bogus")
+    bogus.text("attStmt"); bogus.map(0u64)
+    bogus.text("authData"); bogus.bytes(good_ad)
+    assert (try parse_attestation_object(bogus.finish(), .AcceptUntrusted)) == .Err(.UnsupportedAttestationFormat)
+}
+
+test "webauthn: pure-Blood EdDSA E2E via crypto.Unaudited and PasskeyStore.Memory" {
+    provide { crypto.Unaudited, PasskeyStore.Memory } {
+        let rp = wa_rp()
+        let alice = wa_user("alice")
+        let seed = wa_entropy(80u8, 32u64)
+        let pub_x = wa_ed_pub(seed)?
+        let cose_b = CoseKey.Ed25519 { x: pub_x }.encode_cbor()
+        let cred_id = b"pure-ed-1"
+        let id_b64 = base64url_encode(cred_id)
+        let aaguid: [u8; 16] = [0u8; 16]
+
+        let (ro, rch) = begin_registration(rp, alice, wa_entropy(81u8), 1000i64)?
+        PasskeyStore.put_challenge(rch.to_stored())?
+        let rcd = wa_client_data_str("webauthn.create", ro.challenge, "https://example.com")
+        let ratt = wa_attestation_none(wa_auth_data_reg("example.com", 0x45u8, 0u32, aaguid, cred_id, cose_b))
+        let saved = finish_registration(rp, RegistrationResponse {
+            id: id_b64.clone(),
+            raw_id: .Some(id_b64.clone()),
+            response: AuthenticatorAttestationResponse {
+                client_data_json: base64url_encode(rcd),
+                attestation_object: base64url_encode(ratt),
+            },
+        }, 1100i64, VerifyRegistrationOptions { require_uv: true, label: "Pure Ed25519" })?
+        assert saved.alg == .EdDsa
+
+        let (ao, ach) = begin_authentication(rp, wa_entropy(82u8), 2000i64)?
+        PasskeyStore.put_challenge(ach.to_stored())?
+        let acd = wa_client_data_str("webauthn.get", ao.challenge, "https://example.com")
+        let aad = wa_auth_data_auth("example.com", 0x05u8, 1u32)
+        let cd_hash: [u8; 32] = std.crypto.sha256(acd)
+        let msg = std.bytes.Bytes.with_capacity(aad.len() + 32u64)
+        msg.push_bytes(aad)
+        msg.push_bytes(cd_hash)
+        let sig = wa_ed_sign(seed, msg.view_of())?
+        let v = finish_authentication(rp, AuthenticationResponse {
+            id: id_b64,
+            response: AuthenticatorAssertionResponse {
+                client_data_json: base64url_encode(acd),
+                authenticator_data: base64url_encode(aad),
+                signature: base64url_encode(sig),
+                user_handle: .Some(base64url_encode("alice")),
+            },
+        }, 2100i64, VerifyAuthenticationOptions { require_uv: true })?
+        assert v.user_id == "alice" && v.sign_count == 1u32
+
+        // P-256 fails closed with UnsupportedAlgorithm under crypto.Unaudited.
+        let p256_k = CoseKey.Es256 { x: [0x11u8; 32], y: [0x22u8; 32] }
+        assert (try validate_cose_key(p256_k)) == .Err(.UnsupportedAlgorithm)
+    }
+}
