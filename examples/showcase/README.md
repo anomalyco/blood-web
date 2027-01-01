@@ -28,12 +28,18 @@ blood build bench_server.main -o target/bench-server --opt 3 --lto full
 ./target/bench-server ssr 1000
 blood bench -k showcase.bench --samples 41 --min-ms 2000 --json
 
-# The other frameworks
-cd examples/showcase/bench/rivals
-bun install && bun build.mjs
-node ssr.mjs react 1000
+# The other frameworks, and our benchmark pages beside them
+(cd examples/showcase/bench/rivals && bun install && bun build.mjs && node ssr.mjs react 1000)
+blood build counter.bw_call -o target/counter.wasm $WASM
+blood build todo_mini.bw_call -o target/todo-mini.wasm $WASM
+blood build slots_todo.bw_call -o target/slots-todo.wasm $WASM
+blood build bench_counter.bw_call -o target/bench-counter.wasm $WASM
+blood build bench_table.bw_call -o target/bench-table.wasm $WASM
+blood build bench_table_slots.bw_call -o target/bench-table-slots.wasm $WASM
+./target/bench-server pages examples/showcase/bench/rivals/dist
 
 # Clicks in a browser, after checking that every framework ends with the same page
+cd examples/showcase/bench/rivals
 export CHROMIUM=/path/to/chrome-headless-shell
 node browser.mjs check
 node browser.mjs time react

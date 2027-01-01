@@ -68,6 +68,22 @@ test "the story follows clicks on the seats and switches" {
     assert t.render_html().contains("Both are offline.")
 }
 
+test "rebooking Ben's own seat offline skips to reconnect when Ana still sees him holding it" {
+    let t = web.TestApp.new(lab_app(), ())?
+    t.send(.Online { client: RIGHT, on: false })
+    // Seat 3 (index 2) starts booked by Ben; releasing and rebooking it offline leaves Ana seeing Ben.
+    t.send(.Tap { client: RIGHT, seat: 2 })
+    t.send(.Tap { client: RIGHT, seat: 2 })
+    assert t.state().sim.clients[LEFT].room.get().holder(2) == BEN
+    assert t.state().beat() == (.Mend, 2u8)
+    assert t.render_html().contains("4. Reconnect Ben →")
+    t.click("next")
+    assert t.state().beat().0 is .Watch
+    let _ = watch(mut t)
+    assert t.state().sim.settled() && t.state().sim.server.state().holder(2) == BEN
+    assert t.state().beat().0 is .Cut
+}
+
 test "with several edits waiting, the caption is about the newest, or the one in dispute" {
     let t = web.TestApp.new(lab_app(), ())?
     t.send(.Online { client: LEFT, on: false })

@@ -109,15 +109,27 @@ priv const OWN_OPS: [str; 10] = [
     "sync_push", "edit",
 ]
 
+priv fn Size.is_empty(s: Size) -> bool { s.raw == 0u64 || s.br == 0u64 }
+
+priv fn missing_size(s: Option<Size>) -> bool {
+    match s { .Some(v) => v.is_empty(), .None => true }
+}
+
 /// The first number the pages need that isn't there. The generator refuses to build without it,
 /// because a missing number would print as zero.
 pub fn Measured.gap(m: Measured) -> Option<str> {
-    if m.everything.br == 0u64 { return .Some("the counter with the whole runtime") }
+    if m.everything.is_empty() { return .Some("the counter with the whole runtime") }
     for i in 0..OWN_OPS.len() { if m.median("app", OWN_OPS[i]) <= 0.0 { return .Some("a timing for ${OWN_OPS[i]}") } }
     for i in 0..m.frameworks.len() {
         let f = m.frameworks[i].clone()
-        if f.counter is .None || f.todo is .None || f.table is .None { return .Some("all three bundles for ${f.id}") }
+        if missing_size(f.counter) || missing_size(f.todo) || missing_size(f.table) {
+            return .Some("all three bundles for ${f.id}")
+        }
+        if f.smaller is .Some(s) {
+            if s.counter.is_empty() || s.todo.is_empty() { return .Some("non-empty smaller bundles for ${f.id}") }
+        }
         if f.id != "slots" {
+            if f.disk == 0u64 || (!f.ours && f.packages == 0u64) { return .Some("a footprint for ${f.id}") }
             for op in ["ssr-100", "ssr-1000", "ssr-10000", "build"] {
                 if m.median(f.id, op) <= 0.0 { return .Some("a timing of ${op} for ${f.id}") }
             }
@@ -291,4 +303,45 @@ test "a page's weight counts every file once" {
     let w = Weight { html: Size { raw: 9u64, br: 4u64 }, tap: Size { raw: 5u64, br: 2u64 }, boot: Size { raw: 7u64, br: 3u64 } }
     assert w.js() == Size { raw: 12u64, br: 5u64 }
     assert w.total() == Size { raw: 21u64, br: 9u64 }
+}
+
+test "gap rejects empty bundles and missing footprints for measured builds" {
+    let one = Size { raw: 10u64, br: 5u64 }
+    let ok = Spread { median: 1.0, min: 1.0, p95: 1.0, samples: 1u64 }
+    let timings: Vec<Timing> = []
+    for i in 0..OWN_OPS.len() { timings.push(Timing { name: "app", op: OWN_OPS[i].clone(), bytes: 0u64, ns: ok }) }
+    for id in ["slots", "app", "react"] {
+        for k in 0..5u64 { timings.push(Timing { name: id.clone(), op: TABLE_OPS[k].clone(), bytes: 0u64, ns: ok }) }
+        if id != "slots" {
+            for op in ["ssr-100", "ssr-1000", "ssr-10000", "build"] {
+                timings.push(Timing { name: id.clone(), op: op.clone(), bytes: 0u64, ns: ok })
+            }
+        }
+    }
+    let specs: [(str, bool, u64, u64); 3] = [("slots", true, 0u64, 0u64), ("app", true, 2u64, 100u64), ("react", false, 19u64, 200u64)]
+    let frameworks: Vec<Framework> = []
+    for i in 0..specs.len() {
+        let (id, ours, packages, disk) = specs[i]
+        frameworks.push(Framework {
+            id: id.clone(), name: id.clone(), version: "1", ours, counter: .Some(one), todo: .Some(one), table: .Some(one),
+            smaller: .None, packages, disk,
+        })
+    }
+    let src = Source { date: "", blood: "", commit: "" }
+    let m = Measured {
+        speeds: src.clone(), sizes: move src, cpu: "", os: "", node: "", bun: "", rust: "", browser: "",
+        frameworks: move frameworks, everything: one, timings: move timings, patches: [], wire: one, json: one,
+    }
+    assert m.gap() is .None
+    m.frameworks[0u64].counter = .Some(Size { raw: 0u64, br: 5u64 })
+    assert m.gap() is .Some(_)
+    m.frameworks[0u64].counter = .Some(one)
+    m.frameworks[0u64].smaller = .Some(Smaller { how: "oz", counter: one, todo: Size.zero() })
+    assert m.gap() is .Some(_)
+    m.frameworks[0u64].smaller = .None
+    m.frameworks[1u64].disk = 0u64
+    assert m.gap() is .Some(_)
+    m.frameworks[1u64].disk = 100u64
+    m.frameworks[2u64].packages = 0u64
+    assert m.gap() is .Some(_)
 }

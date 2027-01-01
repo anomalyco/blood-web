@@ -37,9 +37,26 @@ priv fn boot_script(name: str) -> str {
     if name.starts_with("app-") { "blood-boot-prod.min.js" } else { "blood-boot-slots-pure.min.js" }
 }
 
+/// Matches the `App` name each module registers with `web.host`.
+priv fn island_name(name: str) -> str {
+    match name {
+        "app-counter" | "app-everything-counter" => "counter",
+        "app-todo" => "todo-mini",
+        _ => name.clone(),
+    }
+}
+
 priv fn document(name: str, module: str, inner: str) -> str {
     let script = boot_script(name)
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Bench</title><link rel=\"icon\" href=\"data:,\"><script type=\"module\" src=\"/client/${name}/${script}\"></script></head><body><div data-bw-island=\"${name}\" data-bw-props=\"\" data-bw-build=\"1\" data-bw-src=\"/client/${name}/${module}\" data-bw-boot=\"eager\">${inner}</div></body></html>"
+    let island = island_name(name)
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Bench</title><link rel=\"icon\" href=\"data:,\"><script type=\"module\" src=\"/client/${name}/${script}\"></script></head><body><div data-bw-island=\"${island}\" data-bw-props=\"\" data-bw-build=\"1\" data-bw-src=\"/client/${name}/${module}\" data-bw-boot=\"eager\">${inner}</div></body></html>"
+}
+
+test "the full-runtime counter page names the counter island" {
+    let html = document("app-everything-counter", "bench-counter.wasm", "<div></div>")
+    assert html.contains("data-bw-island=\"counter\"")
+    assert html.contains("data-bw-src=\"/client/app-everything-counter/bench-counter.wasm\"")
+    assert document("app-table-app", "bench-table.wasm", "").contains("data-bw-island=\"app-table-app\"")
 }
 
 priv fn write_pages(dist: str) needs { std.sys.Fs } fails { std.sys.IoError } {

@@ -60,7 +60,9 @@ const page = (html, scripts, head = "") =>
   `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Bench</title><link rel="icon" href="data:,">${head}</head><body><div id="app">${html}</div>${scripts}</body></html>`
 
 const only = process.argv.slice(2)
-if (!only.length) rmSync("dist", { recursive: true, force: true })
+if (!only.length) {
+  for (const dir of ["dist/entry", "dist/server", "dist/client", "dist/pages"]) rmSync(dir, { recursive: true, force: true })
+}
 for (const dir of ["dist/entry", "dist/pages"]) mkdirSync(dir, { recursive: true })
 
 async function bundle(fw, id, source, server) {

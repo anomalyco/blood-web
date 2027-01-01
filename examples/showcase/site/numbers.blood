@@ -75,7 +75,7 @@ pub fn size(f: Facts, mut v: web.View<()>) {
         ]
         let tabs: Vec<Tab> = []
         for i in 0..3u64 {
-            let about = "All the JavaScript and WebAssembly a ${apps[i].2} needs, compressed. Shorter is better."
+            let about = "External JavaScript and WebAssembly bundles for a ${apps[i].2}, compressed. Shorter is better."
             tabs.push(Tab { id: apps[i].0.clone(), label: apps[i].1.clone(), about })
         }
         chart(Chart {

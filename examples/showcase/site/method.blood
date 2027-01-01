@@ -130,7 +130,7 @@ pub fn method(f: Facts, mut v: web.View<()>) {
                     }
                 }
             }
-            step("Server rendering", "Each framework turns the same orders into the same HTML table, over and over on one thread. Nothing is sent over a network. Each row has a link, a customer, a badge, and a price.", mut v, speeds) { v =>
+            step("Server rendering", "Each framework turns the same orders into the same HTML table, over and over on one thread. Nothing is sent over a network. Each row has five plain text cells (order number, customer, show, seat, and price in cents), plus a class on unpaid rows.", mut v, speeds) { v =>
                 timing_table(m, "1,000 rows", "ssr-1000", true, mut v)
                 timing_table(m, "100 rows", "ssr-100", true, mut v)
                 timing_table(m, "10,000 rows", "ssr-10000", true, mut v)
@@ -144,7 +144,7 @@ pub fn method(f: Facts, mut v: web.View<()>) {
                 timing_table(m, "Every 10th row, with layout", "update-layout", false, mut v)
                 timing_table(m, "Add 1,000 rows, with layout", "create-layout", false, mut v)
             }
-            step("Downloads", "All the JavaScript and WebAssembly a browser fetches before the app works, in bytes. Compression is Brotli at quality 11. React, Vue, Svelte, and Solid are production Vite builds that take over server HTML. Leptos is a release build optimized for size. Ours come in two modes: direct is `web.slots`, and full app is `web.App`. The full counter and to-do list only handle clicks and typing, so they use the small `web.host.dispatch_bare`. The table is the one timed above. It uses `web.host.dispatch_prod`, which adds `View.memo`, requests, timers, and links. The counter with everything in it also counts the two scripts that load on first use. The other frameworks were weighed on ${m.speeds.date}, and a new Blood doesn’t change them.", mut v, sizes) { v =>
+            step("Downloads", "The external `.js` and `.wasm` files a browser fetches before the app works, in bytes. Small inline hydration and startup scripts in the HTML are not included. Compression is Brotli at quality 11. React, Vue, Svelte, and Solid are production Vite builds that take over server HTML. Leptos is a release build optimized for size. Ours come in two modes: direct is `web.slots`, and full app is `web.App`. The full counter and to-do list only handle clicks and typing, so they use the small `web.host.dispatch_bare`. The table is the one timed above. It uses `web.host.dispatch_prod`, which adds `View.memo`, requests, timers, and links. The counter with everything in it also counts the two scripts that load on first use. The other frameworks were weighed on ${m.speeds.date}, and a new Blood doesn’t change them.", mut v, sizes) { v =>
                 size_table(m, "Counter", .Counter, mut v)
                 size_table(m, "To-do list", .Todo, mut v)
                 size_table(m, "Data table", .Table, mut v)

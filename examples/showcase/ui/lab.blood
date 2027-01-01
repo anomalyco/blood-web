@@ -36,7 +36,7 @@ pub fn Lab.beat(s: Lab) -> (Beat, u8) {
         let .Some(free) = s.sim.open_seat() else { return (.Over, 0u8) }
         return (.First, free)
     }
-    if s.sim.clients[LEFT].room.get().holder(seat) == ANA { (.Mend, seat) } else { (.Second, seat) }
+    if s.sim.clients[LEFT].room.get().holder(seat) != FREE { (.Mend, seat) } else { (.Second, seat) }
 }
 
 pub fn lab_on(mut s: Lab, move msg: LabMsg, mut _c: web.Cmds<LabMsg>) {

@@ -29,7 +29,7 @@ priv fn flag(args: Vec<str>, name: str) -> str fails { BadArgument } {
 /// What the browser downloads for one app: every file in its folder, compressed on its own the way
 /// a server would send it.
 priv fn bundle(dist: str, id: str, app: str) -> Option<showcase.site.Size>
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero }
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, BadArgument }
 {
     let dir = "${dist}/client/${id}-${app}"
     if !std.sys.Fs.exists(dir)? { return .None }
@@ -40,6 +40,7 @@ priv fn bundle(dist: str, id: str, app: str) -> Option<showcase.site.Size>
             sum = sum.plus(weigh(std.sys.Fs.read("${dir}/${files[i].name}")?)?)
         }
     }
+    if sum.raw == 0u64 || sum.br == 0u64 { fail BadArgument { what: "non-empty .js or .wasm files in ${dir}" } }
     .Some(sum)
 }
 
@@ -112,15 +113,21 @@ pub fn read_bench(text: str, mut out: Vec<Run>) fails { std.json.Bad, BadArgumen
 }
 
 /// `footprint.tsv` holds a line per framework: id, packages, and their bytes on disk.
-pub fn read_footprint(text: str, id: str) -> (u64, u64) {
+pub fn read_footprint(text: str, id: str) -> (u64, u64) fails { BadArgument } {
     let lines = text.split("\n")
     for i in 0..lines.len() {
         let cells = lines[i].split("\t")
-        if cells.len() == 3u64 && cells[0u64] == id {
-            return (std.num.parse_u64(cells[1u64]) ?? 0u64, std.num.parse_u64(cells[2u64]) ?? 0u64)
+        if cells.is_empty() || cells[0u64] != id { continue }
+        if cells.len() != 3u64 { fail BadArgument { what: "three tab-separated fields for ${id} in footprint.tsv" } }
+        let packages = try { std.num.parse_u64(cells[1u64])? } catch {
+            std.Overflow { .. } | std.Malformed { .. } => fail BadArgument { what: "a package count for ${id} in footprint.tsv" },
         }
+        let disk = try { std.num.parse_u64(cells[2u64])? } catch {
+            std.Overflow { .. } | std.Malformed { .. } => fail BadArgument { what: "a disk size in bytes for ${id} in footprint.tsv" },
+        }
+        return (packages, disk)
     }
-    (0u64, 0u64)
+    fail BadArgument { what: "a footprint.tsv row for ${id}" }
 }
 
 /// `(id, folder suffix, what's different)`.
@@ -130,7 +137,7 @@ priv const SMALLER: [(str, str, str); 3] = [
 ]
 
 priv fn smaller(dist: str, id: str) -> Option<showcase.site.Smaller>
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero }
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, BadArgument }
 {
     for i in 0..SMALLER.len() {
         if SMALLER[i].0 != id { continue }
@@ -144,10 +151,15 @@ priv fn smaller(dist: str, id: str) -> Option<showcase.site.Smaller>
 
 /// One framework's downloads, and what its project needs.
 priv fn framework(dist: str, i: u64, version: str) -> showcase.site.Framework
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed }
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, BadArgument }
 {
     let (id, name, ours, _pin) = FRAMEWORKS[i]
-    let (packages, disk) = read_footprint(std.sys.Fs.read_text("${dist}/footprint.tsv")?, id)
+    // `slots` has no separate build or footprint row; `app` records blood-web's project footprint.
+    let (packages, disk) = if id == "slots" {
+        (0u64, 0u64)
+    } else {
+        read_footprint(std.sys.Fs.read_text("${dist}/footprint.tsv")?, id)?
+    }
     showcase.site.Framework {
         id: id.clone(), name: name.clone(), ours, version: version.clone(),
         counter: bundle(dist, id, "counter")?, todo: bundle(dist, id, "todo")?, table: bundle(dist, id, "table-app")?,
@@ -235,7 +247,11 @@ test "blood bench output keeps every sample, and a failed run is refused" {
     assert failed is .None && runs.len() == 1u64
 }
 
-test "a framework's footprint comes from its own line" {
-    assert read_footprint("react\t19\t1000\nvue\t5\t10\n", "vue") == (5u64, 10u64)
-    assert read_footprint("", "react") == (0u64, 0u64)
+test "a framework's footprint comes from its own line, and missing or bad rows fail" {
+    assert read_footprint("react\t19\t1000\nvue\t5\t10\n", "vue")? == (5u64, 10u64)
+    let missing: Option<(u64, u64)> = try { read_footprint("", "react")? }
+    let short: Option<(u64, u64)> = try { read_footprint("react\t19\n", "react")? }
+    let bad_num: Option<(u64, u64)> = try { read_footprint("react\tx\t1000\n", "react")? }
+    let bad_disk: Option<(u64, u64)> = try { read_footprint("react\t19\t?\n", "react")? }
+    assert missing is .None && short is .None && bad_num is .None && bad_disk is .None
 }

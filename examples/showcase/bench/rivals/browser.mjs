@@ -25,8 +25,25 @@ const server = createServer(async (req, res) => {
 await new Promise((done) => server.once("listening", done))
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, args: ["--js-flags=--expose-gc"] })
 
-async function open(name) {
+async function open(name, { markRoot = false } = {}) {
   const page = await browser.newPage()
+  if (markRoot) {
+    // Mark the server-rendered root before deferred module scripts run and hydrate it.
+    await page.addInitScript(() => {
+      let marked = false
+      const mark = () => {
+        if (marked) return true
+        const el = document.querySelector(".counter, .todo, .bench")
+        if (!el) return false
+        el.kept = true
+        marked = true
+        return true
+      }
+      const obs = new MutationObserver(() => { if (mark()) obs.disconnect() })
+      obs.observe(document, { childList: true, subtree: true })
+      document.addEventListener("readystatechange", () => { mark(); obs.disconnect() }, { once: true })
+    })
+  }
   const errors = []
   page.on("console", (m) => (m.type() === "error" || m.type() === "warning") && errors.push(m.text()))
   page.on("pageerror", (e) => errors.push(String(e)))
@@ -134,14 +151,14 @@ if (mode === "time") {
   for (const [app, play] of Object.entries(SCRIPTS)) {
     let want
     for (const id of IDS) {
-      const { page, errors } = await open(`${id}-${app}`)
-      const nodes = await page.evaluate(() => { document.querySelector(".counter, .todo, .bench").kept = true; return document.title })
+      const { page, errors } = await open(`${id}-${app}`, { markRoot: true })
+      const title = await page.title()
       await play(page)
       await page.waitForTimeout(50)
       const got = await page.evaluate(shape)
       want ??= got
-      const kept = await page.evaluate(() => document.querySelector(".counter, .todo, .bench").kept === true)
-      const ok = got === want && kept && !errors.length && nodes
+      const kept = await page.evaluate(() => document.querySelector(".counter, .todo, .bench")?.kept === true)
+      const ok = got === want && kept && !errors.length && title
       if (!ok) failed = true
       console.log(ok ? "same" : "DIFFERENT", app, id, kept ? "" : "(server HTML was replaced)", errors.join(" | "))
       if (got !== want) console.log(got.split("\n").filter((l, i) => l !== want.split("\n")[i]).slice(0, 12).join("\n"))
