@@ -142,6 +142,14 @@ pub struct Site {
     /// Optional explicit output path for `build-manifest.json` when `emit_manifest` is true.
     /// Empty (default) writes `<out_dir>/build-manifest.json`.
     pub manifest_path: str
+    /// When `true` (default `false`) and `emit_cf_headers` is `true`, emits `speculation-rules.json`
+    /// (0 B JS, CSP-safe `application/speculationrules+json` with `eagerness: "moderate"` document
+    /// prefetch) and adds `Speculation-Rules` plus exact-path `Content-Type` and `Cache-Control`
+    /// entries to `_headers`.
+    pub prefetch: bool
+    /// Extra URLPattern strings excluded from `speculation-rules.json` in addition to the built-in
+    /// `"/api/*"`, `"/auth/*"`, and `"/logout*"` exclusions.
+    pub prefetch_exclude: Vec<str>
     priv assets: Vec<AssetEntry>
     priv pages: Vec<PageEntry>
     priv raws: Vec<RawEntry>
@@ -167,6 +175,8 @@ pub fn Site.new(out_dir: str) -> Site {
         emit_cf_headers: true,
         emit_manifest: true,
         manifest_path: "",
+        prefetch: false,
+        prefetch_exclude: [],
         assets: [],
         pages: [],
         raws: [],

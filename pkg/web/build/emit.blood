@@ -398,9 +398,23 @@ priv fn write_site_into(
         write_file(std.path.join_in(flavor, write_dir, "robots.txt"), render_robots(s))?
         let _ = emitted.insert("robots.txt")
     }
+    let emit_prefetch = s.prefetch && s.emit_cf_headers
+    if emit_prefetch {
+        let rules_json = render_speculation_rules(s.prefetch_exclude)
+        write_file(std.path.join_in(flavor, write_dir, "speculation-rules.json"), rules_json)?
+        let _ = emitted.insert("speculation-rules.json")
+    }
     let write_headers = s.emit_cf_headers || !s.headers.is_empty()
     if write_headers {
-        let hdr = render_headers(s.emit_cf_headers, s.headers)
+        let hdr = if emit_prefetch {
+            let rules = prefetch_header_rules(s)
+            for i in 0..s.headers.len() {
+                rules.push(s.headers[i].clone())
+            }
+            render_headers(s.emit_cf_headers, rules)
+        } else {
+            render_headers(s.emit_cf_headers, s.headers)
+        }
         write_file(std.path.join_in(flavor, write_dir, "_headers"), hdr)?
         let _ = emitted.insert("_headers")
     }
