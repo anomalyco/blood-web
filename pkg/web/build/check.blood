@@ -1,0 +1,440 @@
+/// Opt-in build-time HTML, internal link, fragment, a11y, strict-CSP, and Wasm budget checks.
+namespace web.build
+
+priv struct LinkRef {
+    pub attr: str
+    pub url: str
+    pub check_frag: bool
+}
+
+priv struct ScannedPage {
+    pub route: str
+    pub out_rel: str
+    pub ids: std.Set<str>
+    pub refs: Vec<LinkRef>
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_event_handler_attr(name: str) -> bool {
+    name.len() > 2u64 && web.starts_with_ci(name, "on") && is_ascii_alpha(name.byte(2u64))
+}
+
+priv fn push_event_handler_warning(route: str, tag: str, aname: str, mut warnings: Vec<str>) {
+    let buf = std.bytes.Bytes.with_capacity(tag.len())
+    for i in 0..tag.len() {
+        buf.push_byte(web.to_lower_ascii(tag.byte(i)))
+    }
+    let tag_lc = std.text.from_utf8_lossy(buf.view_of())
+    warnings.push("${route}: inline event handler \"${aname}\" on <${tag_lc}> (blocked by strict CSP)")
+}
+
+priv fn is_executable_script_type(raw_type: str) -> bool {
+    let t = raw_type.trim()
+    if t.is_empty() { return true }
+    let semi: u64 = t.len()
+    for i in 0..t.len() {
+        if t.byte(i) == ';' {
+            semi = i
+            break
+        }
+    }
+    let mime = t[0u64..semi].trim()
+    if mime.is_empty() { return true }
+    web.eq_ci(mime, "module")
+        || web.eq_ci(mime, "text/javascript")
+        || web.eq_ci(mime, "application/javascript")
+}
+
+priv fn rel_needs_check(rel: str) -> bool {
+    let n = rel.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_css_space(rel.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && !is_css_space(rel.byte(i)) { i += 1u64 }
+        if i > start {
+            let tok = rel[start..i]
+            if web.eq_ci(tok, "stylesheet")
+                || web.eq_ci(tok, "icon")
+                || web.eq_ci(tok, "preload")
+                || web.eq_ci(tok, "modulepreload")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn percent_decode(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' && i + 2u64 < n {
+            if hex_nibble(s.byte(i + 1u64)) is .Some(hi) {
+                if hex_nibble(s.byte(i + 2u64)) is .Some(lo) {
+                    out.push_byte(hi * 16u8 + lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Inspects a single opening tag `html[at..end]` (ending in `>`), recording IDs, outbound link
+/// references, and per-tag warnings (duplicate IDs, `<img>` a11y/CLS, and strict-CSP traps).
+priv fn scan_opening_tag(
+    route: str,
+    html: str,
+    at: u64,
+    end: u64,
+    mut ids: std.Set<str>,
+    mut dup_ids: std.Set<str>,
+    mut refs: Vec<LinkRef>,
+    mut warnings: Vec<str>,
+) {
+    let limit = end - 1u64
+    let j = at + 1u64
+    while j < limit {
+        let b = html.byte(j)
+        if b == '/' || is_css_space(b) { break }
+        j += 1u64
+    }
+    let tag = html[(at + 1u64)..j]
+    let is_a = web.eq_ci(tag, "a")
+    let is_link = web.eq_ci(tag, "link")
+    let is_script = web.eq_ci(tag, "script")
+    let is_img = web.eq_ci(tag, "img")
+
+    let has_id = false
+    let has_bw_src = false
+    let has_href = false
+    let href = ""
+    let has_rel = false
+    let rel = ""
+    let has_src = false
+    let src = ""
+    let has_type = false
+    let script_type = ""
+    let has_alt = false
+    let has_width = false
+    let has_height = false
+
+    while j < limit {
+        while j < limit && (is_css_space(html.byte(j)) || html.byte(j) == '/') { j += 1u64 }
+        if j >= limit { break }
+        let ns = j
+        while j < limit {
+            let b = html.byte(j)
+            if is_css_space(b) || b == '=' || b == '/' { break }
+            j += 1u64
+        }
+        let ne = j
+        let val = ""
+        while j < limit && is_css_space(html.byte(j)) { j += 1u64 }
+        if j < limit && html.byte(j) == '=' {
+            j += 1u64
+            while j < limit && is_css_space(html.byte(j)) { j += 1u64 }
+            if j < limit && (html.byte(j) == '"' || html.byte(j) == '\'') {
+                let q = html.byte(j)
+                j += 1u64
+                let vs = j
+                while j < limit && html.byte(j) != q { j += 1u64 }
+                val = html[vs..j].clone()
+                if j < limit { j += 1u64 }
+            } else {
+                let vs = j
+                while j < limit && !is_css_space(html.byte(j)) { j += 1u64 }
+                val = html[vs..j].clone()
+            }
+        }
+        if ne <= ns { continue }
+        let aname = html[ns..ne]
+        if web.eq_ci(aname, "id") {
+            if !has_id {
+                has_id = true
+                let id = decode_html_attr(val)
+                if !id.is_empty() {
+                    if ids.contains_str(id) {
+                        if !dup_ids.contains_str(id) {
+                            let _ = dup_ids.insert(id.clone())
+                            warnings.push("${route}: duplicate id \"${id}\"")
+                        }
+                    } else {
+                        let _ = ids.insert(move id)
+                    }
+                }
+            }
+        } else if is_event_handler_attr(aname) {
+            push_event_handler_warning(route, tag, aname, mut warnings)
+        } else if web.eq_ci(aname, "data-bw-src") {
+            if !has_bw_src {
+                has_bw_src = true
+                refs.push(LinkRef { attr: "data-bw-src", url: decode_html_attr(val), check_frag: false })
+            }
+        } else if (is_a || is_link) && web.eq_ci(aname, "href") {
+            if !has_href {
+                has_href = true
+                href = decode_html_attr(val)
+            }
+        } else if is_link && web.eq_ci(aname, "rel") {
+            if !has_rel {
+                has_rel = true
+                rel = decode_html_attr(val)
+            }
+        } else if (is_script || is_img) && web.eq_ci(aname, "src") {
+            if !has_src {
+                has_src = true
+                src = decode_html_attr(val)
+            }
+        } else if is_script && web.eq_ci(aname, "type") {
+            if !has_type {
+                has_type = true
+                script_type = decode_html_attr(val)
+            }
+        } else if is_img && web.eq_ci(aname, "alt") {
+            has_alt = true
+        } else if is_img && web.eq_ci(aname, "width") {
+            has_width = true
+        } else if is_img && web.eq_ci(aname, "height") {
+            has_height = true
+        }
+    }
+
+    if is_a && has_href {
+        refs.push(LinkRef { attr: "href", url: move href, check_frag: true })
+    } else if is_link && has_href && has_rel && rel_needs_check(rel) {
+        refs.push(LinkRef { attr: "href", url: move href, check_frag: false })
+    } else if is_script {
+        if has_src {
+            refs.push(LinkRef { attr: "src", url: move src, check_frag: false })
+        } else if is_executable_script_type(script_type) {
+            warnings.push("${route}: inline executable <script> without src (blocked by strict CSP)")
+        }
+    } else if is_img {
+        let label = if has_src && !src.is_empty() { "<img src=\"${src}\">" } else { "<img>" }
+        if !has_alt {
+            warnings.push("${route}: ${label} missing alt attribute")
+        }
+        if !has_width && !has_height {
+            warnings.push("${route}: ${label} missing width and height attributes")
+        } else if !has_width {
+            warnings.push("${route}: ${label} missing width attribute")
+        } else if !has_height {
+            warnings.push("${route}: ${label} missing height attribute")
+        }
+        if has_src {
+            refs.push(LinkRef { attr: "src", url: move src, check_frag: false })
+        }
+    }
+}
+
+priv fn scan_page_html(route: str, html: str, mut warnings: Vec<str>) -> ScannedPage {
+    let ids: std.Set<str> = std.Set.new()
+    let dup_ids: std.Set<str> = std.Set.new()
+    let refs: Vec<LinkRef> = []
+    let n = html.len()
+    let i: u64 = 0u64
+    while i < n {
+        if html.byte(i) != '<' {
+            i += 1u64
+        } else if css_at(html, i, "<!--") {
+            i = html_comment_end(html, i)
+        } else {
+            let end = html_tag_end(html, i)
+            if i + 1u64 < n && end > i + 1u64 && html.byte(end - 1u64) == '>' {
+                if is_ascii_alpha(html.byte(i + 1u64)) {
+                    scan_opening_tag(route, html, i, end, mut ids, mut dup_ids, mut refs, mut warnings)
+                }
+            }
+            i = html_next_after_tag(html, i, end)
+        }
+    }
+    ScannedPage {
+        route: route.clone(),
+        out_rel: route_to_file(route),
+        ids: move ids,
+        refs: move refs,
+    }
+}
+
+priv fn normalize_base_path(base_path: str) -> str {
+    let b = trim_trailing_slash(base_path.trim())
+    if b.is_empty() { return "" }
+    if b.starts_with("/") { b } else { "/${b}" }
+}
+
+priv fn split_url_path_frag(raw: str) -> (str, str) {
+    let n = raw.len()
+    let hash_pos: u64 = n
+    for i in 0..n {
+        if raw.byte(i) == '#' {
+            hash_pos = i
+            break
+        }
+    }
+    let frag = if hash_pos < n { raw[(hash_pos + 1u64)..n].clone() } else { "" }
+    let q_pos: u64 = hash_pos
+    for i in 0..hash_pos {
+        if raw.byte(i) == '?' {
+            q_pos = i
+            break
+        }
+    }
+    (raw[0u64..q_pos].clone(), frag)
+}
+
+priv fn find_target_page(clean: str, page_by_file: std.Map<str, u64>) -> Option<u64> {
+    if clean.is_empty() {
+        return page_by_file.get_cloned_str("index.html")
+    }
+    if page_by_file.get_cloned_str(clean) is .Some(idx) {
+        return .Some(idx)
+    }
+    if clean.ends_with(".html") {
+        let stem = clean[0u64..(clean.len() - 5u64)]
+        return page_by_file.get_cloned_str("${stem}/index.html")
+    }
+    if page_by_file.get_cloned_str("${clean}/index.html") is .Some(idx) {
+        return .Some(idx)
+    }
+    page_by_file.get_cloned_str("${clean}.html")
+}
+
+priv fn has_emitted_target(clean: str, emitted: std.BTreeSet<str>) -> bool {
+    if clean.is_empty() {
+        return emitted.contains("index.html")
+    }
+    if emitted.contains(clean) { return true }
+    if clean.ends_with(".html") {
+        let stem = clean[0u64..(clean.len() - 5u64)]
+        return emitted.contains("${stem}/index.html")
+    }
+    emitted.contains("${clean}/index.html") || emitted.contains("${clean}.html")
+}
+
+priv fn page_has_fragment(ids: std.Set<str>, frag: str) -> bool {
+    let decoded = percent_decode(frag)
+    if ids.contains_str(decoded) { return true }
+    decoded != frag && ids.contains_str(frag)
+}
+
+priv fn check_page_ref(
+    page_idx: u64,
+    lr: LinkRef,
+    scanned: [ScannedPage],
+    page_by_file: std.Map<str, u64>,
+    emitted: std.BTreeSet<str>,
+    base: str,
+    mut warnings: Vec<str>,
+) {
+    let raw = lr.url.trim()
+    if raw.is_empty() { return }
+    let route = scanned[page_idx].route
+
+    if raw.byte(0u64) == '#' {
+        if !lr.check_frag { return }
+        let frag = raw[1u64..raw.len()]
+        if frag.is_empty() { return }
+        if !page_has_fragment(scanned[page_idx].ids, frag) {
+            warnings.push("${route}: broken fragment \"#${frag}\" (no matching id on ${route})")
+        }
+        return
+    }
+
+    // Only check same-origin root-relative URLs (skip protocol-relative `//...` and schemes).
+    if raw.byte(0u64) != '/' { return }
+    if raw.len() >= 2u64 && raw.byte(1u64) == '/' { return }
+
+    let (path_part, frag) = split_url_path_frag(raw)
+    let rel_path = if base.is_empty() {
+        path_part
+    } else if path_part == base {
+        "/"
+    } else if path_part.starts_with("${base}/") {
+        path_part[base.len()..path_part.len()].clone()
+    } else {
+        // Cross-section link outside this subpath build's `base_path`.
+        return
+    }
+
+    let clean = trim_trailing_slash(rel_path[1u64..rel_path.len()])
+    let decoded_clean = if clean.contains("%") { percent_decode(clean) } else { "" }
+
+    let target_page: Option<u64> = match find_target_page(clean, page_by_file) {
+        .Some(idx) => .Some(idx),
+        .None => if !decoded_clean.is_empty() { find_target_page(decoded_clean, page_by_file) } else { .None },
+    }
+    if target_page is .Some(tidx) {
+        if lr.check_frag && !frag.is_empty() && !page_has_fragment(scanned[tidx].ids, frag) {
+            warnings.push("${route}: broken fragment \"#${frag}\" in \"${raw}\" (no matching id on ${scanned[tidx].route})")
+        }
+        return
+    }
+
+    if has_emitted_target(clean, emitted) { return }
+    if !decoded_clean.is_empty() && has_emitted_target(decoded_clean, emitted) { return }
+    warnings.push("${route}: broken internal link ${lr.attr}=\"${raw}\"")
+}
+
+/// Scans rendered `(route, html)` pages against `emitted` output-relative paths and returns
+/// `"<route>: <reason>"` warnings for broken internal links, broken `#fragment` anchors,
+/// duplicate `id` attributes, `<img>` elements missing `alt`/`width`/`height`, and strict-CSP
+/// traps (inline executable `<script>` and `on*` event handler attributes).
+///
+/// When `base_path` is non-empty (and not `"/"`), only root-relative URLs under `base_path`
+/// are checked so cross-section links to sibling subpaths do not produce false positives.
+pub fn check_site_html(
+    pages: [(str, str)],
+    emitted: std.BTreeSet<str>,
+    base_path: str = "",
+) -> Vec<str> {
+    let warnings: Vec<str> = []
+    let scanned: Vec<ScannedPage> = Vec.with_capacity(pages.len())
+    let page_by_file: std.Map<str, u64> = std.Map.new()
+    for i in 0..pages.len() {
+        let (route, html) = pages[i]
+        let sp = scan_page_html(route, html, mut warnings)
+        page_by_file.insert(sp.out_rel.clone(), i)
+        scanned.push(move sp)
+    }
+    let base = normalize_base_path(base_path)
+    for i in 0..scanned.len() {
+        for j in 0..scanned[i].refs.len() {
+            check_page_ref(i, scanned[i].refs[j], scanned, page_by_file, emitted, base, mut warnings)
+        }
+    }
+    warnings
+}
+
+/// Appends a warning for each emitted `.wasm` file whose raw byte length exceeds `max_bytes`.
+priv fn check_wasm_budgets(tracked: [TrackedFile], max_bytes: u64, mut warnings: Vec<str>) {
+    for i in 0..tracked.len() {
+        let tf = tracked[i]
+        if tf.kind is .Wasm && tf.size.raw > max_bytes {
+            let rel = if tf.rel_url.starts_with("/") {
+                tf.rel_url[1u64..tf.rel_url.len()]
+            } else {
+                tf.rel_url
+            }
+            warnings.push("${rel}: wasm asset is ${tf.size.raw} bytes, exceeding max_wasm_bytes (${max_bytes})")
+        }
+    }
+}

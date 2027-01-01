@@ -1,0 +1,230 @@
+/// Unit tests for opt-in build-time HTML/link/a11y/CSP checks and `max_wasm_bytes`.
+namespace web.build
+
+priv fn has_warning(warnings: [str], needle: str) -> bool {
+    for i in 0..warnings.len() {
+        if warnings[i].contains(needle) { return true }
+    }
+    false
+}
+
+priv fn join_parts(parts: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        out.push_str(parts[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "check_html defaults to false and emits no HTML check warnings" {
+    provide { std.sys.MemFs } {
+        let s = Site.new("dist")
+        assert !s.check_html
+        assert s.max_wasm_bytes == 0u64
+        s.add_html("/", "<html><body><a href=\"/missing\">x</a><img src=\"/nope.png\"><script>alert(1)</script><div id=\"d\"></div><div id=\"d\" onclick=\"x()\"></div></body></html>")
+        let rep = s.build()?
+        assert rep.warnings.is_empty()
+    }
+}
+
+test "check_html passes clean site with valid links, assets, fragments, and non-executable scripts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("public/img")?
+        std.sys.write_text("public/img/logo.png", "png")?
+        std.sys.write_text("public/icons.svg", "<svg/>")?
+        std.sys.write_text("public/favicon.ico", "ico")?
+
+        let s = Site.new("dist")
+        s.origin = "https://example.com"
+        s.public_dir = "public"
+        s.check_html = true
+        let css = s.add_asset_bytes("app.css", std.bytes.of_str("body{}"))
+        let js = s.add_asset_bytes("app.js", std.bytes.of_str("export {}"))
+        let _ = s.add_island_bytes("counter", std.bytes.of_str("\0asm\x01\0\0\0"))
+        s.add_raw("llms.txt", "hello")
+
+        let home = join_parts([
+            "<!doctype html><html><head>",
+            "<title><script>not real</script><a href=\"/bad-title\">x</a></title>",
+            "<link rel=\"stylesheet\" href=\"${css}\">",
+            "<link rel=\"shortcut icon\" href=\"/favicon.ico\">",
+            "<link rel=\"modulepreload\" href=\"${js}\">",
+            "<link rel=\"canonical\" href=\"/not-checked-rel\">",
+            "<style>/* <img src=\"/bad-style.png\"> */</style>",
+            "<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>",
+            "<script type=\"application/json\">{\"ok\":true}</script>",
+            "<script type=\"application/speculationrules+json\">{\"prefetch\":[]}</script>",
+            "<script type=\"module\" src=\"${js}\"></script>",
+            "</head><body>",
+            "<!-- <a href=\"/bad-comment\">x</a><script>bad()</script><img src=\"/c.png\"> -->",
+            "<textarea><script>alert(1)</script><a href=\"/bad-ta\">x</a><img src=\"/t.png\"><div id=\"hero\"></div></textarea>",
+            "<h1 id=\"hero\">Hi</h1>",
+            "<h2 id=\"my section\">Sec</h2>",
+            "<div id=\"\"></div><span id=\"\"></span>",
+            "<a href=\"#\">top</a>",
+            "<a href=\"#hero\">self</a>",
+            "<a href=\"#my%20section\">encoded</a>",
+            "<a href=\"/about\">about</a>",
+            "<a href=\"/about/\">about slash</a>",
+            "<a href=\"/about.html\">about html</a>",
+            "<a href=\"/about/?a=1&amp;b=2#team\">about frag</a>",
+            "<a href=\"/about#caf%C3%A9\">about utf8 frag</a>",
+            "<a href=\"/404.html\">404</a>",
+            "<a href=\"/404\">404 bare</a>",
+            "<a href=\"/llms.txt\">raw</a>",
+            "<a href=\"/sitemap.xml\">sitemap</a>",
+            "<a href=\"/robots.txt\">robots</a>",
+            "<a href=\"/icons.svg#arrow\">svg frag</a>",
+            "<a href=\"//cdn.example.com/lib.js\">proto-rel</a>",
+            "<a href=\"https://example.org/x\">https</a>",
+            "<a href=\"http://example.org/x\">http</a>",
+            "<a href=\"mailto:hi@example.org\">mail</a>",
+            "<a href=\"tel:+15550100\">tel</a>",
+            "<a href=\"data:text/plain,hi\">data</a>",
+            "<a href=\"javascript:void(0)\">js</a>",
+            "<img src=\"/img/logo.png\" alt=\"\" width=\"32\" height=\"32\">",
+            "<img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" alt=\"dot\" width=\"1\" height=\"1\">",
+            "<div data-bw-island=\"counter\"></div>",
+            "</body></html>",
+        ])
+        s.add_html("/", home)
+        s.add_html("/about", "<html><body><h2 id=\"team\">Team</h2><h3 id=\"café\">Cafe</h3><a href=\"/#hero\">Home</a></body></html>")
+        s.add_html("/404.html", "<html><body><a href=\"/\">Home</a></body></html>")
+
+        let rep = s.build()?
+        assert rep.warnings.is_empty()
+    }
+}
+
+test "check_html flags broken internal links across a, link, script, img, and data-bw-src" {
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = emitted.insert("index.html")
+    let html = join_parts([
+        "<html><head>",
+        "<link rel=\"stylesheet\" href=\"/missing.css\">",
+        "<link rel=\"icon\" href=\"/missing.ico\">",
+        "<link rel=\"preload\" href=\"/missing.woff2\" as=\"font\">",
+        "<link rel=\"modulepreload\" href=\"/missing.mjs\">",
+        "<script src=\"/missing.js\"></script>",
+        "</head><body>",
+        "<a href=\"/nope?x=1#y\">nope</a>",
+        "<img src=\"/missing.png\" alt=\"pic\" width=\"10\" height=\"10\">",
+        "<div data-bw-island=\"x\" data-bw-src=\"/assets/missing.wasm\"></div>",
+        "</body></html>",
+    ])
+    let warnings = check_site_html([("/", html)], emitted)
+    assert warnings.len() == 8u64
+    assert has_warning(warnings, "/: broken internal link href=\"/missing.css\"")
+    assert has_warning(warnings, "/: broken internal link href=\"/missing.ico\"")
+    assert has_warning(warnings, "/: broken internal link href=\"/missing.woff2\"")
+    assert has_warning(warnings, "/: broken internal link href=\"/missing.mjs\"")
+    assert has_warning(warnings, "/: broken internal link src=\"/missing.js\"")
+    assert has_warning(warnings, "/: broken internal link href=\"/nope?x=1#y\"")
+    assert has_warning(warnings, "/: broken internal link src=\"/missing.png\"")
+    assert has_warning(warnings, "/: broken internal link data-bw-src=\"/assets/missing.wasm\"")
+}
+
+test "check_html scopes internal link checks to base_path without cross-section false positives" {
+    provide { std.sys.MemFs } {
+        let s = Site.for_subpath("dist", "/docs/web")
+        s.check_html = true
+        let css = s.add_asset_bytes("site.css", std.bytes.of_str("a{}"))
+        let _ = s.add_island_bytes("demo", std.bytes.of_str("\0asm\x01\0\0\0"))
+        let home = join_parts([
+            "<html><head><link rel=\"stylesheet\" href=\"${css}\"></head><body>",
+            "<h1 id=\"top\">Web</h1>",
+            "<a href=\"/\">root</a>",
+            "<a href=\"/docs/\">sibling docs</a>",
+            "<a href=\"/docs/web-other/\">prefix lookalike</a>",
+            "<a href=\"/docs/web#top\">self base</a>",
+            "<a href=\"/docs/web/\">self slash</a>",
+            "<a href=\"/docs/web/guide/#intro\">guide</a>",
+            "<a href=\"/docs/web/missing\">broken</a>",
+            "<div data-bw-island=\"demo\"></div>",
+            "</body></html>",
+        ])
+        s.add_html("/", home)
+        s.add_html("/guide", "<html><body><h2 id=\"intro\">Intro</h2></body></html>")
+
+        let rep = s.build()?
+        assert rep.warnings.len() == 1u64
+        assert rep.warnings[0u64] == "/: broken internal link href=\"/docs/web/missing\""
+    }
+}
+
+test "check_html flags broken same-page and cross-page fragments and duplicate ids" {
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+    let pages: [(str, str); 2] = [
+        ("/", "<div id=\"dup\"></div><p id=\"dup\"></p><span id=\"dup\"></span><a href=\"#gone\">x</a><a href=\"/docs/#nope\">y</a><a href=\"/docs/#ok%20id\">z</a>"),
+        ("/docs", "<h1 id=\"ok id\">OK</h1><a href=\"/#dup\">back</a>"),
+    ]
+    let warnings = check_site_html(pages, emitted)
+    assert warnings.len() == 3u64
+    assert has_warning(warnings, "/: duplicate id \"dup\"")
+    assert has_warning(warnings, "/: broken fragment \"#gone\" (no matching id on /)")
+    assert has_warning(warnings, "/: broken fragment \"#nope\" in \"/docs/#nope\" (no matching id on /docs)")
+}
+
+test "check_html flags img missing alt, width, or height while allowing empty alt" {
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = emitted.insert("a.png")
+    let html = join_parts([
+        "<img src=\"/a.png\">",
+        "<img src=\"/a.png\" alt=\"\" width=\"10\">",
+        "<img src=\"/a.png\" alt=\"\" height=\"10\">",
+        "<img src=\"/a.png\" alt=\"\" width=\"10\" height=\"10\">",
+    ])
+    let warnings = check_site_html([("/gallery", html)], emitted)
+    assert warnings.len() == 4u64
+    assert has_warning(warnings, "/gallery: <img src=\"/a.png\"> missing alt attribute")
+    assert has_warning(warnings, "/gallery: <img src=\"/a.png\"> missing width and height attributes")
+    assert has_warning(warnings, "/gallery: <img src=\"/a.png\"> missing height attribute")
+    assert has_warning(warnings, "/gallery: <img src=\"/a.png\"> missing width attribute")
+}
+
+test "check_html flags inline executable scripts and inline event handlers" {
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+    let html = join_parts([
+        "<script>a()</script>",
+        "<script type=\"\">b()</script>",
+        "<script type=\"module\">c()</script>",
+        "<script type=\"text/javascript\">d()</script>",
+        "<script type=\"application/javascript; charset=utf-8\">e()</script>",
+        "<script type=\"application/ld+json\">{}</script>",
+        "<script type=\"application/json\">{}</script>",
+        "<script type=\"application/speculationrules+json\">{}</script>",
+        "<button onclick=\"go()\">Go</button>",
+        "<BODY ONLOAD=\"init()\"></BODY>",
+        "<img src=\"https://example.com/x.png\" alt=\"x\" width=\"1\" height=\"1\" onError=\"f()\">",
+    ])
+    let warnings = check_site_html([("/csp", html)], emitted)
+    assert warnings.len() == 8u64
+    let script_count: u64 = 0u64
+    for i in 0..warnings.len() {
+        if warnings[i].contains("inline executable <script>") { script_count += 1u64 }
+    }
+    assert script_count == 5u64
+    assert has_warning(warnings, "/csp: inline event handler \"onclick\" on <button>")
+    assert has_warning(warnings, "/csp: inline event handler \"ONLOAD\" on <body>")
+    assert has_warning(warnings, "/csp: inline event handler \"onError\" on <img>")
+}
+
+test "max_wasm_bytes warns only when an emitted wasm asset exceeds the raw byte budget" {
+    provide { std.sys.MemFs } {
+        let s = Site.new("dist")
+        s.max_wasm_bytes = 8u64
+        let _ok = s.add_asset_bytes("small.wasm", std.bytes.of_str("12345678"))
+        let big_url = s.add_asset_bytes("big.wasm", std.bytes.of_str("123456789"))
+        let _js = s.add_asset_bytes("huge.js", std.bytes.of_str("12345678901234567890"))
+        s.add_raw("raw/extra.wasm", "0123456789")
+        s.add_html("/", "<html><body>ok</body></html>")
+
+        let rep = s.build()?
+        assert rep.warnings.len() == 2u64
+        let big_rel = big_url[1u64..big_url.len()]
+        assert has_warning(rep.warnings, "${big_rel}: wasm asset is 9 bytes, exceeding max_wasm_bytes (8)")
+        assert has_warning(rep.warnings, "raw/extra.wasm: wasm asset is 10 bytes, exceeding max_wasm_bytes (8)")
+        assert !has_warning(rep.warnings, "small.")
+        assert !has_warning(rep.warnings, "huge.")
+    }
+}
