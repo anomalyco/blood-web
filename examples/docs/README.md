@@ -50,7 +50,7 @@ Code comes from files that compile. Put `// docs:start card` and `// docs:end ca
 ```
 ````
 
-`api=pkg/web/query.blood#Query.load` prints a declaration from the framework's source instead. A Blood example with neither stops the build. End a line with `//!hl` to highlight it.
+`api=pkg/web/query.blood#Query.load` prints a declaration from the framework's source instead. A Blood example with neither stops the build, and so does a line of code over 86 characters, which wouldn't fit on a laptop. End a line with `//!hl` to highlight it.
 
 Never type a download size. Write `{{app-counter+boot}}` and keep the numbers in `site/sizes.blood`.
 

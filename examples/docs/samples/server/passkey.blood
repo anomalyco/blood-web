@@ -29,11 +29,13 @@ priv fn ask() -> http.Response
 /// POST /passkey/sign-in
 priv fn sign_in(req: http.Request) -> http.Response
     needs {
-        web.auth.Store, web.auth.PasskeyStore, crypto.Crypto, std.sys.Clock, std.sys.Random,
+        web.auth.Store, web.auth.PasskeyStore,
+        crypto.Crypto, std.sys.Clock, std.sys.Random,
     }
     fails { web.auth.Error }
 {
-    let answer = match web.http.decode_json_req<web.auth.AuthenticationResponse>(req) {
+    let got = web.http.decode_json_req<web.auth.AuthenticationResponse>(req)
+    let answer = match move got {
         .Ok(answer) => answer,
         .Err(refused) => return refused,
     }
@@ -55,19 +57,25 @@ priv struct Email { pub email: str }
 
 /// POST /passkey/new
 priv fn ask_new(req: http.Request) -> http.Response
-    needs { sql.Db, web.auth.Store, web.auth.PasskeyStore, std.sys.Clock, std.sys.Random }
+    needs {
+        sql.Db, web.auth.Store, web.auth.PasskeyStore, std.sys.Clock, std.sys.Random,
+    }
     fails { web.auth.Error }
 {
     let user = web.http.require(req)?
-    let row = sql"SELECT email FROM users WHERE id = ${user.user_id}".query_one<Email>() catch {
+    let find = sql"SELECT email FROM users WHERE id = ${user.user_id}"
+    let row = find.query_one<Email>() catch {
         e => fail samples.server.auth.broken("${e}"),
     }
     let person = web.auth.PasskeyUser {
-        id: user.user_id.clone(), name: row.email.clone(), display_name: row.email.clone(),
+        id: user.user_id.clone(),
+        name: row.email.clone(),
+        display_name: row.email.clone(),
     }
     let (seed, now) = (samples.server.auth.random(32)?, samples.server.auth.now_ms())
     try {
-        let (options, challenge) = web.auth.begin_registration(site(), person, seed, now)?
+        let (options, challenge) =
+            web.auth.begin_registration(site(), person, seed, now)?
         web.auth.PasskeyStore.put_challenge(challenge.to_stored())?
         http.Response.json(200, options)
     } catch { e => refuse(e) }

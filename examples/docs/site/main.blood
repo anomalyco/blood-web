@@ -70,11 +70,31 @@ priv fn load_pages(gs: [docs.Group], base: str) -> Vec<docs.Page>
     for g in gs {
         for slug in g.slugs {
             let text = markdown(slug, base)?
+            if long_line(text) is .Some(line) {
+                fail BuildError { why: "${slug}.md: this code is longer than ${CODE_WIDTH} characters: ${line}" }
+            }
             let page = docs.parse(slug, text) catch { e => fail bad_page(e) }
             out.push(move page)
         }
     }
     out
+}
+
+/// The longest line of code that shows in full on a laptop. Anything longer makes its block scroll.
+priv const CODE_WIDTH: u64 = 86
+
+priv fn long_line(markdown: str) -> Option<str> {
+    let in_code = false
+    for line in markdown.lines() {
+        if line.trim().starts_with("```") {
+            in_code = !in_code
+            continue
+        }
+        let n: u64 = 0
+        for _ in line.chars() { n += 1 }
+        if in_code && n > CODE_WIDTH { return .Some(line.trim()) }
+    }
+    .None
 }
 
 /// One file from `content/` with its code and sizes filled in and its links under `base`.
@@ -213,4 +233,12 @@ test "a base path is taken with or without its last slash" {
         let got: Option<str> = try clean_base(bad)
         assert got is .None
     }
+}
+
+test "only code has to fit on a line" {
+    let long = "Eighty-seven characters, which is one more than fits. This is what such a line is like."
+    let fits = long[1..].clone()
+    assert long_line(long) is .None
+    assert long_line("```text\n${fits}\n```\n") is .None
+    assert long_line("```text\n${long}\n```\n") is .Some(_)
 }
