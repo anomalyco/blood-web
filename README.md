@@ -81,12 +81,11 @@ Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **36,506 B** r
 - `pkg/web/http/` — HTTP server helpers (SSR bytes/gzip, precompressed `.br`/`.gz` static files, `serve_runtime` / `serve_runtime_prefix`, SSE, CSRF, `__Host-` session cookies, RPC, sync)
 - `pkg/web/dev/` — dev supervisor with WASM, CSS, and server hot reload
 - `pkg/web/build/` — static site builder (`Site`, defaulting to `blood-boot-prod.min.js`) and `rewrite_css_urls`
-- `js/` — dependency-free runtime, minified bundles, `test-v4.mjs`, `test-worker.mjs`, `test.mjs`, and `serve.mjs` (legacy v1 `blood-dom.js` remains on disk alongside `examples/blood-lang`)
+- `js/` — dependency-free runtime, minified bundles, `test-v4.mjs`, `test-worker.mjs`, `test.mjs`, and `serve.mjs`
 - `examples/`
   - `slots-counter/` (package `slots_counter`), `counter/`, `todo/` (package `todo_mini`), `crud/` — standalone islands and SPA examples
   - `landing/` — multi-page static site using Tiers 0, 1, and 2
   - `fullstack-todo/` — full-stack To-Do showcase (`todo`, `todo.ui`, `todo.wasm`, `todo.server`, `todo.dev`) with SQLite, SSE, springs, and HMR
-  - `blood-lang/` — legacy v1 site snapshot (35K LOC), intentionally excluded from `workspace.blood` pending archival or removal; the live site lives in `anomalyco/blood/site/`
 
 More: [landing-page migration guide](docs/migrating-a-landing-page.md) and the historical [original design note](docs/research.md).
 
