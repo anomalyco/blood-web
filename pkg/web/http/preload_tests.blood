@@ -24,10 +24,10 @@ test "preload_link_header emits styles, fonts with MIME and crossorigin, fetch p
     let got = preload_link_header(head, ["/assets/blood-boot-prod.abc123.js"])
     let want = "</a.css>; rel=preload; as=style, "
     want.push("<https://cdn.example.com/b.css?v=1>; rel=preload; as=style, ")
-    want.push("</fonts/mono.woff2>; rel=preload; as=font; type=font/woff2; crossorigin, ")
-    want.push("</fonts/sans.WOFF?v=2#latin>; rel=preload; as=font; type=font/woff; crossorigin, ")
-    want.push("</fonts/serif.ttf#x>; rel=preload; as=font; type=font/ttf; crossorigin, ")
-    want.push("</fonts/display.otf?rev=9>; rel=preload; as=font; type=font/otf; crossorigin, ")
+    want.push("</fonts/mono.woff2>; rel=preload; as=font; type=\"font/woff2\"; crossorigin, ")
+    want.push("</fonts/sans.WOFF?v=2#latin>; rel=preload; as=font; type=\"font/woff\"; crossorigin, ")
+    want.push("</fonts/serif.ttf#x>; rel=preload; as=font; type=\"font/ttf\"; crossorigin, ")
+    want.push("</fonts/display.otf?rev=9>; rel=preload; as=font; type=\"font/otf\"; crossorigin, ")
     want.push("</fonts/custom.bin?v=1>; rel=preload; as=font; crossorigin, ")
     want.push("</fonts/noext>; rel=preload; as=font; crossorigin, ")
     want.push("</assets/app.wasm>; rel=preload; as=fetch; crossorigin, ")
@@ -75,7 +75,7 @@ test "preload_link_header rejects header injection, whitespace, control bytes, a
         preload: "javascript:void(0)",
     }
     let got = preload_link_header(head, ["/bad>.js", "mailto:x@y", "/ok.js"])
-    assert got == "</ok.css>; rel=preload; as=style, </ok.woff2>; rel=preload; as=font; type=font/woff2; crossorigin, </ok.js>; rel=modulepreload"
+    assert got == "</ok.css>; rel=preload; as=style, </ok.woff2>; rel=preload; as=font; type=\"font/woff2\"; crossorigin, </ok.js>; rel=modulepreload"
 }
 
 test "preload_link_header deduplicates identical URLs preserving first occurrence" {
@@ -87,7 +87,7 @@ test "preload_link_header deduplicates identical URLs preserving first occurrenc
     let got = preload_link_header(head, ["/app.wasm", "/boot.js", "/boot.js", "/b.css"])
     let want = "</a.css>; rel=preload; as=style, "
     want.push("</b.css>; rel=preload; as=style, ")
-    want.push("</f.woff2>; rel=preload; as=font; type=font/woff2; crossorigin, ")
+    want.push("</f.woff2>; rel=preload; as=font; type=\"font/woff2\"; crossorigin, ")
     want.push("</app.wasm>; rel=preload; as=fetch; crossorigin, ")
     want.push("</boot.js>; rel=modulepreload")
     assert got == want
@@ -135,11 +135,30 @@ test "with_preload_links attaches Link when non-empty and preserves existing Lin
     let existing = http.Response.text(200u16, "ok")
         .with_header("Link", "</page.md>; rel=\"alternate\"; type=\"text/markdown\"")
     let merged = with_preload_links(move existing, head)
-    assert merged.header("Link") == .Some("</page.md>; rel=\"alternate\"; type=\"text/markdown\", </app.css>; rel=preload; as=style")
+    let want_headers = "Link: </page.md>; rel=\"alternate\"; type=\"text/markdown\"\r\n"
+    want_headers.push("Link: </app.css>; rel=preload; as=style\r\n")
+    assert merged.headers == want_headers
 
-    // Empty preload leaves existing Link untouched.
+    // Empty preload leaves existing Link headers untouched.
     let kept = with_preload_links(move merged, web.Head {})
-    assert kept.header("Link") == .Some("</page.md>; rel=\"alternate\"; type=\"text/markdown\", </app.css>; rel=preload; as=style")
+    assert kept.headers == want_headers
+}
+
+test "with_preload_links preserves all repeated existing Link headers" {
+    let existing = http.Response.text(200u16, "ok")
+        .with_added_header("Link", "</page.md>; rel=\"alternate\"; type=\"text/markdown\"")
+        .with_added_header("X-Other", "1")
+        .with_added_header("link", "</canonical>; rel=\"canonical\"")
+    let head = web.Head {
+        styles: ["/app.css"],
+        preload_fonts: ["/fonts/sans.woff2"],
+    }
+    let merged = with_preload_links(move existing, head, ["/boot.js"])
+    let want = "Link: </page.md>; rel=\"alternate\"; type=\"text/markdown\"\r\n"
+    want.push("X-Other: 1\r\n")
+    want.push("link: </canonical>; rel=\"canonical\"\r\n")
+    want.push("Link: </app.css>; rel=preload; as=style, </fonts/sans.woff2>; rel=preload; as=font; type=\"font/woff2\"; crossorigin, </boot.js>; rel=modulepreload\r\n")
+    assert merged.headers == want
 }
 
 test "auto_page attaches Link header only when link_preload is true and status is 200" {
@@ -171,7 +190,7 @@ test "auto_page attaches Link header only when link_preload is true and status i
     let tap = web.runtime.tap_url()
     let boot = web.runtime.boot_url("/assets", true)
     let want = "</assets/app.css>; rel=preload; as=style, "
-    want.push("</fonts/sans.woff2>; rel=preload; as=font; type=font/woff2; crossorigin, ")
+    want.push("</fonts/sans.woff2>; rel=preload; as=font; type=\"font/woff2\"; crossorigin, ")
     want.push("</assets/counter.wasm>; rel=preload; as=fetch; crossorigin, ")
     want.push("<${tap}>; rel=modulepreload, ")
     want.push("<${boot}>; rel=modulepreload")

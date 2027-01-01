@@ -69,7 +69,7 @@ priv fn push_link_entry(
 /// Emits entries in priority order, deduplicating identical URLs (first occurrence wins) and
 /// stopping at `options.max_links` (default `10`):
 /// - `head.styles`: `<url>; rel=preload; as=style`
-/// - `head.preload_fonts`: `<url>; rel=preload; as=font; type=<mime>; crossorigin` (omitting
+/// - `head.preload_fonts`: `<url>; rel=preload; as=font; type="<mime>"; crossorigin` (omitting
 ///   `type=` for extensions other than `.woff2`/`.woff`/`.ttf`/`.otf`; always keeping `crossorigin`)
 /// - `head.preload`: `<url>; rel=preload; as=fetch; crossorigin` (matching `web.Head` SSR output)
 /// - `scripts`: `<url>; rel=modulepreload`
@@ -97,7 +97,7 @@ pub fn preload_link_header(
         if mime.is_empty() {
             push_link_entry(mut out, mut seen, max_links, href, "rel=preload; as=font; crossorigin")
         } else {
-            let params = "rel=preload; as=font; type=${mime}; crossorigin"
+            let params = "rel=preload; as=font; type=\"${mime}\"; crossorigin"
             push_link_entry(mut out, mut seen, max_links, href, params)
         }
     }
@@ -113,8 +113,8 @@ pub fn preload_link_header(
     if seen.is_empty() { "" } else { std.text.from_utf8_lossy(out.view_of()) }
 }
 
-/// Attaches the `Link` header produced by `preload_link_header` to `resp` when non-empty.
-/// Preserves any existing `Link` header value by joining with `", "`.
+/// Appends the `Link` header produced by `preload_link_header` to `resp` when non-empty,
+/// preserving all existing (including repeated) `Link` headers via `with_added_header`.
 ///
 /// Only attach 103 Early Hints / preload `Link` headers on public, non-error responses when
 /// serving behind a CDN that caches and replays `103` hints before origin authorization.
@@ -126,10 +126,5 @@ pub fn with_preload_links(
 ) -> http.Response {
     let value = preload_link_header(head, scripts, options)
     if value.is_empty() { return resp }
-    let existing = (resp.header("Link") ?? "").trim()
-    if existing.is_empty() {
-        resp.with_header("Link", value)
-    } else {
-        resp.with_header("Link", "${existing}, ${value}")
-    }
+    resp.with_added_header("Link", value)
 }
