@@ -152,6 +152,84 @@ test "auto_page resolves missing data-bw-src by islands map and islands_prefix" 
     assert html.contains("<textarea><div data-bw-island=\"counter\"></textarea>")
 }
 
+test "auto_page deduplicates unhashed and query-suffixed runtime scripts in head.more" {
+    let head = web.Head {
+        title: "Dedup",
+        more: [
+            web.Head.Tag.script("/assets/blood-tap.min.js"),
+            web.Head.Tag.script("/assets/blood-boot-prod.min.js?v=1"),
+        ],
+    }
+    let resp = auto_page(head) { v =>
+        v.tap_button(.Copy { text: "hi" }) { v => v.text("Copy") }
+        v.div { v =>
+            v.attr("data-bw-island", "counter")
+            v.attr("data-bw-src", "/assets/counter.wasm")
+        }
+    }
+    let html = resp_text(resp)
+    assert count_substr(html, "<script") == 2u64
+    assert html.contains("/assets/blood-tap.min.js")
+    assert html.contains("/assets/blood-boot-prod.min.js?v=1")
+    assert !html.contains(web.runtime.tap_url())
+    assert !html.contains(web.runtime.boot_url())
+
+    // Also matches unminified, slots-pure, and differently hashed runtime basenames with fragments.
+    let head2 = web.Head {
+        title: "Dedup2",
+        more: [
+            web.Head.Tag.script("/cdn/blood-tap.0123456789ab.js#x"),
+            web.Head.Tag.script("/cdn/blood-boot-slots-pure.min.js?v=2#y"),
+        ],
+    }
+    let resp2 = auto_page(head2, dev: true) { v =>
+        v.tap_button(.Copy { text: "hi" }) { v => v.text("Copy") }
+        v.div { v => v.attr("data-bw-island", "counter") }
+    }
+    assert count_substr(resp_text(resp2), "<script") == 2u64
+
+    // Unrelated scripts do not suppress injection.
+    let head3 = web.Head {
+        title: "Other",
+        more: [web.Head.Tag.script("/assets/blood-tap-extra.js")],
+    }
+    let resp3 = auto_page(head3) { v =>
+        v.tap_button(.Copy { text: "hi" }) { v => v.text("Copy") }
+    }
+    assert resp_text(resp3).contains(web.runtime.tap_url())
+}
+
+test "auto_page decodes HTML entities in data-bw-island and rejects unsafe islands_prefix names" {
+    let mapped = PageOptions {
+        islands: [
+            ("a&b", "/assets/ab.wasm"),
+            ("q\"'<>", "/assets/ent.wasm"),
+        ],
+        islands_prefix: "/wasm",
+    }
+    let resp = auto_page(web.Head { title: "Entities" }, mapped) { v =>
+        v.div { v => v.attr("data-bw-island", "a&b") }
+        v.div { v => v.attr("data-bw-island", "a&amp;b") }
+        v.div { v => v.attr("data-bw-island", "q\"'<>") }
+        v.div { v => v.attr("data-bw-island", "ok_1-2.v3") }
+    }
+    let html = resp_text(resp)
+    assert html.contains("<div data-bw-island=\"a&amp;b\" data-bw-src=\"/assets/ab.wasm\"></div>")
+    // Single-pass decode: literal `a&amp;b` stays `a&amp;b`, does not match `a&b`, and is rejected by prefix.
+    assert html.contains("<div data-bw-island=\"a&amp;amp;b\"></div>")
+    assert html.contains("data-bw-src=\"/assets/ent.wasm\"")
+    assert html.contains("<div data-bw-island=\"ok_1-2.v3\" data-bw-src=\"/wasm/ok_1-2.v3.wasm\"></div>")
+
+    // Without an explicit islands entry, `a&b` and trailing-dot names are rejected by islands_prefix.
+    let prefix_only = auto_page(web.Head { title: "Prefix" }, islands_prefix: "/wasm") { v =>
+        v.div { v => v.attr("data-bw-island", "a&b") }
+        v.div { v => v.attr("data-bw-island", "bad.") }
+    }
+    let phtml = resp_text(prefix_only)
+    assert !phtml.contains("data-bw-src=")
+    assert decode_html_attr("x&apos;y&#39;z") == "x'y'z"
+}
+
 test "serve_assets serves embedded runtime bundles with prod and dev Cache-Control" {
     provide { std.sys.MemFs } {
         let nm = web.runtime.BOOT_PROD_HASHED_NAME

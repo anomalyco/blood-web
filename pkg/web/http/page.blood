@@ -83,13 +83,53 @@ priv fn normalize_url_prefix(prefix: str) -> str {
     }
 }
 
-priv fn head_has_script_src(head: web.Head, src: str) -> bool {
+priv fn url_basename(src: str) -> str {
+    let s = src.trim()
+    let end = s.len()
+    for i in 0..end {
+        let b = s.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let start: u64 = 0u64
+    for i in 0..end {
+        if s.byte(i) == '/' { start = i + 1u64 }
+    }
+    s[start..end].clone()
+}
+
+priv fn is_bundle_basename(base: str, stem: str) -> bool {
+    let sl = stem.len()
+    if base.len() < sl + 3u64 || !at_bytes(base, 0u64, stem) || base.byte(sl) != '.' {
+        return false
+    }
+    let rest = base[(sl + 1u64)..base.len()]
+    if rest == "js" || rest == "min.js" { return true }
+    if rest.len() > 3u64 && at_bytes(rest, rest.len() - 3u64, ".js") {
+        return is_hex_token(rest[0u64..(rest.len() - 3u64)])
+    }
+    false
+}
+
+priv fn head_has_runtime_script(head: web.Head, exact_url: str, is_boot: bool) -> bool {
     for i in 0..head.more.len() {
         let t = head.more[i]
         if !web.eq_ci(t.kind, "script") { continue }
         for j in 0..t.attrs.len() {
             let (k, v) = t.attrs[j]
-            if web.eq_ci(k, "src") && v == src { return true }
+            if !web.eq_ci(k, "src") { continue }
+            if v == exact_url { return true }
+            let base = url_basename(v)
+            let matched = if is_boot {
+                is_bundle_basename(base, "blood-boot")
+                    || is_bundle_basename(base, "blood-boot-prod")
+                    || is_bundle_basename(base, "blood-boot-slots-pure")
+            } else {
+                is_bundle_basename(base, "blood-tap")
+            }
+            if matched { return true }
         }
     }
     false
@@ -213,6 +253,47 @@ priv fn push_module_script(mut out: std.bytes.Bytes, src: str) {
     out.push_str("\"></script>")
 }
 
+/// Returns `true` when `name` matches `[A-Za-z0-9._-]+` with no traversal, leading/trailing dot,
+/// or reserved Windows DOS device name.
+priv fn is_safe_island_name(name: str) -> bool {
+    if !is_safe_asset_name(name) || is_dos_device_name(name) { return false }
+    if name.byte(name.len() - 1u64) == '.' { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Decodes the basic HTML attribute character references (`&amp;`, `&quot;`, `&#39;`, `&apos;`,
+/// `&lt;`, `&gt;`) in a single pass so escaped `data-bw-island` values match registered names.
+priv fn decode_html_attr(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == '&' {
+            if at_bytes(raw, i, "&amp;") { out.push_byte('&'); i += 5u64 }
+            else if at_bytes(raw, i, "&quot;") { out.push_byte('"'); i += 6u64 }
+            else if at_bytes(raw, i, "&#39;") { out.push_byte('\''); i += 5u64 }
+            else if at_bytes(raw, i, "&apos;") { out.push_byte('\''); i += 6u64 }
+            else if at_bytes(raw, i, "&lt;") { out.push_byte('<'); i += 4u64 }
+            else if at_bytes(raw, i, "&gt;") { out.push_byte('>'); i += 4u64 }
+            else { out.push_byte('&'); i += 1u64 }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn lookup_island_src(name: str, islands: [(str, str)], islands_prefix: str) -> Option<str> {
     if name.is_empty() { return .None }
     for i in 0..islands.len() {
@@ -221,7 +302,7 @@ priv fn lookup_island_src(name: str, islands: [(str, str)], islands_prefix: str)
             return if is_safe_asset_url(url) { .Some(url.clone()) } else { .None }
         }
     }
-    if !islands_prefix.is_empty() && is_safe_asset_name(name) && !is_dos_device_name(name) {
+    if !islands_prefix.is_empty() && is_safe_island_name(name) {
         let url = join_url_prefix(islands_prefix, "${name}.wasm")
         if is_safe_asset_url(url) { return .Some(url) }
     }
@@ -304,7 +385,8 @@ priv fn resolve_island_srcs(
         }
         if i < n && html.byte(i) == '>' {
             if !island_name.is_empty() && !has_src {
-                if lookup_island_src(island_name, islands, islands_prefix) is .Some(src) {
+                let decoded_name = decode_html_attr(island_name)
+                if lookup_island_src(decoded_name, islands, islands_prefix) is .Some(src) {
                     let ins = if i > ts && html.byte(i - 1u64) == '/' { i - 1u64 } else { i }
                     if !changed {
                         out = std.bytes.Bytes.with_capacity(n + src.len() + 64u64)
@@ -360,8 +442,8 @@ pub fn auto_page(
 
     let tap_url = if need_tap { web.runtime.tap_url(options.assets_prefix) } else { "" }
     let boot_url = if need_boot { web.runtime.boot_url(options.assets_prefix, !options.dev) } else { "" }
-    let want_tap = need_tap && is_safe_asset_url(tap_url) && !head_has_script_src(head, tap_url)
-    let want_boot = need_boot && is_safe_asset_url(boot_url) && !head_has_script_src(head, boot_url)
+    let want_tap = need_tap && is_safe_asset_url(tap_url) && !head_has_runtime_script(head, tap_url, false)
+    let want_boot = need_boot && is_safe_asset_url(boot_url) && !head_has_runtime_script(head, boot_url, true)
     let want_islands = rendered.island_count > 0u64
         && (!options.islands.is_empty() || !options.islands_prefix.is_empty())
 
