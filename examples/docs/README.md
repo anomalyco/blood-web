@@ -37,7 +37,7 @@ Every link, script and search result then starts with `/docs/web`, and the sideb
 | `content/` | The pages, in Markdown |
 | `samples/`, `demos/`, `tutorial/` | The code those pages show |
 | `site/` | This site: navigation, diagrams, download sizes and styles |
-| `../../pkg/web/docs/` | The reusable docs generator (`web.docs`): parser, highlighter, page layout, search index and default stylesheet |
+| `../../pkg/web/docs/` | The reusable docs generator (`web.docs`): parser, highlighter, page layout, search index, default stylesheet and the shared animated diagram kit (`web.docs.diagram`, in `diagram/`) |
 | `../../pkg/web/docs/search/` | The reusable search palette island (`web.docs.search`) |
 
 ## Write a page
@@ -58,7 +58,7 @@ Never type a download size. Write `{{app-counter+boot}}` and keep the numbers in
 
 ## Draw a diagram
 
-A diagram is a Blood function that draws SVG and returns a `Film`, its timeline in milliseconds. The build turns the timeline into CSS, so a moving diagram needs no script.
+A diagram is a Blood function that draws SVG with `web.docs.diagram` and returns a `web.docs.diagram.Film`, its timeline in milliseconds. The build turns the timeline into CSS and appends `web.docs.diagram.figures_stylesheet()`, so a moving diagram needs no script.
 
 1. Add `site/diagrams/<name>.blood`. `stage` draws it twice: 694 units wide for a column of text and 324 for a phone.
 2. Add it to `diagram` in `site/diagrams.blood`.
