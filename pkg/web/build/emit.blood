@@ -333,6 +333,7 @@ priv fn write_site_into(
 
     // 4. Write pages (injecting hashed runtime scripts and route-island preloads only where used).
     let reports: Vec<PageReport> = []
+    let built_pages: Vec<(str, str)> = if s.check_html { Vec.with_capacity(s.pages.len()) } else { [] }
     for i in 0..s.pages.len() {
         let p = s.pages[i]
         let include_tap = p.has_tap && rt.tap_emitted
@@ -390,6 +391,9 @@ priv fn write_site_into(
             wasm: p_wasm,
             island_count: p.island_count,
         })
+        if s.check_html {
+            built_pages.push((p.route.clone(), move html))
+        }
     }
 
     // 5. Write raw files.
@@ -468,6 +472,17 @@ priv fn write_site_into(
             let _ = emitted.insert("build-manifest.json")
         } else {
             external_manifest = man
+        }
+    }
+
+    // 6b. Opt-in Wasm byte budget and post-injection HTML/link/a11y/CSP checks.
+    if s.max_wasm_bytes > 0u64 {
+        check_wasm_budgets(tracked, s.max_wasm_bytes, mut warnings)
+    }
+    if s.check_html {
+        let html_warnings = check_site_html(built_pages, emitted, s.base_path)
+        for i in 0..html_warnings.len() {
+            warnings.push(html_warnings[i].clone())
         }
     }
 

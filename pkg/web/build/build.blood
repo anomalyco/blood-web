@@ -165,6 +165,16 @@ pub struct Site {
     /// Extra URLPattern strings excluded from `speculation-rules.json` in addition to the built-in
     /// `"/api/*"`, `"/auth/*"`, and `"/logout*"` exclusions.
     pub prefetch_exclude: Vec<str>
+    /// When `true` (default `false`), scans every built HTML page (after island `data-bw-src` and
+    /// runtime script injection) for broken internal links, broken `#fragment` anchors, duplicate
+    /// `id` attributes, `<img>` elements missing `alt`/`width`/`height`, and strict-CSP traps
+    /// (inline executable `<script>` and `on*` event handler attributes), appending
+    /// `"<route>: <reason>"` entries to `Report.warnings`.
+    pub check_html: bool
+    /// Optional raw byte budget per emitted `.wasm` asset (default `0`, disabled). When `> 0`,
+    /// appends a warning to `Report.warnings` for any emitted `.wasm` file whose raw byte length
+    /// exceeds `max_wasm_bytes`.
+    pub max_wasm_bytes: u64
     priv assets: Vec<AssetEntry>
     priv pages: Vec<PageEntry>
     priv raws: Vec<RawEntry>
@@ -194,6 +204,8 @@ pub fn Site.new(out_dir: str) -> Site {
         manifest_path: "",
         prefetch: false,
         prefetch_exclude: [],
+        check_html: false,
+        max_wasm_bytes: 0u64,
         assets: [],
         pages: [],
         raws: [],
