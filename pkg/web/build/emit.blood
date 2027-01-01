@@ -169,6 +169,61 @@ priv fn collect_tracked_user_files(s: Site, mut tracked: Vec<TrackedFile>) -> (B
     (user_js, wasm)
 }
 
+priv fn resolve_island_url(
+    mut s: Site,
+    flavor: std.path.PathFlavor,
+    route: str,
+    name: str,
+    mut warnings: Vec<str>,
+) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.islands.get_cloned_str(name) is .Some(url) {
+        return .Some(url)
+    }
+    if !s.islands_dir.is_empty() {
+        if !is_safe_island_name(name) {
+            warnings.push("${route}: island \"${name}\" has no data-bw-src and is not a safe island name for islands_dir lookup")
+            return .None
+        }
+        let dir = std.path.trim_dir_in(flavor, s.islands_dir)
+        let file = "${name}.wasm"
+        let path = std.path.join_in(flavor, dir, file)
+        if std.sys.Fs.exists(path)? {
+            let bytes = std.sys.Fs.read(path)?
+            return .Some(s.add_island_bytes(name, move bytes, file))
+        }
+    }
+    warnings.push("${route}: island \"${name}\" has no data-bw-src and no matching .wasm was registered")
+    .None
+}
+
+/// Fills in missing `data-bw-src` attributes on Tier 2 pages when `Site.add_island*` or
+/// `Site.islands_dir` is configured. Leaves pages untouched (and emits no warnings) when neither
+/// is configured, preserving callers that manage `data-bw-src` externally or omit it in tests.
+priv fn resolve_page_islands(
+    mut s: Site,
+    flavor: std.path.PathFlavor,
+    mut warnings: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.islands.is_empty() && s.islands_dir.is_empty() { return }
+    for i in 0..s.pages.len() {
+        if s.pages[i].island_count == 0u64 { continue }
+        let slots = scan_island_slots(s.pages[i].html)
+        if slots.is_empty() { continue }
+        let route = s.pages[i].route.clone()
+        let edits: Vec<(u64, str)> = []
+        for j in 0..slots.len() {
+            let slot = slots[j]
+            if resolve_island_url(mut s, flavor, route, slot.name, mut warnings)? is .Some(url) {
+                edits.push((slot.insert_at, move url))
+            }
+        }
+        if !edits.is_empty() {
+            let next = inject_island_srcs(s.pages[i].html, edits)
+            s.pages[i].html = move next
+        }
+    }
+}
+
 priv fn write_site_into(
     mut s: Site,
     flavor: std.path.PathFlavor,
@@ -187,6 +242,15 @@ priv fn write_site_into(
         let ctx = CopyContext { flavor, base_path: s.base_path.clone() }
         copied = copy_dir_recursive(ctx, s.public_dir, write_dir, "", mut tracked, mut emitted)?
     }
+
+    let warnings: Vec<str> = []
+    for i in 0..s.page_warnings.len() {
+        warnings.push(s.page_warnings[i].clone())
+    }
+
+    // Resolve `data-bw-island` tags missing `data-bw-src` before tracking/writing assets so
+    // bundles auto-discovered from `islands_dir` are hashed, emitted, and counted in `Report.wasm`.
+    resolve_page_islands(mut s, flavor, mut warnings)?
 
     let (user_js_total, wasm_total) = collect_tracked_user_files(s, mut tracked)
 
@@ -219,11 +283,6 @@ priv fn write_site_into(
             page_boot_files.push("")
             page_preloads.push("")
         }
-    }
-
-    let warnings: Vec<str> = []
-    for i in 0..s.page_warnings.len() {
-        warnings.push(s.page_warnings[i].clone())
     }
 
     let rt = emit_runtimes(mut s, needs_tap, page_boot_files, mut warnings)?
