@@ -135,10 +135,6 @@ priv const TOKENS_CSS: str = r##"@layer bw-ui.tokens {
 priv const BASE_CSS: str = r##"@layer bw-ui.base {
   html {
     scrollbar-gutter: stable;
-    overflow-x: clip;
-  }
-  body {
-    overflow-x: clip;
   }
   :where(a, button, input, select, textarea, summary, [role="tab"]) {
     touch-action: manipulation;
@@ -544,8 +540,10 @@ pub fn base_css() -> str {
 }
 
 /// Returns opt-in `@layer bw-ui.base` CSS for zero-JS cross-document View Transitions,
-/// gated on `prefers-reduced-motion: no-preference` with `pointer-events: none` so clicks
-/// during a transition are never swallowed. Kept separate from `stylesheet()` for embedded apps.
+/// gated on `prefers-reduced-motion: no-preference`. Sets `pointer-events: none` so the
+/// view-transition overlay pseudo-elements do not intercept clicks (captured elements remain
+/// excluded from hit-testing per CSS View Transitions L2). Kept separate from `stylesheet()`
+/// for embedded apps.
 pub fn view_transitions_css() -> str {
     VIEW_TRANSITIONS_CSS.clone()
 }

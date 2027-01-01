@@ -148,7 +148,7 @@ test "tokens and stylesheet are layered, non-empty, and brace-balanced" {
     assert css.contains(".bw-toast")
     assert css.contains(".bw-toast-region__lane")
     assert css.contains("scrollbar-gutter: stable;")
-    assert css.contains("overflow-x: clip;")
+    assert !css.contains("overflow-x: clip")
     assert !css.contains("overflow-x: hidden")
     assert css.contains("touch-action: manipulation;")
     assert css.contains("@media (pointer: coarse)")
