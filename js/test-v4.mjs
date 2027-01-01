@@ -2843,9 +2843,11 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     return node;
   };
   let withAppend = true;
+  let selCollapsed = true;
   globalThis.document = {
     createElement: (tag) => ({ nodeType: 1, tagName: tag.toUpperCase(), parentNode: null, childNodes: [] }),
     createTextNode: (s) => mkText(s, withAppend),
+    getSelection: () => ({ isCollapsed: selCollapsed }),
   };
   try {
     const mkRoot = () => ({
@@ -2880,24 +2882,32 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.deepEqual(tn.sets, ["hello"]);
     assert.deepEqual(tn.appends, []);
 
-    // Prefix growth preserves selection via appendData.
+    // Prefix growth with NO active selection uses fast nodeValue setter (avoids Blink appendData cost).
+    selCollapsed = true;
+    step("hello!", 3);
+    assert.equal(tn.nodeValue, "hello!");
+    assert.deepEqual(tn.appends, []);
+    assert.deepEqual(tn.sets, ["hello", "hello!"]);
+
+    // Prefix growth WITH an active non-collapsed selection preserves selection via appendData.
+    selCollapsed = false;
     tn.selection = [0, 5];
-    step("hello world", 3);
-    assert.equal(tn.nodeValue, "hello world");
+    step("hello! world", 4);
+    assert.equal(tn.nodeValue, "hello! world");
     assert.deepEqual(tn.appends, [" world"]);
-    assert.deepEqual(tn.sets, ["hello"]);
+    assert.deepEqual(tn.sets, ["hello", "hello!"]);
     assert.deepEqual(tn.selection, [0, 5]);
 
     // Identical text is a no-op.
-    step("hello world", 4);
+    step("hello! world", 5);
     assert.deepEqual(tn.appends, [" world"]);
-    assert.deepEqual(tn.sets, ["hello"]);
+    assert.deepEqual(tn.sets, ["hello", "hello!"]);
 
     // Shrink and replace fall back to nodeValue setter.
-    step("hello", 5);
-    step("bye", 6);
+    step("hello", 6);
+    step("bye", 7);
     assert.equal(tn.nodeValue, "bye");
-    assert.deepEqual(tn.sets, ["hello", "hello", "bye"]);
+    assert.deepEqual(tn.sets, ["hello", "hello!", "hello", "bye"]);
     assert.equal(tn.selection, null);
     inst.unmount();
 
@@ -3913,8 +3923,9 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
             memory,
             blood_alloc(cap) { const p = bump; bump += (cap + 15) & ~15; return p; },
             blood_free() {},
-            bw_call(op, _h, _id, ptr, len) {
+            bw_call(op, _h, _id, ptr, len, outPtr) {
               if (op === 0) return 1n;
+              if (op === 8) { new Uint8Array(memory.buffer)[outPtr] = 0; return 1n; }
               if (op === 2) hmrEvents.push(new Uint8Array(memory.buffer, ptr, len).slice());
               return 0n;
             },
@@ -3922,7 +3933,31 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
         };
       };
       try {
-        await inst.swap("/s2-hmr.wasm");
+        const prevInst = WebAssembly.instantiate;
+        let closedUnsupported = false;
+        WebAssembly.instantiate = async () => {
+          const memory = new WebAssembly.Memory({ initial: 1 });
+          let bump = 256;
+          return {
+            exports: {
+              memory,
+              blood_alloc(cap) { const p = bump; bump += (cap + 15) & ~15; return p; },
+              blood_free() {},
+              bw_call(op) {
+                if (op === 0) return 1n;
+                if (op === 9) closedUnsupported = true;
+                return 0n; // empty HOST_RESTORE (dispatch_prod)
+              },
+            },
+          };
+        };
+        const unsup = await inst.swap("/s2-prod.wasm");
+        assert.equal(unsup.reload, true);
+        assert.equal(unsup.status, 3);
+        assert.equal(closedUnsupported, true);
+        WebAssembly.instantiate = prevInst;
+        const okSwap = await inst.swap("/s2-hmr.wasm");
+        assert.equal(okSwap.status, 0);
       } finally {
         globalThis.fetch = origFetch;
         WebAssembly.instantiate = origInst;
