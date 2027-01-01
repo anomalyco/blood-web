@@ -1709,7 +1709,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   assert.equal(prodCode.includes("data-bw-key"), true, "prod bundle must keep data-bw-key wake");
   for (const tok of [
     "blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet",
-    "__bwReplayed", "data-bw-key", "defaultValue", "defaultChecked", "defaultSelected",
+    "__bwReplayed", "__bwRestoredFocus", "data-bw-key", "defaultValue", "defaultChecked", "defaultSelected",
     "setSelectionRange", "preventScroll", "input,textarea,select",
   ]) {
     assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
@@ -8261,8 +8261,11 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       this.listeners = new Map();
       this.focusCalls = [];
       this.selCalls = [];
+      this.id = attrs.id != null ? String(attrs.id) : "";
+      this.name = attrs.name != null ? String(attrs.name) : "";
+      this.disabled = Boolean(attrs.disabled);
       if (this.tagName === "INPUT" || this.tagName === "TEXTAREA") {
-        this.defaultValue = attrs.value ?? "";
+        this.defaultValue = attrs.value != null ? String(attrs.value) : "";
         this.value = this.defaultValue;
         this.selectionStart = 0;
         this.selectionEnd = 0;
@@ -8272,14 +8275,45 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
         this.type = String(attrs.type || "text").toLowerCase();
         this.defaultChecked = Boolean(attrs.checked);
         this.checked = this.defaultChecked;
+        this._sanitizeInput();
       }
       if (this.tagName === "SELECT") {
         this.options = [];
         this.value = "";
         this.multiple = Boolean(attrs.multiple);
+        this.size = attrs.size != null ? Number(attrs.size) : 0;
+      }
+      if (this.tagName === "OPTION") {
+        this.value = attrs.value != null ? String(attrs.value) : "";
+        this.defaultSelected = Boolean(attrs.selected);
+        this.selected = this.defaultSelected;
       }
     }
+    get parentElement() { return this.parentNode; }
     get firstChild() { return this.childNodes[0] || null; }
+    _sanitizeInput() {
+      if (this.tagName !== "INPUT") return;
+      if (this.type === "color") {
+        this.value = /^#[0-9a-f]{6}$/i.test(this.value) ? this.value.toLowerCase() : "#000000";
+      } else if (this.type === "range") {
+        const minAttr = this.getAttribute("min");
+        const maxAttr = this.getAttribute("max");
+        const stepAttr = this.getAttribute("step");
+        const min = minAttr != null && minAttr !== "" && !Number.isNaN(Number(minAttr)) ? Number(minAttr) : 0;
+        const rawMax = maxAttr != null && maxAttr !== "" && !Number.isNaN(Number(maxAttr)) ? Number(maxAttr) : 100;
+        const max = Math.max(min, rawMax);
+        const step = stepAttr === "any" ? null : (stepAttr != null && Number(stepAttr) > 0 ? Number(stepAttr) : 1);
+        const raw = this.value;
+        let n = raw !== "" && !Number.isNaN(Number(raw)) ? Number(raw) : min + (max - min) / 2;
+        if (n < min) n = min;
+        if (n > max) n = max;
+        if (step !== null) {
+          const snapped = min + Math.floor((n - min) / step + 0.5) * step;
+          n = snapped <= max ? snapped : min + Math.floor((max - min) / step) * step;
+        }
+        this.value = String(n);
+      }
+    }
     set textContent(v) {
       if (v === "") {
         const detach = (n) => {
@@ -8290,12 +8324,32 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
         this.childNodes = [];
       }
     }
-    appendChild(c) { c.parentNode = this; c.isConnected = true; this.childNodes.push(c); return c; }
+    appendChild(c) {
+      c.parentNode = this;
+      c.isConnected = true;
+      this.childNodes.push(c);
+      if (this.tagName === "SELECT" && c.tagName === "OPTION") this.options.push(c);
+      return c;
+    }
     getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
     hasAttribute(k) { return this.attrs.has(k); }
     setAttribute(k, v) {
-      this.attrs.set(k, String(v));
-      if (this.tagName === "INPUT" && k === "type") this.type = String(v).toLowerCase();
+      const s = String(v);
+      this.attrs.set(k, s);
+      if (k === "id") this.id = s;
+      else if (k === "name") this.name = s;
+      else if (k === "disabled") this.disabled = true;
+      if (this.tagName === "INPUT") {
+        if (k === "type") { this.type = s.toLowerCase(); this._sanitizeInput(); }
+        else if (k === "value") { this.defaultValue = s; this.value = s; this._sanitizeInput(); }
+        else if (k === "min" || k === "max" || k === "step") this._sanitizeInput();
+      } else if (this.tagName === "SELECT") {
+        if (k === "multiple") this.multiple = true;
+        else if (k === "size") this.size = Number(s) || 0;
+      } else if (this.tagName === "OPTION") {
+        if (k === "value") this.value = s;
+        else if (k === "selected") { this.defaultSelected = true; this.selected = true; }
+      }
     }
     removeAttribute(k) { this.attrs.delete(k); }
     querySelectorAll(sel) {
@@ -8312,7 +8366,9 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
     }
     focus(opts) {
       this.focusCalls.push(opts);
+      const prev = globalThis.document?.activeElement;
       if (globalThis.document) globalThis.document.activeElement = this;
+      if (prev !== this) this.dispatchEvent({ type: "focusin", bubbles: true, cancelable: false });
     }
     setSelectionRange(s, e, d) {
       this.selCalls.push([s, e, d]);
@@ -8742,7 +8798,316 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.equal(root.listeners.size, 0);
     }
 
-    // 45i. blood-boot-slots-pure.min.js stays 18,531 B raw with zero replay/dirty-sync code.
+    // 45i. P1-1: remount identity check skips restoring dirty value or focus when id, name, type, or select.multiple differs.
+    {
+      const root = new FNode("div", { "data-bw-island": "ident", "data-bw-src": nextSrc("i") });
+      const ok = root.appendChild(new FNode("input", { type: "text", id: "q", name: "q" }));
+      const diffId = root.appendChild(new FNode("input", { type: "text", id: "a", name: "x" }));
+      const diffName = root.appendChild(new FNode("input", { type: "text", id: "b", name: "old" }));
+      const diffSel = root.appendChild(new FNode("select", { id: "s", name: "s" }));
+      diffSel.appendChild(new FNode("option", { value: "1", selected: true }));
+      diffSel.appendChild(new FNode("option", { value: "2" }));
+      diffSel.options[0].selected = false;
+      diffSel.options[1].selected = true;
+      diffSel.value = "2";
+      root.appendChild(new FNode("span")); // mismatch trigger
+
+      ok.value = "keep";
+      diffId.value = "drop-id";
+      diffName.value = "drop-name";
+      fakeDoc.activeElement = diffName; // focus on control whose name changes -> must NOT refocus replacement
+
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push([e.target.id, e.target.value]));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          o.adoptEl(1, 0, 0, "input");
+          o.adoptEl(2, 0, 1, "input");
+          o.adoptEl(3, 0, 2, "input");
+          o.adoptEl(4, 0, 3, "select");
+          o.adoptEl(5, 0, 4, "p");
+        }),
+        remount: encPatch(2, (o) => {
+          o.clearRoot();
+          o.createEl(1, "input"); o.setAttr(1, "type", "text"); o.setAttr(1, "id", "q"); o.setAttr(1, "name", "q"); o.append(0, 1);
+          o.createEl(2, "input"); o.setAttr(2, "type", "text"); o.setAttr(2, "id", "a2"); o.setAttr(2, "name", "x"); o.append(0, 2);
+          o.createEl(3, "input"); o.setAttr(3, "type", "text"); o.setAttr(3, "id", "b"); o.setAttr(3, "name", "new"); o.append(0, 3);
+          o.createEl(4, "select"); o.setAttr(4, "id", "s"); o.setAttr(4, "name", "s"); o.setAttr(4, "multiple", "");
+          o.createEl(6, "option"); o.setAttr(6, "value", "1"); o.append(4, 6);
+          o.createEl(7, "option"); o.setAttr(7, "value", "2"); o.append(4, 7);
+          o.append(0, 4);
+          o.createEl(5, "p"); o.append(0, 5);
+        }),
+      });
+      await bootIsland(root);
+      const [nOk, nId, nName, nSel] = root.childNodes;
+      assert.equal(nOk.value, "keep");
+      assert.equal(nId.value, "", "must skip restore when id differs");
+      assert.equal(nName.value, "", "must skip restore when name differs");
+      assert.equal(nName.focusCalls.length, 0, "must skip focus restore when name differs");
+      assert.equal(nSel.options[1].selected, false, "must skip select restore when multiple differs");
+      assert.deepEqual(seen, [["q", "keep"]]);
+      fakeDoc.activeElement = null;
+    }
+
+    // 45j. P1-2: browser-normalized initial defaults for <select>, <input type="color">, and <input type="range">.
+    {
+      const root = new FNode("div", { "data-bw-island": "defaults", "data-bw-src": nextSrc("j") });
+      // Single-select without defaultSelected: browser implicitly selects first non-disabled option.
+      const sImplicitClean = root.appendChild(new FNode("select"));
+      sImplicitClean.options = [
+        { value: "d1", disabled: true, selected: false, defaultSelected: false },
+        { value: "d2", parentElement: { tagName: "OPTGROUP", disabled: true }, selected: false, defaultSelected: false },
+        { value: "ok", selected: true, defaultSelected: false },
+        { value: "other", selected: false, defaultSelected: false },
+      ];
+      sImplicitClean.value = "ok";
+
+      // Disabled <select> itself must NOT mark its own first option as disabled.
+      const sDisabledClean = root.appendChild(new FNode("select", { disabled: true }));
+      sDisabledClean.options = [
+        { value: "a", parentElement: sDisabledClean, selected: true, defaultSelected: false },
+        { value: "b", parentElement: sDisabledClean, selected: false, defaultSelected: false },
+      ];
+      sDisabledClean.value = "a";
+
+      // Single-select without defaultSelected where user picked the second enabled option -> dirty!
+      const sImplicitDirty = root.appendChild(new FNode("select"));
+      sImplicitDirty.options = [
+        { value: "a", selected: false, defaultSelected: false },
+        { value: "b", selected: true, defaultSelected: false },
+      ];
+      sImplicitDirty.value = "b";
+
+      // Single-select with multiple defaultSelected options: browser picks the LAST one.
+      const sLastDefClean = root.appendChild(new FNode("select"));
+      sLastDefClean.options = [
+        { value: "a", selected: false, defaultSelected: true },
+        { value: "b", selected: true, defaultSelected: true },
+      ];
+      sLastDefClean.value = "b";
+
+      const sLastDefDirty = root.appendChild(new FNode("select"));
+      sLastDefDirty.options = [
+        { value: "a", selected: true, defaultSelected: true },
+        { value: "b", selected: false, defaultSelected: true },
+      ];
+      sLastDefDirty.value = "a";
+
+      // Listbox (size > 1) and multiple compare every option against defaultSelected (no implicit first).
+      const sSizeDirty = root.appendChild(new FNode("select", { size: 3 }));
+      sSizeDirty.options = [
+        { value: "a", selected: true, defaultSelected: false },
+        { value: "b", selected: false, defaultSelected: false },
+      ];
+      sSizeDirty.value = "a";
+
+      // Color: unset -> "#000000", uppercase -> lowercased, changed -> dirty.
+      const cDefault = root.appendChild(new FNode("input", { type: "color" }));
+      assert.equal(cDefault.defaultValue, "");
+      assert.equal(cDefault.value, "#000000");
+      const cUpper = root.appendChild(new FNode("input", { type: "color", value: "#FF00AA" }));
+      assert.equal(cUpper.value, "#ff00aa");
+      const cDirty = root.appendChild(new FNode("input", { type: "color" }));
+      cDirty.value = "#123456";
+
+      // Range: unset -> "50", min=10 max=20 step=2 -> "16" (not clamped 20!), out-of-range value -> clamped, changed -> dirty.
+      const rDefault = root.appendChild(new FNode("input", { type: "range" }));
+      assert.equal(rDefault.defaultValue, "");
+      assert.equal(rDefault.value, "50");
+      const rStep = root.appendChild(new FNode("input", { type: "range", min: "10", max: "20", step: "2" }));
+      assert.equal(rStep.value, "16");
+      const rClamped = root.appendChild(new FNode("input", { type: "range", min: "0", max: "10", value: "99" }));
+      assert.equal(rClamped.value, "10");
+      const rDirty = root.appendChild(new FNode("input", { type: "range", min: "10", max: "20", step: "2" }));
+      rDirty.value = "18";
+
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push([e.target, e.target.value]));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          for (let i = 0; i < 6; i++) o.adoptEl(i + 1, 0, i, "select");
+          for (let i = 6; i < 13; i++) o.adoptEl(i + 1, 0, i, "input");
+        }),
+      });
+      await bootIsland(root);
+      assert.deepEqual(seen, [
+        [sImplicitDirty, "b"],
+        [sLastDefDirty, "a"],
+        [sSizeDirty, "a"],
+        [cDirty, "#123456"],
+        [rDirty, "18"],
+      ]);
+    }
+
+    // 45k. P1-3: nested-island ownership blocks capture, wake (including input), and replay of focusin/click/submit on outer island.
+    {
+      const outer = new FNode("div", { "data-bw-island": "outer", "data-bw-boot": "interact" });
+      const inner = outer.appendChild(new FNode("div", { "data-bw-island": "inner" }));
+      const iForm = inner.appendChild(new FNode("form"));
+      const iInp = iForm.appendChild(new FNode("input", { type: "text" }));
+      const iBtn = iForm.appendChild(new FNode("button", { type: "button" }));
+      const iSub = iForm.appendChild(new FNode("button", { type: "submit" }));
+      iSub.form = iForm;
+      const oBtn = outer.appendChild(new FNode("button", { type: "button" }));
+
+      let starts = 0, resolveBoot;
+      scheduleBoot(outer, () => { starts++; return new Promise((r) => { resolveBoot = r; }); });
+
+      // Events inside nested island must NOT wake or queue on outer, nor preventDefault inner's submit.
+      fakeDoc.activeElement = iInp;
+      iInp.dispatchEvent({ type: "focusin", bubbles: true });
+      iInp.dispatchEvent({ type: "input", bubbles: true });
+      const cEv = { type: "click", bubbles: true, cancelable: true, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      iBtn.dispatchEvent(cEv);
+      const sEv = { type: "submit", bubbles: true, cancelable: true, submitter: iSub, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      iForm.dispatchEvent(sEv);
+      assert.equal(starts, 0, "nested-island events must not wake outer interact island");
+      assert.equal(sEv.defaultPrevented, false, "outer island must not preventDefault nested-island form submit");
+
+      // Now wake outer via its own button; while booting, fire nested events again and confirm only oBtn replays.
+      oBtn.dispatchEvent({ type: "click", bubbles: true, cancelable: true, button: 0, defaultPrevented: false, preventDefault() {} });
+      assert.equal(starts, 1);
+      iBtn.dispatchEvent({ type: "click", bubbles: true, cancelable: true, button: 0, defaultPrevented: false, preventDefault() {} });
+      iInp.dispatchEvent({ type: "focusin", bubbles: true });
+      iForm.dispatchEvent({ type: "submit", bubbles: true, cancelable: true, submitter: iSub, defaultPrevented: false, preventDefault() {} });
+
+      const replayed = [];
+      for (const t of ["focusin", "click", "submit"]) {
+        outer.addEventListener(t, (e) => { if (e.__bwReplayed) replayed.push([t, e.target]); });
+      }
+      outer.setAttribute("data-bw-hydrated", "1");
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.deepEqual(replayed, [["click", oBtn]]);
+
+      // Replay-time ownership guard: if a queued target ends up inside a nested [data-bw-island] before settle, skip replay.
+      const outer2 = new FNode("div", { "data-bw-island": "outer2", "data-bw-boot": "eager" });
+      const wrap = outer2.appendChild(new FNode("div"));
+      const form2 = wrap.appendChild(new FNode("form"));
+      const inp2 = form2.appendChild(new FNode("input"));
+      const btn2 = form2.appendChild(new FNode("button", { type: "button" }));
+      let res2;
+      scheduleBoot(outer2, () => new Promise((r) => { res2 = r; }));
+      fakeDoc.activeElement = inp2;
+      inp2.dispatchEvent({ type: "focusin", bubbles: true });
+      btn2.dispatchEvent({ type: "click", bubbles: true, cancelable: true, button: 0, defaultPrevented: false, preventDefault() {} });
+      form2.dispatchEvent({ type: "submit", bubbles: true, cancelable: true, defaultPrevented: false, preventDefault() {} });
+      // Wrap becomes a nested island before replay runs.
+      wrap.setAttribute("data-bw-island", "late-inner");
+      const replayed2 = [];
+      for (const t of ["focusin", "click", "submit"]) {
+        outer2.addEventListener(t, (e) => { if (e.__bwReplayed) replayed2.push(t); });
+      }
+      outer2.setAttribute("data-bw-hydrated", "1");
+      res2({ unmount() {} });
+      await flush();
+      assert.deepEqual(replayed2, [], "must not replay into a node now owned by a nested island");
+      fakeDoc.activeElement = null;
+    }
+
+    // 45l. P2-1: SSR-mismatch remount focus() fires focusin once; scheduleBoot replay does NOT dispatch a duplicate focusin.
+    {
+      const root = new FNode("div", { "data-bw-island": "nofocusdup", "data-bw-src": nextSrc("l"), "data-bw-boot": "eager" });
+      const oldInp = root.appendChild(new FNode("input", { type: "text", id: "q" }));
+      root.appendChild(new FNode("span")); // mismatch trigger
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          o.adoptEl(1, 0, 0, "input");
+          o.adoptEl(2, 0, 1, "p");
+        }),
+        remount: encPatch(2, (o) => {
+          o.clearRoot();
+          o.createEl(1, "input"); o.setAttr(1, "type", "text"); o.setAttr(1, "id", "q"); o.append(0, 1);
+          o.createEl(2, "p"); o.append(0, 2);
+        }),
+      }, gate);
+
+      const postHydrationFocusin = [];
+      root.addEventListener("focusin", (e) => {
+        if (root.getAttribute("data-bw-hydrated") === "1") {
+          postHydrationFocusin.push([e.target, !!e.__bwReplayed]);
+        }
+      });
+
+      const p = scheduleBoot(root);
+      fakeDoc.activeElement = oldInp;
+      oldInp.dispatchEvent({ type: "focusin", bubbles: true });
+      release();
+      await p;
+      await flush();
+
+      const newInp = root.childNodes[0];
+      assert.notEqual(newInp, oldInp);
+      assert.equal(fakeDoc.activeElement, newInp);
+      assert.deepEqual(postHydrationFocusin, [[newInp, false]], "focusin must be delivered exactly once after remount focus()");
+      assert.equal("__bwRestoredFocus" in root, false, "__bwRestoredFocus must be cleared after replay");
+      fakeDoc.activeElement = null;
+    }
+
+    // 45m. P2-2: <select> remount matches options by value (reordered multiple), skips when a selected option is removed
+    //      or when duplicate values become ambiguous after the option-value list changes.
+    {
+      const root = new FNode("div", { "data-bw-island": "selremount", "data-bw-src": nextSrc("m") });
+      const mkSel = (id, vals, selIdx, multiple = true) => {
+        const s = new FNode("select", multiple ? { id, multiple: true } : { id });
+        vals.forEach((v, i) => {
+          const o = new FNode("option", { value: v });
+          o.selected = selIdx.includes(i);
+          s.appendChild(o);
+        });
+        if (!multiple && selIdx.length) s.value = vals[selIdx[0]];
+        return s;
+      };
+      // 1) Reordered <select multiple>: "a" and "c" selected from [a, b, c] -> remounted as [c, b, a].
+      root.appendChild(mkSel("reord", ["a", "b", "c"], [0, 2]));
+      // 2) Removed option: "a" and "c" selected from [a, b, c] -> remounted as [a, b] -> skip!
+      root.appendChild(mkSel("removed", ["a", "b", "c"], [0, 2]));
+      // 3) Duplicate selected value with changed option list: [a, a, b] (idx 1) -> [b, a, a] -> skip!
+      root.appendChild(mkSel("dupchg", ["a", "a", "b"], [1]));
+      // 4) Duplicate selected value with unchanged option list: [a, a, b] (idx 1) -> [a, a, b] -> exact index!
+      root.appendChild(mkSel("dupsame", ["a", "a", "b"], [1]));
+      root.appendChild(new FNode("span")); // mismatch trigger
+
+      const seen = [];
+      root.addEventListener("change", (e) => seen.push(e.target.id));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          for (let i = 0; i < 4; i++) o.adoptEl(i + 1, 0, i, "select");
+          o.adoptEl(5, 0, 4, "p");
+        }),
+        remount: encPatch(2, (o) => {
+          o.clearRoot();
+          let h = 1;
+          const addSel = (id, vals) => {
+            const sh = h++;
+            o.createEl(sh, "select"); o.setAttr(sh, "id", id); o.setAttr(sh, "multiple", "");
+            for (const v of vals) {
+              const oh = h++;
+              o.createEl(oh, "option"); o.setAttr(oh, "value", v); o.append(sh, oh);
+            }
+            o.append(0, sh);
+          };
+          addSel("reord", ["c", "b", "a"]);
+          addSel("removed", ["a", "b"]);
+          addSel("dupchg", ["b", "a", "a"]);
+          addSel("dupsame", ["a", "a", "b"]);
+          const ph = h++;
+          o.createEl(ph, "p"); o.append(0, ph);
+        }),
+      });
+      await bootIsland(root);
+      const [nReord, nRemoved, nDupChg, nDupSame] = root.childNodes;
+      assert.deepEqual(nReord.options.map((o) => [o.value, o.selected]), [["c", true], ["b", false], ["a", true]]);
+      assert.deepEqual(nRemoved.options.map((o) => o.selected), [false, false], "removed selected option must skip restore");
+      assert.deepEqual(nDupChg.options.map((o) => o.selected), [false, false, false], "ambiguous duplicate on changed list must skip restore");
+      assert.deepEqual(nDupSame.options.map((o) => o.selected), [false, true, false], "unchanged list preserves exact selected index");
+      assert.deepEqual(seen, ["reord", "dupsame"]);
+    }
+
+    // 45n. blood-boot-slots-pure.min.js stays 18,531 B raw with zero replay/dirty-sync code.
     {
       const dir = dirname(fileURLToPath(import.meta.url));
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));

@@ -130,6 +130,39 @@ function isCheckType(type) {
   return type === "checkbox" || type === "radio";
 }
 
+function sameControl(a, b) {
+  if (a === b) return true;
+  const tag = String(a.tagName || "").toUpperCase();
+  if (tag !== String(b.tagName || "").toUpperCase()) return false;
+  if ((a.id || "") !== (b.id || "") || (a.name || "") !== (b.name || "")) return false;
+  if (tag === "INPUT") return inputType(a) === inputType(b);
+  if (tag === "SELECT") return !!a.multiple === !!b.multiple;
+  return true;
+}
+
+function isSelectDirty(el, opts) {
+  if (!el.multiple && !(el.size > 1)) {
+    let def = -1;
+    for (let i = 0; i < opts.length; i++) if (opts[i].defaultSelected) def = i;
+    if (def < 0) def = opts.findIndex((o) => !o.disabled && !(o.parentElement !== el && o.parentElement?.disabled));
+    return opts.some((o, i) => !!o.selected !== (i === def));
+  }
+  return opts.some((o) => !!o.selected !== !!o.defaultSelected);
+}
+
+function defaultInputValue(el, t) {
+  if ((t === "color" || t === "range") && typeof document !== "undefined" && document.createElement) {
+    const tmp = document.createElement("input");
+    // Copy constraints/value before setting type so range sanitizes to the real midpoint, not clamped 50.
+    for (const a of ["min", "max", "step", "value"]) {
+      if (el.hasAttribute?.(a)) tmp.setAttribute?.(a, el.getAttribute(a));
+    }
+    tmp.setAttribute?.("type", t);
+    if (typeof tmp.value === "string") return tmp.value;
+  }
+  return el.defaultValue;
+}
+
 // Snapshots dirty owned form controls (typing/autofill before hydration) and focus/selection,
 // mounts the island, then restores/dispatches before bootIsland resolves (ahead of click/submit replay).
 function mountWithSync(root, rt, id, name, props) {
@@ -141,8 +174,8 @@ function mountWithSync(root, rt, id, name, props) {
       const tag = String(el.tagName || "").toUpperCase();
       if (tag === "SELECT") {
         const opts = Array.from(el.options || []);
-        if (opts.some((o) => o.selected !== o.defaultSelected)) {
-          dirty.push([captureTarget(root, el), 2, "", el.value, opts.map((o) => !!o.selected)]);
+        if (isSelectDirty(el, opts)) {
+          dirty.push([captureTarget(root, el), 2, "", el.value, [opts.map((o) => o.value), opts.map((o) => !!o.selected)]]);
         }
       } else {
         const t = tag === "INPUT" ? inputType(el) : "";
@@ -151,7 +184,7 @@ function mountWithSync(root, rt, id, name, props) {
           if (typeof el.defaultChecked === "boolean" && el.checked !== el.defaultChecked) {
             dirty.push([captureTarget(root, el), 1, t, el.checked]);
           }
-        } else if (typeof el.defaultValue === "string" && el.value !== el.defaultValue) {
+        } else if (typeof el.defaultValue === "string" && el.value !== defaultInputValue(el, t)) {
           dirty.push([captureTarget(root, el), 0, t, el.value]);
         }
       }
@@ -172,14 +205,26 @@ function mountWithSync(root, rt, id, name, props) {
   if (root.getAttribute?.("data-bw-hydrated") !== "1") return handle;
   for (const [snap, k, t, v, sel] of dirty) {
     const el = resolveTarget(root, snap);
-    if (!el || !isOwned(root, el) || (t && inputType(el) !== t)) continue;
+    if (!el || !isOwned(root, el) || !sameControl(snap.el, el)) continue;
     if (!k) {
       if (el.value !== v) el.value = v;
     } else if (k === 1) {
       if (el.checked !== v) el.checked = v;
       if (t === "radio" && !v) continue;
-    } else if (el !== snap.el && el.options) {
-      sel.forEach((on, i) => { if (el.options[i]) el.options[i].selected = on; });
+    } else if (el !== snap.el) {
+      if (!el.options) continue;
+      const [oldVals, oldSel] = sel;
+      const nopts = Array.from(el.options);
+      const newVals = nopts.map((o) => o.value);
+      if (oldVals.length === newVals.length && oldVals.every((x, i) => x === newVals[i])) {
+        nopts.forEach((o, i) => { o.selected = oldSel[i]; });
+      } else {
+        const vals = oldVals.filter((_, i) => oldSel[i]);
+        const count = (arr, x) => arr.filter((y) => y === x).length;
+        if (vals.some((x) => count(newVals, x) !== 1 || count(oldVals, x) !== 1)) continue;
+        const want = new Set(vals);
+        nopts.forEach((o) => { o.selected = want.has(o.value); });
+      }
       if (!el.multiple && el.value !== v) el.value = v;
     }
     el.dispatchEvent?.(makeReplayEvent("input"));
@@ -188,9 +233,12 @@ function mountWithSync(root, rt, id, name, props) {
   if (focus) {
     const [snap, s, e, d] = focus;
     const ft = resolveTarget(root, snap);
-    if (ft && isOwned(root, ft)) {
+    if (ft && isOwned(root, ft) && sameControl(snap.el, ft)) {
       const rep = ft !== snap.el;
-      if (rep) ft.focus?.({ preventScroll: true });
+      if (rep) {
+        ft.focus?.({ preventScroll: true });
+        if (typeof document !== "undefined" && document.activeElement === ft) root.__bwRestoredFocus = ft;
+      }
       if (s !== null && e != null && ft.value?.length >= e) {
         try {
           if (rep || ft.selectionStart !== s || ft.selectionEnd !== e) ft.setSelectionRange?.(s, e, d);
@@ -216,7 +264,7 @@ function classifyClick(root, ev) {
   if (ev.button != null && ev.button !== 0) return 0;
   if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return 0;
   const t = ev.target;
-  if (!t || !isInside(root, t)) return 0;
+  if (!t || !isOwned(root, t)) return 0;
   let submitEl = null;
   for (let cur = t; cur; cur = cur.parentNode) {
     const tag = cur.tagName ? String(cur.tagName).toUpperCase() : "";
@@ -241,7 +289,7 @@ function classifyClick(root, ev) {
   }
   const own = submitEl?.form;
   if (own) {
-    if (!isInside(root, own)) return 0;
+    if (!isOwned(root, own)) return 0;
     if (isNativeSubmit(own, submitEl)) return 0;
     return 2;
   }
@@ -289,7 +337,7 @@ function makeReplayEvent(type, init) {
 function actionlessForm(root, ev) {
   if (!ev || ev.__bwReplayed || ev.defaultPrevented) return null;
   const form = ev.target;
-  if (!form || !isInside(root, form)) return null;
+  if (!form || !isOwned(root, form)) return null;
   const tag = form.tagName ? String(form.tagName).toUpperCase() : "";
   if (tag !== "FORM") return null;
   return isNativeSubmit(form, ev.submitter) ? null : form;
@@ -361,6 +409,8 @@ function scheduleBootReplay(root, mode, start) {
     const ck = pendingClick;
     const sb = pendingSubmit;
     const ky = pendingKey;
+    const rf = root.__bwRestoredFocus;
+    delete root.__bwRestoredFocus;
     clearPending();
     cleanup();
     if (handle === null || handle === false) return;
@@ -369,23 +419,24 @@ function scheduleBootReplay(root, mode, start) {
     if (fc && typeof document !== "undefined") {
       const ft = resolveTarget(root, fc);
       const active = document.activeElement;
-      if (ft && typeof ft.dispatchEvent === "function" &&
+      if (ft && ft !== rf && isOwned(root, ft) && sameControl(fc.el, ft) &&
+          typeof ft.dispatchEvent === "function" &&
           (active === ft || (ft !== fc.el && active === fc.el))) {
         ft.dispatchEvent(makeReplayEvent("focusin"));
       }
     }
     if (ck) {
       const ct = resolveTarget(root, ck.snap);
-      if (ct && typeof ct.dispatchEvent === "function") {
+      if (ct && isOwned(root, ct) && typeof ct.dispatchEvent === "function") {
         ct.dispatchEvent(makeReplayEvent("click", ck.init));
       }
     }
     if (sb && isHydrated()) {
       const st = resolveTarget(root, sb.snap);
-      if (st && typeof st.dispatchEvent === "function") {
+      if (st && isOwned(root, st) && typeof st.dispatchEvent === "function") {
         const submitter = sb.sub ? resolveTarget(root, sb.sub) : null;
         st.dispatchEvent(makeReplayEvent("submit", {
-          submitter: submitter && submitter.form === st ? submitter : null,
+          submitter: submitter && isOwned(root, submitter) && submitter.form === st ? submitter : null,
         }));
       }
     }
@@ -402,12 +453,14 @@ function scheduleBootReplay(root, mode, start) {
     try {
       bootP = start(root);
     } catch (err) {
+      delete root.__bwRestoredFocus;
       clearPending();
       cleanup();
       if (isInteract) return null;
       throw err;
     }
     Promise.resolve(bootP).then(replay, () => {
+      delete root.__bwRestoredFocus;
       clearPending();
       cleanup();
     });
@@ -420,21 +473,24 @@ function scheduleBootReplay(root, mode, start) {
     ev.preventDefault?.();
     const snap = captureTarget(root, form);
     if (snap) {
-      const sub = ev.submitter && isInside(root, ev.submitter) ? captureTarget(root, ev.submitter) : null;
+      const sub = ev.submitter && isOwned(root, ev.submitter) ? captureTarget(root, ev.submitter) : null;
       pendingSubmit = { snap, sub };
       if (pendingClick?.isSubmit) pendingClick = null;
     }
     begin();
   };
-  const onPointer = (ev) => { if (!ev?.__bwReplayed) begin(); };
+  const isIgnored = (ev) => ev?.__bwReplayed || (ev?.target && !isOwned(root, ev.target));
+  const onPointer = (ev) => { if (!isIgnored(ev)) begin(); };
   const onFocus = (ev) => {
-    if (ev && !ev.__bwReplayed && !isHydrated()) {
+    if (isIgnored(ev)) return;
+    if (ev && !isHydrated()) {
       const snap = captureTarget(root, ev.target);
       if (snap) pendingFocus = snap;
     }
-    if (!ev?.__bwReplayed) begin();
+    begin();
   };
   const onClick = (ev) => {
+    if (isIgnored(ev)) return;
     if (ev && !isHydrated()) {
       const kind = classifyClick(root, ev);
       if (kind > 0) {
@@ -451,7 +507,7 @@ function scheduleBootReplay(root, mode, start) {
         }
       }
     }
-    if (!ev?.__bwReplayed) begin();
+    begin();
   };
   if (!isHydrated() && typeof root.addEventListener === "function") {
     root.addEventListener("submit", onSubmit);
