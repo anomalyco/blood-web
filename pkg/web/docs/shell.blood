@@ -54,6 +54,9 @@ priv fn draw_top(site: Site, mut v: web.View<()>) {
             v.cls("span", "brand-mark") { _ => () }
             v.text(site.name)
         }
+        if !site.sections.is_empty() {
+            v.nav(class: "sections", label: "Docs sections") { v => draw_section_links(site, mut v) }
+        }
         v.el("button", class: "find") { v =>
             v.attr("type", "button")
             v.attr("popovertarget", "docs_search")
@@ -65,6 +68,31 @@ priv fn draw_top(site: Site, mut v: web.View<()>) {
             theme_button("light", "Light", mut v)
             theme_button("dark", "Dark", mut v)
         }
+    }
+}
+
+priv fn same_section(a: str, b: str) -> bool {
+    let na = a.len()
+    while na > 0 && a.byte(na - 1) == '/' { na -= 1 }
+    let nb = b.len()
+    while nb > 0 && b.byte(nb - 1) == '/' { nb -= 1 }
+    if na != nb { return false }
+    for i in 0..na {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
+priv fn draw_section_link(label: str, href: str, base: str, mut v: web.View<()>) {
+    v.link(href, class: "quiet") { v =>
+        if same_section(href, base) { v.aria(.Current("true")) }
+        v.text(label)
+    }
+}
+
+priv fn draw_section_links(site: Site, mut v: web.View<()>) {
+    for (label, href) in site.sections {
+        draw_section_link(label, href, site.base, mut v)
     }
 }
 
@@ -89,6 +117,9 @@ priv fn draw_sidebar(site: Site, pages: [Page], current: str, mut v: web.View<()
     v.nav(id: "docs_nav", class: "side", label: "Documentation", hidden: true) { v =>
         if !site.parent.is_empty() {
             v.link("/", class: "side-back") { v => v.text("← ${site.parent}") }
+        }
+        if !site.sections.is_empty() {
+            v.div(class: "side-sections", role: "group", label: "Docs sections") { v => draw_section_links(site, mut v) }
         }
         for g in site.groups {
             v.cls("section", "side-group") { v =>
@@ -178,4 +209,26 @@ priv fn draw_foot(site: Site, page: Page, mut v: web.View<()>) {
         v.link(site.url("/llms.txt")) { v => v.text("llms.txt") }
         if !site.repo.is_empty() { v.link(site.repo) { v => v.text("Source") } }
     }
+}
+
+priv fn noop_figure(_s: Site, _f: Figure, mut _v: web.View<()>) {}
+priv fn noop_tail(_s: Site, mut _v: web.View<()>) {}
+
+test "sections switcher is omitted when empty and marks matching base" {
+    let page = parse("index", "---\ntitle: Home\ndescription: Hi.\n---\n\nHello.\n")?
+    let plain = Site { name: "Web", base: "/docs/web", figure: noop_figure }
+    let html_plain = web.render_html { v => draw_page(plain, [page.clone()], 0, Chrome { tail: noop_tail }, mut v) }
+    assert !html_plain.contains("Docs sections")
+
+    let with_secs = Site {
+        name: "Web",
+        base: "/docs/web",
+        sections: [("Blood", "/docs/"), ("Web", "/docs/web/"), ("UI", "/docs/ui/")],
+        figure: noop_figure,
+    }
+    let html = web.render_html { v => draw_page(with_secs, [page.clone()], 0, Chrome { tail: noop_tail }, mut v) }
+    assert html.contains("aria-label=\"Docs sections\"")
+    assert html.contains("href=\"/docs/web/\"")
+    assert html.contains("aria-current=\"true\"")
+    assert html.contains("href=\"/docs/ui/\"")
 }

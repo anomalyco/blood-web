@@ -106,6 +106,9 @@ ul, ol { margin: 0; padding: 0; }
 }
 .find:hover { border-color: var(--line-2); color: var(--ink-2); }
 .find kbd { font: 500 0.75rem/1 var(--sans); padding: 0.25rem 0.375rem; border: 1px solid var(--line); border-radius: 5px; color: var(--ink-3); }
+.sections { display: flex; align-items: center; gap: 0.125rem; padding-left: 0.875rem; border-left: 1px solid var(--line); }
+.sections [aria-current="true"], .side-sections [aria-current="true"] { color: var(--ink); background: var(--panel); font-weight: 500; }
+.side-sections { display: none; }
 .top-links { display: flex; align-items: center; gap: 0.25rem; }
 .quiet { padding: 0.375rem 0.625rem; border-radius: 6px; color: var(--ink-2); }
 .quiet:hover { color: var(--ink); background: var(--panel); }
@@ -257,7 +260,8 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0; }
   .menu { display: inline-block; padding: 0.375rem 0.625rem; margin-left: -0.625rem; border-radius: 6px; color: var(--ink-2); }
   .menu[aria-expanded="true"] { background: var(--raise); color: var(--ink); }
   .find { min-width: 0; margin-inline: auto 0; }
-  .find kbd, .top-links a { display: none; }
+  .find kbd, .top-links a, .sections { display: none; }
+  .side-sections { display: flex; flex-wrap: wrap; gap: 0.25rem; margin: 0 0 1.25rem; padding-bottom: 0.875rem; border-bottom: 1px solid var(--line); font-size: 0.875rem; }
   .shell { display: block; padding: 0 1rem; }
   .side { position: fixed; inset: var(--top) 0 0; align-self: stretch; z-index: 15; height: auto; margin: 0; padding: 1.25rem 1.75rem 3rem; background: var(--bg); font-size: 1rem; }
   .side[hidden] { display: none; }
