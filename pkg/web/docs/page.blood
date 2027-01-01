@@ -11,6 +11,10 @@ pub struct Site {
     pub base: str = ""
     /// Name of the site around the docs. Adds a link back to `/`.
     pub parent: str = ""
+    /// Optional sibling docs sites as `(label, href)` pairs for a quiet top-bar switcher
+    /// (for example `[("Blood", "/docs/"), ("Web", "/docs/web/")]`). The entry whose path
+    /// matches `base` (ignoring trailing slashes) gets `aria-current="true"`.
+    pub sections: Vec<(str, str)> = []
     pub groups: Vec<Group> = []
     /// Hashed URLs, looked up by name with `Site.asset`.
     pub assets: Vec<(str, str)> = []

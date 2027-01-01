@@ -13,6 +13,8 @@ priv struct Options {
     pub base_path: str
     @cli.Command(long: "origin", default: "", help: "Address of the site, such as https://example.com")
     pub origin: str
+    @cli.Command(long: "sections", default: "", help: "Sibling docs links as Label=/path,Label=/path")
+    pub sections: str
     @cli.Command(long: "clean", help: "Replace the output folder before writing")
     pub clean: bool
 }
@@ -203,6 +205,28 @@ priv fn clean_origin(raw: str) -> str fails { BuildError } {
     origin
 }
 
+/// Parses `Blood=/docs/,Web=/docs/web/` into validated `(label, href)` pairs.
+priv fn parse_sections(raw: str) -> Vec<(str, str)> fails { BuildError } {
+    let out: Vec<(str, str)> = []
+    if raw.trim().is_empty() { return out }
+    for item in raw.split(",") {
+        let entry = item.trim()
+        let eq_opt: Option<u64> = try entry.find("=")
+        let .Some(eq) = eq_opt else {
+            fail BuildError { why: "--sections entries have to look like Label=/path, not ${entry}" }
+        }
+        let label = entry[..eq].trim()
+        let path_raw = entry[(eq + 1)..].trim()
+        if label.is_empty() || path_raw.is_empty() {
+            fail BuildError { why: "--sections entries have to look like Label=/path, not ${entry}" }
+        }
+        let cleaned = clean_base(path_raw)?
+        let href = if cleaned.is_empty() { "/" } else { "${cleaned}/" }
+        out.push((label.clone(), href))
+    }
+    out
+}
+
 priv fn cut_slash(raw: str) -> str {
     let end = raw.len()
     while end > 0 && raw.byte(end - 1) == '/' { end -= 1 }
@@ -226,6 +250,7 @@ priv fn open_site(o: Options, base: str, origin: str) -> web.build.Site {
 priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let base = clean_base(o.base_path)?
     let origin = clean_origin(o.origin)?
+    let sections = parse_sections(o.sections)?
     let out = open_site(o, base, origin)
 
     let css_buf = std.bytes.Bytes.new()
@@ -254,6 +279,7 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
         origin: out.origin.clone(),
         base: base.clone(),
         parent: if base.is_empty() { "" } else { "Blood" },
+        sections: move sections,
         groups: move gs,
         assets: [
             ("search", search), ("index", index),
@@ -326,6 +352,16 @@ test "origins and included source paths are checked" {
     assert safe_source_path("pkg/web/app.blood")
     for bad in ["", "/etc/passwd", "../secret", "samples/../secret", "samples/./a.blood", "samples\\a.blood", "other/a.blood", "samples//a.blood", "samples/"] {
         assert !safe_source_path(bad)
+    }
+    assert parse_sections("")?.is_empty()
+    let secs = parse_sections("Blood=/docs/, Web=/docs/web, Home=/")?
+    assert secs.len() == 3
+    assert secs[0].0 == "Blood" && secs[0].1 == "/docs/"
+    assert secs[1].0 == "Web" && secs[1].1 == "/docs/web/"
+    assert secs[2].0 == "Home" && secs[2].1 == "/"
+    for bad in ["Blood", "=/docs/", "Blood=", "Blood=https://evil.test", "Blood=/docs/../x"] {
+        let got: Option<Vec<(str, str)>> = try parse_sections(bad)
+        assert got is .None
     }
 }
 
