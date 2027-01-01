@@ -7525,6 +7525,46 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
         clientExtensionResults: {},
       });
 
+      // The manual registration encoder keeps getPublicKey()/getPublicKeyAlgorithm() when usable.
+      const spki = new Uint8Array([0xfb, 0xff, 0xfe, 0x61]); // "-__-YQ"
+      const illegal = () => { throw new TypeError("Illegal invocation"); };
+      const pkCases = [
+        [undefined, { getPublicKey: () => spki.buffer, getPublicKeyAlgorithm: () => -7 }, { publicKey: "-__-YQ", publicKeyAlgorithm: -7 }],
+        [illegal, { getPublicKey: () => spki.buffer, getPublicKeyAlgorithm: () => -7 }, { publicKey: "-__-YQ", publicKeyAlgorithm: -7 }],
+        [illegal, { getPublicKey: () => null, getPublicKeyAlgorithm: () => -257 }, { publicKeyAlgorithm: -257 }],
+        [illegal, { getPublicKey: () => null, getPublicKeyAlgorithm: () => null }, {}],
+        [illegal, { getPublicKey: illegal, getPublicKeyAlgorithm: () => -7 }, { publicKeyAlgorithm: -7 }],
+        [illegal, { getPublicKey: () => spki.buffer, getPublicKeyAlgorithm: illegal }, { publicKey: "-__-YQ" }],
+        [illegal, {}, {}],
+      ];
+      for (const [toJSON, getters, want] of pkCases) {
+        nextCreate = async () => ({
+          id: "YQ",
+          rawId: new Uint8Array([97]).buffer,
+          type: "public-key",
+          toJSON,
+          response: {
+            clientDataJSON: new Uint8Array([97]).buffer,
+            attestationObject: new Uint8Array([1, 2, 3, 4]).buffer,
+            getTransports: () => ["internal"],
+            ...getters,
+          },
+        });
+        const rPk = await run(cmdCreate(59n, '{"challenge":"AQ"}'));
+        assert.equal(rPk.status, 0);
+        assert.deepEqual(JSON.parse(rPk.json).response, {
+          clientDataJSON: "YQ", attestationObject: "AQIDBA", transports: ["internal"], ...want,
+        });
+      }
+
+      // A usable native toJSON() result is returned as is, without calling the getters.
+      const nativeReg = { ...l3Reg, response: { ...l3Reg.response, publicKey: "AQID", publicKeyAlgorithm: -8 } };
+      nextCreate = async () => ({
+        toJSON: () => nativeReg,
+        response: { getPublicKey: () => assert.fail("getter called"), getPublicKeyAlgorithm: () => assert.fail("getter called") },
+      });
+      assert.deepEqual(JSON.parse((await run(cmdCreate(59n, '{"challenge":"AQ"}'))).json), nativeReg);
+
       // Post-ceremony serialization failure reports status 6 (Failed), never 5 (InvalidOptions).
       nextCreate = async () => ({
         id: "YQ",
