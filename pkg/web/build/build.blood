@@ -171,6 +171,11 @@ pub struct Site {
     /// (inline executable `<script>` and `on*` event handler attributes), appending
     /// `"<route>: <reason>"` entries to `Report.warnings`.
     pub check_html: bool
+    /// Root-relative, segment-boundary URL path prefixes skipped by `check_html` link and
+    /// cross-page `#fragment` checks (for separately built child subpath sites such as
+    /// `["/docs/web/", "/docs/ui/"]`). Matched against the full root-relative path before
+    /// stripping `base_path`; empty entries and entries not starting with `"/"` are ignored.
+    pub check_html_ignore: Vec<str>
     /// Optional raw byte budget per emitted `.wasm` asset (default `0`, disabled). When `> 0`,
     /// appends a warning to `Report.warnings` for any emitted `.wasm` file whose raw byte length
     /// exceeds `max_wasm_bytes`.
@@ -205,6 +210,7 @@ pub fn Site.new(out_dir: str) -> Site {
         prefetch: false,
         prefetch_exclude: [],
         check_html: false,
+        check_html_ignore: [],
         max_wasm_bytes: 0u64,
         assets: [],
         pages: [],

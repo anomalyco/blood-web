@@ -480,7 +480,7 @@ priv fn write_site_into(
         check_wasm_budgets(tracked, s.max_wasm_bytes, mut warnings)
     }
     if s.check_html {
-        let html_warnings = check_site_html(built_pages, emitted, s.base_path)
+        let html_warnings = check_site_html(built_pages, emitted, s.base_path, s.check_html_ignore.view_of())
         for i in 0..html_warnings.len() {
             warnings.push(html_warnings[i].clone())
         }
