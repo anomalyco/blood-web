@@ -250,6 +250,19 @@ priv fn write_site_into(
 ) -> (Report, str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(write_dir)?
 
+    // Snapshot the prior build's hashed `assets/` entries before copying `public/` or overwriting
+    // `build-manifest.json` so `retain_previous_assets` keeps a one-build (N-1) ring.
+    let keep_prev: std.BTreeSet<str> = if s.prune && s.retain_previous_assets && !is_staged {
+        let prev_man = if s.manifest_path.is_empty() {
+            std.path.join_in(flavor, write_dir, "build-manifest.json")
+        } else {
+            s.manifest_path.clone()
+        }
+        read_previous_manifest_assets(prev_man, s.base_path)?
+    } else {
+        std.BTreeSet.new()
+    }
+
     let tracked: Vec<TrackedFile> = []
     let emitted: std.BTreeSet<str> = std.BTreeSet.new()
 
@@ -273,12 +286,14 @@ priv fn write_site_into(
 
     // 2. Resolve per-page runtime needs and emit only the required bundles.
     let needs_tap = false
+    let has_island = false
     let page_boot_files: Vec<str> = Vec.with_capacity(s.pages.len())
     let page_preloads: Vec<str> = Vec.with_capacity(s.pages.len())
     for i in 0..s.pages.len() {
         let p = s.pages[i]
         if p.has_tap { needs_tap = true }
         if p.island_count > 0u64 {
+            has_island = true
             let matched = match_route_island(s.route_islands, p.route)
             let boot_file = match p.runtime {
                 .Some(kind) => kind.file_path(),
@@ -404,10 +419,31 @@ priv fn write_site_into(
         write_file(std.path.join_in(flavor, write_dir, "speculation-rules.json"), rules_json)?
         let _ = emitted.insert("speculation-rules.json")
     }
+    let emit_csp = s.emit_csp && s.emit_cf_headers
     let write_headers = s.emit_cf_headers || !s.headers.is_empty()
     if write_headers {
-        let hdr = if emit_prefetch {
-            let rules = prefetch_header_rules(s)
+        let hdr = if emit_csp || emit_prefetch {
+            let rules: Vec<HeaderRule> = []
+            if emit_csp {
+                let site_tier: Tier = if has_island {
+                    .Island
+                } else if needs_tap {
+                    .Tap
+                } else {
+                    .Static
+                }
+                rules.push(HeaderRule {
+                    pattern: "/*",
+                    name: "Content-Security-Policy",
+                    value: csp_for_tier(site_tier),
+                })
+            }
+            if emit_prefetch {
+                let pf = prefetch_header_rules(s)
+                for i in 0..pf.len() {
+                    rules.push(pf[i].clone())
+                }
+            }
             for i in 0..s.headers.len() {
                 rules.push(s.headers[i].clone())
             }
@@ -435,7 +471,7 @@ priv fn write_site_into(
     // 7. Prune stale outputs from the previous build in O(n) and record the new `.bw-manifest`.
     if s.prune {
         let retained: Vec<str> = if !is_staged {
-            prune_stale_outputs(flavor, write_dir, s.assets, emitted, mut warnings)?
+            prune_stale_outputs(flavor, write_dir, s.assets, emitted, keep_prev, mut warnings)?
         } else {
             []
         }

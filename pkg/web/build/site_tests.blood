@@ -587,3 +587,98 @@ test "Site.prefetch is opt-in, emits valid Speculation-Rules JSON and _headers, 
         assert !std.sys.Fs.exists("dist-pf-sub/speculation-rules.json")?
     }
 }
+
+test "cloudflare_headers includes security parity headers and Site.header overrides them" {
+    let def = cloudflare_headers()
+    assert def.contains("  Cross-Origin-Opener-Policy: same-origin\n")
+    assert def.contains("  Cross-Origin-Resource-Policy: same-origin\n")
+    assert def.contains("  Permissions-Policy: camera=(), microphone=(), geolocation=()\n")
+    assert def.contains("  Strict-Transport-Security: max-age=31536000; includeSubDomains\n")
+    assert !def.contains("Content-Security-Policy")
+
+    provide { std.sys.MemFs } {
+        let s = Site.new("dist-sec")
+        s.header("/*", "cross-origin-resource-policy", "cross-origin")
+        s.add_page("/", web.Head { title: "Sec" }) { _v => () }
+        let _ = s.build()?
+        let hdr = std.sys.Fs.read_text("dist-sec/_headers")?
+        assert hdr.contains("  cross-origin-resource-policy: cross-origin\n")
+        assert !hdr.contains("Cross-Origin-Resource-Policy: same-origin")
+        assert hdr.contains("  Cross-Origin-Opener-Policy: same-origin\n")
+        assert hdr.contains("  Permissions-Policy: camera=(), microphone=(), geolocation=()\n")
+        assert hdr.contains("  Strict-Transport-Security: max-age=31536000; includeSubDomains\n")
+    }
+}
+
+test "Site.emit_csp is opt-in, tier-matched, overridable, and surfaces PaintHold warnings" {
+    assert csp_for_site(false) == csp_for_tier(.Tap)
+    assert csp_for_site(true) == csp_for_tier(.Island)
+    assert !csp_for_site(false).contains("wasm-unsafe-eval")
+    assert csp_for_site(true).contains("'wasm-unsafe-eval'")
+    assert !csp_for_tier(.Static).contains("script-src")
+
+    provide { std.sys.MemFs } {
+        // Default: emit_csp is false and no CSP is emitted.
+        let off = Site.new("dist-csp-off")
+        assert !off.emit_csp
+        off.add_page("/", web.Head { title: "Off" }) { _v => () }
+        let _ = off.build()?
+        assert !std.sys.Fs.read_text("dist-csp-off/_headers")?.contains("Content-Security-Policy")
+
+        // Tier 0 (static): no script-src, no wasm-unsafe-eval, 0 B JS.
+        let t0 = Site.new("dist-csp-t0")
+        t0.emit_csp = true
+        t0.add_page("/", web.Head { title: "T0" }) { v => v.text("static") }
+        let r0 = t0.build()?
+        assert r0.pages[0u64].js_bytes == 0u64
+        let h0 = std.sys.Fs.read_text("dist-csp-t0/_headers")?
+        assert h0.contains("  Content-Security-Policy: ${csp_for_tier(.Static)}\n")
+        assert !h0.contains("wasm-unsafe-eval")
+
+        // Tier 1 (tap): script-src 'self', no wasm-unsafe-eval.
+        let t1 = Site.new("dist-csp-t1")
+        t1.emit_csp = true
+        t1.add_page("/", web.Head { title: "T1" }) { v =>
+            v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) }
+        }
+        let _ = t1.build()?
+        let h1 = std.sys.Fs.read_text("dist-csp-t1/_headers")?
+        assert h1.contains("  Content-Security-Policy: ${csp_for_tier(.Tap)}\n")
+        assert !h1.contains("wasm-unsafe-eval")
+
+        // Tier 2 (island): adds 'wasm-unsafe-eval', and combines cleanly with prefetch.
+        let t2 = Site.new("dist-csp-t2")
+        t2.emit_csp = true
+        t2.prefetch = true
+        t2.add_page("/", web.Head { title: "Static" }) { _v => () }
+        t2.add_page("/app", web.Head { title: "App" }) { v =>
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let _ = t2.build()?
+        let h2 = std.sys.Fs.read_text("dist-csp-t2/_headers")?
+        assert h2.contains("  Content-Security-Policy: ${csp_for_tier(.Island)}\n")
+        assert h2.contains("  Speculation-Rules: \"/speculation-rules.json\"\n")
+
+        // Caller Site.header overrides emit_csp; PaintHold produces a CSP warning.
+        let ov = Site.new("dist-csp-ov")
+        ov.emit_csp = true
+        ov.header("/*", "content-security-policy", "default-src 'self'")
+        ov.add_page("/", web.Head {
+            title: "Hold",
+            hold: .Some(web.PaintHold { class: "intro" }),
+        }) { _v => () }
+        let rov = ov.build()?
+        let hov = std.sys.Fs.read_text("dist-csp-ov/_headers")?
+        assert hov.contains("  content-security-policy: default-src 'self'\n")
+        assert !hov.contains("default-src 'none'")
+        assert rov.warnings.len() == 1u64
+        assert rov.warnings[0u64].contains("strict CSP")
+
+        // for_subpath leaves emit_cf_headers = false, so emit_csp does not write root _headers.
+        let sub = Site.for_subpath("dist-csp-sub", "/news")
+        sub.emit_csp = true
+        sub.add_page("/", web.Head { title: "News" }) { _v => () }
+        let _ = sub.build()?
+        assert !std.sys.Fs.exists("dist-csp-sub/_headers")?
+    }
+}
