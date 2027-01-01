@@ -9,6 +9,8 @@ pub struct Site {
     pub origin: str = ""
     /// Folder the docs sit in on their domain, such as `/docs/web`. Empty at the root.
     pub base: str = ""
+    /// Optional target for the top-bar brand link. Defaults to `site.url("/")` when empty.
+    pub brand_href: str = ""
     /// Name of the site around the docs. Adds a link back to `/`.
     pub parent: str = ""
     /// Optional sibling docs sites as `(label, href)` pairs for a quiet top-bar switcher

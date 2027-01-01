@@ -9,7 +9,11 @@ pub struct Chrome {
 
 /// Hands `body` the page's `Head`. A `Head` borrows its strings, so it cannot be returned.
 pub fn with_head(site: Site, page: Page, move styles: Vec<str>, body: web.Head -> ()) {
-    let title = if page.slug == "index" { "${site.name}: ${page.title}" } else { "${page.title} · ${site.name}" }
+    let title = if page.slug == "index" {
+        if page.title == site.name { site.name.clone() } else { "${site.name}: ${page.title}" }
+    } else {
+        "${page.title} · ${site.name}"
+    }
     let canonical = if site.origin.is_empty() { "" } else { "${site.origin}${site.url(page.path())}" }
     let alt = web.Head.Tag.link("alternate", site.url(page.markdown_path()))
     let icon = site.url("/favicon.svg")
@@ -50,7 +54,8 @@ pub fn draw_page(site: Site, pages: [Page], at: u64, chrome: Chrome, mut v: web.
 priv fn draw_top(site: Site, mut v: web.View<()>) {
     v.header(class: "top") { v =>
         v.tap_button(.Toggle { target: "docs_nav" }, class: "menu", label: "Toggle navigation") { v => v.text("Menu") }
-        v.link(site.url("/"), class: "brand") { v =>
+        let brand_href = if site.brand_href.is_empty() { site.url("/") } else { site.brand_href.clone() }
+        v.link(brand_href, class: "brand") { v =>
             v.cls("span", "brand-mark") { _ => () }
             v.text(site.name)
         }
@@ -231,4 +236,14 @@ test "sections switcher is omitted when empty and marks matching base" {
     assert html.contains("href=\"/docs/web/\"")
     assert html.contains("aria-current=\"true\"")
     assert html.contains("href=\"/docs/ui/\"")
+
+    let root_brand = Site { name: "Blood", base: "/docs/web", brand_href: "/", figure: noop_figure }
+    let html_brand = web.render_html { v => draw_page(root_brand, [page.clone()], 0, Chrome { tail: noop_tail }, mut v) }
+    assert html_brand.contains("class=\"brand\"")
+    assert html_brand.contains("href=\"/\"")
+
+    let same = parse("index", "---\ntitle: Blood\ndescription: Hi.\n---\n\nHello.\n")?
+    let got_title = ""
+    with_head(root_brand, same, []) { h => got_title = h.title.to_owned() }
+    assert got_title == "Blood"
 }
