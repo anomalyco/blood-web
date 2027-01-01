@@ -60,7 +60,7 @@ priv fn draw_top(site: Site, mut v: web.View<()>) {
             v.text(site.name)
         }
         if !site.sections.is_empty() {
-            v.nav(class: "sections", label: "Docs sections") { v => draw_section_links(site, mut v) }
+            v.nav(class: "sections", label: "Docs sections") { v => draw_section_links(site, true, mut v) }
         }
         v.el("button", class: "find") { v =>
             v.attr("type", "button")
@@ -88,17 +88,39 @@ priv fn same_section(a: str, b: str) -> bool {
     true
 }
 
-priv fn draw_section_link(label: str, href: str, base: str, mut v: web.View<()>) {
+priv fn draw_section_link(label: str, href: str, base: str, with_bar: bool, mut v: web.View<()>) {
+    let active = same_section(href, base)
     v.link(href, class: "quiet") { v =>
-        if same_section(href, base) { v.aria(.Current("true")) }
+        if active { v.aria(.Current("true")) }
         v.text(label)
+        if active && with_bar {
+            v.span(class: "section-bar", decorative: true) { _ => () }
+        }
     }
 }
 
-priv fn draw_section_links(site: Site, mut v: web.View<()>) {
+priv fn draw_section_links(site: Site, with_bar: bool, mut v: web.View<()>) {
     for (label, href) in site.sections {
-        draw_section_link(label, href, site.base, mut v)
+        draw_section_link(label, href, site.base, with_bar, mut v)
     }
+}
+
+priv fn last_path_segment(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    path[start..end].clone()
+}
+
+priv fn side_bar_class(site: Site) -> str {
+    let raw = if !site.section_id.is_empty() {
+        site.section_id.clone()
+    } else {
+        last_path_segment(site.base)
+    }
+    let id = slug_of(raw)
+    if id.is_empty() { "side-bar" } else { "side-bar side-bar-${id}" }
 }
 
 /// CSS shows only the button for the theme you are not in.
@@ -124,8 +146,10 @@ priv fn draw_sidebar(site: Site, pages: [Page], current: str, mut v: web.View<()
             v.link("/", class: "side-back") { v => v.text("← ${site.parent}") }
         }
         if !site.sections.is_empty() {
-            v.div(class: "side-sections", role: "group", label: "Docs sections") { v => draw_section_links(site, mut v) }
+            // Omit `.section-bar` in the mobile duplicate so `view-transition-name` stays unique.
+            v.div(class: "side-sections", role: "group", label: "Docs sections") { v => draw_section_links(site, false, mut v) }
         }
+        let bar_class = side_bar_class(site)
         for g in site.groups {
             v.cls("section", "side-group") { v =>
                 v.cls_text("p", "side-title", g.title)
@@ -134,8 +158,12 @@ priv fn draw_sidebar(site: Site, pages: [Page], current: str, mut v: web.View<()
                         if page_at(pages, slug) is .Some(i) {
                             v.li { v =>
                                 v.link(site.url(pages[i].path())) { v =>
-                                    if slug == current { v.aria(.Current("page")) }
+                                    let active = slug == current
+                                    if active { v.aria(.Current("page")) }
                                     v.text(pages[i].nav)
+                                    if active {
+                                        v.span(class: bar_class, decorative: true) { _ => () }
+                                    }
                                 }
                             }
                         }
@@ -246,4 +274,48 @@ test "sections switcher is omitted when empty and marks matching base" {
     let got_title = ""
     with_head(root_brand, same, []) { h => got_title = h.title.to_owned() }
     assert got_title == "Blood"
+}
+
+test "active-bar indicator spans are emitted once for view transitions" {
+    let home = parse("index", "---\ntitle: Home\ndescription: Hi.\n---\n\nHello.\n")?
+    let guide = parse("guide", "---\ntitle: Guide\ndescription: Go.\n---\n\nWorld.\n")?
+    let pages = [home, guide]
+    let groups: Vec<Group> = [Group { title: "Start", slugs: ["index", "guide"] }]
+
+    let web_site = Site {
+        name: "Web",
+        base: "/docs/web",
+        sections: [("Blood", "/docs/"), ("Web", "/docs/web/"), ("UI", "/docs/ui/")],
+        groups: groups.clone(),
+        figure: noop_figure,
+    }
+    let html = web.render_html { v => draw_page(web_site, pages, 0, Chrome { tail: noop_tail }, mut v) }
+    assert html.contains("Web<span class=\"section-bar\" aria-hidden=\"true\"></span></a>")
+    assert !html.contains("Blood<span class=\"section-bar\"")
+    assert !html.contains("UI<span class=\"section-bar\"")
+    // Exactly one `.section-bar` in the whole document (not duplicated in `.side-sections`).
+    assert html.split("section-bar").len() == 2u64
+    let side_parts = html.split("class=\"side-sections\"")
+    assert side_parts.len() == 2u64
+    assert !side_parts[1u64].contains("section-bar")
+
+    assert html.contains("Home<span class=\"side-bar side-bar-web\" aria-hidden=\"true\"></span></a>")
+    assert !html.contains("Guide<span class=\"side-bar")
+    assert html.split("class=\"side-bar").len() == 2u64
+
+    let trailing = Site { name: "Web", base: "/docs/ui/", groups: groups.clone(), figure: noop_figure }
+    let html_ui = web.render_html { v => draw_page(trailing, pages, 1, Chrome { tail: noop_tail }, mut v) }
+    assert html_ui.contains("Guide<span class=\"side-bar side-bar-ui\" aria-hidden=\"true\"></span></a>")
+
+    let root = Site { name: "Docs", base: "", groups: groups.clone(), figure: noop_figure }
+    let html_root = web.render_html { v => draw_page(root, pages, 0, Chrome { tail: noop_tail }, mut v) }
+    assert html_root.contains("Home<span class=\"side-bar\" aria-hidden=\"true\"></span></a>")
+
+    let custom = Site { name: "Blood", base: "/docs", section_id: "lang", groups: groups.clone(), figure: noop_figure }
+    let html_custom = web.render_html { v => draw_page(custom, pages, 0, Chrome { tail: noop_tail }, mut v) }
+    assert html_custom.contains("Home<span class=\"side-bar side-bar-lang\" aria-hidden=\"true\"></span></a>")
+
+    let dirty = Site { name: "Blood", base: "/docs", section_id: "Std_Lib!", groups: groups, figure: noop_figure }
+    let html_dirty = web.render_html { v => draw_page(dirty, pages, 0, Chrome { tail: noop_tail }, mut v) }
+    assert html_dirty.contains("Home<span class=\"side-bar side-bar-std-lib\" aria-hidden=\"true\"></span></a>")
 }

@@ -9,6 +9,9 @@ pub struct Site {
     pub origin: str = ""
     /// Folder the docs sit in on their domain, such as `/docs/web`. Empty at the root.
     pub base: str = ""
+    /// Optional identifier appended to the active sidebar indicator class (`side-bar-<id>`),
+    /// sanitized to ASCII `[a-z0-9-]`. Defaults to the last non-empty segment of `base`.
+    pub section_id: str = ""
     /// Optional target for the top-bar brand link. Defaults to `site.url("/")` when empty.
     pub brand_href: str = ""
     /// Name of the site around the docs. Adds a link back to `/`.
