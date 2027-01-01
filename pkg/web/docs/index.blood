@@ -1,5 +1,5 @@
 /// Search index: built with the site, sent as one small typed file, ranked in the browser.
-namespace docs
+namespace web.docs
 
 /// One searchable section. The first section of a page has no heading.
 @derive(Eq, Show, web.Wire)

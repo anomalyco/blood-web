@@ -1,5 +1,5 @@
 /// Markdown to `Page`: front matter, blocks, callouts, figures and grouped code tabs.
-namespace docs
+namespace web.docs
 
 /// Parses one expanded Markdown file (see `expand`) into a `Page`.
 pub fn parse(slug: str, source: str) -> Page fails { BadPage } {

@@ -1,5 +1,5 @@
 /// Build-time syntax highlighting: the reader's browser gets plain spans and no JavaScript.
-namespace docs
+namespace web.docs
 
 /// What a piece of code is. `class` gives its CSS class; `Plain` gets no span at all.
 @derive(Copy, Eq, Show)

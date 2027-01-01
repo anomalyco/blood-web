@@ -1,6 +1,6 @@
 /// Fills `sample=` and `api=` fences from compiled source files, so an example that stops
 /// compiling, loses its markers or names a function that is gone stops the build.
-namespace docs
+namespace web.docs
 
 /// Attributes after the language in a fence: ```blood title=app.blood tab=App hl=2,4-6```.
 pub struct FenceInfo {
