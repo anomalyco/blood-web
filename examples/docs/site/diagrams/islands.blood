@@ -32,7 +32,7 @@ priv fn product_page(mut f: Film, b: Box, picture: i64, mut v: web.View<()>) {
     let buy = Box { x: photo.right() + 16, y: photo.bottom() - 28, w: 72, h: 28 }
     let chart = Box { x: b.x + 16, y: b.y + 237, w: b.w - 32, h: 76 }
 
-    frame("window", b, 8, mut v)
+    frame("window", b, CARD, mut v)
     say("small head", b.x + 16, b.y + 25, "Lamps", mut v)
     fill("rule", Box { x: b.x + 1, y: b.y + 40, w: b.w - 2, h: 1 }, 0, mut v)
     sleeper(mut f, search, SEARCH, mut v)
@@ -42,7 +42,7 @@ priv fn product_page(mut f: Film, b: Box, picture: i64, mut v: web.View<()>) {
     let id = f.id()
     v.el("clipPath") { v =>
         v.attr("id", id)
-        fill("", view, 7, mut v)
+        fill("", view, CONTROL, mut v)
     }
     v.el("g") { v =>
         v.attr("clip-path", "url(#${id})")
@@ -51,7 +51,7 @@ priv fn product_page(mut f: Film, b: Box, picture: i64, mut v: web.View<()>) {
             f.play([track("translate", "0px 0px", [
                 go(ISLANDS_REWIND, 620, "0px ${SCROLL}px", .Glide), go(SCROLL_AT, 820, "0px 0px", .Glide),
             ])], mut v)
-            frame("card", photo, 6, mut v)
+            frame("card", photo, CONTROL, mut v)
             lamp(Spot { x: photo.cx(), y: photo.cy() }, mut v)
             say("big", buy.x, photo.y + 24, "Desk lamp", mut v)
             say("quiet number", buy.x, photo.y + 45, "$49", mut v)
@@ -84,13 +84,13 @@ priv fn product_page(mut f: Film, b: Box, picture: i64, mut v: web.View<()>) {
 
 /// A part of the page that is plain HTML until its code has loaded.
 priv fn sleeper(mut f: Film, b: Box, load: Send, mut v: web.View<()>) {
-    card(mut f, "control", b, 6, mut v)
+    card(mut f, "control", b, CONTROL, mut v)
     v.tag("g") { v =>
         f.play([returns(ISLANDS_REWIND, load.lands())], mut v)
-        frame("awake", b, 6, mut v)
+        frame("awake", b, CONTROL, mut v)
     }
     // The light draws the outline of a part that is awake, and the real one takes over from it.
-    let line = outline_of(b, 6)
+    let line = outline_of(b, CONTROL)
     v.cls("path", "held drawn") { v =>
         v.attr("d", line)
         v.attr("pathLength", "100")
@@ -106,7 +106,7 @@ priv fn sleeper(mut f: Film, b: Box, load: Send, mut v: web.View<()>) {
             track("fill-opacity", "0", [go(0, 120, "1", SMOOTH), go(load.flight, 500, "0", SOFT_OUT)]),
         ], mut v, load.at)
     }
-    lit(mut f, b, 6, Spot { x: b.x, y: b.y }, [load.lands()], mut v)
+    lit(mut f, b, CONTROL, Spot { x: b.x, y: b.y }, [load.lands()], mut v)
 }
 
 /// The same three parts by name, with the rule each one follows.
@@ -122,20 +122,21 @@ priv fn boot_list(mut f: Film, corner: Spot, right: i64, row: i64, mut v: web.Vi
         let (first, second) = (y + row / 2 - 5, y + row / 2 + 13)
         if i == 3 {
             say("head", corner.x + 16, first, "Everything else", mut v)
-            say("dim", corner.x + 16, second, "never loads any code", mut v)
-            end("dim", right, second, "HTML", mut v)
+            say("small quiet", corner.x + 16, second, "never loads any code", mut v)
+            end("small quiet", right, second, "HTML", mut v)
             continue
         }
         let (name, boot, when, load) = rules[i.to_u64()]
-        frame("hollow", Box { x: corner.x, y: first - 9, w: 9, h: 9 }, 5, mut v)
+        let middle = Spot { x: corner.x + 5, y: first - 4 }
+        light(false, middle, mut v)
         v.tag("g") { v =>
             f.play([returns(ISLANDS_REWIND, load.lands())], mut v)
-            fill("code", Box { x: corner.x, y: first - 9, w: 9, h: 9 }, 5, mut v)
+            light(true, middle, mut v)
         }
         say("head", corner.x + 16, first, name, mut v)
         end("mono strong", right, first, boot, mut v)
-        say("dim", corner.x + 16, second, when, mut v)
-        reads(mut f, "end", "dim", Spot { x: right, y: second }, "Running", [
+        say("small quiet", corner.x + 16, second, when, mut v)
+        reads(mut f, "end", "small quiet", Spot { x: right, y: second }, "Running", [
             (ISLANDS_REWIND + 200, "HTML"), (load.at, "Loading"), (load.lands(), "Running"),
         ], mut v)
     }

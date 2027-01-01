@@ -8,13 +8,13 @@ priv const LEVELS: Levels = Levels { copy: 1_300, plus: [4_300, 5_100], minus: [
 
 priv const KINDS: [(str, str); 3] = [
     ("Static HTML", "Text, links, forms"),
-    ("Built-in actions", "Copy, tabs, menus, theme"),
-    ("Interactive app", "Custom Blood code and state"),
+    ("Built-in actions", "Copy, tabs, menus"),
+    ("Interactive app", "Your code and state"),
 ]
 
 priv fn levels(mut v: web.View<()>) -> Film {
     let f = Film.new("levels", 10_000)
-    stage(mut f, 268, 418, mut v) { wide, f, v =>
+    stage(mut f, 284, 418, mut v) { wide, f, v =>
         if wide { levels_wide(mut f, mut v) } else { levels_narrow(mut f, mut v) }
     }
     f
@@ -31,7 +31,7 @@ priv fn levels_wide(mut f: Film, mut v: web.View<()>) {
         say("big", b.x, 175, in_kb(level_bytes(i)), mut v)
         end("dim", b.right(), 175, if i == 0 { "downloaded once" } else { "1 square = 1 kB" }, mut v)
         meter(i, Spot { x: b.x, y: 187 }, 17, mut v)
-        level_note(i, Spot { x: b.x, y: 264 }, false, mut v)
+        level_note(i, Spot { x: b.x, y: 264 }, mut v)
     }
     level_pointer(mut f, page(1), page(2), mut v)
 }
@@ -46,7 +46,7 @@ priv fn levels_narrow(mut f: Film, mut v: web.View<()>) {
         level_page(mut f, i, b, mut v)
         say("big", 170, b.y + 14, in_kb(level_bytes(i)), mut v)
         meter(i, Spot { x: 170, y: b.y + 26 }, 11, mut v)
-        level_note(i, Spot { x: 170, y: b.y + 81 }, true, mut v)
+        level_note(i, Spot { x: 170, y: b.y + 81 }, mut v)
     }
     level_pointer(mut f, page(1), page(2), mut v)
 }
@@ -62,7 +62,7 @@ priv fn meter(i: i64, corner: Spot, size: i64, mut v: web.View<()>) {
     let script = if i == 1 { filled } else { squares(total_of("boot") ?? 0) }
     for n in 0..all {
         let class = if n >= filled { "square" } else if n < script { "square script" } else { "square code" }
-        fill(class, square_at(corner, size, n), 3, mut v)
+        fill(class, square_at(corner, size, n), CONTROL, mut v)
     }
 }
 
@@ -74,19 +74,19 @@ priv fn square_at(corner: Spot, size: i64, n: u64) -> Box {
     Box { x: corner.x + column * (size + 3), y: corner.y + row * (size + 3), w: size, h: size }
 }
 
-priv fn level_note(i: i64, at: Spot, stacked: bool, mut v: web.View<()>) {
-    if i == 0 { say("dim", at.x, at.y, "No script, no Wasm", mut v) }
+priv fn level_note(i: i64, at: Spot, mut v: web.View<()>) {
+    if i == 0 { say("small quiet", at.x, at.y, "No script, no Wasm", mut v) }
     if i == 1 {
         key("square script", at, mut v)
-        say("", at.x + 15, at.y, "Ready-made script, no Wasm", mut v)
+        say("small soft", at.x + 15, at.y, "One script, no Wasm", mut v)
     }
     if i == 2 {
-        let next = if stacked { Spot { x: at.x, y: at.y + 18 } } else { Spot { x: at.x + 104, y: at.y } }
+        let next = Spot { x: at.x, y: at.y + 18 }
         let script = squares(total_of("boot") ?? 0)
         key("square script", at, mut v)
-        say("", at.x + 15, at.y, "Runtime ${script} kB", mut v)
+        say("small soft", at.x + 15, at.y, "Runtime ${script} kB", mut v)
         key("square code", next, mut v)
-        say("", next.x + 15, next.y, "Your Wasm ${squares(level_bytes(i)) - script} kB", mut v)
+        say("small soft", next.x + 15, next.y, "Your Wasm ${squares(level_bytes(i)) - script} kB", mut v)
     }
 }
 
@@ -97,10 +97,10 @@ priv fn key(class: str, at: Spot, mut v: web.View<()>) {
 /// Three small pages. The first has nothing to press.
 priv fn level_page(mut f: Film, i: i64, b: Box, mut v: web.View<()>) {
     let (left, right) = (b.x + 14, b.right() - 14)
-    frame("window", b, 8, mut v)
+    frame("window", b, CARD, mut v)
     if i == 0 {
         say("small head", left, b.y + 24, "Opening hours", mut v)
-        for (row, day, hours) in [(0i64, "Mon to Fri", "9:00–17:00"), (1, "Saturday", "10:00–14:00")] {
+        for (row, day, hours) in [(0i64, "Mon to Fri", "9–17"), (1, "Saturday", "10–14")] {
             say("small quiet", left, b.y + 45 + row * 17, day, mut v)
             end("small quiet number", right, b.y + 45 + row * 17, hours, mut v)
         }
@@ -110,29 +110,27 @@ priv fn level_page(mut f: Film, i: i64, b: Box, mut v: web.View<()>) {
         let t = LEVELS
         let copy = copy_button(b)
         say("small head", left, b.y + 24, "Your voucher", mut v)
-        frame("control", Box { x: left, y: b.y + 38, w: b.w - 28, h: 32 }, 6, mut v)
+        frame("control", Box { x: left, y: b.y + 38, w: b.w - 28, h: 32 }, CONTROL, mut v)
         say("mono small", left + 10, b.y + 58, "WINTER", mut v)
-        frame("key", copy, 5, mut v)
+        frame("key", copy, CONTROL, mut v)
         reads(mut f, "middle", "small", Spot { x: copy.cx(), y: copy.cy() + 4 }, "Copy", [
             (t.copy, "Copied"), (t.copy + 1_500, "Copy"),
         ], mut v)
-        lit(mut f, copy, 5, Spot { x: copy.cx(), y: copy.cy() }, [t.copy], mut v)
-        say("small quiet", left, b.y + 88, "Valid until 31 January", mut v)
+        lit(mut f, copy, CONTROL, Spot { x: copy.cx(), y: copy.cy() }, [t.copy], mut v)
+        say("small quiet", left, b.y + 88, "Until 31 January", mut v)
     }
     if i == 2 {
         let t = LEVELS
         let step = stepper(b)
         say("small head", left, b.y + 24, "Concert", mut v)
         say("small quiet", left, b.y + 54, "Tickets", mut v)
-        frame("control", step, 5, mut v)
-        mid("small", step.x + 14, step.y + 16, "−", mut v)
-        mid("small", step.right() - 14, step.y + 16, "+", mut v)
+        plus_minus("control", "small", step, mut v)
         let counts = [
             (t.plus[0], "3"), (t.plus[1], "4"), (t.minus[0], "3"), (t.minus[1], "2"),
         ]
         reads(mut f, "middle", "small number", Spot { x: step.cx(), y: step.y + 16 }, "2", counts, mut v)
-        lit(mut f, step, 5, Spot { x: step.right() - 14, y: step.cy() }, t.plus, mut v)
-        lit(mut f, step, 5, Spot { x: step.x + 14, y: step.cy() }, t.minus, mut v)
+        lit(mut f, step, CONTROL, Spot { x: step.right() - step.w / 6, y: step.cy() }, t.plus, mut v)
+        lit(mut f, step, CONTROL, Spot { x: step.x + step.w / 6, y: step.cy() }, t.minus, mut v)
         fill("rule", Box { x: left, y: b.y + 69, w: b.w - 28, h: 1 }, 0, mut v)
         say("small quiet", left, b.y + 88, "Total", mut v)
         let totals = [
@@ -143,7 +141,10 @@ priv fn level_page(mut f: Film, i: i64, b: Box, mut v: web.View<()>) {
 }
 
 priv fn copy_button(b: Box) -> Box { Box { x: b.right() - 14 - 54, y: b.y + 42, w: 50, h: 24 } }
-priv fn stepper(b: Box) -> Box { Box { x: b.right() - 14 - 76, y: b.y + 38, w: 76, h: 24 } }
+priv fn stepper(b: Box) -> Box {
+    let w: i64 = if b.w > 200 { 75 } else { 60 }
+    Box { x: b.right() - 14 - w, y: b.y + 38, w, h: 24 }
+}
 
 /// One pointer for the whole picture. It walks from the copy button to the tickets and back.
 priv fn level_pointer(mut f: Film, tap: Box, app: Box, mut v: web.View<()>) {
@@ -151,8 +152,8 @@ priv fn level_pointer(mut f: Film, tap: Box, app: Box, mut v: web.View<()>) {
     let (copy, step) = (copy_button(tap), stepper(app))
     let home = press_on(copy)
     pointer(mut f, home, [
-        Hop { at: t.plus[0] - 1_250, over: 1_000, to: Spot { x: step.right() - 9, y: step.y + 18 } },
-        Hop { at: t.minus[0] - 800, over: 560, to: Spot { x: step.x + 18, y: step.y + 18 } },
+        Hop { at: t.plus[0] - 1_250, over: 1_000, to: Spot { x: step.right() - step.w / 6 + 4, y: step.y + 18 } },
+        Hop { at: t.minus[0] - 800, over: 560, to: Spot { x: step.x + step.w / 6 + 4, y: step.y + 18 } },
         Hop { at: t.minus[1] + 800, over: 1_000, to: home },
     ], [t.copy, t.plus[0], t.plus[1], t.minus[0], t.minus[1]], mut v)
 }

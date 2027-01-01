@@ -1,7 +1,12 @@
 /// The shapes every diagram is drawn with. One unit is one CSS pixel.
 namespace docs.site
 
-@derive(Copy)
+/// How round a corner is, from the outside in: a panel, a card on it, and what's inside a card.
+priv const PANEL: i64 = 4
+priv const CARD: i64 = 3
+priv const CONTROL: i64 = 2
+
+@derive(Copy, Eq)
 pub struct Spot { x: i64, y: i64 }
 
 @derive(Copy, Eq)
@@ -30,6 +35,8 @@ priv fn sheet(
 ) {
     f.sheet = f.id()
     f.panes = []
+    f.sockets = []
+    f.rims = false
     v.el("svg", decorative: true) { v =>
         v.class(class)
         v.attr("viewBox", "0 0 ${w} ${h}")
@@ -67,14 +74,25 @@ priv fn measures(b: Box, round: i64, mut v: web.View<()>) {
 }
 
 priv fn button(b: Box, label: str, mut v: web.View<()>) {
-    frame("control", b, 5, mut v)
+    frame("control", b, CONTROL, mut v)
     mid("small", b.cx(), b.cy() + 4, label, mut v)
+}
+
+/// A minus and a plus around a number, which `reads` can change.
+priv fn plus_minus(class: str, text: str, b: Box, mut v: web.View<()>) {
+    let side = b.w / 3
+    frame(class, b, CONTROL, mut v)
+    for x in [b.x + side, b.right() - side - 1] {
+        fill("rule", Box { x, y: b.y + 1, w: 1, h: b.h - 2 }, 0, mut v)
+    }
+    mid(text, b.x + side / 2, b.cy() + 4, "−", mut v)
+    mid(text, b.right() - side / 2, b.cy() + 4, "+", mut v)
 }
 
 /// A checkbox.
 priv fn task_box(corner: Spot, done: bool, mut v: web.View<()>) {
     let b = Box { x: corner.x, y: corner.y, w: 11, h: 11 }
-    frame(if done { "ticked" } else { "tick-box" }, b, 3, mut v)
+    frame(if done { "ticked" } else { "tick-box" }, b, CONTROL, mut v)
     if done { v.cls("path", "tick") { v => v.attr("d", "M${b.x + 3} ${b.y + 6}l2 2 3.5 -4.5") } }
 }
 
@@ -106,12 +124,22 @@ priv fn anchored(side: str, class: str, x: i64, y: i64, text: str, mut v: web.Vi
     }
 }
 
+/// Text that runs down from `top`, next to something upright.
+priv fn upright(class: str, top: Spot, text: str, mut v: web.View<()>) {
+    v.cls("text", class) { v =>
+        v.attr("transform", "translate(${top.x} ${top.y}) rotate(90)")
+        v.text(text)
+    }
+}
+
 /// How far from a corner a wire starts to bend.
 priv const BEND: i64 = 9
 
-/// A line through `way` with round corners and an arrowhead at the end.
+/// A line through `way` with round corners, and the arrow that goes into the socket at its end. A way
+/// runs from the border of one card to the border of the next.
 priv fn wire(way: [Spot], mut v: web.View<()>) {
-    v.cls("path", "wire") { v => v.attr("d", "${path_of(way)}${head_of(way)}") }
+    v.cls("path", "wire") { v => v.attr("d", path_of(short_of(way, 9))) }
+    v.cls("path", "tip") { v => v.attr("d", tip_of(way)) }
 }
 
 /// Where a wire arrives.
@@ -139,11 +167,20 @@ priv fn toward(a: Spot, b: Spot, n: i64) -> Spot {
     else { Spot { x: a.x, y: a.y - n } }
 }
 
-priv fn head_of(way: [Spot]) -> str {
-    let tip = last(way)
-    let back = toward(tip, way[way.len() - 2], 5)
-    if back.y == tip.y { "M${back.x} ${tip.y - 4}L${tip.x} ${tip.y}L${back.x} ${tip.y + 4}" }
-    else { "M${tip.x - 4} ${back.y}L${tip.x} ${tip.y}L${tip.x + 4} ${back.y}" }
+/// The same way, except that it stops `n` pixels early.
+priv fn short_of(way: [Spot], n: i64) -> Vec<Spot> {
+    let out = way.to_vec()
+    let i = way.len() - 1
+    out[i] = toward(way[i], way[i - 1], n)
+    out
+}
+
+/// A small arrow that points into the socket without touching it.
+priv fn tip_of(way: [Spot]) -> str {
+    let (end, before) = (last(way), way[way.len() - 2])
+    let (tip, back) = (toward(end, before, 4), toward(end, before, 10))
+    if back.y == tip.y { "M${tip.x} ${tip.y}L${back.x} ${back.y - 3}v6Z" }
+    else { "M${tip.x} ${tip.y}L${back.x - 3} ${back.y}h6Z" }
 }
 
 /// Around a box, clockwise from its top left corner. This is the middle of its border.

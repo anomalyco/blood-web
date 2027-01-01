@@ -22,7 +22,7 @@ priv fn trip(click: i64, stops: i64) -> Vec<Send> {
 pub struct Course { counter: Box, stops: Vec<Box>, ways: Vec<Vec<Spot>>, note: Spot }
 
 priv const APP_STOPS: [(str, str); 3] = [
-    ("on", "changes the count"), ("draw", "describes it all again"), ("blood-web", "finds one change"),
+    ("on", "changes the count"), ("draw", "describes it all"), ("blood-web", "finds one change"),
 ]
 priv const SLOTS_STOPS: [(str, str); 1] = [("on", "changes and writes")]
 
@@ -56,31 +56,31 @@ priv fn wide_course(y: i64, stops: i64) -> Course {
     let from = counter.right()
     for i in 0..stops {
         let b = Box { x: 184 + i * 181, y: y + 21, w: 148, h: 42 }
-        ways.push([Spot { x: from, y: middle }, Spot { x: b.x - 4, y: middle }])
+        ways.push([Spot { x: from, y: middle }, Spot { x: b.x, y: middle }])
         from = b.right()
         boxes.push(b)
     }
     let end = from - 74
     ways.push([
-        Spot { x: end, y: y + 63 }, Spot { x: end, y: y + 82 }, Spot { x: 54, y: y + 82 }, Spot { x: 54, y: y + 63 },
+        Spot { x: end, y: y + 63 }, Spot { x: end, y: y + 82 }, Spot { x: 54, y: y + 82 }, Spot { x: 54, y: y + 59 },
     ])
     Course { counter, stops: move boxes, ways: move ways, note: Spot { x: 146, y: y + 76 } }
 }
 
 priv fn narrow_course(y: i64, stops: i64) -> Course {
     let counter = Box { x: 0, y: y + 25, w: 100, h: 34 }
-    let ways: Vec<Vec<Spot>> = [[Spot { x: 100, y: counter.cy() }, Spot { x: 164, y: counter.cy() }]]
+    let ways: Vec<Vec<Spot>> = [[Spot { x: 100, y: counter.cy() }, Spot { x: 168, y: counter.cy() }]]
     let boxes: Vec<Box> = []
     for i in 0..stops {
         let b = Box { x: 168, y: y + 21 + i * 62, w: 156, h: 42 }
-        if i > 0 { ways.push([Spot { x: 246, y: b.y - 20 }, Spot { x: 246, y: b.y - 4 }]) }
+        if i > 0 { ways.push([Spot { x: 246, y: b.y - 20 }, Spot { x: 246, y: b.y }]) }
         boxes.push(b)
     }
     let low = y + 82 + (stops - 1) * 62
     ways.push(if stops == 1 {
-        [Spot { x: 246, y: low - 19 }, Spot { x: 246, y: low + 6 }, Spot { x: 50, y: low + 6 }, Spot { x: 50, y: y + 63 }]
+        [Spot { x: 246, y: low - 19 }, Spot { x: 246, y: low + 6 }, Spot { x: 50, y: low + 6 }, Spot { x: 50, y: y + 59 }]
     } else {
-        [Spot { x: 168, y: low - 40 }, Spot { x: 50, y: low - 40 }, Spot { x: 50, y: y + 63 }]
+        [Spot { x: 168, y: low - 40 }, Spot { x: 50, y: low - 40 }, Spot { x: 50, y: y + 59 }]
     })
     Course { counter, stops: move boxes, ways: move ways, note: Spot { x: 109, y: if stops == 1 { low } else { low - 48 } } }
 }
@@ -91,16 +91,16 @@ priv fn course(mut f: Film, c: Course, names: [(str, str)], click: i64, mut v: w
     let done = sends[sends.len() - 1].lands()
     for way in c.ways { wire(way, mut v) }
     mid("small quiet", c.note.x, c.note.y, "one change", mut v)
-    card(mut f, "control", b, 8, mut v)
+    card(mut f, "control", b, CARD, mut v)
     mid("face", b.x + 17, b.cy() + 5, "−", mut v)
     mid("face", b.right() - 17, b.cy() + 5, "+", mut v)
     reads(mut f, "middle", "face number", Spot { x: b.cx(), y: b.cy() + 5 }, "1", [
         (STYLES_REWIND + 200, "0"), (done, "1"),
     ], mut v)
-    lit(mut f, b, 8, Spot { x: b.right() - 17, y: b.cy() }, [click], mut v)
+    lit(mut f, b, CARD, Spot { x: b.right() - 17, y: b.cy() }, [click], mut v)
     for i in 0..c.stops.len() {
         let stop = c.stops[i]
-        card(mut f, "card", stop, 7, mut v)
+        card(mut f, "card", stop, CARD, mut v)
         // Your own functions are in the code font.
         mid(if names[i].0 == "blood-web" { "strong" } else { "mono strong" }, stop.cx(), stop.y + 18, names[i].0, mut v)
         mid("small quiet", stop.cx(), stop.y + 33, names[i].1, mut v)

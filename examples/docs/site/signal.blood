@@ -19,9 +19,10 @@ priv const STOPS: i64 = 12
 
 /// Every signal that ever takes this way. It warms the card it leaves, catches on the edges it
 /// passes and floods the card it reaches, if there are any. Light for a `.No` turns amber where
-/// it lands. None of this is part of the finished picture.
+/// it lands, and with `from: .No` it's amber all the way. None of this is part of the finished
+/// picture.
 priv fn signal(
-    mut f: Film, sends: [Send], way: [Spot], mut v: web.View<()>, answer: Answer = .Yes,
+    mut f: Film, sends: [Send], way: [Spot], mut v: web.View<()>, answer: Answer = .Yes, from: Answer = .Yes,
 ) {
     let s = sends[0]
     let times: Vec<i64> = []
@@ -32,15 +33,16 @@ priv fn signal(
         }
     }
     let beats = beats_of(times)
-    if f.pane_at(way[0]) is .Some(pane) { wash(mut f, pane, way[0], ember(beats), s.at, .Yes, mut v) }
+    if f.pane_at(way[0]) is .Some(pane) { wash(mut f, pane, way[0], ember(beats), s.at, from, mut v) }
     if f.pane_at(last(way)) is .Some(pane) { wash(mut f, pane, last(way), flood(beats), s.lands(), answer, mut v) }
+    plug(mut f, way, mut v)
     let follows = "offset-path:path(\"${path_of(way)}\")"
-    on_edges(mut f, .Yes, mut v) { f, v =>
+    on_edges(mut f, from, mut v) { f, v =>
         f.style(follows, mut v)
         f.play([travels(s, beats), glows(s, beats)], mut v, s.at)
     }
     trail(mut f, s, beats, way, mut v)
-    halo(mut f, s, beats, way[0], mut v)
+    halo(mut f, s, beats, way[0], from, mut v)
     v.cls("circle", "spark") { v =>
         f.style(follows, mut v)
         let tracks = spark(s, beats, answer)
@@ -98,7 +100,7 @@ priv fn spark(s: Send, beats: [i64], answer: Answer) -> Vec<Track> {
         radius.push(cut(over, "0px"))
         width.push(cut(over, "0px"))
         if answer == .No {
-            color.push(go(lands, 90, "var(--warn)", SOFT_OUT))
+            color.push(go(lands, 90, "var(--diag-bad)", SOFT_OUT))
             color.push(cut(over, "var(--spark)"))
         }
     }
@@ -109,7 +111,7 @@ priv fn spark(s: Send, beats: [i64], answer: Answer) -> Vec<Track> {
 }
 
 /// A soft disc that shrinks onto the port while the dot forms in the middle of it.
-priv fn halo(mut f: Film, s: Send, beats: [i64], port: Spot, mut v: web.View<()>) {
+priv fn halo(mut f: Film, s: Send, beats: [i64], port: Spot, from: Answer, mut v: web.View<()>) {
     let (size, light): (Vec<Move>, Vec<Move>) = ([], [])
     for b in beats {
         size.push(go(b, s.gather, "4px", OUT))
@@ -123,7 +125,7 @@ priv fn halo(mut f: Film, s: Send, beats: [i64], port: Spot, mut v: web.View<()>
     v.cls("circle", "light") { v =>
         at("cx", port.x, mut v)
         at("cy", port.y, mut v)
-        v.attr("fill", "url(#${f.glow(.Yes)})")
+        v.attr("fill", "url(#${f.glow(from)})")
         f.play(shrinks, mut v, s.at)
     }
 }

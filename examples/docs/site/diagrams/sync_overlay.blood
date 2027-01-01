@@ -20,7 +20,7 @@ priv fn sync_overlay(mut v: web.View<()>) -> Film {
         mid("sign", s.plus.x, s.plus.y, "+", mut v)
         mid("sign", s.equals.x, s.equals.y, "=", mut v)
         if wide { say("dim", s.way[0].x + 10, 190, "your server's answer", mut v) }
-        else { end("dim", 324, s.way[0].y - 9, "your server", mut v) }
+        else { end("small quiet", 324, s.way[0].y - 9, "your server", mut v) }
         wire(s.way, mut v)
         overlay_parts(mut f, s, mut v)
     }
@@ -35,7 +35,7 @@ priv fn sum_wide() -> Sum {
         plus: Spot { x: 202, y: 91 },
         equals: Spot { x: 478, y: 91 },
         indent: 0,
-        way: [Spot { x: 340, y: 204 }, Spot { x: 340, y: 152 }],
+        way: [Spot { x: 340, y: 204 }, Spot { x: 340, y: 148 }],
     }
 }
 
@@ -46,21 +46,21 @@ priv fn sum_narrow() -> Sum {
         view: Box { x: 0, y: 260, w: 232, h: 112 },
         plus: Spot { x: 5, y: 116 },
         equals: Spot { x: 5, y: 250 },
-        indent: 17,
-        way: [Spot { x: 324, y: 158 }, Spot { x: 236, y: 158 }],
+        indent: 19,
+        way: [Spot { x: 324, y: 158 }, Spot { x: 232, y: 158 }],
     }
 }
 
 priv fn overlay_parts(mut f: Film, s: Sum, mut v: web.View<()>) {
     let no = ANSWER.lands()
     let (sure, queue, view) = (s.sure, s.queue, s.view)
-    card(mut f, "card", sure, 8, mut v)
+    card(mut f, "card", sure, CARD, mut v)
     task_row(Spot { x: sure.x + 14, y: sure.y + 28 }, "Bread", false, mut v)
     task_row(Spot { x: sure.x + 14, y: sure.y + 51 }, "Eggs", false, mut v)
 
     // The first change is refused, and the second one stays.
     let (first, second) = (queue.y + 28, queue.y + if queue.h > 100 { 74 } else { 68 })
-    card(mut f, "card", queue, 8, mut v)
+    card(mut f, "card", queue, CARD, mut v)
     v.tag("g") { v =>
         f.play([returns(OVER_REWIND, ADDS)], mut v)
         say("small", queue.x + 14, first, "Add Milk", mut v)
@@ -76,8 +76,8 @@ priv fn overlay_parts(mut f: Film, s: Sum, mut v: web.View<()>) {
             at("y", first, mut v)
             v.tag("tspan") { v => v.text("Add Milk") }
         }
-        end("small amber", queue.right() - 14, first, "refused", mut v)
-        say("small amber", queue.x + 14, first + 17, "The list is full.", mut v)
+        end("small bad", queue.right() - 14, first, "refused", mut v)
+        say("small bad", queue.x + 14, first + 17, "The list is full.", mut v)
     }
     v.tag("g") { v =>
         f.play([returns(OVER_REWIND, TICKS)], mut v)
@@ -85,7 +85,7 @@ priv fn overlay_parts(mut f: Film, s: Sum, mut v: web.View<()>) {
         end("small quiet", queue.right() - 14, second, "waiting", mut v)
     }
 
-    card(mut f, "window", view, 8, mut v)
+    card(mut f, "window", view, CARD, mut v)
     let bread = Spot { x: view.x + 14, y: view.y + 28 }
     task_row(bread, "Bread", false, mut v)
     v.tag("g") { v =>
@@ -100,15 +100,15 @@ priv fn overlay_parts(mut f: Film, s: Sum, mut v: web.View<()>) {
     }
     v.tag("g") { v =>
         f.play([refusal(no)], mut v)
-        say("small amber", bread.x, view.bottom() - 14, "Milk: the list is full.", mut v)
+        say("small bad", bread.x, view.bottom() - 14, "Milk: the list is full.", mut v)
     }
 
     let milk = Spot { x: bread.x + 6, y: bread.y + 42 }
-    lit(mut f, queue, 8, Spot { x: queue.x + 20, y: first }, [ADDS], mut v)
-    lit(mut f, view, 8, milk, [ADDS], mut v)
-    lit(mut f, queue, 8, Spot { x: queue.x + 20, y: second }, [TICKS], mut v)
-    lit(mut f, view, 8, Spot { x: bread.x + 6, y: bread.y - 4 }, [TICKS], mut v)
-    lit(mut f, view, 8, milk, [no], mut v, .No)
+    lit(mut f, queue, CARD, Spot { x: queue.x + 20, y: first }, [ADDS], mut v)
+    lit(mut f, view, CARD, milk, [ADDS], mut v)
+    lit(mut f, queue, CARD, Spot { x: queue.x + 20, y: second }, [TICKS], mut v)
+    lit(mut f, view, CARD, Spot { x: bread.x + 6, y: bread.y - 4 }, [TICKS], mut v)
+    lit(mut f, view, CARD, milk, [no], mut v, .No)
     signal(mut f, [ANSWER], s.way, mut v, .No)
 
     let box = Spot { x: bread.x + 9, y: bread.y }

@@ -27,19 +27,19 @@ priv fn round_wide(mut f: Film, mut v: web.View<()>) {
     let level: fn(i64, i64, i64) -> Vec<Spot> = { a, b, y => [Spot { x: a, y }, Spot { x: b, y }] }
     let r = Round {
         me: Box { x: 0, y: 22, w: 192, h: 130 },
-        server: Box { x: 284, y: 22, w: 126, h: 130 },
+        server: Box { x: 290, y: 22, w: 114, h: 130 },
         other: Box { x: 502, y: 22, w: 192, h: 130 },
-        ways: [level(192, 280, 68), level(284, 196, 116), level(410, 498, 56), level(502, 414, 92), level(410, 498, 128)],
+        ways: [level(192, 290, 68), level(290, 192, 116), level(404, 502, 56), level(502, 404, 92), level(404, 502, 128)],
     }
     say("head", 0, 11, "Your tab", mut v)
-    say("head", 284, 11, "Your server", mut v)
+    say("head", 290, 11, "Your server", mut v)
     say("head", 502, 11, "Another tab", mut v)
     round_parts(mut f, r, 24, [
-        Spot { x: 236, y: 60 }, Spot { x: 240, y: 108 },
-        Spot { x: 452, y: 48 }, Spot { x: 458, y: 84 }, Spot { x: 452, y: 120 },
+        Spot { x: 239, y: 60 }, Spot { x: 243, y: 108 },
+        Spot { x: 451, y: 48 }, Spot { x: 455, y: 84 }, Spot { x: 451, y: 120 },
     ], "middle", mut v)
-    lost(mut f, [Spot { x: 238, y: 68 }, Spot { x: 238, y: 116 }], Spot { x: 238, y: 96 }, mut v)
-    signal(mut f, [TRY], level(192, 231, 68), mut v, .No)
+    lost(mut f, [Spot { x: 241, y: 68 }, Spot { x: 241, y: 116 }], Spot { x: 241, y: 96 }, mut v)
+    signal(mut f, [TRY], level(192, 234, 68), mut v, .No)
 }
 
 priv fn round_narrow(mut f: Film, mut v: web.View<()>) {
@@ -48,13 +48,13 @@ priv fn round_narrow(mut f: Film, mut v: web.View<()>) {
         me: Box { x: 0, y: 20, w: 152, h: 128 },
         server: Box { x: 0, y: 238, w: 324, h: 92 },
         other: Box { x: 172, y: 20, w: 152, h: 128 },
-        ways: [plumb(20, 148, 234), plumb(92, 238, 152), plumb(184, 238, 152), plumb(228, 148, 234), plumb(312, 238, 152)],
+        ways: [plumb(20, 148, 238), plumb(92, 238, 148), plumb(182, 238, 148), plumb(222, 148, 238), plumb(316, 238, 148)],
     }
     say("head", 0, 11, "Your tab", mut v)
     say("head", 172, 11, "Another tab", mut v)
     round_parts(mut f, r, 18, [
         Spot { x: 29, y: 197 }, Spot { x: 101, y: 197 },
-        Spot { x: 193, y: 197 }, Spot { x: 237, y: 186 }, Spot { x: 257, y: 209 },
+        Spot { x: 190, y: 197 }, Spot { x: 231, y: 186 }, Spot { x: 255, y: 209 },
     ], "start", mut v)
     say("small head", 14, 258, "Your server", mut v)
     lost(mut f, [Spot { x: 20, y: 193 }, Spot { x: 92, y: 193 }], Spot { x: 56, y: 197 }, mut v)
@@ -64,6 +64,9 @@ priv fn round_narrow(mut f: Film, mut v: web.View<()>) {
 priv fn round_parts(mut f: Film, r: Round, row: i64, labels: [Spot; 5], side: str, mut v: web.View<()>) {
     let texts = ["Add Milk", "saved", "news", "what's new?", "Add Milk"]
     let sends = [PUSH, SAVED, NEWS, ASK, SHARE]
+    synced_tab(mut f, r.me, TYPED, mut v)
+    synced_tab(mut f, r.other, SHARE.lands(), mut v)
+    change_log(mut f, r.server, row, mut v)
     for i in 0..5 {
         // While the connection is gone, its two ways fade and their labels make room.
         let (line, label): (Vec<Track>, Vec<Track>) = if i < 2 {(
@@ -73,18 +76,16 @@ priv fn round_parts(mut f: Film, r: Round, row: i64, labels: [Spot; 5], side: st
         v.tag("g") { v =>
             f.play(line, mut v)
             wire(r.ways[i], mut v)
+            plug(mut f, r.ways[i], mut v)
         }
         v.tag("g") { v =>
             f.play(label, mut v)
             anchored(side, "small quiet", labels[i].x, labels[i].y, texts[i], mut v)
         }
     }
-    synced_tab(mut f, r.me, TYPED, mut v)
-    synced_tab(mut f, r.other, SHARE.lands(), mut v)
-    change_log(mut f, r.server, row, mut v)
 
     let me = r.me
-    lit(mut f, me, 8, Spot { x: me.x + 20, y: me.y + 74 }, [TYPED], mut v)
+    lit(mut f, me, CARD, Spot { x: me.x + 20, y: me.y + 74 }, [TYPED], mut v)
     for i in 0..5 { signal(mut f, [sends[i]], r.ways[i], mut v) }
 
     // Only the tab that made the change has to wait for an answer.
@@ -92,7 +93,7 @@ priv fn round_parts(mut f: Film, r: Round, row: i64, labels: [Spot; 5], side: st
     v.tag("g") { v =>
         v.attr("opacity", "0")
         f.play([flips(false, [TYPED, SAVED.lands()])], mut v)
-        end("small amber", me.right() - 14, me.y + 78, "waiting", mut v)
+        end("small bad", me.right() - 14, me.y + 78, "waiting", mut v)
     }
     reads(mut f, "start", "small quiet", Spot { x: me.x + 14, y: foot }, "All saved", [
         (DROPS, "No connection"), (BACK, "Saving"), (SAVED.lands(), "All saved"),
@@ -102,7 +103,7 @@ priv fn round_parts(mut f: Film, r: Round, row: i64, labels: [Spot; 5], side: st
 
 /// The list in a tab. Its last row arrives at `milk`.
 priv fn synced_tab(mut f: Film, b: Box, milk: i64, mut v: web.View<()>) {
-    card(mut f, "window", b, 8, mut v)
+    card(mut f, "window", b, CARD, mut v)
     for (i, name) in [(0i64, "Bread"), (1, "Eggs"), (2, "Milk")] {
         let y = b.y + 30 + i * 24
         let shown: Vec<Track> = if i == 2 { [returns(SYNC_REWIND, milk)] } else { [] }
@@ -117,7 +118,7 @@ priv fn synced_tab(mut f: Film, b: Box, milk: i64, mut v: web.View<()>) {
 
 /// What the server keeps: every change, numbered in the order it arrived.
 priv fn change_log(mut f: Film, b: Box, row: i64, mut v: web.View<()>) {
-    card(mut f, "card", b, 8, mut v)
+    card(mut f, "card", b, CARD, mut v)
     let first = b.bottom() - 2 * row - if row > 20 { 52 } else { 16 }
     for (i, change) in [(0i64, "Add Bread"), (1, "Add Eggs"), (2, "Add Milk")] {
         let y = first + i * row
@@ -137,8 +138,8 @@ priv fn lost(mut f: Film, breaks: [Spot], label: Spot, mut v: web.View<()>) {
         f.play([flips(false, [DROPS + 160, BACK])], mut v)
         for s in breaks {
             fill("gap", Box { x: s.x - 7, y: s.y - 7, w: 14, h: 14 }, 0, mut v)
-            v.cls("path", "cross") { v => v.attr("d", "M${s.x - 3} ${s.y - 3}l6 6m0 -6l-6 6") }
+            verdict(false, s, mut v)
         }
-        mid("small amber", label.x, label.y, "offline", mut v)
+        mid("small bad", label.x, label.y, "offline", mut v)
     }
 }

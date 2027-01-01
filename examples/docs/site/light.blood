@@ -30,15 +30,26 @@ pub fn Film.pane(mut f: Film, b: Box, round: i64) -> u64 {
     f.panes.len() - 1
 }
 
-/// The card that a wire with an end at `port` touches. Arrowheads stop 4 pixels short of theirs.
+/// The card that has `port` on its border, because a wire starts or ends there.
 pub fn Film.pane_at(f: Film, port: Spot) -> Option<u64> {
     for i in 0..f.panes.len() {
         let b = f.panes[i].b
-        let near = port.x >= b.x - 4 && port.x <= b.right() + 4 && port.y >= b.y - 4 && port.y <= b.bottom() + 4
+        let near = port.x >= b.x && port.x <= b.right() && port.y >= b.y && port.y <= b.bottom()
         let inside = port.x > b.x && port.x < b.right() && port.y > b.y && port.y < b.bottom()
         if near && !inside { return .Some(i) }
     }
     .None
+}
+
+/// The sockets of a wire: a dot on the card it leaves, and a ring on the card it goes to. They belong
+/// on top of both cards and under all light. `signal` puts them there, so this is only for a wire
+/// that comes, goes or dims together with its card.
+priv fn plug(mut f: Film, way: [Spot], mut v: web.View<()>) {
+    for (port, class) in [(way[0], "leaves"), (last(way), "enters")] {
+        if f.pane_at(port) is .None || f.sockets.any({ s => s == port }) { continue }
+        f.sockets.push(port)
+        circle(class, port, mut v)
+    }
 }
 
 /// Light on a box, from `port`: someone pressed it, or something in it changed.
@@ -145,6 +156,17 @@ priv fn draw_light(f: Film, mut v: web.View<()>) {
             }
         }
     }
+    if f.rims {
+        v.cls("linearGradient", "rim") { v =>
+            v.attr("id", "${f.sheet}-rim")
+            for (offset, alpha) in [("0", "0"), ("0.5", "0.4"), ("1", "0")] {
+                v.el("stop") { v =>
+                    v.attr("offset", offset)
+                    v.attr("stop-opacity", alpha)
+                }
+            }
+        }
+    }
     let edges = ""
     for p in f.panes {
         edges.push(edge_of(p.b, p.round))
@@ -167,13 +189,26 @@ test "a signal finds the card at either end of its wire" {
     let f = Film.new("t", 1000)
     let (left, right) = (Box { x: 0, y: 0, w: 100, h: 60 }, Box { x: 200, y: 0, w: 100, h: 60 })
     let inner = Box { x: 210, y: 20, w: 50, h: 20 }
-    for b in [left, right, inner] { let _ = f.pane(b, 8) }
-    assert f.pane(right, 8) == 1
+    for b in [left, right, inner] { let _ = f.pane(b, CARD) }
+    assert f.pane(right, CARD) == 1
     assert f.panes.len() == 3
     assert f.pane_at(Spot { x: 100, y: 30 }) == .Some(0)
-    assert f.pane_at(Spot { x: 196, y: 30 }) == .Some(1)
-    assert f.pane_at(Spot { x: 206, y: 30 }) == .Some(2)
+    assert f.pane_at(Spot { x: 200, y: 30 }) == .Some(1)
+    assert f.pane_at(Spot { x: 210, y: 30 }) == .Some(2)
     assert f.pane_at(Spot { x: 150, y: 30 }) == .None
+}
+
+test "two signals on one wire share its sockets, and a wire that ends nowhere has no ring" {
+    let f = Film.new("t", 10_000)
+    let way = [Spot { x: 100, y: 30 }, Spot { x: 200, y: 30 }]
+    let html = web.render_html { v =>
+        card(mut f, "card", Box { x: 0, y: 0, w: 100, h: 60 }, CARD, mut v)
+        card(mut f, "card", Box { x: 200, y: 0, w: 100, h: 60 }, CARD, mut v)
+        for at in [1_000i64, 5_000] { signal(mut f, [Send { at, flight: 400 }], way, mut v) }
+        signal(mut f, [Send { at: 8_000, flight: 400 }], [way[0], Spot { x: 150, y: 30 }], mut v)
+    }
+    assert html.split("class=\"leaves\"").len() == 2
+    assert html.split("class=\"enters\"").len() == 2
 }
 
 test "light makes way for the next hit" {

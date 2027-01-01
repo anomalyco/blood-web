@@ -35,15 +35,21 @@ pub struct Film {
     /// What goes inside each class.
     styles: Vec<str>
     ids: i64
-    /// The layout that is being drawn, and the cards in it that light can fall on.
+    /// The layout that is being drawn, the cards in it that light can fall on, the sockets that are
+    /// in place, and whether a top edge shines.
     sheet: str
     panes: Vec<Pane>
+    sockets: Vec<Spot>
+    rims: bool
     /// The first track that breaks a rule. The build stops on it.
     fault: Option<str>
 }
 
 pub fn Film.new(name: str, length: i64) -> Film {
-    Film { name: name.clone(), length, frames: [], styles: [], ids: 0, sheet: "", panes: [], fault: .None }
+    Film {
+        name: name.clone(), length, frames: [], styles: [], ids: 0, sheet: "", panes: [], sockets: [],
+        rims: false, fault: .None,
+    }
 }
 
 priv fn cut(at: i64, to: str) -> Move { Move { at, over: 0, to: to.clone(), ease: .Cut } }

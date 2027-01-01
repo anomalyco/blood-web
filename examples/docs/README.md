@@ -69,11 +69,21 @@ The drawing itself is the still picture, and someone who asks for less motion se
 | To… | Call |
 | --- | --- |
 | draw a box that catches light | `card`. A `frame` stays dark |
+| make a box stand out | `hero`, for the few that matter most |
+| draw a browser tab | `tab`, and `light(true, light_of(b))` once code runs in it |
+| connect two cards | `wire`, from border to border |
 | send a signal along a wire | `signal`. It lights the cards at both ends, and what it causes starts at `lands()` |
+| give a wire its dot and ring | `signal` does. Call `plug` if the wire comes and goes with its card |
+| show what is costly to cross | `boundary`, and a `crossing` for each wire that does |
 | light a card that no wire reaches | `lit`, for a press or a change |
-| show a no | `.No` as the last argument of either. The light turns amber where it lands |
+| show a no | `.No` after the other arguments of either. The light turns amber where it lands, and after a second `.No` a signal is amber all the way |
+| say which way is better | `verdict`, with the `good` and `bad` styles |
 | change a text | `reads` |
 | hide a part until its moment | `returns` |
 | move a pointer and press a button | `pointer`, at `press_on(button)` |
 
-Move one thing at a time, and only if it explains something. Coral marks what is running. Everything else stays gray.
+Move one thing at a time, and only if it explains something. Coral marks what is running. Mint and amber say good and bad, never without a mark or a word. Everything else stays gray.
+
+Corners are `PANEL`, `CARD` or `CONTROL`, from the outside in. The light follows them, so don't round a box in CSS.
+
+Leave room around words. In a theme with a monospaced font, every character is 0.6 times as wide as the text is high, so 20 characters of 12-pixel text take 144 pixels. A theme can also set the colors that only diagrams use: `--diag-good`, `--diag-bad`, `--diag-muted`, `--wire` and `--spark`.

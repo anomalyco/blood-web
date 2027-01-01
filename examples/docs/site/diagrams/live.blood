@@ -30,13 +30,13 @@ priv fn line_in(mut f: Film, b: Box, title: str, note: str, mut v: web.View<()>)
     let (top, low) = (b.y + 68, b.y + 118)
     say("head", b.x, b.y + 11, title, mut v)
     end("dim", b.right(), b.y + 11, note, mut v)
-    card(mut f, "window", page, 8, mut v)
-    card(mut f, "card", server, 8, mut v)
+    card(mut f, "window", page, CARD, mut v)
+    card(mut f, "card", server, CARD, mut v)
     mid("small head", server.cx(), server.y + 24, "Server", mut v)
     Line {
         page, server,
-        out: [Spot { x: page.right(), y: top }, Spot { x: server.x - 4, y: top }],
-        back: [Spot { x: server.x, y: low }, Spot { x: page.right() + 4, y: low }],
+        out: [Spot { x: page.right(), y: top }, Spot { x: server.x, y: top }],
+        back: [Spot { x: server.x, y: low }, Spot { x: page.right(), y: low }],
     }
 }
 
@@ -49,6 +49,7 @@ priv fn live_stream(mut f: Film, b: Box, mut v: web.View<()>) {
     v.tag("g") { v =>
         f.play(open, mut v)
         wire(l.back, mut v)
+        plug(mut f, l.back, mut v)
         mid("small quiet", middle + 2, l.back[0].y - 8, "news", mut v)
     }
     let (x, y) = (l.page.x + 14, l.page.y)
@@ -77,7 +78,7 @@ priv fn socket(mut f: Film, b: Box, mut v: web.View<()>) {
         let shown = if mine { chat_at(i).leaves() } else { chat_at(i).lands() }
         v.tag("g") { v =>
             f.play([returns(LIVE_REWIND, shown)], mut v)
-            frame(if mine { "awake" } else { "control" }, b, 11, mut v)
+            frame(if mine { "awake" } else { "control" }, b, CARD, mut v)
             mid("small", b.cx(), b.cy() + 4, text, mut v)
         }
     }

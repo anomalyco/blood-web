@@ -30,16 +30,16 @@ priv fn contract_wide(mut f: Film, mut v: web.View<()>) {
         contract: Box { x: 192, y: 0, w: 310, h: 58 },
         browser: Box { x: 0, y: 88, w: 192, h: 138 },
         server: Box { x: 502, y: 88, w: 192, h: 138 },
-        to_browser: [Spot { x: 192, y: 29 }, Spot { x: 96, y: 29 }, Spot { x: 96, y: 84 }],
-        to_server: [Spot { x: 502, y: 29 }, Spot { x: 598, y: 29 }, Spot { x: 598, y: 84 }],
-        ask: level(192, 498, 124),
-        yes: level(502, 196, 164),
-        no: level(502, 196, 204),
+        to_browser: [Spot { x: 192, y: 29 }, Spot { x: 96, y: 29 }, Spot { x: 96, y: 88 }],
+        to_server: [Spot { x: 502, y: 29 }, Spot { x: 598, y: 29 }, Spot { x: 598, y: 88 }],
+        ask: level(192, 502, 124),
+        yes: level(502, 192, 164),
+        no: level(502, 192, 204),
     }
     mid("dim", 347, 78, "compiled into both sides", mut v)
     mid("mono small", 345, 116, "NewNote { title: \"Milk\" }", mut v)
     mid("mono small", 349, 156, "Note { id: 7, title: \"Milk\" }", mut v)
-    mid("mono small amber", 349, 196, "TitleTaken", mut v)
+    mid("mono small bad", 349, 196, "TitleTaken", mut v)
     deal_parts(mut f, d, mut v)
     let shelf = Spot { x: d.server.x + 14, y: d.server.y + 48 }
     notes(mut f, shelf, 0, 22, mut v)
@@ -52,16 +52,16 @@ priv fn contract_narrow(mut f: Film, mut v: web.View<()>) {
         contract: Box { x: 0, y: 0, w: 324, h: 58 },
         browser: Box { x: 0, y: 90, w: 288, h: 114 },
         server: Box { x: 0, y: 292, w: 288, h: 68 },
-        to_browser: plumb(24, 58, 86),
-        to_server: [Spot { x: 310, y: 58 }, Spot { x: 310, y: 326 }, Spot { x: 292, y: 326 }],
-        ask: plumb(24, 204, 288),
-        yes: plumb(112, 292, 208),
-        no: plumb(176, 292, 208),
+        to_browser: plumb(24, 58, 90),
+        to_server: [Spot { x: 310, y: 58 }, Spot { x: 310, y: 326 }, Spot { x: 288, y: 326 }],
+        ask: plumb(24, 204, 292),
+        yes: plumb(112, 292, 204),
+        no: plumb(176, 292, 204),
     }
     say("small quiet", 36, 78, "compiled into both sides", mut v)
     say("mono small", 33, 251, "NewNote", mut v)
     say("mono small", 121, 251, "Note", mut v)
-    say("mono small amber", 185, 251, "TitleTaken", mut v)
+    say("mono small bad", 185, 251, "TitleTaken", mut v)
     deal_parts(mut f, d, mut v)
     notes(mut f, Spot { x: d.server.x + 14, y: d.server.y + 48 }, 82, 0, mut v)
 }
@@ -73,7 +73,7 @@ priv fn deal_parts(mut f: Film, d: Deal, mut v: web.View<()>) {
     wire(d.ask, mut v)
     wire(d.yes, mut v)
     wire(d.no, mut v)
-    card(mut f, "window", c, 8, mut v)
+    card(mut f, "window", c, CARD, mut v)
     say("mono strong", c.x + 14, c.y + 23, "create_note()", mut v)
     end("small quiet", c.right() - 14, c.y + 23, "contract.blood", mut v)
     say("mono", c.x + 14, c.y + 43, "Endpoint<NewNote, Note, NoteError>", mut v)
@@ -81,9 +81,9 @@ priv fn deal_parts(mut f: Film, d: Deal, mut v: web.View<()>) {
     let field = Box { x: b.x + 14, y: b.y + 36, w: b.w - 88, h: 26 }
     let save = Box { x: b.right() - 64, y: field.y, w: 50, h: 26 }
     let answer = Spot { x: field.x, y: field.bottom() + 23 }
-    card(mut f, "window", b, 8, mut v)
+    card(mut f, "window", b, CARD, mut v)
     say("small head", b.x + 14, b.y + 24, "Browser", mut v)
-    frame("control", field, 5, mut v)
+    frame("control", field, CONTROL, mut v)
     say("small", field.x + 9, field.y + 17, "Milk", mut v)
     button(save, "Save", mut v)
     v.tag("g") { v =>
@@ -93,14 +93,14 @@ priv fn deal_parts(mut f: Film, d: Deal, mut v: web.View<()>) {
     }
     v.tag("g") { v =>
         f.play([returns(DEAL_REWIND, title_taken().lands())], mut v)
-        say("small amber", answer.x, answer.y, "You already have a note", mut v)
-        say("small amber", answer.x, answer.y + 15, "with that title.", mut v)
+        say("small bad", answer.x, answer.y, "You already have a note", mut v)
+        say("small bad", answer.x, answer.y + 15, "with that title.", mut v)
     }
 
-    card(mut f, "card", s, 8, mut v)
+    card(mut f, "card", s, CARD, mut v)
     say("small head", s.x + 14, s.y + 24, "Server", mut v)
 
-    lit(mut f, save, 5, Spot { x: save.cx(), y: save.cy() }, [SAVE, SAVE_AGAIN], mut v)
+    lit(mut f, save, CONTROL, Spot { x: save.cx(), y: save.cy() }, [SAVE, SAVE_AGAIN], mut v)
 
     signal(mut f, [COMPILE], d.to_browser, mut v)
     signal(mut f, [COMPILE], d.to_server, mut v)

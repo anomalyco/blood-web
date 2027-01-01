@@ -35,19 +35,19 @@ priv fn update_loop(mut v: web.View<()>) -> Film {
 priv fn loop_wide(mut f: Film, mut v: web.View<()>) {
     let t = Track4 {
         page: Box { x: 0, y: 22, w: 214, h: 184 },
-        draw: Box { x: 350, y: 37, w: 124, h: 42 },
+        draw: Box { x: 350, y: 37, w: 138, h: 42 },
         state: Box { x: 532, y: 81, w: 144, h: 66 },
-        on: Box { x: 350, y: 149, w: 124, h: 42 },
+        on: Box { x: 350, y: 149, w: 138, h: 42 },
         ways: [
-            [Spot { x: 214, y: 170 }, Spot { x: 346, y: 170 }],
-            [Spot { x: 474, y: 170 }, Spot { x: 604, y: 170 }, Spot { x: 604, y: 151 }],
-            [Spot { x: 604, y: 81 }, Spot { x: 604, y: 58 }, Spot { x: 478, y: 58 }],
-            [Spot { x: 350, y: 58 }, Spot { x: 218, y: 58 }],
+            [Spot { x: 214, y: 170 }, Spot { x: 350, y: 170 }],
+            [Spot { x: 488, y: 170 }, Spot { x: 604, y: 170 }, Spot { x: 604, y: 147 }],
+            [Spot { x: 604, y: 81 }, Spot { x: 604, y: 58 }, Spot { x: 488, y: 58 }],
+            [Spot { x: 350, y: 58 }, Spot { x: 214, y: 58 }],
         ],
     }
     say("head", 0, 11, "The page", mut v)
     say("head", 332, 11, "Your code, in WebAssembly", mut v)
-    card(mut f, "zone", Box { x: 332, y: 22, w: 362, h: 184 }, 10, mut v)
+    card(mut f, "zone", Box { x: 332, y: 22, w: 362, h: 184 }, PANEL, mut v)
     mid("dim", 273, 188, "what happened", mut v)
     mid("dim", 273, 76, "what changed", mut v)
     message_label(mut f, "middle", Spot { x: 273, y: 160 }, mut v)
@@ -58,21 +58,21 @@ priv fn loop_wide(mut f: Film, mut v: web.View<()>) {
 priv fn loop_narrow(mut f: Film, mut v: web.View<()>) {
     let t = Track4 {
         page: Box { x: 0, y: 20, w: 324, h: 86 },
-        draw: Box { x: 12, y: 190, w: 116, h: 42 },
+        draw: Box { x: 12, y: 190, w: 134, h: 42 },
         state: Box { x: 90, y: 254, w: 144, h: 66 },
-        on: Box { x: 196, y: 190, w: 116, h: 42 },
+        on: Box { x: 178, y: 190, w: 134, h: 42 },
         ways: [
-            [Spot { x: 262, y: 106 }, Spot { x: 262, y: 186 }],
-            [Spot { x: 262, y: 232 }, Spot { x: 262, y: 287 }, Spot { x: 238, y: 287 }],
-            [Spot { x: 90, y: 287 }, Spot { x: 62, y: 287 }, Spot { x: 62, y: 236 }],
-            [Spot { x: 62, y: 190 }, Spot { x: 62, y: 110 }],
+            [Spot { x: 262, y: 106 }, Spot { x: 262, y: 190 }],
+            [Spot { x: 262, y: 232 }, Spot { x: 262, y: 287 }, Spot { x: 234, y: 287 }],
+            [Spot { x: 90, y: 287 }, Spot { x: 62, y: 287 }, Spot { x: 62, y: 232 }],
+            [Spot { x: 62, y: 190 }, Spot { x: 62, y: 106 }],
         ],
     }
     say("head", 0, 11, "The page", mut v)
-    card(mut f, "zone", Box { x: 0, y: 176, w: 324, h: 180 }, 10, mut v)
+    card(mut f, "zone", Box { x: 0, y: 176, w: 324, h: 180 }, PANEL, mut v)
     mid("head", 162, 343, "Your code, in WebAssembly", mut v)
-    end("small quiet", 250, 156, "what happened", mut v)
-    say("small quiet", 74, 156, "what changed", mut v)
+    end("small quiet", 250, 156, "happened", mut v)
+    say("small quiet", 74, 156, "changed", mut v)
     message_label(mut f, "end", Spot { x: 250, y: 138 }, mut v)
     change_label(mut f, "start", Spot { x: 74, y: 138 }, mut v)
     loop_parts(mut f, t, mut v)
@@ -115,7 +115,7 @@ priv fn loop_parts(mut f: Film, t: Track4, mut v: web.View<()>) {
 
 /// One of the two functions.
 priv fn station(mut f: Film, name: str, does: str, b: Box, mut v: web.View<()>) {
-    card(mut f, "card", b, 7, mut v)
+    card(mut f, "card", b, CARD, mut v)
     mid("mono strong", b.cx(), b.y + 17, name, mut v)
     mid("small quiet", b.cx(), b.y + 32, does, mut v)
 }
@@ -123,7 +123,7 @@ priv fn station(mut f: Film, name: str, does: str, b: Box, mut v: web.View<()>) 
 priv fn timer_state(mut f: Film, b: Box, mut v: web.View<()>) {
     let hits: Vec<i64> = []
     for (time, _, _) in TURNS { hits.push(lap(time).to_state.lands()) }
-    card(mut f, "card", b, 7, mut v)
+    card(mut f, "card", b, CARD, mut v)
     say("mono strong", b.x + 12, b.y + 19, "State", mut v)
     say("mono", b.x + 12, b.y + 39, "seconds", mut v)
     say("mono", b.x + 12, b.y + 55, "running", mut v)
@@ -146,11 +146,11 @@ priv fn timer_page(mut f: Film, b: Box, mut v: web.View<()>) {
     let shown: Vec<i64> = []
     for (time, _, _) in TURNS { shown.push(lap(time).to_page.lands()) }
     let (start, reset) = (start_button(b), reset_button(b))
-    card(mut f, "window", b, 8, mut v)
+    card(mut f, "window", b, CARD, mut v)
     reads(mut f, "start", "big", Spot { x: start.x, y: b.y + if b.h > 120 { 42 } else { 32 } }, "0 s", [
         (shown[1], "1 s"), (shown[2], "0 s"),
     ], mut v)
-    frame("control", start, 6, mut v)
+    frame("control", start, CONTROL, mut v)
     reads(mut f, "middle", "", Spot { x: start.cx(), y: start.y + 17 }, "Start", [
         (shown[0], "Pause"), (shown[3], "Start"),
     ], mut v)
@@ -158,9 +158,9 @@ priv fn timer_page(mut f: Film, b: Box, mut v: web.View<()>) {
     v.tag("g") { v =>
         v.attr("opacity", "0.4")
         f.play([track("opacity", "0.4", [cut(shown[1], "1"), cut(shown[2], "0.4")])], mut v)
-        frame("control", reset, 6, mut v)
+        frame("control", reset, CONTROL, mut v)
         mid("", reset.cx(), reset.y + 17, "Reset", mut v)
     }
-    lit(mut f, start, 6, Spot { x: start.cx(), y: start.cy() }, [TURNS[0].0, TURNS[3].0], mut v)
-    lit(mut f, reset, 6, Spot { x: reset.cx(), y: reset.cy() }, [TURNS[2].0], mut v)
+    lit(mut f, start, CONTROL, Spot { x: start.cx(), y: start.cy() }, [TURNS[0].0, TURNS[3].0], mut v)
+    lit(mut f, reset, CONTROL, Spot { x: reset.cx(), y: reset.cy() }, [TURNS[2].0], mut v)
 }
