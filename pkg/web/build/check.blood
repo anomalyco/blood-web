@@ -461,6 +461,31 @@ priv fn page_has_fragment(page: ScannedPage, frag: str) -> bool {
     web.eq_ci(decoded, "top") || web.eq_ci(frag, "top")
 }
 
+priv fn normalize_ignore_prefixes(ignore_prefixes: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..ignore_prefixes.len() {
+        let p = ignore_prefixes[i]
+        if p.is_empty() || p.byte(0u64) != '/' { continue }
+        let norm = trim_trailing_slash(p)
+        out.push(if norm.is_empty() { "/" } else { move norm })
+    }
+    out
+}
+
+priv fn is_ignored_path(path: str, norm_prefixes: [str]) -> bool {
+    for i in 0..norm_prefixes.len() {
+        let norm = norm_prefixes[i]
+        if norm == "/" {
+            if !path.is_empty() && path.byte(0u64) == '/' { return true }
+            continue
+        }
+        if path == norm || (path.starts_with(norm) && path.byte(norm.len()) == '/') {
+            return true
+        }
+    }
+    false
+}
+
 priv fn check_page_ref(
     page_idx: u64,
     lr: LinkRef,
@@ -468,6 +493,7 @@ priv fn check_page_ref(
     page_by_file: std.Map<str, u64>,
     emitted: std.BTreeSet<str>,
     base: str,
+    norm_ignore: [str],
     mut warnings: Vec<str>,
 ) {
     let raw = lr.url.trim()
@@ -490,6 +516,7 @@ priv fn check_page_ref(
     if raw.len() >= 2u64 && raw.byte(1u64) == '/' { return }
 
     let (path_part, frag) = split_url_path_frag(raw)
+    if is_ignored_path(path_part, norm_ignore) { return }
     let rel_path = if base.is_empty() {
         path_part
     } else if path_part == base {
@@ -529,24 +556,38 @@ priv fn check_page_ref(
 ///
 /// When `base_path` is non-empty (and not `"/"`), only root-relative URLs under `base_path`
 /// are checked so cross-section links to sibling subpaths do not produce false positives.
+/// Root-relative paths matching any segment-boundary entry in `ignore_prefixes` (checked after
+/// stripping `?query` and `#fragment`, before stripping `base_path`) skip both broken-link and
+/// cross-page `#fragment` checks. Identical warning strings are deduplicated in first-seen order.
 pub fn check_site_html(
     pages: [(str, str)],
     emitted: std.BTreeSet<str>,
     base_path: str = "",
+    ignore_prefixes: [str] = [],
 ) -> Vec<str> {
-    let warnings: Vec<str> = []
+    let raw_warnings: Vec<str> = []
     let scanned: Vec<ScannedPage> = Vec.with_capacity(pages.len())
     let page_by_file: std.Map<str, u64> = std.Map.new()
     for i in 0..pages.len() {
         let (route, html) = pages[i]
-        let sp = scan_page_html(route, html, mut warnings)
+        let sp = scan_page_html(route, html, mut raw_warnings)
         page_by_file.insert(sp.out_rel.clone(), i)
         scanned.push(move sp)
     }
     let base = normalize_base_path(base_path)
+    let norm_ignore = normalize_ignore_prefixes(ignore_prefixes)
     for i in 0..scanned.len() {
         for j in 0..scanned[i].refs.len() {
-            check_page_ref(i, scanned[i].refs[j], scanned, page_by_file, emitted, base, mut warnings)
+            check_page_ref(i, scanned[i].refs[j], scanned, page_by_file, emitted, base, norm_ignore, mut raw_warnings)
+        }
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let warnings: Vec<str> = Vec.with_capacity(raw_warnings.len())
+    for i in 0..raw_warnings.len() {
+        let w = raw_warnings[i]
+        if !seen.contains(w) {
+            let _ = seen.insert(w.clone())
+            warnings.push(w.clone())
         }
     }
     warnings
