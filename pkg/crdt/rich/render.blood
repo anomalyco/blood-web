@@ -8,39 +8,117 @@ priv struct ResolvedMark {
     idx: u64
 }
 
+/// Packs `(hi, lo)` so that plain `u64` order is lexicographic.
+@inline
+priv fn pack_key(hi: u32, lo: u64) -> u64 {
+    (hi.to_u64() << 32) | lo
+}
+
+/// Resolves mark anchors to visible offsets in one pass over the id spans. The result holds
+/// `marks[i].start` at `2 * i` and `marks[i].end` at `2 * i + 1`, or `NONE_U32` when unknown.
+priv fn resolve_mark_anchors(doc: crdt.Doc, ids: crdt.IdMap, marks: [Mark]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled<u32>(marks.len() * 2, crdt.NONE_U32)
+    // `(lv, slot)` for every anchor that names an item, sorted by LV.
+    let wanted: Vec<u64> = Vec.with_capacity<u64>(marks.len() * 2)
+    for slot: u64 in 0..out.len() {
+        let m: u64 = slot / 2
+        let a: crdt.Anchor = if slot % 2 == 0 { marks[m].start } else { marks[m].end }
+        if a.id is .Some(rv) {
+            if doc.raw_to_lv(rv.agent, rv.seq) is .Some(lv) { wanted.push(pack_key(lv, slot)) }
+        } else {
+            out.set(slot, if a.bias is .Before { 0 } else { ids.len_chars() }) ?? ()
+        }
+    }
+    if wanted.is_empty() { return out }
+    wanted.sort()
+
+    let spans: [crdt.IdSpan] = ids.spans_view()
+    let n: u64 = wanted.len()
+    let seen: u32 = 0
+    for i: u64 in 0..spans.len() {
+        let sp: crdt.IdSpan = spans[i]
+        let k: u64 = lower_bound(wanted.view_of(), pack_key(sp.lv_start, 0))
+        while k < n {
+            let lv: u32 = (wanted[k] >> 32).to_u32()
+            if lv >= sp.lv_start + sp.len { break }
+            let slot: u64 = wanted[k] & 0xffff_ffff
+            let m: u64 = slot / 2
+            let bias: crdt.AnchorBias = if slot % 2 == 0 { marks[m].start.bias } else { marks[m].end.bias }
+            let off: u32 = if !sp.alive { 0 } else if bias is .Before { lv - sp.lv_start } else { lv - sp.lv_start + 1 }
+            out.set(slot, seen + off) ?? ()
+            k += 1
+        }
+        if sp.alive { seen += sp.len }
+    }
+    out
+}
+
+/// Returns the index of the first element of sorted `xs` that is `>= key`, or `xs.len()`.
+priv fn lower_bound(xs: [u64], key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        if xs[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
 /// Resolves all marks with known anchors and `start < end`, sorted by `OpId` ascending
 /// so applying overlapping marks in order implements deterministic LWW precedence.
 priv fn resolve_marks_sorted(doc: crdt.Doc, ids: crdt.IdMap, marks: [Mark]) -> Vec<ResolvedMark> {
+    let pos: Vec<u32> = resolve_mark_anchors(doc, ids, marks)
     let out: Vec<ResolvedMark> = Vec.with_capacity<ResolvedMark>(marks.len())
     for i: u64 in 0..marks.len() {
-        let sa: crdt.Anchor = marks[i].start
-        let ea: crdt.Anchor = marks[i].end
-        if ids.anchor_to_pos(doc, sa) is .Some(s) {
-            if ids.anchor_to_pos(doc, ea) is .Some(e) {
-                if s < e {
-                    out.push(ResolvedMark { start: s, end: e, idx: i })
-                }
-            }
+        let start: u32 = pos[2 * i]
+        let end: u32 = pos[2 * i + 1]
+        if start != crdt.NONE_U32 && end != crdt.NONE_U32 && start < end {
+            out.push(ResolvedMark { start, end, idx: i })
         }
     }
-    // Insertion sort by canonical `OpId` ascending (no capturing closure needed).
-    let n: u64 = out.len()
-    for i: u64 in 1..n {
-        let cur: ResolvedMark = out[i]
-        let cur_id: OpId = marks[cur.idx].id
-        let j: u64 = i
-        while j > 0 {
-            let prev: ResolvedMark = out[j - 1]
-            if cmp_op_id(doc, marks[prev.idx].id, cur_id) is .Greater {
-                out.set(j, prev) ?? ()
-                j -= 1
-            } else {
-                break
-            }
-        }
-        out.set(j, cur) ?? ()
-    }
+    out.sort_by { a, b => cmp_op_id(doc, marks[a.idx].id, marks[b.idx].id) }
     out
+}
+
+/// Left-to-right sweep over resolved marks. `active` holds the ranks (indices into the
+/// `OpId`-sorted marks) covering the current offset, ascending, so precedence is preserved.
+priv struct MarkSweep {
+    starts: Vec<u64>
+    ends: Vec<u64>
+    next_start: u64
+    next_end: u64
+    active: Vec<u64>
+}
+
+priv fn MarkSweep.new(resolved: [ResolvedMark]) -> MarkSweep {
+    let starts: Vec<u64> = Vec.with_capacity<u64>(resolved.len())
+    let ends: Vec<u64> = Vec.with_capacity<u64>(resolved.len())
+    for rank: u64 in 0..resolved.len() {
+        starts.push(pack_key(resolved[rank].start, rank))
+        ends.push(pack_key(resolved[rank].end, rank))
+    }
+    starts.sort()
+    ends.sort()
+    MarkSweep { starts: move starts, ends: move ends, next_start: 0, next_end: 0, active: Vec.new<u64>() }
+}
+
+/// Moves the sweep forward to offset `c` and returns the next offset (at most `limit`) where
+/// the set of covering marks changes. `c` must not decrease between calls.
+priv fn MarkSweep.advance(mut s: MarkSweep, c: u32, limit: u32) -> u32 {
+    while s.next_start < s.starts.len() && (s.starts[s.next_start] >> 32).to_u32() <= c {
+        let rank: u64 = s.starts[s.next_start] & 0xffff_ffff
+        s.active.insert(lower_bound(s.active.view_of(), rank), rank) ?? ()
+        s.next_start += 1
+    }
+    while s.next_end < s.ends.len() && (s.ends[s.next_end] >> 32).to_u32() <= c {
+        let rank: u64 = s.ends[s.next_end] & 0xffff_ffff
+        let _ = s.active.remove(lower_bound(s.active.view_of(), rank)) catch { std.NotFound { .. } => rank }
+        s.next_end += 1
+    }
+    let next: u32 = limit
+    if s.next_start < s.starts.len() { next = crdt.min_u32(next, (s.starts[s.next_start] >> 32).to_u32()) }
+    if s.next_end < s.ends.len() { next = crdt.min_u32(next, (s.ends[s.next_end] >> 32).to_u32()) }
+    next
 }
 
 priv fn upsert_comment(mut cs: Vec<CommentMark>, key: str, val: str) {
@@ -112,6 +190,7 @@ priv fn apply_mark_to_style(mut s: Style, m: Mark) {
     }
 }
 
+/// Materializes `[r_start, r_end)`. Ranges must be passed to the same `sweep` in document order.
 priv fn materialize_range(
     marks: [Mark],
     bs: [u8],
@@ -119,28 +198,13 @@ priv fn materialize_range(
     r_end: u32,
     byte_start: u64,
     resolved: [ResolvedMark],
+    mut sweep: MarkSweep,
 ) -> Vec<StyledSpan> {
     let out: Vec<StyledSpan> = Vec.new<StyledSpan>()
     if r_start >= r_end { return out }
 
-    let cuts: Vec<u32> = Vec.with_capacity<u32>(resolved.len() * 2 + 2)
-    cuts.push(r_start)
-    cuts.push(r_end)
-    let active: Vec<ResolvedMark> = Vec.new<ResolvedMark>()
-    for i: u64 in 0..resolved.len() {
-        let rm: ResolvedMark = resolved[i]
-        if rm.start < r_end && rm.end > r_start {
-            active.push(rm)
-            let cs: u32 = crdt.max_u32(rm.start, r_start)
-            let ce: u32 = crdt.min_u32(rm.end, r_end)
-            cuts.push(cs)
-            cuts.push(ce)
-        }
-    }
-    cuts.sort()
-
     let cur_byte: u64 = byte_start
-    let prev_cut: u32 = cuts[0]
+    let c0: u32 = r_start
     let run_open: bool = false
     let run_start: u32 = r_start
     let run_end: u32 = r_start
@@ -148,19 +212,13 @@ priv fn materialize_range(
     let run_b1: u64 = byte_start
     let run_style: Style = Style.plain()
 
-    for i: u64 in 1..cuts.len() {
-        let c1: u32 = cuts[i]
-        if c1 == prev_cut { continue }
-        let c0: u32 = prev_cut
-        prev_cut = c1
+    while c0 < r_end {
+        let c1: u32 = sweep.advance(c0, r_end)
         let next_byte: u64 = crdt.utf8_advance_chars(bs, cur_byte, (c1 - c0).to_u64())
 
         let st: Style = Style.plain()
-        for j: u64 in 0..active.len() {
-            let rm: ResolvedMark = active[j]
-            if rm.start <= c0 && rm.end >= c1 {
-                apply_mark_to_style(mut st, marks[rm.idx])
-            }
+        for j: u64 in 0..sweep.active.len() {
+            apply_mark_to_style(mut st, marks[resolved[sweep.active[j]].idx])
         }
         if run_open && run_style == st {
             run_end = c1
@@ -178,6 +236,7 @@ priv fn materialize_range(
             run_style = move st
         }
         cur_byte = next_byte
+        c0 = c1
     }
     if run_open {
         let txt: str = std.text.from_utf8_slice(bs[run_b0..run_b1]) ?? ""
@@ -192,24 +251,25 @@ pub fn render_spans(doc: crdt.Doc, ids: crdt.IdMap, marks: [Mark]) -> Vec<Styled
     if total == 0 { return Vec.new<StyledSpan>() }
     let bytes: Vec<u8> = doc.to_bytes()
     let resolved: Vec<ResolvedMark> = resolve_marks_sorted(doc, ids, marks)
-    materialize_range(marks, bytes.view_of(), 0, total, 0, resolved.view_of())
+    let sweep: MarkSweep = MarkSweep.new(resolved.view_of())
+    materialize_range(marks, bytes.view_of(), 0, total, 0, resolved.view_of(), mut sweep)
 }
 
-priv fn resolve_block_kind(doc: crdt.Doc, blocks: [BlockOp], anchor: crdt.Anchor) -> BlockKind {
-    let found: bool = false
-    let best_id: OpId = OpId { lamport: 0, agent: 0, seq: 0 }
-    let best_kind: BlockKind = .Paragraph
+/// Maps each block anchor to its winning (highest `OpId`) `BlockOp`.
+priv fn winning_block_ops(doc: crdt.Doc, blocks: [BlockOp]) -> Map<crdt.Anchor, BlockOp> {
+    let out: Map<crdt.Anchor, BlockOp> = Map.new<crdt.Anchor, BlockOp>()
     for i: u64 in 0..blocks.len() {
         let bo: BlockOp = blocks[i]
-        if bo.anchor == anchor {
-            if !found || cmp_op_id(doc, bo.id, best_id) is .Greater {
-                found = true
-                best_id = bo.id
-                best_kind = bo.kind
-            }
+        if out.lookup(bo.anchor) is .Some(best) {
+            if !(cmp_op_id(doc, bo.id, best.id) is .Greater) { continue }
         }
+        out.insert(bo.anchor, bo)
     }
-    best_kind
+    out
+}
+
+priv fn block_kind_at(winners: Map<crdt.Anchor, BlockOp>, anchor: crdt.Anchor) -> BlockKind {
+    if winners.lookup(anchor) is .Some(bo) { bo.kind } else { .Paragraph }
 }
 
 /// Materializes the document as `\n`-delimited `Block`s, each containing merged `StyledSpan`s.
@@ -219,7 +279,13 @@ pub fn render_blocks(doc: crdt.Doc, ids: crdt.IdMap, marks: [Mark], blocks: [Blo
     let bs: [u8] = bytes.view_of()
     let resolved: Vec<ResolvedMark> = resolve_marks_sorted(doc, ids, marks)
     let rv: [ResolvedMark] = resolved.view_of()
+    let sweep: MarkSweep = MarkSweep.new(rv)
+    let winners: Map<crdt.Anchor, BlockOp> = winning_block_ops(doc, blocks)
     let out: Vec<Block> = Vec.new<Block>()
+    // Newlines are visited in order, so one forward walk over the id spans finds all their LVs.
+    let id_spans: [crdt.IdSpan] = ids.spans_view()
+    let si: u64 = 0
+    let seen: u32 = 0
 
     let b_start: u32 = 0
     let b_byte: u64 = 0
@@ -230,10 +296,18 @@ pub fn render_blocks(doc: crdt.Doc, ids: crdt.IdMap, marks: [Mark], blocks: [Blo
     while i < n {
         let b: u8 = bs[i]
         if b == 0x0a {
-            let kind: BlockKind = resolve_block_kind(doc, blocks, cur_anchor)
-            let spans: Vec<StyledSpan> = materialize_range(marks, bs, b_start, cur_c, b_byte, rv)
+            let kind: BlockKind = block_kind_at(winners, cur_anchor)
+            let spans: Vec<StyledSpan> = materialize_range(marks, bs, b_start, cur_c, b_byte, rv, mut sweep)
             out.push(Block { start: b_start, end: cur_c, anchor: cur_anchor, kind, spans: move spans })
-            cur_anchor = if ids.lv_at_pos(cur_c) is .Some(lv) { crdt.Anchor.after(doc.lv_to_raw(lv)) } else { crdt.Anchor.start() }
+            while si < id_spans.len() && (!id_spans[si].alive || seen + id_spans[si].len <= cur_c) {
+                if id_spans[si].alive { seen += id_spans[si].len }
+                si += 1
+            }
+            cur_anchor = if si < id_spans.len() {
+                crdt.Anchor.after(doc.lv_to_raw(id_spans[si].lv_start + (cur_c - seen)))
+            } else {
+                crdt.Anchor.start()
+            }
             i += 1
             cur_c += 1
             b_start = cur_c
@@ -243,8 +317,8 @@ pub fn render_blocks(doc: crdt.Doc, ids: crdt.IdMap, marks: [Mark], blocks: [Blo
             cur_c += 1
         }
     }
-    let kind: BlockKind = resolve_block_kind(doc, blocks, cur_anchor)
-    let spans: Vec<StyledSpan> = materialize_range(marks, bs, b_start, cur_c, b_byte, rv)
+    let kind: BlockKind = block_kind_at(winners, cur_anchor)
+    let spans: Vec<StyledSpan> = materialize_range(marks, bs, b_start, cur_c, b_byte, rv, mut sweep)
     out.push(Block { start: b_start, end: cur_c, anchor: cur_anchor, kind, spans: move spans })
     out
 }
