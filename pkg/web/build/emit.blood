@@ -252,7 +252,7 @@ priv fn write_site_into(
 
     // Snapshot the prior build's hashed `assets/` entries before copying `public/` or overwriting
     // `build-manifest.json` so `retain_previous_assets` keeps a one-build (N-1) ring.
-    let keep_prev: std.BTreeSet<str> = if s.prune && s.retain_previous_assets && !is_staged {
+    let keep_prev: std.BTreeSet<str> = if s.prune && s.retain_previous_assets && s.emit_manifest && !is_staged {
         let prev_man = if s.manifest_path.is_empty() {
             std.path.join_in(flavor, write_dir, "build-manifest.json")
         } else {
@@ -276,6 +276,9 @@ priv fn write_site_into(
     let warnings: Vec<str> = []
     for i in 0..s.page_warnings.len() {
         warnings.push(s.page_warnings[i].clone())
+    }
+    if s.prune && s.retain_previous_assets && !s.emit_manifest {
+        warnings.push("retain_previous_assets ignored because emit_manifest is false")
     }
 
     // Resolve `data-bw-island` tags missing `data-bw-src` before tracking/writing assets so

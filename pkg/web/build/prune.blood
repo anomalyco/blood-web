@@ -477,7 +477,7 @@ priv fn prune_stale_outputs(
     for i in 0..prev.len() {
         let rel = prev[i]
         if emitted.contains(rel) { continue }
-        if keep_prev.contains(rel) {
+        if !keep_prev.is_empty() && (keep_prev.contains(rel) || keep_prev.contains(strip_compressed_ext(rel))) {
             retained.push(rel.clone())
             continue
         }

@@ -125,11 +125,14 @@ pub struct Site {
     /// `.bw-manifest` lives in `out_dir` (exclude it from public static deploys if you have
     /// unlisted/noindex pages, or set `prune = false`), and assumes one `Site` per `out_dir`.
     pub prune: bool
-    /// When `true` (default `false`), incremental (`clean = false`, `prune = true`) rebuilds retain
-    /// the previous build's content-hashed `assets/<stem>.<12hex><ext>` files (read from the prior
-    /// `build-manifest.json`, or `manifest_path` when set) for one extra build (an `N-1` ring) so
-    /// open tabs, bfcache entries, and cached HTML do not 404 right after a deploy. Files from
-    /// `N-2` are pruned on the following build with no extra state files.
+    /// When `true` (default `false`), incremental (`clean = false`, `prune = true`,
+    /// `emit_manifest = true`) rebuilds retain the previous build's content-hashed
+    /// `assets/<stem>.<12hex><ext>` files (read from the prior `build-manifest.json`, or
+    /// `manifest_path` when set) for one extra build (an `N-1` ring) so open tabs, bfcache entries,
+    /// and cached HTML do not 404 right after a deploy. Files from `N-2` are pruned on the
+    /// following build with no extra state files. Ignored with a warning in `Report.warnings` when
+    /// `prune` is `true` and `emit_manifest` is `false` (such as `Site.for_subpath`), so a stale
+    /// manifest cannot pin obsolete assets indefinitely.
     pub retain_previous_assets: bool
     /// Tier 1 declarative runtime (`blood-tap.min.js`, falling back to `blood-tap.js` on disk,
     /// then the unhashed embedded `web.runtime` bundle; warns on non-default fallback or miss).
