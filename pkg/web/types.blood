@@ -525,6 +525,8 @@ pub fn ShortcutOptions.flags(o: ShortcutOptions) -> u8 {
 @derive(Eq, Show)
 pub struct KeyEvent {
     pub key: str = ""
+    /// Physical key (`KeyboardEvent.code`, e.g. `"ShiftLeft"`, `"NumpadEnter"`); `""` when the browser omits it.
+    pub code: str = ""
     pub shift: bool = false
     pub ctrl: bool = false
     pub alt: bool = false
@@ -534,7 +536,7 @@ pub struct KeyEvent {
 }
 
 impl Wire for KeyEvent {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.KeyEvent:v2") }
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.KeyEvent:v3") }
     fn put(x: Self, mut out: WireOut) {
         out.str(x.key)
         let m: u8 = (if x.shift { 1u8 } else { 0u8 })
@@ -544,12 +546,15 @@ impl Wire for KeyEvent {
             | (if x.composing { 16u8 } else { 0u8 })
             | (if x.repeat { 32u8 } else { 0u8 })
         out.u8(m)
+        out.str(x.code)
     }
     fn take(mut src: WireIn) -> Self fails { WireError } {
         let key = src.str()?
         let m = if src.remaining() > 0u64 { src.u8()? } else { 0u8 }
+        let code = if src.remaining() > 0u64 { src.str()? } else { "" }
         KeyEvent {
             key,
+            code,
             shift: (m & 1u8) != 0u8,
             ctrl: (m & 2u8) != 0u8,
             alt: (m & 4u8) != 0u8,

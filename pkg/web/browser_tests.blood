@@ -285,7 +285,7 @@ test "IN_HOST routes declarative subs and one-shot replies through App.listen" {
     let iw = WireOut.new(); iw.u8(1u8); iw.f32(0.75)
     let _ = send_host_in(h, HK_INTERSECT, scoped_key("", "vis"), iw.into_vec())
     let _ = send_host_in(h, HK_FONTS_READY, scoped_key("", "f"), empty)
-    let kw = WireOut.new(); kw.str("ArrowDown"); kw.u8(1u8); kw.u8(5u8) // editable + dialog
+    let kw = WireOut.new(); kw.str("ArrowDown"); kw.u8(1u8); kw.str("ArrowDown"); kw.u8(5u8) // editable + dialog
     let _ = send_host_in(h, HK_WIN_KEY, scoped_key("", "k"), kw.into_vec())
     let mw = WireOut.new(); mw.u8(1u8); mw.f32(10.0); mw.f32(20.0); mw.f32(100.0); mw.f32(40.0)
     let _ = send_host_in(h, HK_MEASURE, "card", mw.into_vec())
@@ -526,7 +526,7 @@ test "Slice 2 Subs route frames, broadcasts, cap callbacks, text_words, and even
     assert txt.contains("raf:16:1280x720@2:45|once:1234:16|bc:dark|bca:nav=/docs|au:r|gpu:#gl:1|gpu:#gl2:0|tw:2:0:10:Hello")
 
     // Conditional prevent_default + stop_propagation emit OP_CMD_EVENT_CTRL even with skip_draw.
-    let kw = WireOut.new(); kw.str("k"); kw.u8(0u8); kw.u8(0u8)
+    let kw = WireOut.new(); kw.str("k"); kw.u8(0u8); kw.str("KeyK"); kw.u8(0u8)
     let kp = s2_send(h, HK_WIN_KEY, scoped_key("", "k"), kw.into_vec())
     assert kp.len() >= 28u64
     assert kp[24u64] == web.internal.OP_CMD_EVENT_CTRL && kp[25u64] == 1u8
