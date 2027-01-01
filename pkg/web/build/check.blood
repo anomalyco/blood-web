@@ -1,16 +1,26 @@
 /// Opt-in build-time HTML, internal link, fragment, a11y, strict-CSP, and Wasm budget checks.
 namespace web.build
 
+priv const MAX_DISPLAY_URL_BYTES: u64 = 120u64
+
 priv struct LinkRef {
     pub attr: str
     pub url: str
     pub check_frag: bool
 }
 
+priv struct PageScan {
+    pub ids: std.Set<str>
+    pub names: std.Set<str>
+    pub dup_ids: std.Set<str>
+    pub refs: Vec<LinkRef>
+}
+
 priv struct ScannedPage {
     pub route: str
     pub out_rel: str
     pub ids: std.Set<str>
+    pub names: std.Set<str>
     pub refs: Vec<LinkRef>
 }
 
@@ -18,34 +28,135 @@ priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+priv fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        buf.push_byte(web.to_lower_ascii(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
 priv fn is_event_handler_attr(name: str) -> bool {
-    name.len() > 2u64 && web.starts_with_ci(name, "on") && is_ascii_alpha(name.byte(2u64))
+    if name.len() < 5u64 || !web.starts_with_ci(name, "on") { return false }
+    let lc = ascii_lower(name)
+    match lc {
+        "onabort" | "onafterprint" | "onanimationcancel" | "onanimationend"
+        | "onanimationiteration" | "onanimationstart" | "onauxclick" | "onbeforeinput"
+        | "onbeforematch" | "onbeforeprint" | "onbeforetoggle" | "onbeforeunload"
+        | "onbegin" | "onblur" | "oncancel" | "oncanplay" | "oncanplaythrough"
+        | "onchange" | "onclick" | "onclose" | "oncommand" | "oncontextlost"
+        | "oncontextmenu" | "oncontextrestored" | "oncopy" | "oncuechange" | "oncut"
+        | "ondblclick" | "ondrag" | "ondragend" | "ondragenter" | "ondragleave"
+        | "ondragover" | "ondragstart" | "ondrop" | "ondurationchange" | "onemptied"
+        | "onend" | "onended" | "onerror" | "onfocus" | "onfocusin" | "onfocusout"
+        | "onformdata" | "ongotpointercapture" | "onhashchange" | "oninput" | "oninvalid"
+        | "onkeydown" | "onkeypress" | "onkeyup" | "onlanguagechange" | "onload"
+        | "onloadeddata" | "onloadedmetadata" | "onloadstart" | "onlostpointercapture"
+        | "onmessage" | "onmessageerror" | "onmousedown" | "onmouseenter"
+        | "onmouseleave" | "onmousemove" | "onmouseout" | "onmouseover" | "onmouseup"
+        | "onoffline" | "ononline" | "onpagehide" | "onpagereveal" | "onpageshow"
+        | "onpageswap" | "onpaste" | "onpause" | "onplay" | "onplaying"
+        | "onpointercancel" | "onpointerdown" | "onpointerenter" | "onpointerleave"
+        | "onpointermove" | "onpointerout" | "onpointerover" | "onpointerrawupdate"
+        | "onpointerup" | "onpopstate" | "onprogress" | "onratechange"
+        | "onrejectionhandled" | "onrepeat" | "onreset" | "onresize" | "onscroll"
+        | "onscrollend" | "onsecuritypolicyviolation" | "onseeked" | "onseeking"
+        | "onselect" | "onselectionchange" | "onselectstart" | "onslotchange"
+        | "onstalled" | "onstorage" | "onsubmit" | "onsuspend" | "ontimeupdate"
+        | "ontoggle" | "ontouchcancel" | "ontouchend" | "ontouchmove" | "ontouchstart"
+        | "ontransitioncancel" | "ontransitionend" | "ontransitionrun"
+        | "ontransitionstart" | "onunhandledrejection" | "onunload" | "onvolumechange"
+        | "onwaiting" | "onwheel" | "onzoom" => true,
+        _ => false,
+    }
 }
 
 priv fn push_event_handler_warning(route: str, tag: str, aname: str, mut warnings: Vec<str>) {
-    let buf = std.bytes.Bytes.with_capacity(tag.len())
-    for i in 0..tag.len() {
-        buf.push_byte(web.to_lower_ascii(tag.byte(i)))
-    }
-    let tag_lc = std.text.from_utf8_lossy(buf.view_of())
+    let tag_lc = ascii_lower(tag)
     warnings.push("${route}: inline event handler \"${aname}\" on <${tag_lc}> (blocked by strict CSP)")
 }
 
-priv fn is_executable_script_type(raw_type: str) -> bool {
-    let t = raw_type.trim()
-    if t.is_empty() { return true }
-    let semi: u64 = t.len()
-    for i in 0..t.len() {
-        if t.byte(i) == ';' {
-            semi = i
-            break
-        }
+priv fn find_byte(s: str, from: u64, to: u64, needle: u8) -> u64 {
+    for i in from..to {
+        if s.byte(i) == needle { return i }
     }
-    let mime = t[0u64..semi].trim()
-    if mime.is_empty() { return true }
-    web.eq_ci(mime, "module")
-        || web.eq_ci(mime, "text/javascript")
-        || web.eq_ci(mime, "application/javascript")
+    to
+}
+
+priv fn is_executable_script_type(raw_type: str) -> bool {
+    let t = ascii_lower(raw_type.trim())
+    match t {
+        "" | "module" | "importmap" | "speculationrules" => return true,
+        _ => {},
+    }
+    let semi = find_byte(t, 0u64, t.len(), ';')
+    let essence = t[0u64..semi].trim()
+    if !essence.contains("/") { return false }
+    match essence {
+        "application/ecmascript" | "application/javascript"
+        | "application/x-ecmascript" | "application/x-javascript"
+        | "text/ecmascript" | "text/javascript"
+        | "text/javascript1.0" | "text/javascript1.1" | "text/javascript1.2"
+        | "text/javascript1.3" | "text/javascript1.4" | "text/javascript1.5"
+        | "text/jscript" | "text/livescript"
+        | "text/x-ecmascript" | "text/x-javascript" => true,
+        _ => false,
+    }
+}
+
+priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = if max_bytes > 3u64 { max_bytes - 3u64 } else { 0u64 }
+    while cut > 0u64 && (s.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    "${s[0u64..cut]}..."
+}
+
+/// Redacts `data:` payloads, `?query` strings, and `userinfo@` credentials from URLs and caps the
+/// result to `MAX_DISPLAY_URL_BYTES` on a UTF-8 character boundary for diagnostic messages.
+priv fn display_url(raw: str) -> str {
+    let s = raw.trim()
+    if web.starts_with_ci(s, "data:") { return "data:..." }
+    let n = s.len()
+    let hash_pos = find_byte(s, 0u64, n, '#')
+    let q_pos = find_byte(s, 0u64, hash_pos, '?')
+    let before_q = s[0u64..q_pos]
+    let frag_suffix = if hash_pos < n { s[hash_pos..n] } else { "" }
+
+    let auth_start: Option<u64> = if web.starts_with_ci(before_q, "https://") {
+        .Some(8u64)
+    } else if web.starts_with_ci(before_q, "http://") {
+        .Some(7u64)
+    } else if before_q.starts_with("//") {
+        .Some(2u64)
+    } else {
+        .None
+    }
+    let cleaned = match auth_start {
+        .Some(start) => {
+            let auth_end: u64 = before_q.len()
+            for i in start..before_q.len() {
+                let b = before_q.byte(i)
+                if b == '/' || b == '\\' {
+                    auth_end = i
+                    break
+                }
+            }
+            let at_pos: Option<u64> = .None
+            for i in start..auth_end {
+                if before_q.byte(i) == '@' {
+                    at_pos = .Some(i)
+                }
+            }
+            match at_pos {
+                .Some(ap) => "${before_q[0u64..start]}${before_q[(ap + 1u64)..before_q.len()]}${frag_suffix}",
+                .None => "${before_q}${frag_suffix}",
+            }
+        },
+        .None => "${before_q}${frag_suffix}",
+    }
+    truncate_utf8(cleaned, MAX_DISPLAY_URL_BYTES)
 }
 
 priv fn rel_needs_check(rel: str) -> bool {
@@ -67,13 +178,6 @@ priv fn rel_needs_check(rel: str) -> bool {
         }
     }
     false
-}
-
-priv fn hex_nibble(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { return .Some(b - '0') }
-    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
-    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
-    .None
 }
 
 priv fn percent_decode(s: str) -> str {
@@ -98,18 +202,17 @@ priv fn percent_decode(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Inspects a single opening tag `html[at..end]` (ending in `>`), recording IDs, outbound link
-/// references, and per-tag warnings (duplicate IDs, `<img>` a11y/CLS, and strict-CSP traps).
+/// Inspects a single opening tag `html[at..end]` (ending in `>`), recording IDs, `<a name>`
+/// anchors, outbound link references, and per-tag warnings (duplicate IDs, `<img>` a11y/CLS, and
+/// strict-CSP traps). Returns `true` when the tag ends with a self-closing `/>`.
 priv fn scan_opening_tag(
     route: str,
     html: str,
     at: u64,
     end: u64,
-    mut ids: std.Set<str>,
-    mut dup_ids: std.Set<str>,
-    mut refs: Vec<LinkRef>,
+    mut scan: PageScan,
     mut warnings: Vec<str>,
-) {
+) -> bool {
     let limit = end - 1u64
     let j = at + 1u64
     while j < limit {
@@ -124,6 +227,7 @@ priv fn scan_opening_tag(
     let is_img = web.eq_ci(tag, "img")
 
     let has_id = false
+    let has_name = false
     let has_bw_src = false
     let has_href = false
     let href = ""
@@ -136,6 +240,7 @@ priv fn scan_opening_tag(
     let has_alt = false
     let has_width = false
     let has_height = false
+    let last_attr_end = j
 
     while j < limit {
         while j < limit && (is_css_space(html.byte(j)) || html.byte(j) == '/') { j += 1u64 }
@@ -147,6 +252,7 @@ priv fn scan_opening_tag(
             j += 1u64
         }
         let ne = j
+        last_attr_end = j
         let val = ""
         while j < limit && is_css_space(html.byte(j)) { j += 1u64 }
         if j < limit && html.byte(j) == '=' {
@@ -164,6 +270,7 @@ priv fn scan_opening_tag(
                 while j < limit && !is_css_space(html.byte(j)) { j += 1u64 }
                 val = html[vs..j].clone()
             }
+            last_attr_end = j
         }
         if ne <= ns { continue }
         let aname = html[ns..ne]
@@ -172,14 +279,22 @@ priv fn scan_opening_tag(
                 has_id = true
                 let id = decode_html_attr(val)
                 if !id.is_empty() {
-                    if ids.contains_str(id) {
-                        if !dup_ids.contains_str(id) {
-                            let _ = dup_ids.insert(id.clone())
+                    if scan.ids.contains_str(id) {
+                        if !scan.dup_ids.contains_str(id) {
+                            let _ = scan.dup_ids.insert(id.clone())
                             warnings.push("${route}: duplicate id \"${id}\"")
                         }
                     } else {
-                        let _ = ids.insert(move id)
+                        let _ = scan.ids.insert(move id)
                     }
+                }
+            }
+        } else if is_a && web.eq_ci(aname, "name") {
+            if !has_name {
+                has_name = true
+                let nm = decode_html_attr(val)
+                if !nm.is_empty() {
+                    let _ = scan.names.insert(move nm)
                 }
             }
         } else if is_event_handler_attr(aname) {
@@ -187,7 +302,7 @@ priv fn scan_opening_tag(
         } else if web.eq_ci(aname, "data-bw-src") {
             if !has_bw_src {
                 has_bw_src = true
-                refs.push(LinkRef { attr: "data-bw-src", url: decode_html_attr(val), check_frag: false })
+                scan.refs.push(LinkRef { attr: "data-bw-src", url: decode_html_attr(val), check_frag: false })
             }
         } else if (is_a || is_link) && web.eq_ci(aname, "href") {
             if !has_href {
@@ -219,17 +334,17 @@ priv fn scan_opening_tag(
     }
 
     if is_a && has_href {
-        refs.push(LinkRef { attr: "href", url: move href, check_frag: true })
+        scan.refs.push(LinkRef { attr: "href", url: move href, check_frag: true })
     } else if is_link && has_href && has_rel && rel_needs_check(rel) {
-        refs.push(LinkRef { attr: "href", url: move href, check_frag: false })
+        scan.refs.push(LinkRef { attr: "href", url: move href, check_frag: false })
     } else if is_script {
         if has_src {
-            refs.push(LinkRef { attr: "src", url: move src, check_frag: false })
+            scan.refs.push(LinkRef { attr: "src", url: move src, check_frag: false })
         } else if is_executable_script_type(script_type) {
             warnings.push("${route}: inline executable <script> without src (blocked by strict CSP)")
         }
     } else if is_img {
-        let label = if has_src && !src.is_empty() { "<img src=\"${src}\">" } else { "<img>" }
+        let label = if has_src && !src.is_empty() { "<img src=\"${display_url(src)}\">" } else { "<img>" }
         if !has_alt {
             warnings.push("${route}: ${label} missing alt attribute")
         }
@@ -241,17 +356,28 @@ priv fn scan_opening_tag(
             warnings.push("${route}: ${label} missing height attribute")
         }
         if has_src {
-            refs.push(LinkRef { attr: "src", url: move src, check_frag: false })
+            scan.refs.push(LinkRef { attr: "src", url: move src, check_frag: false })
         }
     }
+    limit > last_attr_end && html.byte(limit - 1u64) == '/'
+}
+
+priv fn is_svg_raw_text_tag(html: str, at: u64) -> bool {
+    html_tag_at(html, at, "<title")
+        || html_tag_at(html, at, "<style")
+        || html_tag_at(html, at, "<script")
 }
 
 priv fn scan_page_html(route: str, html: str, mut warnings: Vec<str>) -> ScannedPage {
-    let ids: std.Set<str> = std.Set.new()
-    let dup_ids: std.Set<str> = std.Set.new()
-    let refs: Vec<LinkRef> = []
+    let scan = PageScan {
+        ids: std.Set.new(),
+        names: std.Set.new(),
+        dup_ids: std.Set.new(),
+        refs: [],
+    }
     let n = html.len()
     let i: u64 = 0u64
+    let svg_depth: u64 = 0u64
     while i < n {
         if html.byte(i) != '<' {
             i += 1u64
@@ -259,19 +385,29 @@ priv fn scan_page_html(route: str, html: str, mut warnings: Vec<str>) -> Scanned
             i = html_comment_end(html, i)
         } else {
             let end = html_tag_end(html, i)
+            let skip_raw = true
             if i + 1u64 < n && end > i + 1u64 && html.byte(end - 1u64) == '>' {
-                if is_ascii_alpha(html.byte(i + 1u64)) {
-                    scan_opening_tag(route, html, i, end, mut ids, mut dup_ids, mut refs, mut warnings)
+                let first = html.byte(i + 1u64)
+                if is_ascii_alpha(first) {
+                    let self_closing = scan_opening_tag(route, html, i, end, mut scan, mut warnings)
+                    if html_tag_at(html, i, "<svg") && !self_closing {
+                        svg_depth += 1u64
+                    } else if svg_depth > 0u64 && self_closing && is_svg_raw_text_tag(html, i) {
+                        skip_raw = false
+                    }
+                } else if first == '/' && svg_depth > 0u64 && html_tag_at(html, i, "</svg") {
+                    svg_depth -= 1u64
                 }
             }
-            i = html_next_after_tag(html, i, end)
+            i = if skip_raw { html_next_after_tag(html, i, end) } else { end }
         }
     }
     ScannedPage {
         route: route.clone(),
         out_rel: route_to_file(route),
-        ids: move ids,
-        refs: move refs,
+        ids: move scan.ids,
+        names: move scan.names,
+        refs: move scan.refs,
     }
 }
 
@@ -283,21 +419,9 @@ priv fn normalize_base_path(base_path: str) -> str {
 
 priv fn split_url_path_frag(raw: str) -> (str, str) {
     let n = raw.len()
-    let hash_pos: u64 = n
-    for i in 0..n {
-        if raw.byte(i) == '#' {
-            hash_pos = i
-            break
-        }
-    }
+    let hash_pos = find_byte(raw, 0u64, n, '#')
     let frag = if hash_pos < n { raw[(hash_pos + 1u64)..n].clone() } else { "" }
-    let q_pos: u64 = hash_pos
-    for i in 0..hash_pos {
-        if raw.byte(i) == '?' {
-            q_pos = i
-            break
-        }
-    }
+    let q_pos = find_byte(raw, 0u64, hash_pos, '?')
     (raw[0u64..q_pos].clone(), frag)
 }
 
@@ -330,10 +454,11 @@ priv fn has_emitted_target(clean: str, emitted: std.BTreeSet<str>) -> bool {
     emitted.contains("${clean}/index.html") || emitted.contains("${clean}.html")
 }
 
-priv fn page_has_fragment(ids: std.Set<str>, frag: str) -> bool {
+priv fn page_has_fragment(page: ScannedPage, frag: str) -> bool {
     let decoded = percent_decode(frag)
-    if ids.contains_str(decoded) { return true }
-    decoded != frag && ids.contains_str(frag)
+    if page.ids.contains_str(decoded) || page.names.contains_str(decoded) { return true }
+    if decoded != frag && (page.ids.contains_str(frag) || page.names.contains_str(frag)) { return true }
+    web.eq_ci(decoded, "top") || web.eq_ci(frag, "top")
 }
 
 priv fn check_page_ref(
@@ -353,8 +478,9 @@ priv fn check_page_ref(
         if !lr.check_frag { return }
         let frag = raw[1u64..raw.len()]
         if frag.is_empty() { return }
-        if !page_has_fragment(scanned[page_idx].ids, frag) {
-            warnings.push("${route}: broken fragment \"#${frag}\" (no matching id on ${route})")
+        if !page_has_fragment(scanned[page_idx], frag) {
+            let shown_frag = truncate_utf8("#${frag}", MAX_DISPLAY_URL_BYTES)
+            warnings.push("${route}: broken fragment \"${shown_frag}\" (no matching id on ${route})")
         }
         return
     }
@@ -383,15 +509,17 @@ priv fn check_page_ref(
         .None => if !decoded_clean.is_empty() { find_target_page(decoded_clean, page_by_file) } else { .None },
     }
     if target_page is .Some(tidx) {
-        if lr.check_frag && !frag.is_empty() && !page_has_fragment(scanned[tidx].ids, frag) {
-            warnings.push("${route}: broken fragment \"#${frag}\" in \"${raw}\" (no matching id on ${scanned[tidx].route})")
+        if lr.check_frag && !frag.is_empty() && !page_has_fragment(scanned[tidx], frag) {
+            let shown_frag = truncate_utf8("#${frag}", MAX_DISPLAY_URL_BYTES)
+            let shown_url = display_url(raw)
+            warnings.push("${route}: broken fragment \"${shown_frag}\" in \"${shown_url}\" (no matching id on ${scanned[tidx].route})")
         }
         return
     }
 
     if has_emitted_target(clean, emitted) { return }
     if !decoded_clean.is_empty() && has_emitted_target(decoded_clean, emitted) { return }
-    warnings.push("${route}: broken internal link ${lr.attr}=\"${raw}\"")
+    warnings.push("${route}: broken internal link ${lr.attr}=\"${display_url(raw)}\"")
 }
 
 /// Scans rendered `(route, html)` pages against `emitted` output-relative paths and returns

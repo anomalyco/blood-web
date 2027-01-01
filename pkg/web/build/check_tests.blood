@@ -119,7 +119,7 @@ test "check_html flags broken internal links across a, link, script, img, and da
     assert has_warning(warnings, "/: broken internal link href=\"/missing.woff2\"")
     assert has_warning(warnings, "/: broken internal link href=\"/missing.mjs\"")
     assert has_warning(warnings, "/: broken internal link src=\"/missing.js\"")
-    assert has_warning(warnings, "/: broken internal link href=\"/nope?x=1#y\"")
+    assert has_warning(warnings, "/: broken internal link href=\"/nope#y\"")
     assert has_warning(warnings, "/: broken internal link src=\"/missing.png\"")
     assert has_warning(warnings, "/: broken internal link data-bw-src=\"/assets/missing.wasm\"")
 }
@@ -227,4 +227,162 @@ test "max_wasm_bytes warns only when an emitted wasm asset exceeds the raw byte 
         assert !has_warning(rep.warnings, "small.")
         assert !has_warning(rep.warnings, "huge.")
     }
+}
+
+test "check_html accepts case-insensitive #top and <a name> without duplicate id warnings" {
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+    let pages: [(str, str); 2] = [
+        ("/", join_parts([
+            "<a name=\"legacy\"></a><a name=\"legacy\"></a><a name=\"\"></a>",
+            "<div id=\"shared\"></div><a name=\"shared\"></a>",
+            "<input name=\"not-anchor\">",
+            "<a href=\"#top\">t1</a><a href=\"#TOP\">t2</a><a href=\"#Top\">t3</a>",
+            "<a href=\"#legacy\">leg</a><a href=\"#shared\">sh</a>",
+            "<a href=\"/other#TOP\">ot</a><a href=\"/other#sec\">os</a>",
+            "<a href=\"#not-anchor\">bad</a>",
+        ])),
+        ("/other", "<a name=\"sec\">Section</a>"),
+    ]
+    let warnings = check_site_html(pages, emitted)
+    assert warnings.len() == 1u64
+    assert warnings[0u64] == "/: broken fragment \"#not-anchor\" (no matching id on /)"
+}
+
+test "decode_html_attr and check_html handle numeric character references safely" {
+    assert decode_html_attr("caf&#233;") == "café"
+    assert decode_html_attr("caf&#xe9;") == "café"
+    assert decode_html_attr("caf&#XE9;") == "café"
+    assert decode_html_attr("&#0047;missing") == "/missing"
+    assert decode_html_attr("&#x20AC;") == "€"
+    assert decode_html_attr("&#x1F600;") == "😀"
+    assert decode_html_attr("&#0;") == "&#0;"
+    assert decode_html_attr("&#x0;") == "&#x0;"
+    assert decode_html_attr("&#xD800;") == "&#xD800;"
+    assert decode_html_attr("&#xDFFF;") == "&#xDFFF;"
+    assert decode_html_attr("&#55296;") == "&#55296;"
+    assert decode_html_attr("&#x110000;") == "&#x110000;"
+    assert decode_html_attr("&#999999999999999999;") == "&#999999999999999999;"
+    assert decode_html_attr("&#;") == "&#;"
+    assert decode_html_attr("&#x;") == "&#x;"
+    assert decode_html_attr("&#47") == "&#47"
+
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+    let html = join_parts([
+        "<h2 id=\"caf&#233;\">Cafe</h2>",
+        "<h3 id=\"star-&#x2605;\">Star</h3>",
+        "<a href=\"#caf%C3%A9\">ok1</a>",
+        "<a href=\"#star-&#X2605;\">ok2</a>",
+        "<a href=\"&#47;missing\">bad</a>",
+    ])
+    let warnings = check_site_html([("/", html)], emitted)
+    assert warnings.len() == 1u64
+    assert warnings[0u64] == "/: broken internal link href=\"/missing\""
+}
+
+test "check_html classifies script types per exact keywords and WHATWG JS MIME essences" {
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+    let exec_types: [str; 20] = [
+        "", "module", " MODULE ", "importmap", "speculationrules",
+        "application/ecmascript", "application/javascript",
+        "application/x-ecmascript", "application/x-javascript",
+        "text/ecmascript", "text/javascript; charset=utf-8",
+        "text/javascript1.0", "text/javascript1.1", "text/javascript1.2",
+        "text/javascript1.3", "text/javascript1.4", "text/javascript1.5",
+        "text/jscript", "text/livescript", "text/x-ecmascript",
+    ]
+    for i in 0..exec_types.len() {
+        assert is_executable_script_type(exec_types[i])
+    }
+    assert is_executable_script_type("text/x-javascript")
+
+    let data_types: [str; 9] = [
+        "module;foo", "importmap;v=1", "speculationrules;foo=bar",
+        ";charset=utf-8", "application/ld+json", "application/json",
+        "application/speculationrules+json", "text/javascript1.6", "text/plain",
+    ]
+    for i in 0..data_types.len() {
+        assert !is_executable_script_type(data_types[i])
+    }
+
+    let html = join_parts([
+        "<script type=\"importmap\">{}</script>",
+        "<script type=\"speculationrules\">{}</script>",
+        "<script type=\"module;foo\">noop</script>",
+        "<script type=\"application/speculationrules+json\">{}</script>",
+        "<script type=\"text/ecmascript; charset=utf-8\">x()</script>",
+    ])
+    let warnings = check_site_html([("/s", html)], emitted)
+    assert warnings.len() == 3u64
+}
+
+test "check_html only flags recognized HTML/SVG event handler attributes" {
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+    let html = join_parts([
+        "<x-panel once=\"true\" online=\"yes\" on=\"1\" one=\"two\" onboarding=\"done\"></x-panel>",
+        "<div onpointerdown=\"a()\" ontransitionend=\"b()\"></div>",
+        "<svg onzoom=\"z()\"><animate onbegin=\"s()\" onend=\"e()\"/></svg>",
+    ])
+    let warnings = check_site_html([("/ev", html)], emitted)
+    assert warnings.len() == 5u64
+    assert has_warning(warnings, "\"onpointerdown\" on <div>")
+    assert has_warning(warnings, "\"ontransitionend\" on <div>")
+    assert has_warning(warnings, "\"onzoom\" on <svg>")
+    assert has_warning(warnings, "\"onbegin\" on <animate>")
+    assert has_warning(warnings, "\"onend\" on <animate>")
+}
+
+test "check_html does not enter raw-text skip for self-closing SVG title, style, or script" {
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = emitted.insert("ok.js")
+    let html = join_parts([
+        "<svg><title/><style /><script src=\"/ok.js\"/><svg><title/></svg></svg>",
+        "<a href=\"/after-svg\">broken</a>",
+        "<svg><title><a href=\"/inside-svg-title\">ignored</a></title></svg>",
+        "<svg/><a href=\"/after-empty-svg\">broken2</a>",
+        "<title/><a href=\"/inside-html-title\">ignored</a></title>",
+    ])
+    let warnings = check_site_html([("/svg", html)], emitted)
+    assert warnings.len() == 2u64
+    assert has_warning(warnings, "/svg: broken internal link href=\"/after-svg\"")
+    assert has_warning(warnings, "/svg: broken internal link href=\"/after-empty-svg\"")
+}
+
+test "check_html redacts and bounds URLs in diagnostics" {
+    assert display_url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==") == "data:..."
+    assert display_url("DATA:text/plain,secret") == "data:..."
+    assert display_url("https://user:pass@example.com/a.png?token=secret#frag") == "https://example.com/a.png#frag"
+    assert display_url("http://u:p@ss@example.com/a.png?k=v") == "http://example.com/a.png"
+    assert display_url("//user:pass@cdn.example.com/a.png?sig=123") == "//cdn.example.com/a.png"
+    assert display_url("https://example.com/@user/pic.png?x=1") == "https://example.com/@user/pic.png"
+    assert display_url("/missing?secret=1&b=2#sec") == "/missing#sec"
+
+    let long_buf = std.bytes.Bytes.new()
+    long_buf.push_str("/")
+    for _ in 0..80 {
+        long_buf.push_str("é")
+    }
+    let long_url = std.text.from_utf8_lossy(long_buf.view_of())
+    let shown = display_url(long_url)
+    assert shown.len() <= 120u64
+    assert shown.ends_with("...")
+    assert !shown.contains("\u{FFFD}")
+
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+    let html = join_parts([
+        "<img src=\"data:image/png;base64,SECRET\" width=\"1\" height=\"1\">",
+        "<img src=\"https://alice:hunter2@cdn.example.com/p.png?token=topsecret\" width=\"1\" height=\"1\">",
+        "<a href=\"/gone?api_key=secret123\">gone</a>",
+        "<a href=\"/?api_key=secret456#nope\">frag</a>",
+    ])
+    let warnings = check_site_html([("/", html)], emitted)
+    assert warnings.len() == 4u64
+    assert has_warning(warnings, "/: <img src=\"data:...\"> missing alt attribute")
+    assert has_warning(warnings, "/: <img src=\"https://cdn.example.com/p.png\"> missing alt attribute")
+    assert has_warning(warnings, "/: broken internal link href=\"/gone\"")
+    assert has_warning(warnings, "/: broken fragment \"#nope\" in \"/#nope\" (no matching id on /)")
+    assert !has_warning(warnings, "SECRET")
+    assert !has_warning(warnings, "hunter2")
+    assert !has_warning(warnings, "topsecret")
+    assert !has_warning(warnings, "secret123")
+    assert !has_warning(warnings, "secret456")
 }
