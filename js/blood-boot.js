@@ -53,12 +53,14 @@ export async function bootIsland(root) {
       if (root.isConnected === false) return null;
       let handle;
       try {
-        handle = mountIsland(root, rt, nextId++, name, props);
+        handle = BW_REPLAY
+          ? mountWithSync(root, rt, nextId++, name, props)
+          : mountIsland(root, rt, nextId++, name, props);
       } catch (err) {
         if (rt.retired && rtCache.get(src) === p) rtCache.delete(src);
         throw err;
       }
-      getRegistry().push(handle);
+      if (!BW_REPLAY) getRegistry().push(handle);
       return handle;
     } catch (err) {
       console.error(`blood-boot: failed to hydrate "${name}"`, err);
@@ -112,6 +114,93 @@ function resolveTarget(root, snap) {
   return cur;
 }
 
+function isOwned(root, el) {
+  if (!isInside(root, el)) return false;
+  for (let cur = el; cur && cur !== root; cur = cur.parentNode) {
+    if (cur.getAttribute?.("data-bw-island") != null) return false;
+  }
+  return true;
+}
+
+function inputType(el) {
+  return String(el.type || el.getAttribute?.("type") || "text").toLowerCase();
+}
+
+function isCheckType(type) {
+  return type === "checkbox" || type === "radio";
+}
+
+// Snapshots dirty owned form controls (typing/autofill before hydration) and focus/selection,
+// mounts the island, then restores/dispatches before bootIsland resolves (ahead of click/submit replay).
+function mountWithSync(root, rt, id, name, props) {
+  const dirty = [];
+  let focus;
+  if (root.childNodes?.length) {
+    for (const el of root.querySelectorAll?.("input,textarea,select") || []) {
+      if (!isOwned(root, el)) continue;
+      const tag = String(el.tagName || "").toUpperCase();
+      if (tag === "SELECT") {
+        const opts = Array.from(el.options || []);
+        if (opts.some((o) => o.selected !== o.defaultSelected)) {
+          dirty.push([captureTarget(root, el), 2, "", el.value, opts.map((o) => !!o.selected)]);
+        }
+      } else {
+        const t = tag === "INPUT" ? inputType(el) : "";
+        if (/^(file|button|submit|reset|image|hidden)$/.test(t)) continue;
+        if (isCheckType(t)) {
+          if (typeof el.defaultChecked === "boolean" && el.checked !== el.defaultChecked) {
+            dirty.push([captureTarget(root, el), 1, t, el.checked]);
+          }
+        } else if (typeof el.defaultValue === "string" && el.value !== el.defaultValue) {
+          dirty.push([captureTarget(root, el), 0, t, el.value]);
+        }
+      }
+    }
+    const a = typeof document !== "undefined" ? document.activeElement : null;
+    if (a && isOwned(root, a)) {
+      let s = null, e = null, d;
+      try {
+        if (typeof a.selectionStart === "number") {
+          s = a.selectionStart; e = a.selectionEnd; d = a.selectionDirection;
+        }
+      } catch {}
+      focus = [captureTarget(root, a), s, e, d];
+    }
+  }
+  const handle = mountIsland(root, rt, id, name, props);
+  getRegistry().push(handle);
+  if (root.getAttribute?.("data-bw-hydrated") !== "1") return handle;
+  for (const [snap, k, t, v, sel] of dirty) {
+    const el = resolveTarget(root, snap);
+    if (!el || !isOwned(root, el) || (t && inputType(el) !== t)) continue;
+    if (!k) {
+      if (el.value !== v) el.value = v;
+    } else if (k === 1) {
+      if (el.checked !== v) el.checked = v;
+      if (t === "radio" && !v) continue;
+    } else if (el !== snap.el && el.options) {
+      sel.forEach((on, i) => { if (el.options[i]) el.options[i].selected = on; });
+      if (!el.multiple && el.value !== v) el.value = v;
+    }
+    el.dispatchEvent?.(makeReplayEvent("input"));
+    if (k) el.dispatchEvent?.(makeReplayEvent("change"));
+  }
+  if (focus) {
+    const [snap, s, e, d] = focus;
+    const ft = resolveTarget(root, snap);
+    if (ft && isOwned(root, ft)) {
+      const rep = ft !== snap.el;
+      if (rep) ft.focus?.({ preventScroll: true });
+      if (s !== null && e != null && ft.value?.length >= e) {
+        try {
+          if (rep || ft.selectionStart !== s || ft.selectionEnd !== e) ft.setSelectionRange?.(s, e, d);
+        } catch {}
+      }
+    }
+  }
+  return handle;
+}
+
 function isNativeSubmit(form, submitter) {
   const fa = submitter?.getAttribute?.("formaction");
   if (fa != null && fa !== "") return true;
@@ -133,12 +222,15 @@ function classifyClick(root, ev) {
     const tag = cur.tagName ? String(cur.tagName).toUpperCase() : "";
     if (tag === "A" && (cur.hasAttribute?.("href") || cur.getAttribute?.("href") != null)) return 0;
     if (!submitEl && (tag === "BUTTON" || tag === "INPUT")) {
-      const type = String(cur.getAttribute?.("type") ?? "").toLowerCase();
+      const type = tag === "INPUT" ? inputType(cur) : String(cur.getAttribute?.("type") ?? "").toLowerCase();
+      // Browser already toggled checkbox/radio natively; mountWithSync syncs it without double-toggling.
+      if (tag === "INPUT" && isCheckType(type)) return 0;
       if ((tag === "BUTTON" && (type === "" || type === "submit")) ||
           (tag === "INPUT" && (type === "submit" || type === "image"))) {
         submitEl = cur;
       }
     }
+    if (!submitEl && tag === "LABEL" && cur.control && isCheckType(inputType(cur.control))) return 0;
     if (tag === "FORM" && submitEl && (!submitEl.form || submitEl.form === cur)) {
       // Progressive-enhancement and dialog forms submit natively once; do not replay.
       if (isNativeSubmit(cur, submitEl)) return 0;
@@ -158,7 +250,7 @@ function classifyClick(root, ev) {
 
 function makeReplayEvent(type, init) {
   let ev;
-  const cancelable = type !== "focusin";
+  const cancelable = type !== "focusin" && type !== "input" && type !== "change";
   if (type === "click" && typeof MouseEvent === "function") {
     ev = new MouseEvent("click", {
       bubbles: true, cancelable: true,
@@ -250,10 +342,11 @@ function scheduleBootReplay(root, mode, start) {
   const cleanup = () => {
     if (io) { io.disconnect(); io = null; }
     root.removeEventListener?.("submit", onSubmit);
+    root.removeEventListener?.("focusin", onFocus);
+    root.removeEventListener?.("click", onClick);
     if (isInteract) {
       root.removeEventListener("pointerenter", onPointer);
-      root.removeEventListener("focusin", onFocus);
-      root.removeEventListener("click", onClick);
+      root.removeEventListener("input", onPointer);
       removeKey();
     }
   };
@@ -302,7 +395,10 @@ function scheduleBootReplay(root, mode, start) {
     if (started) return bootP;
     started = true;
     if (io) { io.disconnect(); io = null; }
-    if (isInteract) root.removeEventListener("pointerenter", onPointer);
+    if (isInteract) {
+      root.removeEventListener("pointerenter", onPointer);
+      root.removeEventListener("input", onPointer);
+    }
     try {
       bootP = start(root);
     } catch (err) {
@@ -330,7 +426,7 @@ function scheduleBootReplay(root, mode, start) {
     }
     begin();
   };
-  const onPointer = () => begin();
+  const onPointer = (ev) => { if (!ev?.__bwReplayed) begin(); };
   const onFocus = (ev) => {
     if (ev && !ev.__bwReplayed && !isHydrated()) {
       const snap = captureTarget(root, ev.target);
@@ -359,6 +455,9 @@ function scheduleBootReplay(root, mode, start) {
   };
   if (!isHydrated() && typeof root.addEventListener === "function") {
     root.addEventListener("submit", onSubmit);
+    root.addEventListener("focusin", onFocus, { passive: true });
+    // Non-passive so an action-less island-owned <form> submit can call preventDefault() until hydrated.
+    root.addEventListener("click", onClick);
   }
   if (mode === "idle") {
     if (typeof requestIdleCallback === "function") requestIdleCallback(() => begin());
@@ -407,9 +506,7 @@ function scheduleBootReplay(root, mode, start) {
   };
   if (isInteract) {
     root.addEventListener("pointerenter", onPointer, { once: true, passive: true });
-    root.addEventListener("focusin", onFocus, { passive: true });
-    // Non-passive so an action-less island-owned <form> submit can call preventDefault() until hydrated.
-    root.addEventListener("click", onClick);
+    root.addEventListener("input", onPointer, { passive: true });
     if (keySpecs) removeKey = watchWakeKey(document, root, onKey);
     return null;
   }

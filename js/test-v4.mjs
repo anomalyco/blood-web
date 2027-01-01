@@ -1427,10 +1427,11 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.equal(ioList[0].disconnected, true);
     assert.deepEqual(started, ["e1", "e2", "idle", "vis"]);
 
-    // Interact starts once, keeps focusin/click/submit capture while booting, and removes all 4 on settle.
-    assert.equal(rInt.listeners.size, 4);
+    // Interact starts once, keeps focusin/click/submit capture while booting, and removes all 5 on settle.
+    assert.equal(rInt.listeners.size, 5);
     rInt.listeners.get("focusin")();
     assert.equal(rInt.listeners.has("pointerenter"), false);
+    assert.equal(rInt.listeners.has("input"), false);
     assert.deepEqual(started, ["e1", "e2", "idle", "vis", "int"]);
     resolvers.int();
     await Promise.resolve();
@@ -1706,7 +1707,11 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   assert.equal(prodCode.includes("./blood-net.min.js"), true);
   assert.equal(prodCode.includes("__bwReplayed"), true, "prod bundle must keep interact replay");
   assert.equal(prodCode.includes("data-bw-key"), true, "prod bundle must keep data-bw-key wake");
-  for (const tok of ["blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet", "__bwReplayed", "data-bw-key"]) {
+  for (const tok of [
+    "blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet",
+    "__bwReplayed", "data-bw-key", "defaultValue", "defaultChecked", "defaultSelected",
+    "setSelectionRange", "preventScroll", "input,textarea,select",
+  ]) {
     assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
   }
 
@@ -8192,4 +8197,568 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
   }
 }
 
-console.log("ok: test-v4.mjs (44/44 groups passed)");
+// 45. blood-boot: pre-hydration dirty form-control sync, mismatch restore, all-mode click/focusin replay, and autofocus input wake.
+{
+  const { bootIsland, scheduleBoot } = await import("./blood-boot.js");
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { dirname, join } = await import("node:path");
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  const encPatch = (epoch, opsFn) => {
+    const body = [];
+    const strs = [];
+    let u16 = 0, count = 0;
+    const u8 = (v) => body.push(v & 255);
+    const u16le = (v) => { u8(v); u8(v >> 8); };
+    const u32le = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+    const u64le = (v) => { const b = BigInt(v); for (let i = 0; i < 8; i++) u8(Number((b >> BigInt(i * 8)) & 255n)); };
+    const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+    const sref = (s) => {
+      if (!s) { u8(0); u8(0); return; }
+      const b = te.encode(s);
+      const off = u16;
+      for (const x of b) strs.push(x);
+      u16 += s.length;
+      v32(off); v32(s.length);
+    };
+    opsFn({
+      adoptEl(h, parent, ci, tag, key = 0n) { count++; u8(13); u32le(h); u32le(parent); u32le(ci); sref(tag); u64le(key); },
+      createEl(h, tag, key = 0n) { count++; u8(1); u32le(h); sref(tag); u64le(key); },
+      append(p, c) { count++; u8(4); u32le(p); u32le(c); },
+      setAttr(h, k, v) { count++; u8(8); u32le(h); sref(k); sref(v); },
+      setHandlers(h, list) {
+        count++; u8(12); u32le(h); u16le(list.length);
+        for (const [evCode, flags, id] of list) { u8(evCode); u8(flags); u64le(id); }
+      },
+      clearRoot() { count++; u8(27); },
+    });
+    const out = new Uint8Array(24 + body.length + strs.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true); // FLAG_UTF16_OFFSETS
+    dv.setUint32(8, epoch, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, body.length, true);
+    dv.setUint32(20, strs.length, true);
+    out.set(body, 24);
+    out.set(strs, 24 + body.length);
+    return out;
+  };
+
+  class FNode {
+    constructor(tag, attrs = {}) {
+      this.nodeType = 1;
+      this.tagName = tag.toUpperCase();
+      this.attrs = new Map(Object.entries(attrs));
+      this.childNodes = [];
+      this.parentNode = null;
+      this.isConnected = true;
+      this.listeners = new Map();
+      this.focusCalls = [];
+      this.selCalls = [];
+      if (this.tagName === "INPUT" || this.tagName === "TEXTAREA") {
+        this.defaultValue = attrs.value ?? "";
+        this.value = this.defaultValue;
+        this.selectionStart = 0;
+        this.selectionEnd = 0;
+        this.selectionDirection = "none";
+      }
+      if (this.tagName === "INPUT") {
+        this.type = String(attrs.type || "text").toLowerCase();
+        this.defaultChecked = Boolean(attrs.checked);
+        this.checked = this.defaultChecked;
+      }
+      if (this.tagName === "SELECT") {
+        this.options = [];
+        this.value = "";
+        this.multiple = Boolean(attrs.multiple);
+      }
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    set textContent(v) {
+      if (v === "") {
+        const detach = (n) => {
+          n.isConnected = false;
+          for (const c of n.childNodes) detach(c);
+        };
+        for (const c of this.childNodes) { c.parentNode = null; detach(c); }
+        this.childNodes = [];
+      }
+    }
+    appendChild(c) { c.parentNode = this; c.isConnected = true; this.childNodes.push(c); return c; }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    hasAttribute(k) { return this.attrs.has(k); }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+      if (this.tagName === "INPUT" && k === "type") this.type = String(v).toLowerCase();
+    }
+    removeAttribute(k) { this.attrs.delete(k); }
+    querySelectorAll(sel) {
+      const want = new Set(sel.split(",").map((s) => s.trim().toUpperCase()));
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.childNodes) {
+          if (want.has(c.tagName)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    focus(opts) {
+      this.focusCalls.push(opts);
+      if (globalThis.document) globalThis.document.activeElement = this;
+    }
+    setSelectionRange(s, e, d) {
+      this.selCalls.push([s, e, d]);
+      this.selectionStart = s;
+      this.selectionEnd = e;
+      this.selectionDirection = d;
+    }
+    addEventListener(n, fn) {
+      let set = this.listeners.get(n);
+      if (!set) { set = new Set(); this.listeners.set(n, set); }
+      set.add(fn);
+    }
+    removeEventListener(n, fn) {
+      const set = this.listeners.get(n);
+      if (set) { set.delete(fn); if (set.size === 0) this.listeners.delete(n); }
+    }
+    dispatchEvent(ev) {
+      if (!ev.target) {
+        try { Object.defineProperty(ev, "target", { value: this, configurable: true }); } catch {}
+      }
+      for (let cur = this; cur; cur = ev.bubbles ? cur.parentNode : null) {
+        const set = cur.listeners.get(ev.type);
+        if (set) for (const fn of [...set]) fn(ev);
+      }
+      return !ev.defaultPrevented;
+    }
+  }
+
+  const mkExports = ({ adopt = null, remount = null, onEvent = null } = {}) => {
+    const memory = new WebAssembly.Memory({ initial: 2 });
+    let bump = 256;
+    const write = (outPtr, buf) => {
+      if (!buf) return 0n;
+      new Uint8Array(memory.buffer, outPtr, buf.length).set(buf);
+      return BigInt(buf.length);
+    };
+    return {
+      memory,
+      blood_alloc(cap) { const p = bump; bump += (cap + 15) & ~15; return p; },
+      blood_free() {},
+      bw_call(op, _h, _arg, inPtr, inLen, outPtr) {
+        if (op === 0) return 1n;
+        if (op === 6) return write(outPtr, adopt);
+        if (op === 3) return write(outPtr, remount);
+        if (op === 2 && onEvent) {
+          onEvent(new Uint8Array(memory.buffer, inPtr, inLen).slice());
+        }
+        return 0n;
+      },
+    };
+  };
+
+  const origFetch = globalThis.fetch;
+  const origInst = WebAssembly.instantiate;
+  const origDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const origRIC = globalThis.requestIdleCallback;
+  const origIO = globalThis.IntersectionObserver;
+  const origWarn = console.warn;
+  let seq = 0;
+  const nextSrc = (tag) => `/hyd-sync-${tag}-${++seq}.wasm`;
+  const fakeDoc = {
+    activeElement: null,
+    createElement: (tag) => new FNode(tag),
+  };
+  const setWasm = (opts, gate = null) => {
+    globalThis.fetch = async () => {
+      if (gate) await gate;
+      return { ok: true, status: 200, headers: { get: () => "" }, arrayBuffer: async () => EMPTY_WASM.buffer.slice(0) };
+    };
+    WebAssembly.instantiate = async () => ({ exports: mkExports(opts) });
+  };
+
+  try {
+    Object.defineProperty(globalThis, "document", { value: fakeDoc, configurable: true, writable: true });
+    console.warn = () => {};
+
+    // 45a. Dirty <input> + <textarea> (typed/autofilled before listeners attach) sync once into Wasm BEFORE queued submit replay;
+    //      cursor is untouched on normal adopt when selection did not move.
+    {
+      const root = new FNode("div", { "data-bw-island": "search", "data-bw-src": nextSrc("a"), "data-bw-boot": "eager" });
+      const form = root.appendChild(new FNode("form"));
+      const inp = form.appendChild(new FNode("input", { type: "text", value: "" }));
+      const ta = form.appendChild(new FNode("textarea", { value: "init" }));
+      const btn = form.appendChild(new FNode("button", { type: "submit" }));
+      btn.form = form;
+
+      // Simulate typing/autofill BEFORE scheduleBoot/bootIsland runs.
+      inp.value = "blood-lang.org";
+      inp.selectionStart = 5;
+      inp.selectionEnd = 5;
+      ta.value = "hello\nworld";
+      fakeDoc.activeElement = inp;
+
+      const order = [];
+      const wasmEvents = [];
+      const adopt = encPatch(1, (o) => {
+        o.adoptEl(1, 0, 0, "form");
+        o.adoptEl(2, 1, 0, "input");
+        o.setHandlers(2, [[12, 0, 101n]]);
+        o.adoptEl(3, 1, 1, "textarea");
+        o.setHandlers(3, [[12, 0, 102n]]);
+        o.adoptEl(4, 1, 2, "button");
+      });
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      setWasm({
+        adopt,
+        onEvent(bytes) {
+          const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          const evCode = dv.getUint8(5);
+          const id = dv.getBigUint64(6, true);
+          wasmEvents.push({ evCode, id, raw: td.decode(bytes.subarray(14)) });
+          order.push(`wasm:${evCode}:${id}`);
+        },
+      }, gate);
+
+      root.addEventListener("input", (e) => {
+        if (e.__bwReplayed) {
+          assert.equal(e.bubbles, true);
+          assert.equal(e.cancelable, false);
+          order.push(`dom:input:${e.target.tagName}:${e.target.value}`);
+        }
+      });
+      root.addEventListener("submit", (e) => {
+        if (e.__bwReplayed) order.push("dom:submit");
+      });
+
+      const p = scheduleBoot(root);
+      // Queue a submit while Wasm is still fetching.
+      const sev = {
+        type: "submit", bubbles: true, cancelable: true, defaultPrevented: false, submitter: btn,
+        preventDefault() { this.defaultPrevented = true; },
+      };
+      form.dispatchEvent(sev);
+      assert.equal(sev.defaultPrevented, true);
+
+      release();
+      await p;
+      await flush();
+
+      assert.equal(inp.value, "blood-lang.org");
+      assert.equal(ta.value, "hello\nworld");
+      assert.equal(inp.selCalls.length, 0, "normal adopt must not call setSelectionRange when selection is unchanged");
+      assert.equal(wasmEvents.length, 2);
+      assert.equal(wasmEvents[0].evCode, 12);
+      assert.equal(wasmEvents[0].id, 101n);
+      assert.ok(wasmEvents[0].raw.includes("blood-lang.org"));
+      assert.equal(wasmEvents[1].evCode, 12);
+      assert.equal(wasmEvents[1].id, 102n);
+      assert.ok(wasmEvents[1].raw.includes("hello\nworld"));
+      const subIdx = order.indexOf("dom:submit");
+      assert.ok(subIdx > 0, "queued submit must replay");
+      assert.ok(order.indexOf("wasm:12:101") < subIdx, "input sync must run strictly before submit replay");
+      assert.ok(order.indexOf("wasm:12:102") < subIdx, "textarea sync must run strictly before submit replay");
+      assert.equal(order.filter((x) => x.startsWith("dom:input:INPUT:")).length, 1);
+      assert.equal(order.filter((x) => x.startsWith("dom:input:TEXTAREA:")).length, 1);
+      fakeDoc.activeElement = null;
+    }
+
+    // 45b. Clean <input value="abc"> does NOT fire a spurious input; cleared input ("" vs "abc") DOES fire.
+    {
+      const root = new FNode("div", { "data-bw-island": "clean", "data-bw-src": nextSrc("b") });
+      const clean = root.appendChild(new FNode("input", { type: "text", value: "abc" }));
+      const cleared = root.appendChild(new FNode("input", { type: "text", value: "abc" }));
+      cleared.value = "";
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push([e.target, e.target.value]));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          o.adoptEl(1, 0, 0, "input");
+          o.adoptEl(2, 0, 1, "input");
+        }),
+      });
+      await bootIsland(root);
+      assert.deepEqual(seen, [[cleared, ""]]);
+      assert.equal(clean.value, "abc");
+    }
+
+    // 45c. Dirty checkbox (check & uncheck), radio group (only newly checked fires), and <select> fire input + change.
+    {
+      const root = new FNode("div", { "data-bw-island": "controls", "data-bw-src": nextSrc("c") });
+      const cbOn = root.appendChild(new FNode("input", { type: "checkbox" }));
+      cbOn.checked = true;
+      const cbOff = root.appendChild(new FNode("input", { type: "checkbox", checked: true }));
+      cbOff.checked = false;
+      const cbClean = root.appendChild(new FNode("input", { type: "checkbox", checked: true }));
+      // Newly checked radio placed BEFORE previously checked radio to verify no trailing spurious event.
+      const rNew = root.appendChild(new FNode("input", { type: "radio", value: "new" }));
+      rNew.checked = true;
+      const rOld = root.appendChild(new FNode("input", { type: "radio", value: "old", checked: true }));
+      rOld.checked = false;
+      const sel = root.appendChild(new FNode("select"));
+      sel.options = [
+        { value: "a", selected: false, defaultSelected: true },
+        { value: "b", selected: true, defaultSelected: false },
+      ];
+      sel.value = "b";
+      const selClean = root.appendChild(new FNode("select"));
+      selClean.options = [
+        { value: "a", selected: true, defaultSelected: true },
+        { value: "b", selected: false, defaultSelected: false },
+      ];
+      selClean.value = "a";
+
+      const seen = [];
+      for (const type of ["input", "change"]) {
+        root.addEventListener(type, (e) => {
+          assert.equal(e.bubbles, true);
+          assert.equal(e.cancelable, false);
+          assert.equal(e.__bwReplayed, true);
+          seen.push([type, e.target, e.target.tagName === "SELECT" ? e.target.value : e.target.checked]);
+        });
+      }
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          for (let i = 0; i < 5; i++) o.adoptEl(i + 1, 0, i, "input");
+          o.adoptEl(6, 0, 5, "select");
+          o.adoptEl(7, 0, 6, "select");
+        }),
+      });
+      await bootIsland(root);
+      assert.equal(cbClean.checked, true);
+      assert.deepEqual(seen, [
+        ["input", cbOn, true], ["change", cbOn, true],
+        ["input", cbOff, false], ["change", cbOff, false],
+        ["input", rNew, true], ["change", rNew, true],
+        ["input", sel, "b"], ["change", sel, "b"],
+      ]);
+    }
+
+    // 45d. Skips file/hidden/submit/button/reset/image and controls inside a nested [data-bw-island].
+    {
+      const root = new FNode("div", { "data-bw-island": "outer", "data-bw-src": nextSrc("d") });
+      for (const type of ["file", "hidden", "submit", "button", "reset", "image"]) {
+        const el = root.appendChild(new FNode("input", { type, value: "orig" }));
+        el.value = "changed";
+      }
+      const nested = root.appendChild(new FNode("div", { "data-bw-island": "inner" }));
+      const nestedInp = nested.appendChild(new FNode("input", { type: "text", value: "" }));
+      nestedInp.value = "inner-typed";
+      fakeDoc.activeElement = nestedInp;
+
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push(e.target));
+      root.addEventListener("change", (e) => seen.push(e.target));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          for (let i = 0; i < 6; i++) o.adoptEl(i + 1, 0, i, "input");
+          o.adoptEl(7, 0, 6, "div");
+        }),
+      });
+      await bootIsland(root);
+      assert.equal(seen.length, 0);
+      assert.equal(nestedInp.focusCalls.length, 0);
+      fakeDoc.activeElement = null;
+    }
+
+    // 45e. <input type="email"> throwing InvalidStateError on selectionStart does not break hydration.
+    {
+      const root = new FNode("div", { "data-bw-island": "email", "data-bw-src": nextSrc("e") });
+      const email = root.appendChild(new FNode("input", { type: "email", value: "" }));
+      email.value = "user@example.com";
+      Object.defineProperty(email, "selectionStart", {
+        get() { const err = new Error("not supported"); err.name = "InvalidStateError"; throw err; },
+      });
+      fakeDoc.activeElement = email;
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push(e.target.value));
+      setWasm({ adopt: encPatch(1, (o) => o.adoptEl(1, 0, 0, "input")) });
+      const h = await bootIsland(root);
+      assert.ok(h, "hydration must succeed when selectionStart throws");
+      assert.deepEqual(seen, ["user@example.com"]);
+      assert.equal(email.selCalls.length, 0);
+      fakeDoc.activeElement = null;
+    }
+
+    // 45f. SSR-mismatch remount restores dirty <input> value, focus (preventScroll: true), selection, and dispatches input;
+    //      skips restoring when remounted <input> changed type.
+    {
+      const root = new FNode("div", { "data-bw-island": "mismatch", "data-bw-src": nextSrc("f") });
+      const oldInp = root.appendChild(new FNode("input", { type: "text", value: "" }));
+      const oldType = root.appendChild(new FNode("input", { type: "text", value: "" }));
+      root.appendChild(new FNode("span")); // causes mismatch when adopt expects <p>
+      oldInp.value = "hello world";
+      oldInp.selectionStart = 2;
+      oldInp.selectionEnd = 5;
+      oldInp.selectionDirection = "forward";
+      oldType.value = "secret-text";
+      fakeDoc.activeElement = oldInp;
+
+      const seen = [];
+      root.addEventListener("input", (e) => seen.push([e.target, e.target.value, !!e.__bwReplayed]));
+      setWasm({
+        adopt: encPatch(1, (o) => {
+          o.adoptEl(1, 0, 0, "input");
+          o.adoptEl(2, 0, 1, "input");
+          o.adoptEl(3, 0, 2, "p"); // mismatch!
+        }),
+        remount: encPatch(2, (o) => {
+          o.clearRoot();
+          o.createEl(1, "input");
+          o.setAttr(1, "type", "text");
+          o.append(0, 1);
+          o.createEl(2, "input");
+          o.setAttr(2, "type", "password"); // changed type -> must not copy text value
+          o.append(0, 2);
+          o.createEl(3, "p");
+          o.append(0, 3);
+        }),
+      });
+      const h = await bootIsland(root);
+      assert.ok(h);
+      const newInp = root.childNodes[0];
+      const newType = root.childNodes[1];
+      assert.notEqual(newInp, oldInp);
+      assert.equal(newInp.value, "hello world");
+      assert.equal(newType.value, "", "must not restore value into an <input> of a different type");
+      assert.deepEqual(newInp.focusCalls, [{ preventScroll: true }]);
+      assert.deepEqual(newInp.selCalls, [[2, 5, "forward"]]);
+      assert.equal(newInp.selectionStart, 2);
+      assert.equal(newInp.selectionEnd, 5);
+      assert.deepEqual(seen, [[newInp, "hello world", true]]);
+      fakeDoc.activeElement = null;
+    }
+
+    // 45g. load/eager, idle, and visible capture & replay pre-hydration click + focusin, wake immediately, and clean up;
+    //      checkbox/radio/label-for-checkbox clicks wake without replaying click (no double-toggle).
+    {
+      const idleCbs = [];
+      const ios = [];
+      globalThis.requestIdleCallback = (fn) => idleCbs.push(fn);
+      globalThis.IntersectionObserver = class {
+        constructor(cb) { this.cb = cb; this.disconnected = false; ios.push(this); }
+        observe() {}
+        disconnect() { this.disconnected = true; }
+      };
+      const mkClick = () => ({
+        type: "click", bubbles: true, cancelable: true, button: 0, clientX: 3, clientY: 4,
+        defaultPrevented: false, preventDefault() { this.defaultPrevented = true; },
+      });
+
+      for (const mode of ["load", "eager", "idle", "visible"]) {
+        const root = new FNode("div", { "data-bw-boot": mode });
+        const inp = root.appendChild(new FNode("input"));
+        const btn = root.appendChild(new FNode("button", { type: "button" }));
+        let starts = 0;
+        let resolveBoot;
+        const seen = [];
+        scheduleBoot(root, () => {
+          starts++;
+          return new Promise((res) => { resolveBoot = res; });
+        });
+        assert.equal(starts, mode === "idle" || mode === "visible" ? 0 : 1, `${mode}: initial start`);
+        assert.equal(root.listeners.has("pointerenter"), false, `${mode}: must not attach pointerenter`);
+        assert.equal(root.listeners.has("input"), false, `${mode}: must not attach interact input wake`);
+        fakeDoc.activeElement = inp;
+        inp.dispatchEvent({ type: "focusin", bubbles: true });
+        assert.equal(starts, 1, `${mode}: focusin must wake immediately`);
+        btn.dispatchEvent(mkClick());
+        assert.equal(starts, 1);
+
+        root.setAttribute("data-bw-hydrated", "1");
+        const onF = (e) => { if (e.__bwReplayed) seen.push(["focusin", e.target]); };
+        const onC = (e) => { if (e.__bwReplayed) seen.push(["click", e.target]); };
+        root.addEventListener("focusin", onF);
+        root.addEventListener("click", onC);
+        resolveBoot({ unmount() {} });
+        await flush();
+        assert.deepEqual(seen, [["focusin", inp], ["click", btn]], `${mode}: must replay focusin + click once`);
+        root.removeEventListener("focusin", onF);
+        root.removeEventListener("click", onC);
+        assert.equal(root.listeners.size, 0, `${mode}: all pre-hydration listeners must be removed`);
+        fakeDoc.activeElement = null;
+      }
+      assert.equal(ios[0].disconnected, true, "visible IO must disconnect once woken early");
+
+      // Clicking an idle island's button directly (without prior focusin) wakes immediately.
+      {
+        const root = new FNode("div", { "data-bw-boot": "idle" });
+        const btn = root.appendChild(new FNode("button", { type: "button" }));
+        let starts = 0, resolveBoot;
+        scheduleBoot(root, () => { starts++; return new Promise((r) => { resolveBoot = r; }); });
+        assert.equal(starts, 0);
+        btn.dispatchEvent(mkClick());
+        assert.equal(starts, 1);
+        root.setAttribute("data-bw-hydrated", "1");
+        const seen = [];
+        root.addEventListener("click", (e) => { if (e.__bwReplayed) seen.push(e.target); });
+        resolveBoot({ unmount() {} });
+        await flush();
+        assert.deepEqual(seen, [btn]);
+      }
+
+      // Checkbox, radio, and <label> controlling a checkbox do NOT replay click (avoids double-toggle), but still wake.
+      for (const kind of ["checkbox", "radio", "label"]) {
+        const root = new FNode("div", { "data-bw-boot": "idle" });
+        const cb = root.appendChild(new FNode("input", { type: kind === "radio" ? "radio" : "checkbox" }));
+        const target = kind === "label" ? root.appendChild(new FNode("label")) : cb;
+        if (kind === "label") target.control = cb;
+        let starts = 0, resolveBoot;
+        scheduleBoot(root, () => { starts++; return new Promise((r) => { resolveBoot = r; }); });
+        target.dispatchEvent(mkClick());
+        assert.equal(starts, 1, `${kind}: click must still wake island`);
+        root.setAttribute("data-bw-hydrated", "1");
+        let replayed = 0;
+        root.addEventListener("click", (e) => { if (e.__bwReplayed) replayed++; });
+        resolveBoot({ unmount() {} });
+        await flush();
+        assert.equal(replayed, 0, `${kind}: click must not replay and double-toggle`);
+      }
+    }
+
+    // 45h. Autofocused interact island wakes on input even without a prior focusin, ignoring __bwReplayed.
+    {
+      const root = new FNode("div", { "data-bw-boot": "interact" });
+      const inp = root.appendChild(new FNode("input", { type: "search" }));
+      let starts = 0, resolveBoot;
+      scheduleBoot(root, () => { starts++; return new Promise((r) => { resolveBoot = r; }); });
+      inp.dispatchEvent({ type: "input", bubbles: true, __bwReplayed: true });
+      assert.equal(starts, 0, "replayed input must not wake interact island");
+      inp.dispatchEvent({ type: "input", bubbles: true });
+      assert.equal(starts, 1, "input on autofocused interact island must wake immediately");
+      assert.equal(root.listeners.has("input"), false);
+      root.setAttribute("data-bw-hydrated", "1");
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.equal(root.listeners.size, 0);
+    }
+
+    // 45i. blood-boot-slots-pure.min.js stays 18,531 B raw with zero replay/dirty-sync code.
+    {
+      const dir = dirname(fileURLToPath(import.meta.url));
+      const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
+      assert.equal(pureBuf.byteLength, 18531, `expected slots-pure 18531 B raw, got ${pureBuf.byteLength}`);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    WebAssembly.instantiate = origInst;
+    console.warn = origWarn;
+    if (origDoc) Object.defineProperty(globalThis, "document", origDoc);
+    else delete globalThis.document;
+    if (origRIC === undefined) delete globalThis.requestIdleCallback;
+    else globalThis.requestIdleCallback = origRIC;
+    if (origIO === undefined) delete globalThis.IntersectionObserver;
+    else globalThis.IntersectionObserver = origIO;
+  }
+}
+
+console.log("ok: test-v4.mjs (45/45 groups passed)");
