@@ -551,3 +551,18 @@ test "MountOptions.client_only skips draw and keeps data-bw-feat; Head.body_styl
     let styled = page(Head { title: "T", body_style: "background:#000;content:\"a&b\"" }) { _v => }
     assert styled.contains("</head><body style=\"background:#000;content:&quot;a&amp;b&quot;\">")
 }
+
+test "MountOptions.wake_key emits data-bw-key only when non-empty" {
+    let v1 = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v1.mount(App.new("wk", s2_never_draw, s2_on), src: "/wk.wasm", boot: .Interact, wake_key: "mod+k", client_only: true)
+    let View { core: c1, routed: _ } = v1
+    let h1 = ViewCore.into_ssr_html(move c1)
+    assert h1.contains("data-bw-boot=\"interact\"")
+    assert h1.contains("data-bw-key=\"mod+k\"")
+
+    let v2 = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v2.mount(App.new("wk", s2_never_draw, s2_on), src: "/wk.wasm", boot: .Interact, client_only: true)
+    let View { core: c2, routed: _ } = v2
+    let h2 = ViewCore.into_ssr_html(move c2)
+    assert !h2.contains("data-bw-key")
+}

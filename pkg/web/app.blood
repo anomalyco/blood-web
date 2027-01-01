@@ -155,6 +155,9 @@ pub fn View.mount<M, S, C, P: Wire + Default + Storable>(
         .Manual => "manual",
     }
     ViewCore.set_attr_known(mut v.core, "data-bw-boot", boot_str)
+    if !o.wake_key.is_empty() {
+        ViewCore.set_attr_known(mut v.core, "data-bw-key", o.wake_key.to_owned())
+    }
     if make_initial(app, move props) is .Some(state) {
         let inner = view_from_core<C>(ViewCore.new_ssr(if o.client_only { 0u64 } else { 1024u64 }))
         inner.core.html_span = true

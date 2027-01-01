@@ -155,7 +155,7 @@ function classifyClick(root, ev) {
 
 function makeReplayEvent(type, init) {
   let ev;
-  const cancelable = type === "click" || type === "submit";
+  const cancelable = type !== "focusin";
   if (type === "click" && typeof MouseEvent === "function") {
     ev = new MouseEvent("click", {
       bubbles: true, cancelable: true,
@@ -168,6 +168,8 @@ function makeReplayEvent(type, init) {
       ev = new Event("submit", { bubbles: true, cancelable: true });
       if (init?.submitter) ev.submitter = init.submitter;
     }
+  } else if (type === "keydown" && typeof KeyboardEvent === "function") {
+    ev = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
   } else if (type === "focusin" && typeof FocusEvent === "function") {
     ev = new FocusEvent("focusin", { bubbles: true, cancelable: false });
   } else if (typeof Event === "function") {
@@ -178,6 +180,8 @@ function makeReplayEvent(type, init) {
       ev.clientY = init.clientY;
     } else if (type === "submit" && init?.submitter) {
       ev.submitter = init.submitter;
+    } else if (type === "keydown") {
+      Object.assign(ev, init);
     }
   } else {
     ev = { type, bubbles: true, cancelable, ...init };
@@ -185,6 +189,7 @@ function makeReplayEvent(type, init) {
   ev.__bwReplayed = true;
   return ev;
 }
+
 
 function actionlessForm(root, ev) {
   if (!ev || ev.__bwReplayed || ev.defaultPrevented) return null;
@@ -203,7 +208,13 @@ function scheduleBootReplay(root, mode, start) {
   let pendingClick = null;
   let pendingFocus = null;
   let pendingSubmit = null;
+  let pendingKey = null;
   const isHydrated = () => root.getAttribute?.("data-bw-hydrated") === "1";
+  let keySpecs = isInteract && typeof document !== "undefined" && !isHydrated()
+    ? (root.getAttribute?.("data-bw-key") || "").trim() : "";
+  const removeKey = () => {
+    if (keySpecs) { keySpecs = ""; document.removeEventListener?.("keydown", onKey); }
+  };
   const cleanup = () => {
     if (io) { io.disconnect(); io = null; }
     root.removeEventListener?.("submit", onSubmit);
@@ -211,17 +222,20 @@ function scheduleBootReplay(root, mode, start) {
       root.removeEventListener("pointerenter", onPointer);
       root.removeEventListener("focusin", onFocus);
       root.removeEventListener("click", onClick);
+      removeKey();
     }
   };
   const clearPending = () => {
     pendingClick = null;
     pendingFocus = null;
     pendingSubmit = null;
+    pendingKey = null;
   };
   const replay = (handle) => {
     const fc = pendingFocus;
     const ck = pendingClick;
     const sb = pendingSubmit;
+    const ky = pendingKey;
     clearPending();
     cleanup();
     if (handle === null || handle === false) return;
@@ -250,6 +264,7 @@ function scheduleBootReplay(root, mode, start) {
         }));
       }
     }
+    if (ky && typeof window !== "undefined") window.dispatchEvent?.(makeReplayEvent("keydown", ky));
   };
   const begin = () => {
     if (started) return bootP;
@@ -333,11 +348,36 @@ function scheduleBootReplay(root, mode, start) {
     }
     return begin();
   }
+  const onKey = (ev) => {
+    if (root.isConnected === false || isHydrated()) return removeKey();
+    if (!ev || ev.__bwReplayed || ev.defaultPrevented || ev.repeat || ev.isComposing) return;
+    const k = ev.key?.toLowerCase?.();
+    if (!k) return;
+    const s = !!ev.shiftKey, c = !!ev.ctrlKey, a = !!ev.altKey, g = !!ev.metaKey, t = ev.target;
+    if (!keySpecs.split(",").some((raw) => {
+      const ps = raw.trim().toLowerCase().split("+");
+      if (ps.pop() !== k) return false;
+      let m = 0;
+      for (const p of ps) {
+        const i = ["shift", "ctrl", "alt", "meta", "mod"].indexOf(p);
+        if (i < 0) return false;
+        m |= 1 << i;
+      }
+      return s === !!(m & 1) && a === !!(m & 4) &&
+        (m & 16 ? g || c : c === !!(m & 2) && g === !!(m & 8)) &&
+        (m || !(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/i.test(t.tagName))));
+    })) return;
+    ev.preventDefault?.();
+    removeKey();
+    pendingKey = { key: ev.key, code: ev.code || "", ctrlKey: c, metaKey: g, altKey: a, shiftKey: s };
+    begin();
+  };
   if (isInteract) {
     root.addEventListener("pointerenter", onPointer, { once: true, passive: true });
     root.addEventListener("focusin", onFocus, { passive: true });
     // Non-passive so an action-less island-owned <form> submit can call preventDefault() until hydrated.
     root.addEventListener("click", onClick);
+    if (keySpecs) document.addEventListener?.("keydown", onKey);
     return null;
   }
   return begin();

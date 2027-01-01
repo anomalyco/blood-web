@@ -156,6 +156,7 @@ pub enum Boot { Eager, Visible, Idle, Interact, Manual }
 pub struct MountOptions {
     pub key: view str = ""
     pub boot: Boot = .Eager
+    pub wake_key: view str = ""
     pub tag: view str = "div"
     pub class: view str = ""
     pub src: view str = ""
