@@ -22,6 +22,9 @@ pub struct PageOptions {
     /// Optional explicit tier override; `.None` detects `.Static`, `.Tap`, or `.Island` from the
     /// rendered body (and `head.include_tap`).
     pub tier: Option<Tier> = .None
+    /// When `true` and the response status is `200`, attach an RFC 8288 `Link` preload header
+    /// (for 103 Early Hints) covering `head` assets and auto-injected runtime module scripts.
+    pub link_preload: bool = false
 }
 
 /// Options for `web.http.serve_assets`.
@@ -475,7 +478,15 @@ pub fn auto_page(
     } else {
         500u16
     }
-    html_response(status, move markup, tier, options.gzip)
+    let resp = html_response(status, move markup, tier, options.gzip)
+    if options.link_preload && status == 200u16 {
+        let scripts: Vec<str> = []
+        if want_tap { scripts.push(tap_url) }
+        if want_boot { scripts.push(boot_url) }
+        with_preload_links(move resp, head, scripts.view_of())
+    } else {
+        resp
+    }
 }
 
 priv fn matches_ascii3_ci(s: str, a: u8, b: u8, c: u8) -> bool {
