@@ -113,7 +113,28 @@ pub fn generated_entry_ns(pkg: str) -> str fails { Error } {
     ns
 }
 
-/// Derives a valid single-segment Blood package identifier from a directory path.
+/// Returns `true` when `name` collides with Blood stdlib, blood-web, or starter package names.
+priv fn is_reserved_pkg_name(name: str) -> bool {
+    name == "web"
+        || name == "std"
+        || name == "core"
+        || name == "site"
+        || name == "sync"
+        || name == "crdt"
+        || name == "http"
+        || name == "cli"
+        || name == "sql"
+        || name == "bw_entry"
+        || name == "json"
+        || name == "tls"
+        || name == "watch"
+        || name == "walk"
+        || name == "schedule"
+        || name == "bsqlite"
+}
+
+/// Derives a valid single-segment Blood package identifier from a directory path,
+/// prefixing keywords, non-identifiers, and reserved/colliding package names with `app_`.
 pub fn pkg_name_from_dir(dir: str) -> str {
     let trimmed = trim_trailing_slashes(dir)
     let leaf = last_segment(trimmed)
@@ -130,7 +151,7 @@ pub fn pkg_name_from_dir(dir: str) -> str {
     }
     let raw = std.text.from_utf8_lossy(buf.view_of())
     if raw.is_empty() { return "app" }
-    if web.build.is_valid_ident(raw) { return raw }
+    if !is_reserved_pkg_name(raw) && web.build.is_valid_ident(raw) { return raw }
     let prefixed = "app_${raw}"
     if web.build.is_valid_ident(prefixed) { prefixed } else { "app" }
 }
@@ -180,6 +201,170 @@ pub fn resolve_under(root: str, p: str) -> str {
         return p.clone()
     }
     join_path(root, p)
+}
+
+/// Resolves `--blood` against the caller's `cwd` when it contains a path separator (`/` or `\`),
+/// leaving bare executable names (such as `blood`) untouched for `PATH` lookup.
+pub fn resolve_blood_bin(blood: str, cwd: str) -> str {
+    if !blood.contains("/") && !blood.contains("\\") {
+        return blood.clone()
+    }
+    let flavor = std.path.host_flavor()
+    if is_abs_path(blood) {
+        return std.path.normalize_in(flavor, blood)
+    }
+    std.path.normalize_in(flavor, join_path(cwd, blood))
+}
+
+priv fn clean_norm(flavor: std.path.PathFlavor, p: str) -> str {
+    trim_trailing_slashes(std.path.normalize_in(flavor, p))
+}
+
+/// Resolves `path` for safety comparisons: expands symlinks on the deepest existing ancestor via
+/// `std.sys.Fs.resolve` and lexically folds `.`, `..`, and trailing slashes.
+pub fn resolve_path_for_check(path: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let direct: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(path)? }
+    if direct is .Ok(r) {
+        return clean_norm(flavor, r)
+    }
+    let norm = clean_norm(flavor, path)
+    let norm_res: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(norm)? }
+    if norm_res is .Ok(r) {
+        return clean_norm(flavor, r)
+    }
+    let cur = norm.clone()
+    let tail: Vec<str> = []
+    loop {
+        let name = std.path.file_name_in(flavor, cur) ?? ""
+        let parent = std.path.parent_in(flavor, cur) ?? ""
+        if name.is_empty() || parent.is_empty() || parent == cur { break }
+        tail.push(name)
+        cur = parent
+        let anc: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(cur)? }
+        if anc is .Ok(r) {
+            cur = r
+            break
+        }
+    }
+    let i = tail.len()
+    while i > 0u64 {
+        i -= 1u64
+        cur = std.path.join_in(flavor, cur, tail[i])
+    }
+    clean_norm(flavor, cur)
+}
+
+/// Validates `--out` so build artifacts cannot be written directly into the project root or `.git`.
+pub fn validate_out_dir(abs_root: str, out_dir: str, out_disp: str) -> str
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let flavor = std.path.host_flavor()
+    let root = resolve_path_for_check(abs_root)
+    let target = resolve_path_for_check(out_dir)
+    if target == root {
+        fail Error {
+            message: "refusing --out '${out_disp}': resolves to project root '${target}'",
+        }
+    }
+    let git_dir = resolve_path_for_check(join_path(root, ".git"))
+    if target == git_dir || std.path.is_under_in(flavor, target, git_dir) {
+        fail Error {
+            message: "refusing --out '${out_disp}': resolves inside .git ('${target}')",
+        }
+    }
+    target
+}
+
+/// Validates and resolves `--site-out` (which site builders commonly wipe with `site.clean = true`).
+///
+/// Refuses paths that:
+/// - equal or are an ancestor of `abs_root`, caller `abs_cwd`, or `abs_out`;
+/// - equal or lie inside `<abs_root>/.git`;
+/// - equal, contain, or lie inside any discovered package directory (exempting a root package at
+///   `.` from the "inside" check so `<root>/target/dist` remains allowed);
+/// - already exist as a directory containing `.git`, `workspace.blood`, or `package.blood`.
+pub fn validate_site_out(
+    site_out_disp: str,
+    abs_root: str,
+    abs_cwd: str,
+    abs_out: str,
+    pkg_rel_dirs: [str],
+) -> str
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let flavor = std.path.host_flavor()
+    let root = resolve_path_for_check(abs_root)
+    let cwd = resolve_path_for_check(abs_cwd)
+    let out = resolve_path_for_check(abs_out)
+    let raw = if is_abs_path(site_out_disp) {
+        site_out_disp.clone()
+    } else {
+        join_path(root, site_out_disp)
+    }
+    let target = resolve_path_for_check(raw)
+
+    if target == root || std.path.is_under_in(flavor, root, target) {
+        fail Error {
+            message: "refusing --site-out '${site_out_disp}': resolves to '${target}', which is the project root or an ancestor of it",
+        }
+    }
+    if target == cwd || std.path.is_under_in(flavor, cwd, target) {
+        fail Error {
+            message: "refusing --site-out '${site_out_disp}': resolves to '${target}', which is the current working directory or an ancestor of it",
+        }
+    }
+    if target == out || std.path.is_under_in(flavor, out, target) {
+        fail Error {
+            message: "refusing --site-out '${site_out_disp}': resolves to '${target}', which is the --out directory or an ancestor of it",
+        }
+    }
+
+    let git_dir = resolve_path_for_check(join_path(root, ".git"))
+    if target == git_dir || std.path.is_under_in(flavor, target, git_dir) {
+        fail Error {
+            message: "refusing --site-out '${site_out_disp}': resolves to '${target}', which is inside .git",
+        }
+    }
+
+    for i in 0u64..pkg_rel_dirs.len() {
+        let rel = pkg_rel_dirs[i]
+        let pkg_dir = resolve_path_for_check(resolve_under(root, rel))
+        if target == pkg_dir {
+            fail Error {
+                message: "refusing --site-out '${site_out_disp}': resolves to package directory '${rel}' ('${target}')",
+            }
+        }
+        if std.path.is_under_in(flavor, pkg_dir, target) {
+            fail Error {
+                message: "refusing --site-out '${site_out_disp}': '${target}' contains package directory '${rel}'",
+            }
+        }
+        if pkg_dir != root && std.path.is_under_in(flavor, target, pkg_dir) {
+            fail Error {
+                message: "refusing --site-out '${site_out_disp}': '${target}' is inside package directory '${rel}'",
+            }
+        }
+    }
+
+    if std.sys.Fs.exists(target)? {
+        let st = std.sys.Fs.stat(target)?
+        if st.kind is .Dir {
+            let markers: [str; 3] = [".git", "workspace.blood", "package.blood"]
+            for i in 0u64..3u64 {
+                let m = markers[i]
+                if std.sys.Fs.exists(join_path(target, m))? {
+                    fail Error {
+                        message: "refusing --site-out '${site_out_disp}': '${target}' already contains '${m}'",
+                    }
+                }
+            }
+        }
+    }
+
+    target
 }
 
 /// Formats a byte count with ASCII thousands separators (e.g. `17975` -> `"17,975 B"`).

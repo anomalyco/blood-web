@@ -228,8 +228,158 @@ priv fn mirror_blood_tree(src_dir: str, dst_dir: str, is_root: bool)
     }
 }
 
+/// Workspace-only fields lifted out of a standalone `package.blood` when staging a shadow workspace.
+@derive(Eq, Show)
+pub struct LiftedManifest {
+    pub toolchain: Option<str>
+    pub grants: Option<str>
+    pub stripped_pkg: str
+}
+
+priv fn find_matching_delim(s: str, open: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let depth: u64 = 0u64
+    let i = open
+    let in_str = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_str {
+            if b == '\\' && i + 1u64 < s.len() { i += 2u64; continue }
+            if b == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' { in_str = true; i += 1u64; continue }
+        if b == open_ch {
+            depth += 1u64
+        } else if b == close_ch {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Removes the first top-level (brace depth 1, bracket depth 0) `key: <value>` field from a
+/// comment-stripped manifest, returning its raw value text and the remaining manifest source.
+priv fn take_field_at_depth1(src: str, key: str) -> (Option<str>, str) fails { Error } {
+    let brace_depth: u64 = 0u64
+    let bracket_depth: u64 = 0u64
+    let i: u64 = 0u64
+    let in_str = false
+    while i < src.len() {
+        let b = src.byte(i)
+        if in_str {
+            if b == '\\' && i + 1u64 < src.len() { i += 2u64; continue }
+            if b == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' { in_str = true; i += 1u64; continue }
+        if b == '{' { brace_depth += 1u64; i += 1u64; continue }
+        if b == '}' { if brace_depth > 0u64 { brace_depth -= 1u64 }; i += 1u64; continue }
+        if b == '[' { bracket_depth += 1u64; i += 1u64; continue }
+        if b == ']' { if bracket_depth > 0u64 { bracket_depth -= 1u64 }; i += 1u64; continue }
+        if brace_depth == 1u64
+            && bracket_depth == 0u64
+            && i + key.len() < src.len()
+            && src[i..(i + key.len())] == key
+        {
+            let prev_ok = i == 0u64 || !is_ident_byte(src.byte(i - 1u64))
+            let next_ok = !is_ident_byte(src.byte(i + key.len()))
+            if prev_ok && next_ok {
+                let colon = skip_ws(src, i + key.len())
+                if colon < src.len() && src.byte(colon) == ':' {
+                    let val_start = skip_ws(src, colon + 1u64)
+                    if val_start >= src.len() {
+                        fail Error { message: "package.blood field '${key}' is missing a value" }
+                    }
+                    let vb = src.byte(val_start)
+                    let val_end = if vb == '"' {
+                        let .Some((_, next)) = read_quoted(src, val_start) else {
+                            fail Error { message: "unterminated string in package.blood '${key}' field" }
+                        }
+                        next
+                    } else if vb == '[' {
+                        let .Some(close) = find_matching_delim(src, val_start, '[', ']') else {
+                            fail Error { message: "unterminated '[...]' in package.blood '${key}' field" }
+                        }
+                        close + 1u64
+                    } else if vb == '{' {
+                        let .Some(close) = find_matching_delim(src, val_start, '{', '}') else {
+                            fail Error { message: "unterminated '{...}' in package.blood '${key}' field" }
+                        }
+                        close + 1u64
+                    } else {
+                        let j = val_start
+                        while j < src.len() {
+                            let c = src.byte(j)
+                            if c == ',' || c == '\n' || c == '\r' || c == '}' { break }
+                            j += 1u64
+                        }
+                        j
+                    }
+                    let raw_val = src[val_start..val_end].trim().clone()
+
+                    let line_start = i
+                    while line_start > 0u64 {
+                        let c = src.byte(line_start - 1u64)
+                        if c == ' ' || c == '\t' { line_start -= 1u64 } else { break }
+                    }
+                    let starts_line = line_start == 0u64 || src.byte(line_start - 1u64) == '\n'
+                    let rm_start = if starts_line { line_start } else { i }
+
+                    let rm_end = val_end
+                    while rm_end < src.len() && (src.byte(rm_end) == ' ' || src.byte(rm_end) == '\t') {
+                        rm_end += 1u64
+                    }
+                    if rm_end < src.len() && src.byte(rm_end) == ',' {
+                        rm_end += 1u64
+                        while rm_end < src.len() && (src.byte(rm_end) == ' ' || src.byte(rm_end) == '\t') {
+                            rm_end += 1u64
+                        }
+                    }
+                    if starts_line {
+                        if rm_end < src.len() && src.byte(rm_end) == '\r' { rm_end += 1u64 }
+                        if rm_end < src.len() && src.byte(rm_end) == '\n' { rm_end += 1u64 }
+                    }
+
+                    let head = src[0u64..rm_start]
+                    let tail = src[rm_end..src.len()]
+                    return (.Some(raw_val), "${head}${tail}")
+                }
+            }
+        }
+        i += 1u64
+    }
+    (.None, src.clone())
+}
+
+/// Lifts workspace-only `toolchain:` and `grants:` fields (including multi-line `grants: [ ... ]`
+/// with balanced brackets, ignoring `//` comments and double-quoted strings) out of a standalone
+/// `package.blood` so it can be staged as a member of `target/bw-stage/workspace.blood`.
+pub fn lift_standalone_manifest(pkg_src: str) -> LiftedManifest fails { Error } {
+    let clean = strip_line_comments(pkg_src)
+    let (tc_raw, after_tc) = take_field_at_depth1(clean, "toolchain")?
+    let (grants, stripped_pkg) = take_field_at_depth1(after_tc, "grants")?
+    let toolchain: Option<str> = match tc_raw {
+        .Some(raw) => {
+            let .Some((val, _)) = read_quoted(raw, 0u64) else {
+                fail Error { message: "package.blood 'toolchain' field must be a quoted string" }
+            }
+            if val.contains("\"") || val.contains("\\") || !has_no_control_bytes(val) {
+                fail Error { message: "invalid package.blood 'toolchain' value '${val}'" }
+            }
+            .Some(val)
+        },
+        .None => .None,
+    }
+    LiftedManifest { toolchain, grants, stripped_pkg }
+}
+
 /// Stages a shadow workspace in `<root>/target/bw-stage/` with its own `--db` at
-/// `<root>/target/bw-stage-db/`, without touching the user's tracked `workspace.blood`.
+/// `<root>/target/bw-stage-db/`, without touching the user's tracked `workspace.blood` or
+/// standalone `package.blood`.
 priv fn stage_shadow_workspace(
     root: str,
     ws: WorkspaceInfo,
@@ -265,8 +415,21 @@ priv fn stage_shadow_workspace(
         let app_dir = join_path(stage_dir, "app")
         mirror_blood_tree(root, app_dir, true)?
         let pkg_src = std.sys.Fs.read_text(join_path(root, "package.blood")) ?? ""
-        let tc = parse_manifest_field(pkg_src, "toolchain") ?? "0.0.30"
-        let staged_ws = "Workspace {\n    toolchain: \"${tc}\"\n    members: [\"app\", \"_entries/${stem}\"]\n}\n"
+        let lifted = lift_standalone_manifest(pkg_src)?
+        if lifted.toolchain is .Some(_) || lifted.grants is .Some(_) {
+            let staged_pkg = join_path(app_dir, "package.blood")
+            // Unlink the hardlinked manifest first so we never write through to the user's file.
+            if std.sys.Fs.exists(staged_pkg)? {
+                std.sys.Fs.remove(staged_pkg)?
+            }
+            std.sys.write_text(staged_pkg, lifted.stripped_pkg)?
+        }
+        let tc = lifted.toolchain ?? "0.0.30"
+        let grants_line = match lifted.grants {
+            .Some(g) => "    grants: ${g}\n",
+            .None => "",
+        }
+        let staged_ws = "Workspace {\n    toolchain: \"${tc}\"\n    members: [\"app\", \"_entries/${stem}\"]\n${grants_line}}\n"
         std.sys.write_text(join_path(stage_dir, "workspace.blood"), staged_ws)?
     }
 

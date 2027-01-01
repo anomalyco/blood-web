@@ -36,6 +36,10 @@ pub fn resolve_dev_config(args: DevArgs) -> web.dev.Config
         fail Error { message: "--port must be between 1 and 65535" }
     }
 
+    let abs_cwd = std.sys.Fs.resolve(".") catch {
+        _ => fail Error { message: "failed to resolve current working directory" },
+    }
+    let blood_bin = resolve_blood_bin(args.blood, abs_cwd)
     let abs_root = std.sys.Fs.resolve(args.root) catch {
         _ => fail Error { message: "root directory '${args.root}' does not exist" },
     }
@@ -92,7 +96,7 @@ pub fn resolve_dev_config(args: DevArgs) -> web.dev.Config
     web.dev.Config {
         port: args.port,
         root_dir: abs_root,
-        blood_bin: args.blood.clone(),
+        blood_bin,
         wasm_entry,
         wasm_out: "target/${stem}.wasm",
         release_wasm_out: "target/${stem}.release.wasm",
