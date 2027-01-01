@@ -244,15 +244,23 @@ priv fn build_static_dev_config(
     let empty: [str; 0] = []
     validate_build_targets(islands.view_of(), empty, empty, sites, explicit_site || !args.island.is_empty())?
 
+    let expected_root = resolve_path_for_check(abs_root)
+    let expected_out = resolve_path_for_check(abs_out)
+    let expected_site_out = resolve_path_for_check(abs_site_out)
+
     StaticDevConfig {
         port: args.port,
         root_disp: args.root.clone(),
         abs_root: abs_root.clone(),
+        abs_cwd: resolve_path_for_check(abs_cwd),
         blood_bin: blood_bin.clone(),
         out_disp: args.out.clone(),
         abs_out,
         site_out_disp: args.site_out.clone(),
         abs_site_out,
+        expected_root,
+        expected_out,
+        expected_site_out,
         site_entry: site_entry.clone(),
         islands,
     }

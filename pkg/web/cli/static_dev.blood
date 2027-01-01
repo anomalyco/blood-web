@@ -5,9 +5,6 @@ namespace web.cli
 
 pub const STATIC_DEV_TOPIC: str = "__bw_static_dev"
 
-/// Tiny SSE live-reload snippet injected only into `200 OK` `text/html` responses in dev mode.
-pub const LIVE_RELOAD_SCRIPT: str = "<script>(()=>{const e=new EventSource(\"/__bw_dev/events\");e.addEventListener(\"reload\",()=>location.reload())})()</script>"
-
 priv const R_SDEV_EVENTS: u32 = 1u32
 priv const R_SDEV_ROOT: u32 = 2u32
 priv const R_SDEV_ANY: u32 = 3u32
@@ -18,11 +15,15 @@ pub struct StaticDevConfig {
     pub port: u16
     pub root_disp: str
     pub abs_root: str
+    pub abs_cwd: str
     pub blood_bin: str
     pub out_disp: str
     pub abs_out: str
     pub site_out_disp: str
     pub abs_site_out: str
+    pub expected_root: str
+    pub expected_out: str
+    pub expected_site_out: str
     pub site_entry: str
     pub islands: Vec<str>
 }
@@ -47,6 +48,25 @@ pub fn WatchChange.any(c: WatchChange) -> bool {
     c.blood_changed || c.asset_changed
 }
 
+/// Tracks whether a failed rebuild still owes an island (`.blood`) rebuild on the next change.
+@derive(Copy, Eq, Show, Default)
+pub struct PendingRebuild {
+    pub blood: bool = false
+}
+
+/// Records `ch` and returns whether the rebuild must include islands, combining any retained
+/// `.blood` failure with the new snapshot diff.
+pub fn PendingRebuild.begin(mut p: PendingRebuild, ch: WatchChange) -> bool {
+    if ch.blood_changed { p.blood = true }
+    p.blood
+}
+
+/// Clears the retained `.blood` flag after a successful rebuild; leaves it set on failure so a
+/// subsequent asset-only edit still retries rebuilding islands instead of serving stale `.wasm`.
+pub fn PendingRebuild.finish(mut p: PendingRebuild, ok: bool) {
+    if ok { p.blood = false }
+}
+
 /// Outcome of resolving a validated relative candidate under `abs_site_out`.
 @derive(Eq, Show)
 pub enum StaticLookup {
@@ -55,18 +75,6 @@ pub enum StaticLookup {
     Forbidden
 }
 
-priv fn ascii_lower(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
-priv fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
-    if s.len() < suffix.len() { return false }
-    let off = s.len() - suffix.len()
-    for i in 0u64..suffix.len() {
-        if ascii_lower(s.byte(off + i)) != suffix.byte(i) { return false }
-    }
-    true
-}
 
 priv fn matches_ascii3_ci(s: str, a: u8, b: u8, c: u8) -> bool {
     ascii_lower(s.byte(0u64)) == a
@@ -169,60 +177,7 @@ pub fn static_path_candidates(url_path: str) -> Option<Vec<str>> {
     }
 }
 
-/// Maps a file path to its HTTP `Content-Type`, reusing `web.http.mime_for` and covering the
-/// remaining static-site extensions case-insensitively.
-pub fn static_mime_for(path: str) -> str {
-    let base = web.http.mime_for(path)
-    if base != "application/octet-stream" { return base }
-    if ends_with_ascii_ci(path, ".html") { return "text/html; charset=utf-8" }
-    if ends_with_ascii_ci(path, ".css") { return "text/css; charset=utf-8" }
-    if ends_with_ascii_ci(path, ".js") || ends_with_ascii_ci(path, ".mjs") { return "text/javascript; charset=utf-8" }
-    if ends_with_ascii_ci(path, ".wasm") { return "application/wasm" }
-    if ends_with_ascii_ci(path, ".json") || ends_with_ascii_ci(path, ".map") { return "application/json; charset=utf-8" }
-    if ends_with_ascii_ci(path, ".webmanifest") { return "application/manifest+json" }
-    if ends_with_ascii_ci(path, ".svg") { return "image/svg+xml" }
-    if ends_with_ascii_ci(path, ".png") { return "image/png" }
-    if ends_with_ascii_ci(path, ".jpg") || ends_with_ascii_ci(path, ".jpeg") { return "image/jpeg" }
-    if ends_with_ascii_ci(path, ".webp") { return "image/webp" }
-    if ends_with_ascii_ci(path, ".avif") { return "image/avif" }
-    if ends_with_ascii_ci(path, ".gif") { return "image/gif" }
-    if ends_with_ascii_ci(path, ".woff2") { return "font/woff2" }
-    if ends_with_ascii_ci(path, ".woff") { return "font/woff" }
-    if ends_with_ascii_ci(path, ".ttf") { return "font/ttf" }
-    if ends_with_ascii_ci(path, ".otf") { return "font/otf" }
-    if ends_with_ascii_ci(path, ".ico") { return "image/x-icon" }
-    if ends_with_ascii_ci(path, ".txt") { return "text/plain; charset=utf-8" }
-    if ends_with_ascii_ci(path, ".xml") { return "application/xml; charset=utf-8" }
-    if ends_with_ascii_ci(path, ".md") { return "text/markdown; charset=utf-8" }
-    "application/octet-stream"
-}
 
-priv fn find_last_body_close(data: [u8]) -> Option<u64> {
-    let pat = "</body>"
-    if data.len() < pat.len() { return .None }
-    let i = data.len() - pat.len() + 1u64
-    while i > 0u64 {
-        i -= 1u64
-        if data[i] == '<' {
-            let matched = for k in 0u64..pat.len() {
-                if ascii_lower(data[i + k]) != pat.byte(k) { break false }
-            } else { true }
-            if matched { return .Some(i) }
-        }
-    }
-    .None
-}
-
-/// Inserts `LIVE_RELOAD_SCRIPT` before the last `</body>` tag (case-insensitive), or appends it
-/// when no closing `</body>` tag is present.
-pub fn inject_live_reload(data: [u8]) -> Vec<u8> {
-    let at = find_last_body_close(data) ?? data.len()
-    let out = Vec.with_capacity<u8>(data.len() + LIVE_RELOAD_SCRIPT.len())
-    for i in 0u64..at { out.push(data[i]) }
-    out.push_str(LIVE_RELOAD_SCRIPT)
-    for i in at..data.len() { out.push(data[i]) }
-    out
-}
 
 /// Resolves a relative candidate under `resolved_root`, ensuring symlinks cannot escape
 /// `resolved_root` and only regular files match.
@@ -266,11 +221,14 @@ priv fn make_text_response(status: u16, msg: str, is_head: bool) -> http.Respons
 
 /// Serves one HTTP request against `site_out_dir` with strict path validation, symlink containment,
 /// `404.html` fallback, `HEAD` support, `405` on non-`GET`/`HEAD`, `nosniff`, `no-store`, and
-/// optional live-reload script injection on `200 OK` `text/html` responses.
+/// optional live-reload script injection on `200 OK` `text/html` responses. When `expected_site_out`
+/// is non-empty, returns `403` if `site_out_dir` resolves to a different canonical path (e.g.
+/// symlink-swapped), while still allowing atomic directory renames at the same canonical path.
 pub fn serve_static_request(
     site_out_dir: str,
     req: http.Request,
     live_reload: bool = true,
+    expected_site_out: str = "",
 ) -> http.Response needs { std.sys.Fs } {
     let is_head = match req.method() {
         .Get => false,
@@ -291,6 +249,10 @@ pub fn serve_static_request(
 
     let resolved_root = std.sys.Fs.resolve(site_out_dir) catch {
         std.sys.IoError { .. } => return make_text_response(404u16, "404 Not Found\n", is_head),
+    }
+    let canonical_root = clean_norm(std.path.host_flavor(), resolved_root)
+    if !expected_site_out.is_empty() && canonical_root != expected_site_out {
+        return make_text_response(403u16, "403 Forbidden\n", is_head)
     }
 
     for i in 0u64..candidates.len() {
@@ -464,16 +426,99 @@ priv fn make_static_build_args(cfg: StaticDevConfig) -> BuildArgs {
     }
 }
 
+priv fn ensure_dir_if_present(label: str, disp: str, path: str)
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let st = std.sys.Fs.lstat(path) catch {
+        e => {
+            if e.kind is .NotFound { return }
+            fail e
+        },
+    }
+    if !(st.kind is .Dir) {
+        fail Error {
+            message: "refusing rebuild: ${label} '${disp}' ('${path}') was replaced by a symlink or non-directory",
+        }
+    }
+}
+
+/// Re-discovers the workspace, re-validates `--out` and `--site-out`, and verifies that
+/// `abs_root`, `abs_out`, and `abs_site_out` still resolve to the pinned canonical paths in `config`.
+pub fn revalidate_static_dev_paths(config: StaticDevConfig) -> (WorkspaceInfo, str, str)
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    if !std.sys.Fs.exists(config.abs_root)? {
+        fail Error {
+            message: "refusing rebuild: project root '${config.root_disp}' ('${config.abs_root}') no longer exists",
+        }
+    }
+    let cur_root = resolve_path_for_check(config.abs_root)
+    if cur_root != config.expected_root {
+        fail Error {
+            message: "refusing rebuild: project root '${config.root_disp}' changed from '${config.expected_root}' to '${cur_root}'",
+        }
+    }
+    ensure_dir_if_present("project root", config.root_disp, config.abs_root)?
+
+    let ws = discover_workspace(config.abs_root)?
+    let out_dir = resolve_under(config.abs_root, config.out_disp)
+    let validated_out = validate_out_dir(config.abs_root, out_dir, config.out_disp)?
+    let pkg_dirs: Vec<str> = []
+    for i in 0u64..ws.packages.len() {
+        pkg_dirs.push(ws.packages[i].rel_dir.clone())
+    }
+    let validated_site_out = validate_site_out(
+        config.site_out_disp,
+        config.abs_root,
+        config.abs_cwd,
+        validated_out,
+        pkg_dirs.view_of(),
+    )?
+
+    let cur_out = resolve_path_for_check(config.abs_out)
+    if cur_out != config.expected_out || validated_out != config.expected_out {
+        let actual = if cur_out != config.expected_out { cur_out } else { validated_out }
+        fail Error {
+            message: "refusing rebuild: --out '${config.out_disp}' changed from '${config.expected_out}' to '${actual}'",
+        }
+    }
+    ensure_dir_if_present("--out", config.out_disp, config.abs_out)?
+
+    let cur_site_out = resolve_path_for_check(config.abs_site_out)
+    if cur_site_out != config.expected_site_out || validated_site_out != config.expected_site_out {
+        let actual = if cur_site_out != config.expected_site_out { cur_site_out } else { validated_site_out }
+        fail Error {
+            message: "refusing rebuild: --site-out '${config.site_out_disp}' changed from '${config.expected_site_out}' to '${actual}'",
+        }
+    }
+    ensure_dir_if_present("--site-out", config.site_out_disp, config.abs_site_out)?
+
+    (ws, validated_out, validated_site_out)
+}
+
+/// Captures a source snapshot for `config`, skipping `config.abs_out` and `config.abs_site_out`.
+pub fn capture_static_snapshot(config: StaticDevConfig) -> Vec<FileStamp> needs { std.sys.Fs } {
+    let skip: [str; 2] = [config.abs_out.clone(), config.abs_site_out.clone()]
+    snapshot_sources(config.abs_root, skip)
+}
+
 priv fn run_static_build(cfg: StaticDevConfig, rebuild_islands: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Error, std.sys.IoError }
 {
+    let (ws, abs_out, abs_site_out) = revalidate_static_dev_paths(cfg)?
     let out_dir = resolve_under(cfg.abs_root, cfg.out_disp)
     std.sys.Fs.make_dir_all(out_dir)?
-    let abs_out = std.sys.Fs.resolve(out_dir) ?? cfg.abs_out.clone()
+    let post_out = resolve_path_for_check(out_dir)
+    if post_out != cfg.expected_out {
+        fail Error {
+            message: "refusing rebuild: --out '${cfg.out_disp}' changed from '${cfg.expected_out}' to '${post_out}'",
+        }
+    }
     let bargs = make_static_build_args(cfg)
     if rebuild_islands && !cfg.islands.is_empty() {
-        let ws = discover_workspace(cfg.abs_root)?
         for i in 0u64..cfg.islands.len() {
             build_one_island(bargs, cfg.blood_bin, cfg.abs_root, abs_out, ws, cfg.islands[i])?
         }
@@ -484,7 +529,7 @@ priv fn run_static_build(cfg: StaticDevConfig, rebuild_islands: bool)
         cfg.abs_root,
         abs_out,
         cfg.site_out_disp,
-        cfg.abs_site_out,
+        abs_site_out,
         cfg.site_entry,
     )?
 }
@@ -497,6 +542,7 @@ priv struct StaticDevState {
 
 pub shareable service StaticDevContext {
     fn site_out() -> str
+    fn expected_site_out() -> str
     fn build_seq() -> u64
     fn next_seq() -> u64
     fn should_stop() -> bool
@@ -505,8 +551,13 @@ pub shareable service StaticDevContext {
     fn server_error() -> str
 }
 
-pub layer StaticDevContext.Live(site_out_dir: str, state: Shared<Mutex<StaticDevState>>): StaticDevContext {
+pub layer StaticDevContext.Live(
+    site_out_dir: str,
+    expected_site_out_dir: str,
+    state: Shared<Mutex<StaticDevState>>,
+): StaticDevContext {
     fn site_out() -> str { site_out_dir.clone() }
+    fn expected_site_out() -> str { expected_site_out_dir.clone() }
     fn build_seq() -> u64 { state.with_mutex { s => s.build_seq } }
     fn next_seq() -> u64 {
         state.with_mutex { s =>
@@ -551,7 +602,12 @@ pub layer StaticDevExchange: http.Exchange needs { StaticDevContext, http.SseHub
                 .with_header("X-Content-Type-Options", "nosniff")
                 .with_header("Cache-Control", "no-store"))
         }
-        .Reply(serve_static_request(StaticDevContext.site_out(), req, true))
+        .Reply(serve_static_request(
+            StaticDevContext.site_out(),
+            req,
+            true,
+            StaticDevContext.expected_site_out(),
+        ))
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
@@ -559,14 +615,18 @@ pub layer StaticDevExchange: http.Exchange needs { StaticDevContext, http.SseHub
     }
 }
 
-priv fn static_watch_loop(cfg: StaticDevConfig, signals: std.sys.SignalWatcher)
+priv fn static_watch_loop(
+    cfg: StaticDevConfig,
+    signals: std.sys.SignalWatcher,
+    move initial_snapshot: Vec<FileStamp>,
+)
     needs {
         StaticDevContext, http.SseHub,
         std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals
     }
 {
-    let skip: [str; 2] = [cfg.abs_out.clone(), cfg.abs_site_out.clone()]
-    let prev = snapshot_sources(cfg.abs_root, skip)
+    let prev = move initial_snapshot
+    let pending = PendingRebuild {}
     loop {
         for _tick in 0u64..5u64 {
             if StaticDevContext.should_stop() { return }
@@ -580,12 +640,13 @@ priv fn static_watch_loop(cfg: StaticDevConfig, signals: std.sys.SignalWatcher)
         }
         if StaticDevContext.should_stop() { return }
 
-        let next = snapshot_sources(cfg.abs_root, skip)
+        let next = capture_static_snapshot(cfg)
         let ch = diff_snapshots(prev.view_of(), next.view_of())
         prev = next
         if !ch.any() { continue }
 
-        let scope_label = if ch.blood_changed && !cfg.islands.is_empty() {
+        let need_islands = pending.begin(ch)
+        let scope_label = if need_islands && !cfg.islands.is_empty() {
             "islands + site"
         } else {
             "site"
@@ -593,7 +654,7 @@ priv fn static_watch_loop(cfg: StaticDevConfig, signals: std.sys.SignalWatcher)
         std.sys.Stdio.eprintln("[blood-web] change detected; rebuilding ${scope_label}…")
         let t0 = std.perf.now_ns()
         let ok = try {
-            run_static_build(cfg, ch.blood_changed)?
+            run_static_build(cfg, need_islands)?
             true
         } catch {
             Error { message } => {
@@ -605,6 +666,7 @@ priv fn static_watch_loop(cfg: StaticDevConfig, signals: std.sys.SignalWatcher)
                 false
             },
         }
+        pending.finish(ok)
         if ok {
             let ms = (std.perf.now_ns() - t0) / 1_000_000u64
             let seq = StaticDevContext.next_seq()
@@ -635,6 +697,10 @@ pub fn run_static_dev(config: StaticDevConfig)
         let _ = run_cmd(config.blood_bin, lock_argv, config.abs_root)?
     }
 
+    // Capture the baseline before the initial build so edits made while it runs are caught on the
+    // first watch tick.
+    let initial_snapshot = capture_static_snapshot(config)
+
     std.sys.Stdio.eprintln("[blood-web] building ${config.site_entry} (--dev)…")
     let t0 = std.perf.now_ns()
     run_static_build(config, true)?
@@ -654,11 +720,12 @@ pub fn run_static_dev(config: StaticDevConfig)
 
     let port = config.port
     let site_out = config.abs_site_out.clone()
+    let expected_site_out = config.expected_site_out.clone()
     let site_out_disp = config.site_out_disp.clone()
     let cfg_watch = config.clone()
 
     let err_msg = provide {
-        StaticDevContext.Live(site_out, state),
+        StaticDevContext.Live(site_out, expected_site_out, state),
     } {
         scope {
             let t_srv = fork {
@@ -696,7 +763,7 @@ pub fn run_static_dev(config: StaticDevConfig)
                 }
                 StaticDevContext.request_stop()
             }
-            static_watch_loop(cfg_watch, signals)
+            static_watch_loop(cfg_watch, signals, move initial_snapshot)
             t_srv.cancel()
         }
         StaticDevContext.server_error()

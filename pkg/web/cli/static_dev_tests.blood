@@ -473,3 +473,213 @@ test "snapshot_sources and diff_snapshots detect .blood, .css, .md changes and s
         assert d_mt.asset_changed && !d_mt.blood_changed
     }
 }
+
+priv fn inject_str(html: str) -> str {
+    let raw = Vec.with_capacity<u8>(html.len())
+    raw.push_str(html)
+    let out = inject_live_reload(raw.view_of())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "revalidate_static_dev_paths and serve_static_request pin canonical paths" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("sdev-pin")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let app = "${base}/app"
+        let _ = scaffold_project(app)?
+        let .StaticSite(cfg) = resolve_dev_plan(make_dev_args(app))? else {
+            assert false
+            return
+        }
+        assert cfg.expected_root == resolve_path_for_check(cfg.abs_root)
+        assert cfg.expected_out == resolve_path_for_check(cfg.abs_out)
+        assert cfg.expected_site_out == resolve_path_for_check(cfg.abs_site_out)
+
+        // Valid before and after target/dist is created.
+        let _ = revalidate_static_dev_paths(cfg)?
+        std.sys.Fs.make_dir_all(cfg.abs_site_out)?
+        std.sys.write_text("${cfg.abs_site_out}/index.html", "<body>v1</body>")?
+        let _ = revalidate_static_dev_paths(cfg)?
+
+        let .Some(r1) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res1 = serve_static_request(cfg.abs_site_out, r1, true, cfg.expected_site_out)
+        assert res1.status == 200u16
+        assert body_str(res1).contains("v1")
+
+        // Atomic directory rename at the same canonical path (like `site.clean = true`) stays valid.
+        let stage = "${cfg.abs_out}/dist.stage"
+        let old = "${cfg.abs_out}/dist.old"
+        std.sys.Fs.make_dir_all(stage)?
+        std.sys.write_text("${stage}/index.html", "<body>v2</body>")?
+        std.sys.Fs.rename(cfg.abs_site_out, old)?
+        std.sys.Fs.rename(stage, cfg.abs_site_out)?
+        std.sys.Fs.remove_tree(old)?
+        let _ = revalidate_static_dev_paths(cfg)?
+        let .Some(r2) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res2 = serve_static_request(cfg.abs_site_out, r2, true, cfg.expected_site_out)
+        assert res2.status == 200u16
+        assert body_str(res2).contains("v2")
+
+        // Symlink-swapping site_out is refused by both serve_static_request (403) and revalidation.
+        let other = "${base}/other"
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.write_text("${other}/index.html", "<body>evil</body>")?
+        std.sys.Fs.remove_tree(cfg.abs_site_out)?
+        std.sys.Fs.symlink(other, cfg.abs_site_out)?
+
+        let .Some(r3) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+        let res3 = serve_static_request(cfg.abs_site_out, r3, true, cfg.expected_site_out)
+        assert res3.status == 403u16
+        assert !body_str(res3).contains("evil")
+
+        let site_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+            Error { message } => message,
+            _ => ?,
+        }
+        assert site_swap_err.contains("--site-out") && site_swap_err.contains("changed")
+
+        // Dangling symlink at site_out is also refused.
+        std.sys.Fs.remove(cfg.abs_site_out)?
+        std.sys.Fs.symlink("${base}/does-not-exist", cfg.abs_site_out)?
+        let dangling_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+            Error { message } => message,
+            _ => ?,
+        }
+        assert dangling_err.contains("--site-out")
+
+        // Newly introduced .git marker inside site_out is refused on revalidation.
+        std.sys.Fs.remove(cfg.abs_site_out)?
+        std.sys.Fs.make_dir_all("${cfg.abs_site_out}/.git")?
+        let marker_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+            Error { message } => message,
+            _ => ?,
+        }
+        assert marker_err.contains("--site-out") && marker_err.contains(".git")
+
+        // Symlink-swapping --out is refused.
+        let other_out = "${base}/other-out"
+        std.sys.Fs.make_dir_all(other_out)?
+        std.sys.Fs.remove_tree(cfg.abs_out)?
+        std.sys.Fs.symlink(other_out, cfg.abs_out)?
+        let out_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+            Error { message } => message,
+            _ => ?,
+        }
+        assert out_swap_err.contains("--out") && out_swap_err.contains("changed")
+
+        // Moving/symlink-swapping project root is refused.
+        std.sys.Fs.remove(cfg.abs_out)?
+        let moved = "${base}/app-moved"
+        std.sys.Fs.rename(cfg.abs_root, moved)?
+        std.sys.Fs.symlink(moved, cfg.abs_root)?
+        let root_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+            Error { message } => message,
+            _ => ?,
+        }
+        assert root_swap_err.contains("project root") && root_swap_err.contains("changed")
+
+        // Deleting/moving project root away without replacement is refused.
+        std.sys.Fs.remove(cfg.abs_root)?
+        let root_gone_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+            Error { message } => message,
+            _ => ?,
+        }
+        assert root_gone_err.contains("project root")
+    }
+}
+
+test "capture_static_snapshot before build detects mid-build edits and skips outputs" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("sdev-prebuild")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let app = "${base}/app"
+        let _ = scaffold_project(app)?
+        let args = make_dev_args(app)
+        args.out = "build-out"
+        args.site_out = "build-dist"
+        let .StaticSite(cfg) = resolve_dev_plan(args)? else {
+            assert false
+            return
+        }
+
+        // Baseline captured before the initial build starts.
+        let baseline = capture_static_snapshot(cfg)
+
+        // Build outputs written under custom --out and --site-out do not trigger a rebuild.
+        std.sys.Fs.make_dir_all(cfg.abs_out)?
+        std.sys.Fs.make_dir_all(cfg.abs_site_out)?
+        std.sys.write_text("${cfg.abs_out}/gen.blood", "namespace gen\n")?
+        std.sys.write_text("${cfg.abs_site_out}/site.css", "body{}")?
+        let after_outputs = capture_static_snapshot(cfg)
+        assert !diff_snapshots(baseline.view_of(), after_outputs.view_of()).any()
+
+        // A source edit made while the initial build is running is detected on the first tick.
+        std.sys.write_text("${cfg.abs_root}/app/mid_build.blood", "namespace app\n")?
+        let first_tick = capture_static_snapshot(cfg)
+        let ch = diff_snapshots(baseline.view_of(), first_tick.view_of())
+        assert ch.blood_changed && !ch.asset_changed
+    }
+}
+
+test "PendingRebuild retains failed .blood change across subsequent asset-only edits" {
+    let css = WatchChange { blood_changed: false, asset_changed: true }
+    let blood = WatchChange { blood_changed: true, asset_changed: false }
+    let pending = PendingRebuild {}
+
+    // Asset-only edit (even when failing) does not force an island rebuild.
+    assert !pending.begin(css)
+    pending.finish(false)
+    assert !pending.blood
+    assert !pending.begin(css)
+    pending.finish(true)
+    assert !pending.blood
+
+    // Failed .blood rebuild retains the pending island rebuild.
+    assert pending.begin(blood)
+    pending.finish(false)
+    assert pending.blood
+
+    // A subsequent .css-only edit still requests an island rebuild until it succeeds.
+    assert pending.begin(css)
+    pending.finish(false)
+    assert pending.blood
+
+    // Once the island+site rebuild succeeds, pending .blood clears.
+    assert pending.begin(css)
+    pending.finish(true)
+    assert !pending.blood
+    assert !pending.begin(css)
+}
+
+test "inject_live_reload skips comments, quoted attributes, and raw-text elements" {
+    let s = LIVE_RELOAD_SCRIPT
+
+    // Normal and case-insensitive/whitespace closing </body>.
+    assert inject_str("<html><body>hi</body></html>") == "<html><body>hi${s}</body></html>"
+    assert inject_str("<html><body>hi</BODY  ></html>") == "<html><body>hi${s}</BODY  ></html>"
+    assert inject_str("<body>a</body><body>b</body>") == "<body>a</body><body>b${s}</body>"
+    assert inject_str("<body><p>1 < 2</p></body>") == "<body><p>1 < 2</p>${s}</body>"
+
+    // Trailing comment containing </body> (with and without a real </body>).
+    assert inject_str("<body>hi</body><!-- </body> -->") == "<body>hi${s}</body><!-- </body> -->"
+    assert inject_str("<body>hi<!-- </body> -->") == "<body>hi<!-- </body> -->${s}"
+    assert inject_str("<body>hi<!--></body>") == "<body>hi<!-->${s}</body>"
+
+    // Inline <script> containing </body> when real </body> is omitted vs present.
+    let js_only = "<body><script>const x = \"</body>\";</script>"
+    assert inject_str(js_only) == "${js_only}${s}"
+    let js_attr = "<body><script data-x=\">\">const x = \"</body>\";</script>"
+    assert inject_str(js_attr) == "${js_attr}${s}"
+    let js_real = "<body><script>const x = \"</body>\";</script></body>"
+    assert inject_str(js_real) == "<body><script>const x = \"</body>\";</script>${s}</body>"
+
+    // Other raw-text/RCDATA elements: style, textarea, title.
+    let raw_elems = "<title></body></title><style>/* </body> */</style><textarea></body></textarea>"
+    assert inject_str(raw_elems) == "${raw_elems}${s}"
+
+    // Quoted attribute values and non-matching tag names.
+    let attrs = "<body><div data-a=\"</body>\" data-b='</body>'></div></bodyx>"
+    assert inject_str(attrs) == "${attrs}${s}"
+}
