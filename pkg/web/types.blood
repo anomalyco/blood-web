@@ -320,12 +320,6 @@ pub fn Form.to_urlencoded(f: Form) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Client-side and server-side route parsing/formatting.
-pub trait Route {
-    fn parse(path: str) -> Option<Self> from {}
-    fn href(r: Self) -> str
-}
-
 @derive(Copy)
 pub struct NavigateOptions {
     pub replace: bool = false
