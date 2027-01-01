@@ -14,10 +14,17 @@ pub fn signature(source: str, name: str) -> Option<str> {
     .None
 }
 
-/// 1 for a function, 2 for a struct or enum, 0 when `line` declares something else.
+/// 1 for a header-only declaration (fn, layer), 2 for a block declaration
+/// (struct, enum, trait, service), 0 when `line` declares something else.
 priv fn declares(line: str, name: str) -> u64 {
-    if starts_decl(line, "pub fn ${name}") { return 1 }
-    if starts_decl(line, "pub struct ${name}") || starts_decl(line, "pub enum ${name}") { return 2 }
+    if starts_decl(line, "pub fn ${name}") || starts_decl(line, "pub layer ${name}") { return 1 }
+    if starts_decl(line, "pub struct ${name}")
+        || starts_decl(line, "pub enum ${name}")
+        || starts_decl(line, "pub trait ${name}")
+        || starts_decl(line, "pub service ${name}")
+        || starts_decl(line, "pub shareable service ${name}") {
+        return 2
+    }
     0
 }
 
@@ -125,4 +132,13 @@ test "signature doesn't stop at an abbreviation in brackets" {
 test "signature shows public fields only" {
     let src = "pub struct Opts {\n    /// Why.\n    pub a: u64 = 1\n    priv b: u64\n}\n"
     assert signature(src, "Opts") == .Some("pub struct Opts {\n    pub a: u64 = 1\n}\n")
+}
+
+test "signature extracts traits, services, and layer headers" {
+    let src = "/// Picks a palette. More.\npub service Theme {\n    /// Current colors.\n    fn current() -> Palette\n}\n\npub shareable service Bus {\n    fn send(x: u32)\n}\n\npub trait Choice {\n    fn label(c: Self) -> str\n}\n\n/// Live desktop host. Details.\npub layer Theme.Desktop(scale: f64): Theme needs { std.sys.Fs } {\n    fn current() -> Palette { dark() }\n}\n"
+    assert signature(src, "Theme") == .Some("/// Picks a palette.\npub service Theme {\n    fn current() -> Palette\n}\n")
+    assert signature(src, "Bus") == .Some("pub shareable service Bus {\n    fn send(x: u32)\n}\n")
+    assert signature(src, "Choice") == .Some("pub trait Choice {\n    fn label(c: Self) -> str\n}\n")
+    assert signature(src, "Theme.Desktop") == .Some("/// Live desktop host.\npub layer Theme.Desktop(scale: f64): Theme needs { std.sys.Fs }\n")
+    assert signature(src, "Theme.Desk") is .None
 }
