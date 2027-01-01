@@ -549,7 +549,7 @@ test "Site.prefetch is opt-in, emits valid Speculation-Rules JSON and _headers, 
         // Enabled at root with custom exclusions (including characters needing JSON escaping).
         let on = Site.new("dist-pf-on")
         on.prefetch = true
-        on.prefetch_exclude = ["/admin/*", "/bad\"quote\\slash\n\t", ""]
+        on.prefetch_exclude = ["/billing/*", "/bad\"quote\\slash\n\t", ""]
         on.add_page("/", web.Head { title: "Home" }) { v => v.text("hi") }
         let on_rep = on.build()?
         assert !on_rep.runtime_emitted
@@ -558,8 +558,8 @@ test "Site.prefetch is opt-in, emits valid Speculation-Rules JSON and _headers, 
         let _parsed = std.json.Value.parse(raw_json)?
         assert raw_json.contains("\"source\":\"document\"")
         assert raw_json.contains("\"href_matches\":\"/*\"")
-        assert raw_json.contains("\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/bad\\\"quote\\\\slash\\n\\t\"")
-        assert raw_json.contains("\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch]\"")
+        assert raw_json.contains("\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/checkout/*\",\"/billing/*\",\"/bad\\\"quote\\\\slash\\n\\t\"")
+        assert raw_json.contains("\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch], [target=_blank], [data-bw-no-prefetch], [href^=\\\"#\\\"]\"")
         assert raw_json.contains("\"eagerness\":\"moderate\"")
 
         let hdr = std.sys.Fs.read_text("dist-pf-on/_headers")?
@@ -572,7 +572,10 @@ test "Site.prefetch is opt-in, emits valid Speculation-Rules JSON and _headers, 
         bp.prefetch = true
         bp.add_page("/", web.Head { title: "Docs" }) { v => v.text("hi") }
         let _ = bp.build()?
-        assert std.sys.Fs.exists("dist-pf-bp/speculation-rules.json")?
+        let bp_json = std.sys.Fs.read_text("dist-pf-bp/speculation-rules.json")?
+        let _bp_parsed = std.json.Value.parse(bp_json)?
+        assert bp_json.contains("\"href_matches\":[\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/checkout/*\"]")
+        assert bp_json.contains("\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch], [target=_blank], [data-bw-no-prefetch], [href^=\\\"#\\\"]\"")
         let bp_hdr = std.sys.Fs.read_text("dist-pf-bp/_headers")?
         assert bp_hdr.contains("/docs/*\n  Speculation-Rules: \"/docs/speculation-rules.json\"\n")
         assert bp_hdr.contains("/docs/speculation-rules.json\n  Content-Type: application/speculationrules+json\n  Cache-Control: public, max-age=60, stale-while-revalidate=300\n")

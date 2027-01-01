@@ -163,7 +163,7 @@ pub struct Site {
     /// entries to `_headers`.
     pub prefetch: bool
     /// Extra URLPattern strings excluded from `speculation-rules.json` in addition to the built-in
-    /// `"/api/*"`, `"/auth/*"`, and `"/logout*"` exclusions.
+    /// `"/api/*"`, `"/auth/*"`, `"/logout*"`, `"/admin/*"`, and `"/checkout/*"` exclusions.
     pub prefetch_exclude: Vec<str>
     /// When `true` (default `false`), scans every built HTML page (after island `data-bw-src` and
     /// runtime script injection) for broken internal links, broken `#fragment` anchors, duplicate
