@@ -247,6 +247,8 @@ priv fn open_site(o: Options, base: str, origin: str) -> web.build.Site {
     out.origin = origin.clone()
     out.clean = o.clean
     out.prune = false // Keep `.bw-manifest` out of the published folder; pass `--clean` to replace it.
+    out.check_html = true
+    out.prefetch = true
     out.public_dir = "${ROOT}/site/public"
     out
 }
