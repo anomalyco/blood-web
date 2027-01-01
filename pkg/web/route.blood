@@ -32,6 +32,9 @@ pub trait Route {
 /// `format_param` returns a URL-safe (percent-encoded) single segment.
 pub trait RouteParam {
     fn parse_param(raw: str) -> Option<Self> from {}
+    /// Formats `v` as a single URL-safe path segment. Because `Route.href` is infallible, callers
+    /// must pass a value that encodes to a non-empty segment other than `"."` or `".."`: URL
+    /// parsers collapse dot segments, and `""` produces an empty segment.
     fn format_param(v: Self) -> str from {}
 }
 
@@ -106,8 +109,16 @@ priv fn parse_i64_strict(raw: str) -> Option<i64> {
     }
 }
 
+/// `parse_param` rejects `""`, `"."`, and `".."` after percent-decoding (so `%2e` and `%2E%2E`
+/// are also rejected). Callers of `format_param` must pass a non-empty value other than `"."` or
+/// `".."` because URL parsers collapse dot segments, `""` produces an empty segment, and
+/// `Route.href` is infallible.
 impl RouteParam for str {
-    fn parse_param(raw: str) -> Option<str> { decode_path_segment(raw) }
+    fn parse_param(raw: str) -> Option<str> {
+        let .Some(s) = decode_path_segment(raw) else { return .None }
+        if s.is_empty() || s == "." || s == ".." { return .None }
+        .Some(s)
+    }
     fn format_param(v: str) -> str { percent_encode(v) }
 }
 
@@ -331,6 +342,20 @@ priv fn parse_route_pattern(
                 reason: "partial-segment parameter `${p}` is not supported; use a whole `{name}` segment",
             }
         } else {
+            if p == "." || p == ".." {
+                fail std.meta.Refused {
+                    field: vname.clone(),
+                    reason: "@web.Route pattern must not contain dot segment `${p}`",
+                }
+            }
+            for j in 0..p.len() {
+                if !is_safe_route_lit_byte(p.byte(j)) {
+                    fail std.meta.Refused {
+                        field: vname.clone(),
+                        reason: "@web.Route literal segment `${p}` contains an unsafe character; only RFC 3986 path-segment ASCII (without '%') is allowed",
+                    }
+                }
+            }
             segs.push(.Lit(p.clone()))
         }
     }
@@ -394,12 +419,77 @@ priv fn more_specific(a: ParsedVariant, b: ParsedVariant) -> bool {
     false
 }
 
-priv fn same_static_pattern(a: ParsedVariant, b: ParsedVariant) -> bool {
-    if !a.params.is_empty() || !b.params.is_empty() { return false }
-    if a.segs.len() != b.segs.len() { return false }
+priv fn is_safe_route_lit_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '~' || b == '-'
+        || b == '!' || b == '$' || b == '&' || b == '\''
+        || b == '(' || b == ')' || b == '*' || b == '+'
+        || b == ',' || b == ';' || b == '=' || b == ':' || b == '@'
+}
+
+priv fn scalar_tag(k: std.meta.Scalar) -> u8 {
+    match k {
+        .U8 => 1u8, .U16 => 2u8, .U32 => 3u8, .U64 => 4u8,
+        .I8 => 5u8, .I16 => 6u8, .I32 => 7u8, .I64 => 8u8,
+        .F16 => 9u8, .F32 => 10u8, .F64 => 11u8, .Bool => 12u8,
+    }
+}
+
+priv fn same_meta_ty(s: std.meta.Schema, a: std.meta.Ty, b: std.meta.Ty, depth: u32) -> bool {
+    if a.id == b.id { return true }
+    if depth >= 32u32 { return false }
+    match (std.meta.ty_node(s, a), std.meta.ty_node(s, b)) {
+        (.Unit, .Unit) | (.Bool, .Bool) | (.Str, .Str) | (.SelfType, .SelfType) => true,
+        (.Scalar { kind: x }, .Scalar { kind: y }) => scalar_tag(x) == scalar_tag(y),
+        (.Param { index: x }, .Param { index: y }) => x == y,
+        (.Emitted { item: x }, .Emitted { item: y }) => x == y,
+        (.Any { target: x }, .Any { target: y }) => x.id == y.id,
+        (.Variant { target: tx, variant: vx }, .Variant { target: ty, variant: vy }) =>
+            tx.id == ty.id && vx == vy,
+        (.Slice { elem: x }, .Slice { elem: y })
+        | (.Buf { elem: x }, .Buf { elem: y })
+        | (.View { elem: x }, .View { elem: y })
+        | (.Mut { elem: x }, .Mut { elem: y }) => same_meta_ty(s, x, y, depth + 1u32),
+        (.Array { len: lx, elem: x }, .Array { len: ly, elem: y }) =>
+            lx == ly && same_meta_ty(s, x, y, depth + 1u32),
+        (.Named { def: dx, args: ax }, .Named { def: dy, args: ay }) => {
+            if dx.id != dy.id || ax.len() != ay.len() { return false }
+            for i in 0..ax.len() {
+                if !same_meta_ty(s, ax[i], ay[i], depth + 1u32) { return false }
+            }
+            true
+        },
+        (.Tuple { items: ax }, .Tuple { items: ay }) => {
+            if ax.len() != ay.len() { return false }
+            for i in 0..ax.len() {
+                if !same_meta_ty(s, ax[i], ay[i], depth + 1u32) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn same_route_pattern(
+    s: std.meta.Schema,
+    va: std.meta.Variant,
+    a: ParsedVariant,
+    vb: std.meta.Variant,
+    b: ParsedVariant,
+) -> bool {
+    if a.segs.len() != b.segs.len() || a.params.len() != b.params.len() { return false }
+    let pi: u64 = 0u64
     for i in 0..a.segs.len() {
         match (a.segs[i], b.segs[i]) {
             (.Lit(x), .Lit(y)) => if x != y { return false },
+            (.Param(_), .Param(_)) => {
+                let (_, fa) = a.params[pi]
+                let (_, fb) = b.params[pi]
+                pi += 1u64
+                if !same_meta_ty(s, va.fields[fa].ty, vb.fields[fb].ty, 0u32) { return false }
+            },
             _ => return false,
         }
     }
@@ -600,11 +690,13 @@ priv fn route_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             params,
         }
         for j in 0..parsed.len() {
-            if same_static_pattern(parsed[j], pv) {
-                fail std.meta.Refused {
-                    field: v.name.clone(),
-                    reason: "duplicate static @web.Route pattern shared with `${parsed[j].name}`",
+            if same_route_pattern(s, variants[parsed[j].variant_idx], parsed[j], v, pv) {
+                let reason = if pv.params.is_empty() {
+                    "duplicate static @web.Route pattern shared with `${parsed[j].name}`"
+                } else {
+                    "duplicate @web.Route pattern with identical parameter types shared with `${parsed[j].name}`"
                 }
+                fail std.meta.Refused { field: v.name.clone(), reason }
             }
         }
         parsed.push(move pv)
