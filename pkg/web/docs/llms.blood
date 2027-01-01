@@ -1,5 +1,5 @@
 /// `llms.txt`: what the site is, a cheat sheet, then every page with a Markdown link.
-namespace docs
+namespace web.docs
 
 pub fn llms_txt(site: Site, pages: [Page], cheatsheet: str) -> str {
     let out = "# ${site.name}\n\n> ${site.description}\n"

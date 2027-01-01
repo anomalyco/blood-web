@@ -1,4 +1,4 @@
-namespace docs
+namespace web.docs
 
 priv fn shape(b: Block) -> str {
     match b {

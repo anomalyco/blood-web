@@ -7,8 +7,8 @@ Package {
     deps: [
         Dep { name: "web" }
         Dep { name: "web.build", caps: [.Fs, .Stdio] }
-        Dep { name: "docs" }
-        Dep { name: "docs.search" }
+        Dep { name: "web.docs" }
+        Dep { name: "web.docs.search" }
         Dep { name: "demo.app" }
         Dep { name: "demo.slots" }
         Dep { name: "demo.tasks" }

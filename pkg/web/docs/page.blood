@@ -1,5 +1,5 @@
 /// Data model shared by the parser, the renderer, the search index and `llms.txt`.
-namespace docs
+namespace web.docs
 
 /// One documentation site: its name, its links and the sidebar order.
 pub struct Site {

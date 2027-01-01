@@ -22,7 +22,7 @@ priv fn diagram(name: str, mut v: web.View<()>) -> Option<Film> {
     }
 }
 
-pub fn draw_figure(site: docs.Site, f: docs.Figure, mut v: web.View<()>) {
+pub fn draw_figure(site: web.docs.Site, f: web.docs.Figure, mut v: web.View<()>) {
     if diagram_name(f.name) is .Some(name) {
         v.class("film")
         v.class("film-${name}")
@@ -45,7 +45,7 @@ priv fn draw_pause(mut v: web.View<()>) {
 }
 
 /// The keyframes of the diagrams on a page. The only way to know them is to draw it.
-priv fn motion_css(page: docs.Page) -> str fails { BuildError } {
+priv fn motion_css(page: web.docs.Page) -> str fails { BuildError } {
     let out = ""
     for block in page.blocks {
         let .Figure { name: figure, .. } = block else { continue }
@@ -66,7 +66,7 @@ priv fn film_of(name: str) -> Option<Film> {
     film
 }
 
-priv fn demo(site: docs.Site, name: str, mut v: web.View<()>) {
+priv fn demo(site: web.docs.Site, name: str, mut v: web.View<()>) {
     match name {
         "demo:counters" => counters(site.asset("demo-app"), site.asset("demo-slots"), mut v),
         "demo:tasks" => v.cls("div", "demo demo-tasks") { v =>
@@ -113,8 +113,8 @@ priv fn slots_counter(src: str, mut v: web.View<()>) {
 }
 // docs:end slots-island
 
-priv fn page_with(figure: str) -> docs.Page fails { docs.BadPage } {
-    docs.parse("page", "---\ntitle: Page\ndescription: One.\n---\n\n![A caption](${figure})\n")?
+priv fn page_with(figure: str) -> web.docs.Page fails { web.docs.BadPage } {
+    web.docs.parse("page", "---\ntitle: Page\ndescription: One.\n---\n\n![A caption](${figure})\n")?
 }
 
 test "a page can't ask for a diagram that isn't there" {

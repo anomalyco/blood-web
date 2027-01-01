@@ -1,5 +1,5 @@
 /// Draws parsed blocks with plain `web.View` calls.
-namespace docs
+namespace web.docs
 
 pub fn draw_blocks(site: Site, blocks: [Block], mut v: web.View<()>) {
     for b in blocks { draw_block(site, b, mut v) }

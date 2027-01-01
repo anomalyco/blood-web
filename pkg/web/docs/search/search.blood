@@ -1,6 +1,6 @@
 /// The `Cmd+K` palette: one small island shared by every page.
 /// The button opens the panel with plain HTML (`popovertarget`), before any of this has loaded.
-namespace docs.search
+namespace web.docs.search
 
 @derive(Eq, Show, Default, web.Wire)
 pub struct Props {
@@ -13,7 +13,7 @@ pub enum Load { Waiting, Busy, Ready, Failed }
 pub struct State {
     pub index_url: str
     pub load: Load
-    pub index: docs.Index
+    pub index: web.docs.Index
     pub query: str
     pub hits: Vec<u64>
     pub at: u64
@@ -32,7 +32,7 @@ pub enum Msg {
 priv const MAX_HITS: u64 = 8
 
 pub fn init(move p: Props) -> State {
-    State { index_url: move p.index_url, load: .Waiting, index: docs.Index {}, query: "", hits: [], at: 0 }
+    State { index_url: move p.index_url, load: .Waiting, index: web.docs.Index {}, query: "", hits: [], at: 0 }
 }
 
 priv fn panel() -> web.Id { web.Id.root().child("panel") }
@@ -45,7 +45,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .Warm => warm(mut s, mut c),
         .Loaded(.Ok(r)) => {
-            match try web.decode<docs.Index>(r.body) {
+            match try web.decode<web.docs.Index>(r.body) {
                 .Ok(index) => { s.index = move index; s.load = .Ready },
                 .Err(_) => { s.load = .Failed },
             }
@@ -159,8 +159,8 @@ pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
     web.host.dispatch_prod(app(""), op, h, arg, input, mut out)
 }
 
-priv fn hit(path: str, page: str) -> docs.Entry {
-    docs.Entry {
+priv fn hit(path: str, page: str) -> web.docs.Entry {
+    web.docs.Entry {
         path: path.clone(), page: page.clone(), heading: "", text: "", terms: "", words: "",
     }
 }
@@ -169,7 +169,7 @@ test "arrows wrap around the results and Enter opens one" {
     let t = web.TestApp.new(app("/search.bin"), Props { index_url: "/search.bin" })?
     t.send(.Open)
     assert t.pending_fetches().len() == 1
-    let index = docs.Index {
+    let index = web.docs.Index {
         base: "/docs/web",
         entries: [hit("/sync/", "Sync"), hit("/slots/", "Slots")],
     }

@@ -1,5 +1,5 @@
 /// The page around the prose: header, sidebar, table of contents and previous/next links.
-namespace docs
+namespace web.docs
 
 /// URLs and hooks the build knows and the kit does not.
 pub struct Chrome {

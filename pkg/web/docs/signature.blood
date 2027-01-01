@@ -1,5 +1,5 @@
 /// Pulls real signatures out of source files, so API listings cannot drift from the code.
-namespace docs
+namespace web.docs
 
 /// The declaration of `name` with its first doc sentence and without its body.
 pub fn signature(source: str, name: str) -> Option<str> {

@@ -21,12 +21,12 @@ priv struct Options {
 pub struct BuildError { pub why: str }
 
 /// Sidebar order. Each slug is a file in `content/`.
-priv fn groups() -> Vec<docs.Group> {
+priv fn groups() -> Vec<web.docs.Group> {
     [
-        docs.Group { title: "Start here", slugs: ["index", "how-it-works", "tutorial"] },
-        docs.Group { title: "Building UI", slugs: ["views", "state", "islands", "components", "tap", "browser"] },
-        docs.Group { title: "Full-stack and data", slugs: ["rpc", "sync", "websockets", "auth"] },
-        docs.Group { title: "Deploy and reference", slugs: ["deploy", "limits", "slots"] },
+        web.docs.Group { title: "Start here", slugs: ["index", "how-it-works", "tutorial"] },
+        web.docs.Group { title: "Building UI", slugs: ["views", "state", "islands", "components", "tap", "browser"] },
+        web.docs.Group { title: "Full-stack and data", slugs: ["rpc", "sync", "websockets", "auth"] },
+        web.docs.Group { title: "Deploy and reference", slugs: ["deploy", "limits", "slots"] },
     ]
 }
 
@@ -79,18 +79,18 @@ priv fn as_app(code: str) -> str {
         .replace("name: \"samples\"", "name: \"timer\"")
 }
 
-priv fn load_pages(gs: [docs.Group], base: str) -> Vec<docs.Page>
+priv fn load_pages(gs: [web.docs.Group], base: str) -> Vec<web.docs.Page>
     needs { std.sys.Fs }
     fails { BuildError }
 {
-    let out: Vec<docs.Page> = []
+    let out: Vec<web.docs.Page> = []
     for g in gs {
         for slug in g.slugs {
             let text = markdown(slug, base)?
             if long_line(text) is .Some(line) {
                 fail BuildError { why: "${slug}.md: this code is longer than ${CODE_WIDTH} characters: ${line}" }
             }
-            let page = docs.parse(slug, text) catch { e => fail bad_page(e) }
+            let page = web.docs.parse(slug, text) catch { e => fail bad_page(e) }
             out.push(move page)
         }
     }
@@ -119,13 +119,13 @@ priv fn markdown(slug: str, base: str) -> str needs { std.sys.Fs } fails { Build
     let .Some(raw) = source_file("content/${slug}.md") else {
         fail BuildError { why: "missing content/${slug}.md" }
     }
-    let full = docs.expand(slug, raw, { path => source_file(path) }, { name => size_of(name) }) catch {
+    let full = web.docs.expand(slug, raw, { path => source_file(path) }, { name => size_of(name) }) catch {
         e => fail bad_page(e),
     }
-    docs.rebase(full, base)
+    web.docs.rebase(full, base)
 }
 
-priv fn bad_page(e: docs.BadPage) -> BuildError {
+priv fn bad_page(e: web.docs.BadPage) -> BuildError {
     BuildError { why: "${e.page}.md:${e.line}: ${e.why}" }
 }
 
@@ -228,7 +228,13 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
     let origin = clean_origin(o.origin)?
     let out = open_site(o, base, origin)
 
-    let css = out.add_css_bundle("docs.css", ["${ROOT}/site/styles.css", "${ROOT}/site/figures.css"])?
+    let css_buf = std.bytes.Bytes.new()
+    css_buf.push_bytes(std.bytes.of_str(web.docs.stylesheet()))
+    for path in ["${ROOT}/site/styles.css", "${ROOT}/site/figures.css"] {
+        css_buf.push_byte('\n')
+        css_buf.push_bytes(std.sys.Fs.read(path)?)
+    }
+    let css = out.add_asset_bytes("docs.css", std.bytes.Bytes.into_vec(move css_buf))
     let search = out.add_asset("search.wasm", "target/docs-search.wasm")?
     let app = out.add_asset("counter-app.wasm", "target/demo-app.wasm")?
     let slots = out.add_asset("counter-slots.wasm", "target/demo-slots.wasm")?
@@ -239,9 +245,9 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
     check_live_copy()?
     let gs = groups()
     let pages = load_pages(gs, base)?
-    let index = out.add_asset_bytes("search.bin", web.encode(docs.Index.build(pages, base)))
+    let index = out.add_asset_bytes("search.bin", web.encode(web.docs.Index.build(pages, base)))
 
-    let site = docs.Site {
+    let site = web.docs.Site {
         name: "blood-web",
         description: "Build websites and full-stack apps in Blood.",
         repo: REPO,
@@ -256,7 +262,7 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
         ],
         figure: draw_figure,
     }
-    let chrome = docs.Chrome { tail: draw_search }
+    let chrome = web.docs.Chrome { tail: draw_search }
 
     for i in 0..pages.len() {
         let page = pages[i]
@@ -265,19 +271,19 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
         if !motion.is_empty() {
             styles.push(out.add_asset_bytes("${page.slug}.css", std.bytes.of_str(motion)))
         }
-        docs.with_head(site, page, move styles) { head =>
-            out.add_page(page.path(), head) { v => docs.draw_page(site, pages, i, chrome, mut v) }
+        web.docs.with_head(site, page, move styles) { head =>
+            out.add_page(page.path(), head) { v => web.docs.draw_page(site, pages, i, chrome, mut v) }
         }
         out.add_raw("${page.slug}.md", page.markdown)
     }
-    out.add_raw("llms.txt", docs.llms_txt(site, pages, markdown("cheatsheet", base)?))
+    out.add_raw("llms.txt", web.docs.llms_txt(site, pages, markdown("cheatsheet", base)?))
     out.build()?.format_table()
 }
 
 /// The search island. `.Idle`, because an island has to be awake to hear Cmd+K.
-priv fn draw_search(site: docs.Site, mut v: web.View<()>) {
+priv fn draw_search(site: web.docs.Site, mut v: web.View<()>) {
     let src = site.asset("search")
-    v.mount(docs.search.app(site.asset("index")), src: src, boot: .Idle)
+    v.mount(web.docs.search.app(site.asset("index")), src: src, boot: .Idle)
 }
 
 pub fn main() -> u8 {
