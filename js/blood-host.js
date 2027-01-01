@@ -426,6 +426,15 @@ function serializePkCred(cred) {
       const tr = r.getTransports();
       if (Array.isArray(tr)) response.transports = tr;
     }
+    // Optional convenience fields: a throwing getter must not fail an otherwise valid registration.
+    try {
+      const pk = r.getPublicKey?.();
+      if (pk != null) response.publicKey = b64uEncode(pk);
+    } catch {}
+    try {
+      const alg = r.getPublicKeyAlgorithm?.();
+      if (alg != null) response.publicKeyAlgorithm = alg;
+    } catch {}
   } else {
     response.authenticatorData = b64uEncode(r.authenticatorData);
     response.signature = b64uEncode(r.signature);
