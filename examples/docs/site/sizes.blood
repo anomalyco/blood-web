@@ -6,7 +6,7 @@ namespace docs.site
 priv fn brotli_bytes(name: str) -> Option<u64> {
     match name {
         "tap" => .Some(1_021),
-        "boot" => .Some(12_300),
+        "boot" => .Some(12_295),
         "boot-slots" => .Some(6_561),
         "motion" => .Some(912),
         "net" => .Some(2_412),

@@ -37,9 +37,9 @@ Measured Dec 31, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.30`, `--opt z --lto f
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
 | `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 2,350 B | 1,175 B | **1,021 B** |
-| `blood-boot-slots-pure.min.js` | Tier 2, pure `web.slots` (no VDOM or lazy chunks) | 18,531 B | 7,312 B | **6,561 B** |
-| `blood-boot-prod.min.js` | Tier 2 default (boot + core; no HMR, trap names, or trace) | 37,609 B | 13,666 B | **12,300 B** |
-| `blood-boot.min.js` | Tier 2 dev/HMR (boot + core + HMR swap + `bw:trace`) | 40,127 B | 14,638 B | **13,206 B** |
+| `blood-boot-slots-pure.min.js` | Tier 2, pure `web.slots` (no VDOM or lazy chunks) | 18,531 B | 7,276 B | **6,561 B** |
+| `blood-boot-prod.min.js` | Tier 2 default (boot + core; no HMR, trap names, or trace) | 37,609 B | 13,611 B | **12,295 B** |
+| `blood-boot.min.js` | Tier 2 dev/HMR (boot + core + HMR swap + `bw:trace`) | 40,127 B | 14,578 B | **13,209 B** |
 | `blood-motion.min.js` | Lazy, when an island uses motion | 2,283 B | 1,019 B | **912 B** |
 | `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes/timers | 6,809 B | 2,712 B | **2,412 B** |
 | `blood-host.min.js` | Lazy, when an island uses browser hooks/observers | 38,588 B | 13,514 B | **12,145 B** |

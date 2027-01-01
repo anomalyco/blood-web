@@ -141,10 +141,10 @@ function sameControl(a, b) {
 }
 
 function isSelectDirty(el, opts) {
-  if (!el.multiple && !(el.size > 1)) {
+  if (!el.multiple) {
     let def = -1;
     for (let i = 0; i < opts.length; i++) if (opts[i].defaultSelected) def = i;
-    if (def < 0) def = opts.findIndex((o) => !o.disabled && !(o.parentElement !== el && o.parentElement?.disabled));
+    if (def < 0 && !(el.size > 1)) def = opts.findIndex((o) => !o.disabled && !(o.parentElement !== el && o.parentElement?.disabled));
     return opts.some((o, i) => !!o.selected !== (i === def));
   }
   return opts.some((o) => !!o.selected !== !!o.defaultSelected);
