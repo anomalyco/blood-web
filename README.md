@@ -83,9 +83,10 @@ Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **36,506 B** r
 - `pkg/web/build/` — static site builder (`Site`, defaulting to `blood-boot-prod.min.js`) and `rewrite_css_urls`
 - `js/` — dependency-free runtime, minified bundles, `test-v4.mjs`, `test-worker.mjs`, `test.mjs`, and `serve.mjs`
 - `examples/`
-  - `slots-counter/` (package `slots_counter`), `counter/`, `todo/` (package `todo_mini`), `crud/` — standalone islands and SPA examples
+  - `slots-counter/` (package `slots_counter`), `slots-todo/` (package `slots_todo`), `counter/`, `todo/` (package `todo_mini`), `crud/` — standalone islands and SPA examples
   - `landing/` — multi-page static site using Tiers 0, 1, and 2
   - `fullstack-todo/` — full-stack To-Do showcase (`todo`, `todo.ui`, `todo.wasm`, `todo.server`, `todo.dev`) with SQLite, SSE, springs, and HMR
+  - `showcase/` — the framework's own site: three live demos, tested code samples, and size and speed measurements you can repeat, against React, Vue, Svelte, Solid, and Leptos
 
 More: [landing-page migration guide](docs/migrating-a-landing-page.md) and the historical [original design note](docs/research.md).
 
