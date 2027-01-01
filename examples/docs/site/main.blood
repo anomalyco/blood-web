@@ -15,6 +15,10 @@ priv struct Options {
     pub origin: str
     @cli.Command(long: "sections", default: "", help: "Sibling docs links as Label=/path,Label=/path")
     pub sections: str
+    @cli.Command(long: "brand-href", default: "", help: "Target path for the top-bar brand link, such as /")
+    pub brand_href: str
+    @cli.Command(long: "extra-css", default: "", help: "Extra stylesheet appended after the default docs CSS")
+    pub extra_css: str
     @cli.Command(long: "clean", help: "Replace the output folder before writing")
     pub clean: bool
 }
@@ -251,6 +255,12 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
     let base = clean_base(o.base_path)?
     let origin = clean_origin(o.origin)?
     let sections = parse_sections(o.sections)?
+    let brand_href = if o.brand_href.is_empty() {
+        ""
+    } else {
+        let cleaned = clean_base(o.brand_href)?
+        if cleaned.is_empty() { "/" } else { "${cleaned}/" }
+    }
     let out = open_site(o, base, origin)
 
     let css_buf = std.bytes.Bytes.new()
@@ -258,6 +268,10 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
     for path in ["${ROOT}/site/styles.css", "${ROOT}/site/figures.css"] {
         css_buf.push_byte('\n')
         css_buf.push_bytes(std.sys.Fs.read(path)?)
+    }
+    if !o.extra_css.is_empty() {
+        css_buf.push_byte('\n')
+        css_buf.push_bytes(std.sys.Fs.read(o.extra_css)?)
     }
     let css = out.add_asset_bytes("docs.css", std.bytes.Bytes.into_vec(move css_buf))
     let search = out.add_asset("search.wasm", "target/docs-search.wasm")?
@@ -278,6 +292,7 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
         repo: REPO,
         origin: out.origin.clone(),
         base: base.clone(),
+        brand_href,
         parent: if base.is_empty() { "" } else { "Blood" },
         sections: move sections,
         groups: move gs,
