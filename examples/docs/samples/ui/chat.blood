@@ -18,7 +18,7 @@ pub enum Msg {
 
 // docs:start listen
 pub fn listen(_s: State, mut sub: web.Subs<Msg>) {
-    sub.socket("chat", "/chat", .{ reconnect: true }) { move e => .Socket(e) }
+    sub.socket("chat", "/chat", reconnect: true) { move e => .Socket(e) }
 }
 // docs:end listen
 

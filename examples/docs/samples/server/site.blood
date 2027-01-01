@@ -40,7 +40,7 @@ priv fn add_counter(mut site: web.build.Site)
 {
     let wasm = site.add_asset("counter.wasm", "target/counter.wasm")?
     let head = web.Head { title: "Counter" }
-    site.add_page("/counter", head, .{ runtime: .Some(.SlotsPure) }) { v => //!hl
+    site.add_page("/counter", head, runtime: .Some(.SlotsPure)) { v => //!hl
         slots_counter(wasm, mut v)
     }
 }

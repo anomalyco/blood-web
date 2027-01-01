@@ -114,7 +114,7 @@ priv fn new_token(req: http.Request) -> http.Response
 {
     let user = web.http.require(req)?
     web.auth.require_cookie(user)?
-    let token = web.auth.mint_token(random(32)?, .{ prefix: "notes_" })?
+    let token = web.auth.mint_token(random(32)?, prefix: "notes_")?
     let id = new_id()?
     web.auth.Store.put_token(.{
         id,

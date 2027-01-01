@@ -87,7 +87,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         // docs:start search
         .Search(text) => {
             let find = find_notes().request_query([("q", text)])
-            s.notes.load(find, mut c, .{ keep_previous: true })
+            s.notes.load(find, mut c, keep_previous: true)
         },
         // docs:end search
         // docs:start saved

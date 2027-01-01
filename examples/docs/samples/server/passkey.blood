@@ -91,9 +91,10 @@ priv fn add(req: http.Request) -> http.Response
         .Ok(answer) => answer,
         .Err(refused) => return refused,
     }
-    let _ = web.auth.finish_registration(site(), answer, samples.server.auth.now_ms(), .{
-        expected_user_id: .Some(user.user_id.clone()),
-    }) catch { e => return refuse(e) }
+    let now = samples.server.auth.now_ms()
+    let _ = web.auth.finish_registration(
+        site(), answer, now, expected_user_id: .Some(user.user_id.clone()),
+    ) catch { e => return refuse(e) }
     http.Response.status(204)
 }
 // docs:end add

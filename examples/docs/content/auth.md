@@ -43,7 +43,7 @@ The browser gets a random token in a cookie, and the database keeps only a hash 
 The cookie is called `__Host-bw_session`. Browsers accept a name that starts with `__Host-` only over HTTPS and only from your exact address. Scripts can't read it, and other websites can't send it along with a form.
 
 > [!NOTE]
-> Some browsers refuse this cookie on `http://localhost`. While you develop, pass `.{ name: "bw_session", secure: false }` here and `.{ cookie_name: "bw_session" }` to `require`.
+> Some browsers refuse this cookie on `http://localhost`. While you develop, pass `name: "bw_session", secure: false` here and `cookie_name: "bw_session"` to `require`.
 
 ## Who is asking
 
@@ -56,7 +56,7 @@ Start every route that needs a person with `require`:
 2. It refuses a change that another website started with your visitor's cookie. Reads and API tokens pass, because neither can be abused that way.
 3. It looks the token up, and checks that the person has the permission you named. Leave the name out to let in anyone who is signed in.
 
-If people reach your site at several addresses, name them all in the options, as in `.{ csrf: .{ allowed_origin: "https://app.example, https://admin.example" } }`.
+If people reach your site at several addresses, name them all in the options, as in `csrf: .{ allowed_origin: "https://app.example, https://admin.example" }`.
 
 You get back a `Principal`:
 
