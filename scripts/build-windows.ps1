@@ -1,6 +1,6 @@
 #requires -Version 5.1
 # Build, check, lint, and test blood-web on Windows x64 (PowerShell 5.1 and 7).
-# Downloads and SHA-256-verifies the pinned official Blood 0.0.29 archive unless
+# Downloads and SHA-256-verifies the pinned official Blood 0.0.30 archive unless
 # -BloodBin (or BLOOD_BIN) is supplied. Keeps BLOOD_CACHE_DIR and --db strictly
 # outside the checkout and never mutates global PATH, registry, or machine state.
 [CmdletBinding()]
@@ -20,10 +20,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Pinned official anomalyco/blood v0.0.29 (commit e81cbcb1b714fe58b5f7105029795fb684385674).
-$BloodVersion = '0.0.29'
+# Pinned official anomalyco/blood v0.0.30 (commit c28f09053cb2fdabfd3bd6ee6aa8222ad3614309).
+$BloodVersion = '0.0.30'
 $BloodZipName = "blood-$BloodVersion-windows-x86_64.zip"
-$BloodZipSha256 = 'd171ec135ccffc0ef69a218c25bcb349578775ad614adc26799cbc832d1388bb'
+$BloodZipSha256 = 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec'
 $BloodZipUrl = "https://github.com/anomalyco/blood/releases/download/v$BloodVersion/$BloodZipName"
 
 $Root = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
