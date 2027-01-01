@@ -372,13 +372,13 @@ priv fn render_sitemap(s: Site) -> str {
 /// same-origin document prefetch at `eagerness: "moderate"`.
 priv fn render_speculation_rules(exclude: [str]) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"prefetch\":[{\"source\":\"document\",\"where\":{\"and\":[{\"href_matches\":\"/*\"},{\"not\":{\"href_matches\":[\"/api/*\",\"/auth/*\",\"/logout*\"")
+    out.push_str("{\"prefetch\":[{\"source\":\"document\",\"where\":{\"and\":[{\"href_matches\":\"/*\"},{\"not\":{\"href_matches\":[\"/api/*\",\"/auth/*\",\"/logout*\",\"/admin/*\",\"/checkout/*\"")
     for i in 0..exclude.len() {
         if exclude[i].is_empty() { continue }
         out.push_byte(',')
         std.json.push_str(mut out, exclude[i])
     }
-    out.push_str("]}},{\"not\":{\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch]\"}}]},\"eagerness\":\"moderate\"}]}\n")
+    out.push_str("]}},{\"not\":{\"selector_matches\":\"[download], [rel~=nofollow], [data-no-prefetch], [target=_blank], [data-bw-no-prefetch], [href^=\\\"#\\\"]\"}}]},\"eagerness\":\"moderate\"}]}\n")
     std.text.from_utf8_lossy(out.view_of())
 }
 
