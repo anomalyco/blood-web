@@ -1,0 +1,149 @@
+/// Unit tests for `@derive(web.Route)`, `RouteParam`, and `View.link_to`.
+namespace web
+
+@derive(Eq, Show, web.Route)
+priv enum AppRoute {
+    @web.Route("/") Home
+    // Declared before static `/tasks/new` to verify static-before-param ordering.
+    @web.Route("/tasks/{id}") Task(u64)
+    @web.Route("/tasks/new") NewTask
+    @web.Route("/tasks/{id}/edit") EditTask(u64)
+    @web.Route("/users/{name}") User(str)
+    @web.Route("/orgs/{org}/repos/{repo}") Repo { repo: str, org: str }
+    @web.Route("/pair/{a}/{b}") Pair(str, u32)
+    @web.Route("/delta/{n}") Delta(i64)
+    @web.Route("/offset/{n}") Offset(i32)
+    @web.Route("/flag/{on}") Flag(bool)
+    @web.Route(path: "/about/") About
+}
+
+@derive(Eq, Show, web.Route)
+priv enum FallthroughRoute {
+    @web.Route("/items/{id}") ById(u64)
+    @web.Route("/items/{slug}") BySlug(str)
+}
+
+@derive(Copy, Eq, Show, web.Route)
+priv enum NarrowRoute {
+    @web.Route("/u8/{v}") U8(u8)
+    @web.Route("/u16/{v}") U16(u16)
+    @web.Route("/i8/{v}") I8(i8)
+    @web.Route("/i16/{v}") I16(i16)
+}
+
+test "@derive(web.Route) formats and parses root, static, and static-before-param" {
+    assert Route.href(AppRoute.Home) == "/"
+    assert Route.parse<AppRoute>("/") == .Some(.Home)
+    assert Route.parse<AppRoute>("/?tab=all#top") == .Some(.Home)
+
+    assert Route.href(AppRoute.NewTask) == "/tasks/new"
+    assert Route.parse<AppRoute>("/tasks/new") == .Some(.NewTask)
+    assert Route.parse<AppRoute>("/tasks/new/") == .Some(.NewTask)
+    assert Route.parse<AppRoute>("/tasks/new?from=nav") == .Some(.NewTask)
+
+    assert Route.href(AppRoute.About) == "/about/"
+    assert Route.parse<AppRoute>("/about") == .Some(.About)
+    assert Route.parse<AppRoute>("/about/") == .Some(.About)
+
+    assert Route.href(AppRoute.Task(42u64)) == "/tasks/42"
+    assert Route.parse<AppRoute>("/tasks/42") == .Some(.Task(42u64))
+    assert Route.parse<AppRoute>("/tasks/42/") == .Some(.Task(42u64))
+    assert Route.parse<AppRoute>("/tasks/42?v=1#c2") == .Some(.Task(42u64))
+
+    assert Route.href(AppRoute.EditTask(7u64)) == "/tasks/7/edit"
+    assert Route.parse<AppRoute>("/tasks/7/edit") == .Some(.EditTask(7u64))
+}
+
+test "@derive(web.Route) handles typed integers, bounds, invalid ints, and bool" {
+    assert Route.parse<AppRoute>("/tasks/abc") is .None
+    assert Route.parse<AppRoute>("/tasks/-1") is .None
+    assert Route.parse<AppRoute>("/tasks/+1") is .None
+    assert Route.parse<AppRoute>("/tasks/18446744073709551615") == .Some(.Task(18446744073709551615u64))
+    assert Route.parse<AppRoute>("/tasks/18446744073709551616") is .None
+
+    let i64_min = -9223372036854775807i64 - 1i64
+    assert Route.parse<AppRoute>("/delta/-9223372036854775808") == .Some(.Delta(i64_min))
+    assert Route.parse<AppRoute>("/delta/9223372036854775807") == .Some(.Delta(9223372036854775807i64))
+    assert Route.parse<AppRoute>("/delta/-9223372036854775809") is .None
+    assert Route.parse<AppRoute>("/delta/9223372036854775808") is .None
+    assert Route.parse<AppRoute>("/delta/-") is .None
+    assert Route.parse<AppRoute>("/delta/+5") is .None
+    assert Route.parse<AppRoute>(Route.href(AppRoute.Delta(i64_min))) == .Some(.Delta(i64_min))
+
+    assert Route.parse<AppRoute>("/offset/-2147483648") == .Some(.Offset(-2147483648i32))
+    assert Route.parse<AppRoute>("/offset/2147483647") == .Some(.Offset(2147483647i32))
+    assert Route.parse<AppRoute>("/offset/2147483648") is .None
+    assert Route.parse<AppRoute>("/offset/-2147483649") is .None
+
+    assert Route.parse<AppRoute>("/pair/hi/4294967295") == .Some(.Pair("hi", 4294967295u32))
+    assert Route.parse<AppRoute>("/pair/hi/4294967296") is .None
+
+    assert Route.parse<AppRoute>("/flag/true") == .Some(.Flag(true))
+    assert Route.parse<AppRoute>("/flag/false") == .Some(.Flag(false))
+    assert Route.parse<AppRoute>("/flag/1") is .None
+
+    assert Route.parse<NarrowRoute>("/u8/255") == .Some(.U8(255u8))
+    assert Route.parse<NarrowRoute>("/u8/256") is .None
+    assert Route.parse<NarrowRoute>("/u16/65535") == .Some(.U16(65535u16))
+    assert Route.parse<NarrowRoute>("/u16/65536") is .None
+    assert Route.parse<NarrowRoute>("/i8/-128") == .Some(.I8(-128i8))
+    assert Route.parse<NarrowRoute>("/i8/128") is .None
+    assert Route.parse<NarrowRoute>("/i16/-32768") == .Some(.I16(-32768i16))
+    assert Route.parse<NarrowRoute>("/i16/32768") is .None
+}
+
+test "@derive(web.Route) percent-encodes/decodes and round-trips struct and tuple variants" {
+    let cases: Vec<AppRoute> = [
+        .Home,
+        .NewTask,
+        .About,
+        .Task(0u64),
+        .Task(999u64),
+        .EditTask(12u64),
+        .User("ada lovelace"),
+        .User("a/b?c#d+e%f"),
+        .User("café"),
+        .Repo { org: "anomalyco", repo: "blood-web" },
+        .Repo { org: "my org", repo: "a/b" },
+        .Pair("hello world", 7u32),
+        .Delta(-42i64),
+        .Offset(100i32),
+        .Flag(true),
+    ]
+    for i in 0..cases.len() {
+        let r = cases[i].clone()
+        let href = Route.href(r)
+        assert Route.parse<AppRoute>(href) == .Some(r)
+    }
+
+    assert Route.href(AppRoute.User("a/b c+d")) == "/users/a%2Fb%20c%2Bd"
+    // Literal '+' in a URL path segment is not decoded to space.
+    assert Route.parse<AppRoute>("/users/a+b") == .Some(.User("a+b"))
+    // Malformed percent-escapes and invalid UTF-8 return .None.
+    assert Route.parse<AppRoute>("/users/%") is .None
+    assert Route.parse<AppRoute>("/users/%2") is .None
+    assert Route.parse<AppRoute>("/users/%ZZ") is .None
+    assert Route.parse<AppRoute>("/users/%FF") is .None
+}
+
+test "@derive(web.Route) rejects malformed paths and supports typed fallthrough" {
+    assert Route.parse<AppRoute>("") is .None
+    assert Route.parse<AppRoute>("tasks/42") is .None
+    assert Route.parse<AppRoute>("//") is .None
+    assert Route.parse<AppRoute>("/tasks//42") is .None
+    assert Route.parse<AppRoute>("/tasks/42//") is .None
+    assert Route.parse<AppRoute>("/unknown") is .None
+    assert Route.parse<AppRoute>("/tasks") is .None
+    assert Route.parse<AppRoute>("/tasks/42/extra") is .None
+
+    assert Route.parse<FallthroughRoute>("/items/42") == .Some(.ById(42u64))
+    assert Route.parse<FallthroughRoute>("/items/hello") == .Some(.BySlug("hello"))
+}
+
+test "View.link_to renders anchor with typed Route href" {
+    let html = render_html { v =>
+        v.link_to(AppRoute.Task(42u64), class: "item") { v => v.text("Open") }
+        v.link_to(AppRoute.User("a b")) { v => v.text("Profile") }
+    }
+    assert html == "<a class=\"item\" href=\"/tasks/42\">Open</a><a href=\"/users/a%20b\">Profile</a>"
+}
