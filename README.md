@@ -83,6 +83,7 @@ Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **36,506 B** r
 - `pkg/web/http/` — HTTP server helpers (SSR bytes/gzip, precompressed `.br`/`.gz` static files, `serve_runtime` / `serve_runtime_prefix`, SSE, CSRF, `__Host-` session cookies, RPC, sync)
 - `pkg/web/dev/` — dev supervisor with WASM, CSS, and server hot reload
 - `pkg/web/build/` — static site builder (`Site`, defaulting to `blood-boot-prod.min.js`) and `rewrite_css_urls`
+- `pkg/web/cli/` — pure-Blood `blood-web` CLI (`build`, `dev`, `new`) with automatic `bw_call` / `bw_worker_call` entry generation
 - `js/` — dependency-free runtime, minified bundles, `test-v4.mjs`, `test-worker.mjs`, `test.mjs`, and `serve.mjs`
 - `examples/`
   - `slots-counter/` (package `slots_counter`), `slots-todo/` (package `slots_todo`), `counter/`, `todo/` (package `todo_mini`), `crud/` — standalone islands and SPA examples

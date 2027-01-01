@@ -18,6 +18,7 @@ Workspace {
         "pkg/web/http",
         "pkg/web/dev",
         "pkg/web/build",
+        "pkg/web/cli",
         "examples/counter",
         "examples/slots-counter",
         "examples/slots-todo",
