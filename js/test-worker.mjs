@@ -759,6 +759,13 @@ async function runV2Suite(modPath) {
         ASSETS: { async fetch() { return new Response("nope", { status: 404, headers: { "cache-control": "no-store" } }); } },
       });
       assert.equal(r404Keep.headers.get("cache-control"), "no-store");
+
+      // 304 revalidation keeps the worker-supplied Cache-Control (RFC 9110 §15.4.5 / RFC 9111 §3.2).
+      const r304 = await w.fetch(new Request("https://example.test/assets/missing.js"), {
+        ASSETS: { async fetch() { return new Response(null, { status: 304, headers: { "cache-control": "public, max-age=0" } }); } },
+      });
+      assert.equal(r304.status, 304);
+      assert.equal(r304.headers.get("cache-control"), "public, max-age=31536000, immutable");
     });
 
     // Asset with path_override + immutable + noindex.

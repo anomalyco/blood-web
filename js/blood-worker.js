@@ -772,11 +772,11 @@ async function materialize(action, request, env, bodyText) {
 }
 
 function applyAssetResponse(res, u, headers, cacheImmutableIfV, noindex) {
-  const ok = res.status >= 200 && res.status < 300;
-  const extra = ok ? headers : headers.filter(([name]) => name.toLowerCase() !== "cache-control");
+  const cacheable = (res.status >= 200 && res.status < 300) || res.status === 304;
+  const extra = cacheable ? headers : headers.filter(([name]) => name.toLowerCase() !== "cache-control");
   const h = pairsToHeaders(extra, new Headers(res.headers), false);
   const ct = (h.get("content-type") || "").toLowerCase();
-  if (ok && !h.has("cache-control")) {
+  if (cacheable && !h.has("cache-control")) {
     const immutable = cacheImmutableIfV
       && (u.pathname.startsWith("/assets/") || u.pathname.startsWith("/fonts/") || u.searchParams.has("v"));
     if (immutable) h.set("cache-control", "public, max-age=31536000, immutable");
