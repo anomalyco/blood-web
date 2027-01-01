@@ -104,6 +104,8 @@ They send it as `Authorization: Bearer notes_…`. The prefix makes a leaked tok
 
 With a passkey, people sign in with their face, a fingerprint or a security key. The device signs a challenge from your server, so there is no password to guess, leak or forget.
 
+![Your server only ever sees the public key and a signature. The private key stays on the device.](diagram:passkey)
+
 ```blood sample=samples/passkey/main.blood#main tab=main
 ```
 ```blood sample=samples/passkey/package.blood#awslc tab=package.blood
@@ -131,6 +133,7 @@ In the browser, `c.passkey_get` opens the prompt and `sub.passkey` receives the 
 People add a passkey once they have signed in some other way. That button is the same island with `c.passkey_create` and the other two routes.
 
 To suggest a passkey right in the email field, give the field `autocomplete="username webauthn"`, ask for the challenge when the page opens and call `c.passkey_get(r.text(), .Conditional)`. For an account page, `web.auth.PasskeyStore` can list, rename and delete someone's passkeys.
+
 ## Signing in with another service
 
 This is OAuth 2.0 with PKCE. The visitor leaves with a secret that only this browser holds, and comes back with a code that works only together with it.

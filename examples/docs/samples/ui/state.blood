@@ -21,7 +21,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
 
 /// HTML for the current state.
 pub fn draw(s: State, mut v: web.View<Msg>) {
-    v.p { v => v.text("${s.seconds} seconds") }
+    v.p { v => v.text("${s.seconds} s") }
     v.button("toggle", if s.running { "Pause" } else { "Start" }, .Toggle)
     v.button("reset", "Reset", .Reset, disabled: s.seconds == 0)
 }
@@ -47,6 +47,6 @@ test "the timer only runs while started" {
     assert t.click("toggle")
     t.tick("tick")
     assert t.state().seconds == 1
-    assert t.render_html().contains("1 seconds")
+    assert t.render_html().contains("1 s")
 }
 // docs:end test

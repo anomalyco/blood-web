@@ -3,13 +3,12 @@ namespace docs
 
 /// URLs and hooks the build knows and the kit does not.
 pub struct Chrome {
-    pub stylesheet: str
     /// Drawn at the end of `<body>`, after the content (the search island).
     pub tail: fn(Site, mut web.View<()>) -> ()
 }
 
 /// Hands `body` the page's `Head`. A `Head` borrows its strings, so it cannot be returned.
-pub fn with_head(site: Site, page: Page, stylesheet: str, body: web.Head -> ()) {
+pub fn with_head(site: Site, page: Page, move styles: Vec<str>, body: web.Head -> ()) {
     let title = if page.slug == "index" { "${site.name}: ${page.title}" } else { "${page.title} · ${site.name}" }
     let canonical = if site.origin.is_empty() { "" } else { "${site.origin}${site.url(page.path())}" }
     let alt = web.Head.Tag.link("alternate", site.url(page.markdown_path()))
@@ -20,7 +19,7 @@ pub fn with_head(site: Site, page: Page, stylesheet: str, body: web.Head -> ()) 
         canonical,
         icons: web.Icons { svg: icon },
         color_scheme: "dark light",
-        styles: [stylesheet.clone()],
+        styles: move styles,
         more: [web.Head.Tag.attr(move alt, "type", "text/markdown")],
     }
     body(head)

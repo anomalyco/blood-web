@@ -6,9 +6,11 @@ description: Show changes at once, keep them through a lost connection and send 
 
 A synced room holds something that lives on your server, such as a task list. When someone makes a change, it appears in their tab right away. The room sends it in the background, tries again if the connection is gone and picks up everyone else's changes.
 
-![What you see is the confirmed list with the waiting changes applied on top.](diagram:sync-overlay)
+![One change on its way. It shows up at once, waits out a lost connection and then reaches the other tab.](diagram:sync-round)
 
-The room keeps the two apart, which makes undoing simple. It drops the refused change and applies the others again.
+What you see is the confirmed list with the waiting changes applied on top. The room keeps the two apart, which makes undoing simple. It drops the refused change and applies the others again.
+
+![The server refuses the first change. The second one still counts.](diagram:sync-overlay)
 
 ## How it fits together
 

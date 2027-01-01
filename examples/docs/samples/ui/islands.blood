@@ -41,5 +41,5 @@ test "an island is server HTML in a marked wrapper" {
     let html = web.render_html { v => product_page(mut v) }
     assert html.contains("data-bw-island=\"timer\"")
     assert html.contains("data-bw-boot=\"visible\"")
-    assert html.contains("0 seconds")
+    assert html.contains("<p>0 s</p>")
 }

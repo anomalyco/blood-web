@@ -1,0 +1,135 @@
+/// Islands: three parts of one page, each loading its code at its own moment.
+namespace docs.site
+
+/// Loading is a light that runs once around the part and closes the circle as the part wakes.
+priv const SEARCH: Send = Send { at: 1_900, gather: 0, flight: 1_000 }
+priv const CHART: Send = Send { at: 4_300, gather: 0, flight: 1_000 }
+priv const BUY: Send = Send { at: 6_700, gather: 0, flight: 1_000 }
+
+priv const ISLANDS_REWIND: i64 = 900
+priv const SCROLL_AT: i64 = 3_800
+/// How far the page scrolls, so that the chart comes into view.
+priv const SCROLL: i64 = 88
+
+priv fn islands(mut v: web.View<()>) -> Film {
+    let f = Film.new("islands", 11_400)
+    stage(236, 438, mut v) { wide, v =>
+        if wide {
+            product_page(mut f, Box { x: 0, y: 0, w: 404, h: 236 }, 116, mut v)
+            boot_list(mut f, Spot { x: 432, y: 0 }, 694, 61, mut v)
+        } else {
+            product_page(mut f, Box { x: 0, y: 0, w: 324, h: 236 }, 104, mut v)
+            boot_list(mut f, Spot { x: 0, y: 254 }, 324, 48, mut v)
+        }
+    }
+    f
+}
+
+priv fn product_page(mut f: Film, b: Box, picture: i64, mut v: web.View<()>) {
+    let search = Box { x: b.right() - 158, y: b.y + 8, w: 146, h: 25 }
+    let view = Box { x: b.x + 1, y: b.y + 41, w: b.w - 2, h: b.h - 42 }
+    let photo = Box { x: b.x + 16, y: b.y + 57, w: picture, h: 108 }
+    let buy = Box { x: photo.right() + 16, y: photo.bottom() - 28, w: 72, h: 28 }
+    let chart = Box { x: b.x + 16, y: b.y + 237, w: b.w - 32, h: 76 }
+
+    frame("window", b, 8, mut v)
+    say("small head", b.x + 16, b.y + 25, "Lamps", mut v)
+    fill("rule", Box { x: b.x + 1, y: b.y + 40, w: b.w - 2, h: 1 }, 0, mut v)
+    sleeper(mut f, search, SEARCH, mut v)
+    say("small quiet", search.x + 10, search.y + 16, "Search", mut v)
+
+    // What's below the header scrolls, and is cut off at the window's edge.
+    let id = f.id()
+    v.el("clipPath") { v =>
+        v.attr("id", id)
+        fill("", view, 7, mut v)
+    }
+    v.el("g") { v =>
+        v.attr("clip-path", "url(#${id})")
+        v.el("g") { v =>
+            v.attr("transform", "translate(0 -${SCROLL})")
+            f.play([track("translate", "0px 0px", [
+                go(ISLANDS_REWIND, 620, "0px ${SCROLL}px", .Glide), go(SCROLL_AT, 820, "0px 0px", .Glide),
+            ])], mut v)
+            frame("card", photo, 6, mut v)
+            lamp(Spot { x: photo.cx(), y: photo.cy() }, mut v)
+            say("big", buy.x, photo.y + 24, "Desk lamp", mut v)
+            say("quiet number", buy.x, photo.y + 45, "$49", mut v)
+            sleeper(mut f, buy, BUY, mut v)
+            mid("small", buy.cx(), buy.cy() + 4, "Buy", mut v)
+            for i in 0i64..3 {
+                fill("line", Box { x: photo.x, y: photo.bottom() + 17 + i * 14, w: chart.w - 24 - i * i * 34, h: 4 }, 2, mut v)
+            }
+            sleeper(mut f, chart, CHART, mut v)
+            say("small", chart.x + 12, chart.y + 21, "Price history", mut v)
+            v.cls("path", "plot") { v =>
+                let (x, y, step) = (chart.x + 12, chart.y + 38, (chart.w - 24) / 6)
+                v.attr("d", "M${x} ${y}h${step}v8h${step}v-12h${step}v18h${step * 2}v-6h${step}")
+            }
+        }
+    }
+    v.el("g") { v =>
+        f.play([track("translate", "0px 0px", [
+            go(ISLANDS_REWIND, 620, "0px -56px", .Glide), go(SCROLL_AT, 820, "0px 0px", .Glide),
+        ])], mut v)
+        fill("thumb", Box { x: b.right() - 8, y: view.y + 62, w: 4, h: 126 }, 2, mut v)
+    }
+
+    let at_buy = press_on(Box { x: buy.x, y: buy.y - SCROLL, w: buy.w, h: buy.h })
+    pointer(mut f, at_buy, [
+        Hop { at: ISLANDS_REWIND, over: 620, to: Spot { x: b.right() - 40, y: b.bottom() - 40 } },
+        Hop { at: BUY.at - 620, over: 560, to: at_buy },
+    ], [], mut v)
+}
+
+/// A part of the page that is plain HTML until its code has loaded.
+priv fn sleeper(mut f: Film, b: Box, load: Send, mut v: web.View<()>) {
+    frame("control", b, 6, mut v)
+    v.tag("g") { v =>
+        f.play([returns(ISLANDS_REWIND, load.lands())], mut v)
+        frame("awake", b, 6, mut v)
+    }
+    let line = outline_of(b, 6)
+    trail("trail", mut f, [load], line, 200, mut v)
+    trail("trail hot", mut f, [load], line, 70, mut v)
+    lit(mut f, b, 6, Spot { x: b.x, y: b.y }, [load.lands()], mut v)
+}
+
+/// The same three parts by name, with the rule each one follows.
+priv fn boot_list(mut f: Film, corner: Spot, right: i64, row: i64, mut v: web.View<()>) {
+    let rules = [
+        ("Search", ".Idle", "once the browser is free", SEARCH),
+        ("Price history", ".Visible", "when it scrolls into view", CHART),
+        ("Buy", ".Interact", "when someone points at it", BUY),
+    ]
+    for i in 0i64..4 {
+        let y = corner.y + i * row
+        if i > 0 { fill("rule", Box { x: corner.x, y, w: right - corner.x, h: 1 }, 0, mut v) }
+        let (first, second) = (y + row / 2 - 5, y + row / 2 + 13)
+        if i == 3 {
+            say("head", corner.x + 16, first, "Everything else", mut v)
+            say("dim", corner.x + 16, second, "never loads any code", mut v)
+            end("dim", right, second, "HTML", mut v)
+            continue
+        }
+        let (name, boot, when, load) = rules[i.to_u64()]
+        frame("hollow", Box { x: corner.x, y: first - 9, w: 9, h: 9 }, 5, mut v)
+        v.tag("g") { v =>
+            f.play([returns(ISLANDS_REWIND, load.lands())], mut v)
+            fill("code", Box { x: corner.x, y: first - 9, w: 9, h: 9 }, 5, mut v)
+        }
+        say("head", corner.x + 16, first, name, mut v)
+        end("mono strong", right, first, boot, mut v)
+        say("dim", corner.x + 16, second, when, mut v)
+        reads(mut f, "end", "dim", Spot { x: right, y: second }, "Running", [
+            (ISLANDS_REWIND + 200, "HTML"), (load.at, "Loading"), (load.lands(), "Running"),
+        ], mut v)
+    }
+}
+
+priv fn lamp(center: Spot, mut v: web.View<()>) {
+    v.cls("path", "lamp") { v =>
+        v.attr("transform", "translate(${center.x} ${center.y})")
+        v.attr("d", "M-26 34H8M-9 34L-23 2 1 -20M4.5 -23.5L22.8 -16.4 4.6 1.8 -2.5 -16.5Z")
+    }
+}

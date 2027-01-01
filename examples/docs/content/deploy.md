@@ -78,6 +78,8 @@ The server speaks plain HTTP. Put Caddy, nginx or your host's own proxy in front
 
 If one slow query holds up a page, send the heading first and the rest when it's ready.
 
+![The query takes just as long both times. Only the wait looks different.](diagram:first-part)
+
 ```blood sample=samples/server/stream.blood#parts
 ```
 

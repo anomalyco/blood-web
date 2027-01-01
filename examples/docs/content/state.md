@@ -14,6 +14,8 @@ description: Keep state in one struct, change it in one function and draw it in 
 
 A click sends a message, `on` updates the state, `draw` runs again and the browser gets the differences. There are no hooks and no dependency lists.
 
+![Every change goes around the same way, whether a click or a timer starts it.](diagram:loop)
+
 ## Commands
 
 `on` can't reach the browser or the network by itself. It asks through `c`, and the framework does the work after `on` returns. The timer above uses `c.focus` to move the keyboard focus. You'll use the same `c` to [fetch data](/rpc/), [open a dialog](/browser/#dialogs-and-popovers) or [save a draft](/browser/#storage-and-clipboard).

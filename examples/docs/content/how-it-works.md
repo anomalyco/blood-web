@@ -26,6 +26,8 @@ An interactive part of the page is called an **island**. The server writes its H
 
 When the island loads, the browser runs the same `init` and `draw` with the same starting data. The result matches the HTML that is already on the page, so the framework attaches to those elements and creates none. It finds them by position and tag name, which is why the HTML carries no extra marker comments.
 
+![Nothing on the page is replaced. The browser's code takes over what the server sent.](diagram:adopt)
+
 This is ordinary hydration, and it has the ordinary cost. The code has to download and run once before the first click works. A few frameworks avoid that step by resuming from saved state, but blood-web doesn't.
 
 > [!WARNING]
@@ -35,7 +37,7 @@ This is ordinary hydration, and it has the ordinary cost. The code has to downlo
 
 WebAssembly can't touch the page. It can only compute and write to its own memory, so something has to carry its changes to the DOM. The usual answer is one JavaScript call for each change.
 
-![The same update both ways. On the right, WebAssembly hands over once, however many changes there are.](diagram:command-buffer)
+![The same update both ways. With a list, WebAssembly hands over once, however many changes there are.](diagram:command-buffer)
 
 blood-web writes all the changes for an update into one compact list in WebAssembly's memory. Then a small script, which ships with the framework, reads the list and applies it in one pass. The list never leaves the browser tab.
 

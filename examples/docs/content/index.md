@@ -22,15 +22,17 @@ This is a complete interactive component. The server calls `draw` to write the H
 
 ## Pay for what a page does
 
-![Framework JavaScript plus WebAssembly for the smallest interactive page at each level, compressed with Brotli.](diagram:ladder)
+![What the smallest page of each kind downloads on top of its HTML. One square is a kilobyte, compressed with Brotli.](diagram:levels)
 
-Every page picks its own level, so an article can stay at 0 B on a site whose editor uses `App`. Use the first level that does the job.
+A page is plain HTML until you add something to it. A copy button or a theme switch adds Tap, a small ready-made script. Your own code goes to the browser only when you put an App on the page.
+
+You choose for each page, so an article can stay at 0 B on a site whose editor is an App.
 
 | If the page… | Use | Learn it in |
 | --- | --- | --- |
 | shows text, links and forms that post to a server | HTML | [Views](/views/) |
-| needs tabs, copy buttons, a menu or a theme switch | Tap | [Without Wasm](/tap/) |
-| has state, forms, data or live updates | App | [State and events](/state/) |
+| has copy buttons, tabs, a menu or a theme switch | Tap | [Small actions](/tap/) |
+| keeps state, loads data or updates live | App | [State and events](/state/) |
 
 ## Start here
 

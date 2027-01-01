@@ -1,12 +1,14 @@
 ---
-title: Without Wasm (Tap)
-nav: Without Wasm (Tap)
-description: Copy buttons, tabs, menus and a theme switch for {{tap}} of script and no WebAssembly.
+title: Small actions (Tap)
+nav: Small actions (Tap)
+description: Copy buttons, tabs, menus and a theme switch, all from one ready-made script of {{tap}}.
 ---
 
-Some interactions don't need a component. A copy button only has to copy. `v.tap_button` covers the four most common ones with HTML attributes and one small script. The tabs, copy buttons, menu and theme switch on this site all use it.
+A copy button only has to copy. It doesn't need a component, and it doesn't need WebAssembly. `v.tap_button` writes a plain HTML button that says what it does, and a script called Tap does it. The tabs, copy buttons, menu and theme switch on this site all work this way.
 
-The [static site builder](/deploy/#static-sites) adds the script to every page that has a tap button.
+![Everything Tap can do. One script runs all four, and none of your code runs in the browser.](diagram:tap-tour)
+
+A plain page has no script at all. The first tap button adds Tap, which is {{tap}}, and more buttons add nothing. The [static site builder](/deploy/#static-sites) puts the script on the pages that need it.
 
 ## Copy
 

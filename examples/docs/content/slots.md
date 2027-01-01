@@ -9,7 +9,7 @@ description: A lower-level way to write one component, for a widget that has to 
 
 With App, you describe a component and the framework finds what changed. With Slots, you name the parts that can change and write to them yourself. There is nothing to compare, so it is smaller and does less work. In return, keeping the page correct is your job.
 
-![One click on a counter, in each style.](diagram:diff-vs-direct)
+![One click on a counter, in each style.](diagram:app-vs-slots)
 
 These two counters do the same thing. Click them.
 

@@ -1,0 +1,111 @@
+/// Slots: one click on a counter, on its way through each style.
+namespace docs.site
+
+priv const STYLES_REWIND: i64 = 900
+priv const APP_CLICK: i64 = 1_900
+priv const SLOTS_CLICK: i64 = 5_600
+
+/// The stops after a click, each set off by the one before.
+priv fn trip(click: i64, stops: i64) -> Vec<Send> {
+    let out: Vec<Send> = []
+    let at = click + 40
+    for i in 0..stops {
+        let s = Send { at, gather: 160, flight: if i == 0 { 420 } else { 340 } }
+        out.push(s)
+        at = s.lands() + 120
+    }
+    out.push(Send { at, gather: 180, flight: 720 })
+    out
+}
+
+/// One counter, the boxes a click runs through, and the ways between them. The last way leads back.
+pub struct Course { counter: Box, stops: Vec<Box>, ways: Vec<Vec<Spot>>, note: Spot }
+
+priv const APP_STOPS: [(str, str); 3] = [
+    ("on", "changes the count"), ("draw", "describes it all again"), ("blood-web", "finds one change"),
+]
+priv const SLOTS_STOPS: [(str, str); 1] = [("on", "changes and writes")]
+
+priv fn app_vs_slots(mut v: web.View<()>) -> Film {
+    let f = Film.new("app-vs-slots", 9_800)
+    stage(200, 312, mut v) { wide, v =>
+        let (app, slots) = if wide {
+            (wide_course(0, 3), wide_course(112, 1))
+        } else {
+            (narrow_course(0, 3), narrow_course(210, 1))
+        }
+        say("head", 0, app.counter.y - 14, "App", mut v)
+        say("head", 0, slots.counter.y - 14, "Slots", mut v)
+        course(mut f, app, APP_STOPS, APP_CLICK, mut v)
+        course(mut f, slots, SLOTS_STOPS, SLOTS_CLICK, mut v)
+
+        let plus: fn(Box) -> Spot = { b => Spot { x: b.right() - 12, y: b.y + 24 } }
+        pointer(mut f, plus(slots.counter), [
+            Hop { at: STYLES_REWIND, over: 760, to: plus(app.counter) },
+            Hop { at: SLOTS_CLICK - 900, over: 720, to: plus(slots.counter) },
+        ], [APP_CLICK, SLOTS_CLICK], mut v)
+    }
+    f
+}
+
+priv fn wide_course(y: i64, stops: i64) -> Course {
+    let counter = Box { x: 0, y: y + 25, w: 108, h: 34 }
+    let middle = counter.cy()
+    let boxes: Vec<Box> = []
+    let ways: Vec<Vec<Spot>> = []
+    let from = counter.right()
+    for i in 0..stops {
+        let b = Box { x: 184 + i * 181, y: y + 21, w: 148, h: 42 }
+        ways.push([Spot { x: from, y: middle }, Spot { x: b.x - 4, y: middle }])
+        from = b.right()
+        boxes.push(b)
+    }
+    let end = from - 74
+    ways.push([
+        Spot { x: end, y: y + 63 }, Spot { x: end, y: y + 82 }, Spot { x: 54, y: y + 82 }, Spot { x: 54, y: y + 63 },
+    ])
+    Course { counter, stops: move boxes, ways: move ways, note: Spot { x: 146, y: y + 76 } }
+}
+
+priv fn narrow_course(y: i64, stops: i64) -> Course {
+    let counter = Box { x: 0, y: y + 25, w: 100, h: 34 }
+    let ways: Vec<Vec<Spot>> = [[Spot { x: 100, y: counter.cy() }, Spot { x: 164, y: counter.cy() }]]
+    let boxes: Vec<Box> = []
+    for i in 0..stops {
+        let b = Box { x: 168, y: y + 21 + i * 62, w: 156, h: 42 }
+        if i > 0 { ways.push([Spot { x: 246, y: b.y - 20 }, Spot { x: 246, y: b.y - 4 }]) }
+        boxes.push(b)
+    }
+    let low = y + 82 + (stops - 1) * 62
+    ways.push(if stops == 1 {
+        [Spot { x: 246, y: low - 19 }, Spot { x: 246, y: low + 6 }, Spot { x: 50, y: low + 6 }, Spot { x: 50, y: y + 63 }]
+    } else {
+        [Spot { x: 168, y: low - 40 }, Spot { x: 50, y: low - 40 }, Spot { x: 50, y: y + 63 }]
+    })
+    Course { counter, stops: move boxes, ways: move ways, note: Spot { x: 109, y: if stops == 1 { low } else { low - 48 } } }
+}
+
+priv fn course(mut f: Film, c: Course, names: [(str, str)], click: i64, mut v: web.View<()>) {
+    let sends = trip(click, c.stops.len().to_i64())
+    let b = c.counter
+    let done = sends[sends.len() - 1].lands()
+    for way in c.ways { wire(way, mut v) }
+    mid("small quiet", c.note.x, c.note.y, "one change", mut v)
+    frame("control", b, 8, mut v)
+    mid("face", b.x + 17, b.cy() + 5, "−", mut v)
+    mid("face", b.right() - 17, b.cy() + 5, "+", mut v)
+    reads(mut f, "middle", "face number", Spot { x: b.cx(), y: b.cy() + 5 }, "1", [
+        (STYLES_REWIND + 200, "0"), (done, "1"),
+    ], mut v)
+    lit(mut f, b, 8, Spot { x: b.right() - 17, y: b.cy() }, [click], mut v)
+    lit(mut f, b, 8, last(c.ways[c.ways.len() - 1]), [done], mut v)
+    for i in 0..c.stops.len() {
+        let stop = c.stops[i]
+        frame("card", stop, 7, mut v)
+        // Your own functions are in the code font.
+        mid(if names[i].0 == "blood-web" { "strong" } else { "mono strong" }, stop.cx(), stop.y + 18, names[i].0, mut v)
+        mid("small quiet", stop.cx(), stop.y + 33, names[i].1, mut v)
+        lit(mut f, stop, 7, last(c.ways[i]), [sends[i].lands()], mut v)
+    }
+    for i in 0..c.ways.len() { signal(mut f, [sends[i]], c.ways[i], mut v) }
+}

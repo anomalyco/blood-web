@@ -11,6 +11,8 @@ Write down every request in one file that the browser and the server both compil
 
 An `Endpoint` names what goes in, what comes back and what can go wrong. `Endpoint<(), Vec<Note>>` sends nothing and returns a list.
 
+![Everything that crosses is in the contract, even the refusal of the second save.](diagram:contract)
+
 ## Loading data
 
 A `Query` holds a value that lives on the server. A `Mutation` follows a change on its way there.

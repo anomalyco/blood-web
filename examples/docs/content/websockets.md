@@ -6,6 +6,8 @@ description: Send updates to the page as they happen, one way or both ways.
 
 Pick the simplest one that does the job.
 
+![With a stream, the page opens the connection and then only listens. With a WebSocket, either side can send at any time.](diagram:live)
+
 | You want to… | Use |
 | --- | --- |
 | tell the page when something changes | [A live stream](#live-streams) |

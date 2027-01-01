@@ -53,3 +53,23 @@ Code comes from files that compile. Put `// docs:start card` and `// docs:end ca
 `api=pkg/web/query.blood#Query.load` prints a declaration from the framework's source instead. A Blood example with neither stops the build. End a line with `//!hl` to highlight it.
 
 Never type a download size. Write `{{app-counter+boot}}` and keep the numbers in `site/sizes.blood`.
+
+## Draw a diagram
+
+A diagram is a Blood function that draws SVG and returns a `Film`, its timeline in milliseconds. The build turns the timeline into CSS, so a moving diagram needs no script.
+
+1. Add `site/diagrams/<name>.blood`. `stage` draws it twice: 694 units wide for a column of text and 324 for a phone.
+2. Add it to `diagram` in `site/diagrams.blood`.
+3. Put `![What it shows](diagram:<name>)` on a page.
+
+The drawing itself is the still picture, and someone who asks for less motion sees only that. So it has to explain everything without moving. Every `track` starts and ends on it, and the build stops if one doesn't.
+
+| To… | Call |
+| --- | --- |
+| send a light along a wire | `signal`, and start whatever it causes at `lands()` |
+| warm the box it reached | `lit`, or `refused` for a no |
+| change a text | `reads` |
+| hide a part until its moment | `returns` |
+| move a pointer and press a button | `pointer`, at `press_on(button)` |
+
+Move one thing at a time, and only if it explains something. Coral marks what is running. Everything else stays gray.

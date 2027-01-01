@@ -1,0 +1,173 @@
+/// State and events: every change goes around the same way, whoever starts it.
+namespace docs.site
+
+/// When a message leaves the page, what it is and what the page shows once it has gone around.
+/// The last turn undoes the first, so the loop has no seam.
+priv const TURNS: [(i64, str, str); 4] = [
+    (700, ".Toggle", "Pause"),
+    (3_900, ".Tick", "1 s"),
+    (7_100, ".Reset", "0 s"),
+    (10_300, ".Toggle", "Start"),
+]
+
+/// One lap. Each part starts when the signal reaches it.
+@derive(Copy)
+pub struct Lap { to_on: Send, to_state: Send, to_draw: Send, to_page: Send }
+
+priv fn lap(at: i64) -> Lap {
+    let to_on = Send { at: at + 40, gather: 160, flight: 440 }
+    let to_state = Send { at: to_on.lands() + 100, gather: 140, flight: 340 }
+    let to_draw = Send { at: to_state.lands() + 100, gather: 140, flight: 340 }
+    Lap { to_on, to_state, to_draw, to_page: Send { at: to_draw.lands() + 100, gather: 160, flight: 440 } }
+}
+
+/// Where the parts sit and how the signal gets from one to the next.
+pub struct Track4 { page: Box, draw: Box, state: Box, on: Box, ways: [Vec<Spot>; 4] }
+
+priv fn update_loop(mut v: web.View<()>) -> Film {
+    let f = Film.new("loop", 14_600)
+    stage(206, 356, mut v) { wide, v =>
+        if wide { loop_wide(mut f, mut v) } else { loop_narrow(mut f, mut v) }
+    }
+    f
+}
+
+priv fn loop_wide(mut f: Film, mut v: web.View<()>) {
+    let t = Track4 {
+        page: Box { x: 0, y: 22, w: 214, h: 184 },
+        draw: Box { x: 350, y: 37, w: 124, h: 42 },
+        state: Box { x: 532, y: 81, w: 144, h: 66 },
+        on: Box { x: 350, y: 149, w: 124, h: 42 },
+        ways: [
+            [Spot { x: 214, y: 170 }, Spot { x: 346, y: 170 }],
+            [Spot { x: 474, y: 170 }, Spot { x: 604, y: 170 }, Spot { x: 604, y: 151 }],
+            [Spot { x: 604, y: 81 }, Spot { x: 604, y: 58 }, Spot { x: 478, y: 58 }],
+            [Spot { x: 350, y: 58 }, Spot { x: 218, y: 58 }],
+        ],
+    }
+    say("head", 0, 11, "The page", mut v)
+    say("head", 332, 11, "Your code, in WebAssembly", mut v)
+    frame("zone", Box { x: 332, y: 22, w: 362, h: 184 }, 10, mut v)
+    mid("dim", 273, 188, "what happened", mut v)
+    mid("dim", 273, 76, "what changed", mut v)
+    message_label(mut f, "middle", Spot { x: 273, y: 160 }, mut v)
+    change_label(mut f, "middle", Spot { x: 273, y: 48 }, mut v)
+    loop_parts(mut f, t, mut v)
+}
+
+priv fn loop_narrow(mut f: Film, mut v: web.View<()>) {
+    let t = Track4 {
+        page: Box { x: 0, y: 20, w: 324, h: 86 },
+        draw: Box { x: 12, y: 190, w: 116, h: 42 },
+        state: Box { x: 90, y: 254, w: 144, h: 66 },
+        on: Box { x: 196, y: 190, w: 116, h: 42 },
+        ways: [
+            [Spot { x: 262, y: 106 }, Spot { x: 262, y: 186 }],
+            [Spot { x: 262, y: 232 }, Spot { x: 262, y: 287 }, Spot { x: 238, y: 287 }],
+            [Spot { x: 90, y: 287 }, Spot { x: 62, y: 287 }, Spot { x: 62, y: 236 }],
+            [Spot { x: 62, y: 190 }, Spot { x: 62, y: 110 }],
+        ],
+    }
+    say("head", 0, 11, "The page", mut v)
+    frame("zone", Box { x: 0, y: 176, w: 324, h: 180 }, 10, mut v)
+    mid("head", 162, 343, "Your code, in WebAssembly", mut v)
+    end("small quiet", 250, 156, "what happened", mut v)
+    say("small quiet", 74, 156, "what changed", mut v)
+    message_label(mut f, "end", Spot { x: 250, y: 138 }, mut v)
+    change_label(mut f, "start", Spot { x: 74, y: 138 }, mut v)
+    loop_parts(mut f, t, mut v)
+}
+
+priv fn message_label(mut f: Film, side: str, at: Spot, mut v: web.View<()>) {
+    let lines: Vec<(i64, str)> = []
+    for (time, message, _) in TURNS { lines.push((time, message.clone())) }
+    reads(mut f, side, "mono strong", at, ".Toggle", lines, mut v)
+}
+
+priv fn change_label(mut f: Film, side: str, at: Spot, mut v: web.View<()>) {
+    let lines: Vec<(i64, str)> = []
+    for (time, _, now) in TURNS { lines.push((lap(time).to_page.at, "\"${now}\"")) }
+    reads(mut f, side, "mono strong", at, "\"Start\"", lines, mut v)
+}
+
+priv fn loop_parts(mut f: Film, t: Track4, mut v: web.View<()>) {
+    for way in t.ways { wire(way, mut v) }
+    timer_page(mut f, t.page, t.ways[3], mut v)
+    station(mut f, "draw", "writes the HTML", t.draw, t.ways[2], { l => l.to_draw.lands() }, mut v)
+    station(mut f, "on", "changes the state", t.on, t.ways[0], { l => l.to_on.lands() }, mut v)
+    timer_state(mut f, t.state, t.ways[1], mut v)
+
+    let to: [fn(Lap) -> Send; 4] = [{ l => l.to_on }, { l => l.to_state }, { l => l.to_draw }, { l => l.to_page }]
+    for i in 0..4 {
+        let sends: Vec<Send> = []
+        let pick = to[i]
+        for (time, _, _) in TURNS { sends.push(pick(lap(time))) }
+        signal(mut f, sends, t.ways[i], mut v)
+    }
+    let start = start_button(t.page)
+    let reset = reset_button(t.page)
+    let home = press_on(start)
+    pointer(mut f, home, [
+        Hop { at: 6_400, over: 480, to: press_on(reset) },
+        Hop { at: 9_700, over: 440, to: home },
+    ], [TURNS[0].0, TURNS[2].0, TURNS[3].0], mut v)
+}
+
+/// One of the two functions. It lights up each time the signal arrives.
+priv fn station(
+    mut f: Film, name: str, does: str, b: Box, way: [Spot], arrives: Lap -> i64, mut v: web.View<()>,
+) {
+    let hits: Vec<i64> = []
+    for (time, _, _) in TURNS { hits.push(arrives(lap(time))) }
+    frame("card", b, 7, mut v)
+    mid("mono strong", b.cx(), b.y + 17, name, mut v)
+    mid("small quiet", b.cx(), b.y + 32, does, mut v)
+    lit(mut f, b, 7, way[way.len() - 1], hits, mut v)
+}
+
+priv fn timer_state(mut f: Film, b: Box, way: [Spot], mut v: web.View<()>) {
+    let hits: Vec<i64> = []
+    for (time, _, _) in TURNS { hits.push(lap(time).to_state.lands()) }
+    frame("card", b, 7, mut v)
+    say("mono strong", b.x + 12, b.y + 19, "State", mut v)
+    say("mono", b.x + 12, b.y + 39, "seconds", mut v)
+    say("mono", b.x + 12, b.y + 55, "running", mut v)
+    let right = b.right() - 12
+    reads(mut f, "end", "mono strong", Spot { x: right, y: b.y + 39 }, "0", [(hits[1], "1"), (hits[2], "0")], mut v)
+    reads(mut f, "end", "mono strong", Spot { x: right, y: b.y + 55 }, "false", [(hits[0], "true"), (hits[3], "false")], mut v)
+    lit(mut f, b, 7, way[way.len() - 1], hits, mut v)
+}
+
+priv fn start_button(page: Box) -> Box {
+    Box { x: page.x + 16, y: page.bottom() - if page.h > 120 { 49 } else { 38 }, w: 60, h: 26 }
+}
+
+priv fn reset_button(page: Box) -> Box {
+    let start = start_button(page)
+    Box { x: start.right() + 8, y: start.y, w: 60, h: 26 }
+}
+
+/// The timer from the code above the picture.
+priv fn timer_page(mut f: Film, b: Box, way: [Spot], mut v: web.View<()>) {
+    let shown: Vec<i64> = []
+    for (time, _, _) in TURNS { shown.push(lap(time).to_page.lands()) }
+    let (start, reset) = (start_button(b), reset_button(b))
+    frame("window", b, 8, mut v)
+    reads(mut f, "start", "big", Spot { x: start.x, y: b.y + if b.h > 120 { 42 } else { 32 } }, "0 s", [
+        (shown[1], "1 s"), (shown[2], "0 s"),
+    ], mut v)
+    frame("control", start, 6, mut v)
+    reads(mut f, "middle", "", Spot { x: start.cx(), y: start.y + 17 }, "Start", [
+        (shown[0], "Pause"), (shown[3], "Start"),
+    ], mut v)
+    // The button is off while there is nothing to reset.
+    v.tag("g") { v =>
+        v.attr("opacity", "0.4")
+        f.play([track("opacity", "0.4", [cut(shown[1], "1"), cut(shown[2], "0.4")])], mut v)
+        frame("control", reset, 6, mut v)
+        mid("", reset.cx(), reset.y + 17, "Reset", mut v)
+    }
+    lit(mut f, b, 8, way[way.len() - 1], shown, mut v)
+    lit(mut f, start, 6, Spot { x: start.cx(), y: start.cy() }, [TURNS[0].0, TURNS[3].0], mut v)
+    lit(mut f, reset, 6, Spot { x: reset.cx(), y: reset.cy() }, [TURNS[2].0], mut v)
+}

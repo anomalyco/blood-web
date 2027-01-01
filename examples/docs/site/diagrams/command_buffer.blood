@@ -1,0 +1,117 @@
+/// How it works: six changes to the page, carried over one by one or as one list.
+namespace docs.site
+
+/// The same six changes, named by the DOM and by blood-web's list.
+priv const CHANGES: [(str, str); 6] = [
+    ("createElement", "create_el"),
+    ("setAttribute", "set_attr"),
+    ("createTextNode", "create_text"),
+    ("appendChild", "append"),
+    ("appendChild", "append"),
+    ("textContent", "set_text"),
+]
+
+/// Adding a task to a list. The new row shows up with the fifth change and the count with the last.
+priv const ROW: i64 = 4
+priv const COUNT: i64 = 5
+
+priv const CROSS_REWIND: i64 = 900
+
+priv fn call(i: i64) -> Send { Send { at: 1_600 + i * 400, gather: 100, flight: 320 } }
+
+/// When each change is on the list, and the one trip it takes.
+priv fn listed_at(i: i64) -> i64 { 4_900 + i * 110 }
+priv const LIST: Send = Send { at: 5_700, flight: 480 }
+
+priv fn command_buffer(mut v: web.View<()>) -> Film {
+    let f = Film.new("command-buffer", 10_000)
+    stage(196, 420, mut v) { wide, v =>
+        if wide {
+            by_calls(mut f, Box { x: 0, y: 0, w: 332, h: 196 }, mut v)
+            by_list(mut f, Box { x: 362, y: 0, w: 332, h: 196 }, mut v)
+        } else {
+            by_calls(mut f, Box { x: 0, y: 0, w: 324, h: 196 }, mut v)
+            by_list(mut f, Box { x: 0, y: 224, w: 324, h: 196 }, mut v)
+        }
+    }
+    f
+}
+
+priv fn wasm_side(b: Box) -> Box { Box { x: b.x, y: b.y + 24, w: 100, h: b.h - 24 } }
+priv fn page_side(b: Box) -> Box { Box { x: b.right() - 112, y: b.y + 24, w: 112, h: b.h - 24 } }
+priv fn change_y(b: Box, i: i64) -> i64 { b.y + 65 + i * 21 }
+
+priv fn by_calls(mut f: Film, b: Box, mut v: web.View<()>) {
+    let (wasm, page) = (wasm_side(b), page_side(b))
+    let middle = (wasm.right() + page.x) / 2
+    say("head", b.x, b.y + 11, "One call for each change", mut v)
+    let counts: Vec<(i64, str)> = [(CROSS_REWIND + 200, "0 crossings"), (call(0).lands(), "1 crossing")]
+    for i in 1i64..6 { counts.push((call(i).lands(), "${i + 1} crossings")) }
+    reads(mut f, "end", "number strong", Spot { x: b.right(), y: b.y + 11 }, "6 crossings", counts, mut v)
+
+    frame("card", wasm, 8, mut v)
+    say("small head", wasm.x + 12, wasm.y + 21, "WebAssembly", mut v)
+    task_page(mut f, page, (call(ROW).lands(), call(COUNT).lands()), mut v)
+    let hits: Vec<i64> = []
+    for i in 0i64..6 { hits.push(call(i).lands()) }
+    for i in 0i64..6 {
+        let y = change_y(b, i)
+        let way = [Spot { x: wasm.right(), y }, Spot { x: page.x - 4, y }]
+        v.tag("g") { v =>
+            f.play([track("opacity", "1", [go(CROSS_REWIND, 320, "0.3", .Exit), go(call(i).at, 160, "1", .Enter)])], mut v)
+            wire(way, mut v)
+            mid("mono small", middle - 3, y - 5, CHANGES[i.to_u64()].0, mut v)
+        }
+        signal(mut f, [call(i)], way, mut v)
+    }
+    lit(mut f, page, 8, Spot { x: page.x, y: page.cy() }, hits, mut v)
+}
+
+priv fn by_list(mut f: Film, b: Box, mut v: web.View<()>) {
+    let (wasm, page) = (wasm_side(b), page_side(b))
+    let middle = (wasm.right() + page.x) / 2
+    let list = Box { x: wasm.x + 6, y: change_y(b, 0) - 13, w: wasm.w - 12, h: 131 }
+    let way = [Spot { x: list.right(), y: list.cy() }, Spot { x: page.x - 4, y: list.cy() }]
+    say("head", b.x, b.y + 11, "One list per update", mut v)
+    reads(mut f, "end", "number strong", Spot { x: b.right(), y: b.y + 11 }, "1 crossing", [
+        (CROSS_REWIND + 200, "0 crossings"), (LIST.lands(), "1 crossing"),
+    ], mut v)
+
+    frame("card", wasm, 8, mut v)
+    say("small head", wasm.x + 12, wasm.y + 21, "WebAssembly", mut v)
+    frame("window", list, 5, mut v)
+    task_page(mut f, page, (LIST.lands(), LIST.lands()), mut v)
+    for i in 0i64..6 {
+        v.tag("g") { v =>
+            f.play([returns(CROSS_REWIND, listed_at(i))], mut v)
+            say("mono small", list.x + 7, change_y(b, i) + 4, CHANGES[i.to_u64()].1, mut v)
+        }
+    }
+    wire(way, mut v)
+    mid("", middle + 4, list.cy() - 8, "one list", mut v)
+    mid("dim", middle + 4, list.cy() + 18, "applied in", mut v)
+    mid("dim", middle + 4, list.cy() + 33, "one pass", mut v)
+    lit(mut f, list, 5, way[0], [LIST.leaves()], mut v)
+    lit(mut f, page, 8, way[1], [LIST.lands()], mut v)
+    signal(mut f, [LIST], way, mut v)
+}
+
+/// A short list that gains a row, and then its count.
+priv fn task_page(mut f: Film, b: Box, changes: (i64, i64), mut v: web.View<()>) {
+    let (row, count) = changes
+    frame("window", b, 8, mut v)
+    say("small head", b.x + 14, b.y + 24, "Tasks", mut v)
+    for (i, name) in [(0i64, "Bread"), (1, "Eggs"), (2, "Milk")] {
+        let y = b.y + 50 + i * 22
+        let shown: Vec<Track> = if i == 2 { [returns(CROSS_REWIND, row)] } else { [] }
+        v.tag("g") { v =>
+            f.play(shown, mut v)
+            task_box(Spot { x: b.x + 14, y: y - 9 }, false, mut v)
+            say("small", b.x + 32, y, name, mut v)
+        }
+    }
+    fill("rule", Box { x: b.x + 14, y: b.bottom() - 40, w: b.w - 28, h: 1 }, 0, mut v)
+    reads(mut f, "start", "small quiet number", Spot { x: b.x + 14, y: b.bottom() - 18 }, "3 left", [
+        (CROSS_REWIND + 200, "2 left"), (count, "3 left"),
+    ], mut v)
+}

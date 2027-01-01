@@ -1,0 +1,93 @@
+/// How it works: the browser's first draw meets the HTML that is already there.
+namespace docs.site
+
+/// The counter's three elements, in order.
+priv const PARTS: [(str, str, str); 3] = [
+    ("button", "−", ".Add(-1)"), ("span", "0", "s.count"), ("button", "+", ".Add(1)"),
+]
+
+priv const ADOPT_REWIND: i64 = 900
+
+/// The code runs and draws the same three parts.
+priv fn drawn_at(i: i64) -> i64 { 1_800 + i * 130 }
+
+/// Then each part finds its element, one after another.
+priv fn adopts(i: i64) -> Send { Send { at: 2_900 + i * 700, gather: 220, flight: 400 } }
+
+priv fn adopt(mut v: web.View<()>) -> Film {
+    let f = Film.new("adopt", 8_600)
+    stage(188, 262, mut v) { wide, v =>
+        if wide { adopt_wide(mut f, mut v) } else { adopt_narrow(mut f, mut v) }
+    }
+    f
+}
+
+priv fn adopt_wide(mut f: Film, mut v: web.View<()>) {
+    say("head", 0, 37, "On the page", mut v)
+    say("dim", 0, 54, "HTML from the server", mut v)
+    say("dim", 266, 110, "same place, same tag", mut v)
+    say("head", 0, 157, "First draw", mut v)
+    say("dim", 0, 174, "in the browser", mut v)
+    frame("window", Box { x: 166, y: 0, w: 528, h: 86 }, 8, mut v)
+    for i in 0i64..3 {
+        let x = i * 176 + 254
+        let on_page = Box { x: x - 36, y: 36, w: 72, h: 30 }
+        mid("mono", x, 23, "<${PARTS[i.to_u64()].0}>", mut v)
+        let way = [Spot { x, y: 136 }, Spot { x, y: 70 }]
+        adopted(mut f, i, on_page, way[1], mut v)
+        drawn(mut f, i, Box { x: x - 80, y: 136, w: 160, h: 52 }, way, mut v)
+        signal(mut f, [adopts(i)], way, mut v)
+    }
+    adopt_score(mut f, Spot { x: 0, y: 110 }, mut v)
+}
+
+priv fn adopt_narrow(mut f: Film, mut v: web.View<()>) {
+    say("head", 0, 11, "On the page", mut v)
+    say("dim", 0, 28, "HTML from the server", mut v)
+    say("head", 196, 11, "First draw", mut v)
+    say("dim", 196, 28, "in the browser", mut v)
+    frame("window", Box { x: 0, y: 42, w: 144, h: 190 }, 8, mut v)
+    for i in 0i64..3 {
+        let y = i * 60 + 77
+        let way = [Spot { x: 196, y }, Spot { x: 136, y }]
+        say("mono", 12, y + 4, "<${PARTS[i.to_u64()].0}>", mut v)
+        adopted(mut f, i, Box { x: 76, y: y - 15, w: 56, h: 30 }, way[1], mut v)
+        drawn(mut f, i, Box { x: 196, y: y - 25, w: 128, h: 50 }, way, mut v)
+        signal(mut f, [adopts(i)], way, mut v)
+    }
+    adopt_score(mut f, Spot { x: 0, y: 257 }, mut v)
+}
+
+/// An element from the server. It turns coral once the browser's code has it.
+priv fn adopted(mut f: Film, i: i64, b: Box, port: Spot, mut v: web.View<()>) {
+    let lands = adopts(i).lands()
+    let is_button = i != 1
+    if is_button { frame("control", b, 6, mut v) }
+    v.tag("g") { v =>
+        f.play([returns(ADOPT_REWIND, lands)], mut v)
+        frame(if is_button { "awake" } else { "held" }, b, 6, mut v)
+    }
+    mid("face number", b.cx(), b.cy() + 5, PARTS[i.to_u64()].1, mut v)
+    lit(mut f, b, 6, port, [lands], mut v)
+}
+
+/// The same part, as `draw` describes it.
+priv fn drawn(mut f: Film, i: i64, b: Box, way: [Spot], mut v: web.View<()>) {
+    let (tag, face, does) = PARTS[i.to_u64()]
+    v.tag("g") { v =>
+        f.play([returns(ADOPT_REWIND, drawn_at(i))], mut v)
+        wire(way, mut v)
+        frame("card", b, 7, mut v)
+        mid("mono strong", b.cx(), b.y + 21, "${tag} \"${face}\"", mut v)
+        mid("mono dim", b.cx(), b.y + 39, does, mut v)
+    }
+}
+
+priv fn adopt_score(mut f: Film, at: Spot, mut v: web.View<()>) {
+    reads(mut f, "start", "number strong", at, "3 taken over, 0 created", [
+        (ADOPT_REWIND + 200, "0 taken over, 0 created"),
+        (adopts(0).lands(), "1 taken over, 0 created"),
+        (adopts(1).lands(), "2 taken over, 0 created"),
+        (adopts(2).lands(), "3 taken over, 0 created"),
+    ], mut v)
+}

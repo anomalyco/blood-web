@@ -1,0 +1,109 @@
+/* Diagrams. The drawings and their timelines are in `site/diagrams/`; this is their ink.
+   Everything here is the finished picture. The keyframes come from the build and only apply when
+   someone hasn't asked for less motion. */
+@property --head { syntax: "<number>"; inherits: false; initial-value: 0; }
+@property --tail { syntax: "<number>"; inherits: false; initial-value: 0; }
+
+@layer docs {
+
+:root { --spark: oklch(0.985 0.012 70); --wire: oklch(0.95 0.01 60 / 0.34); }
+:root[data-theme="light"] { --spark: var(--accent); --wire: oklch(0.2 0.01 40 / 0.4); }
+
+.film { container: film / inline-size; display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 1.5rem; }
+.stage { grid-column: 1 / -1; }
+.stage svg { display: block; width: 100%; height: auto; margin-inline: auto; overflow: visible; }
+.stage .wide { max-width: 694px; }
+.stage .narrow { display: none; max-width: 384px; }
+@container film (max-width: 35rem) {
+  .stage .wide { display: none; }
+  .stage .narrow { display: block; }
+}
+
+.stage text { font: 400 12px/1 var(--sans); fill: var(--ink-2); }
+.stage .head { font-size: 13px; font-weight: 600; fill: var(--ink); }
+.stage .count { font-size: 13px; font-weight: 600; fill: var(--ink-3); }
+.stage .dim { fill: var(--ink-3); }
+.stage .mono { font: 400 11.5px/1 var(--mono); }
+.stage .small { font-size: 11px; fill: var(--ink); }
+.stage .number { font-variant-numeric: tabular-nums; }
+.stage .quiet { fill: var(--ink-3); }
+.stage .amber { fill: var(--warn); }
+.stage .sign { font-size: 17px; fill: var(--ink-3); }
+.stage .link { text-decoration: underline; text-underline-offset: 0.2em; }
+.stage .struck { fill: var(--warn); text-decoration: line-through; }
+.stage .struck tspan { fill: none; }
+.stage .big { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; fill: var(--ink); }
+
+.stage .huge { font-size: 32px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; fill: var(--ink); }
+.stage .strong { fill: var(--ink); }
+.stage .face { font-size: 15px; fill: var(--ink); }
+
+.stage .zone { fill: color-mix(in oklch, var(--ink) 2.5%, transparent); stroke: var(--line); }
+.stage .card { fill: var(--raise); stroke: var(--line-2); }
+.stage .window { fill: var(--bg); stroke: var(--line-2); }
+.stage .control { fill: var(--raise); stroke: var(--line-2); }
+.stage .awake { fill: color-mix(in oklab, var(--accent) 13%, var(--bg)); stroke: color-mix(in oklch, var(--accent) 75%, transparent); }
+.stage .held { fill: none; stroke: color-mix(in oklch, var(--accent) 75%, transparent); }
+.stage .tick-box { fill: none; stroke: var(--ink-3); }
+.stage .ticked { fill: var(--accent); stroke: none; }
+.stage .tick { fill: none; stroke: var(--bg); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.stage .hollow { fill: none; stroke: var(--ink-3); }
+.stage .thumb { fill: var(--ink-3); opacity: 0.45; }
+.stage .lamp { fill: none; stroke: var(--ink-3); stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+.stage .plot { fill: none; stroke: var(--ink-2); stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+.stage .gap { fill: var(--panel); }
+.stage .cross { fill: none; stroke: var(--warn); stroke-width: 1.5; stroke-linecap: round; }
+.stage .empty { fill: none; stroke: var(--line-2); }
+.stage .shelf { fill: color-mix(in oklch, var(--ink) 4%, transparent); stroke: var(--line); }
+.stage .private, .stage .public { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.stage .public { stroke: var(--ink-2); }
+.stage .playhead { fill: var(--spark); }
+.stage .flipped { fill: var(--ink); stroke: var(--line-2); }
+.stage .flipped-control { fill: color-mix(in oklch, var(--bg) 10%, transparent); stroke: color-mix(in oklch, var(--bg) 25%, transparent); }
+.stage .flipped-line { fill: var(--bg); opacity: 0.3; }
+.stage .flipped-text { fill: var(--bg); }
+.stage .key { fill: color-mix(in oklch, var(--ink) 9%, transparent); stroke: none; }
+.stage .line { fill: var(--ink-3); opacity: 0.32; }
+.stage .rule { fill: var(--line-2); }
+.stage .square { fill: color-mix(in oklch, var(--ink) 6%, transparent); }
+.stage .script { fill: var(--ink-3); }
+.stage .code { fill: var(--accent); }
+.stage .busy { fill: var(--spark); }
+
+.stage .wire { fill: none; stroke: var(--wire); stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+.stage .trail {
+  fill: none; stroke: var(--accent); stroke-width: 2;
+  stroke-dasharray: 0 calc(var(--tail) * 1px) calc((var(--head) - var(--tail)) * 1px) 999px;
+}
+.stage .hot { stroke: var(--spark); }
+.stage .spark { fill: var(--spark); }
+.stage .ring { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.stage .glow { stop-color: var(--accent); }
+.stage .ring.no { stroke: var(--warn); }
+.stage .glow.no { stop-color: var(--warn); }
+.stage .lit { fill-opacity: 0.16; stroke-width: 1.25; }
+.stage .pointer { fill: var(--ink); stroke: var(--bg); stroke-width: 2.5; stroke-linejoin: round; paint-order: stroke; }
+
+/* Pausing is a checkbox, so it works without a script. */
+.pause {
+  appearance: none; align-self: start; display: grid; place-items: center;
+  width: 1.75rem; height: 1.75rem; margin: 0.625rem -0.375rem 0 0; border-radius: 6px; color: var(--ink-3); cursor: pointer;
+}
+.pause::before { content: ""; width: 0.625rem; height: 0.6875rem; background: currentColor; clip-path: polygon(0 0, 32% 0, 32% 100%, 0 100%, 0 0, 68% 0, 100% 0, 100% 100%, 68% 100%, 68% 0); }
+.pause:checked::before { clip-path: polygon(8% 0, 100% 50%, 8% 100%); }
+.pause:hover { color: var(--ink); background: var(--raise); }
+
+@media screen and (prefers-reduced-motion: no-preference) {
+  /* On its own layer, a moving diagram doesn't repaint the page around it. */
+  .stage svg { will-change: transform; }
+  .film .m { animation-iteration-count: infinite; animation-play-state: var(--play, running); }
+  .film:has(.pause:checked) .m { animation-play-state: paused; }
+  /* A loop starts from the top when the diagram scrolls into view, and waits when it leaves. */
+  @supports (animation-timeline: view()) {
+    .stage { --play: paused; animation: in-view linear; animation-timeline: view(); animation-range: entry 45% exit 55%; }
+  }
+}
+@keyframes in-view { from, to { --play: running; } }
+@media (prefers-reduced-motion: reduce) { .pause { display: none; } }
+@media print { .pause { display: none; } }
+}

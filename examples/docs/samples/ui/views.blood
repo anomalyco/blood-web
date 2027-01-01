@@ -89,7 +89,7 @@ pub fn book_a_table(mut v: web.View<Msg>) {
 pub fn filters(query: str, only_open: bool, mut v: web.View<Msg>) {
     v.label { v =>
         v.text("Search")
-        v.field("query", "Search", query, kind: .Search) { move text => .Search(text) }
+        v.field("query", "Search", query, kind: .Search) { move t => .Search(t) }
     }
     v.label { v =>
         v.checkbox("open", "Only open tasks", only_open) { on => .OnlyOpen(on) }
