@@ -28,8 +28,8 @@ const MIME = {
 };
 
 const FOREVER = "public, max-age=31536000, immutable";
-const FONT_RE = /^\/fonts\/|\.woff2?$/i;
-const HASHED_ASSET_RE = /\/assets\/[^/]+\.[0-9a-f]{8,}\.[^/]+$/;
+const FONT_RE = /\.(?:woff2?|ttf|otf)$/i;
+const HASHED_ASSET_RE = /\/assets\/[^/]+\.[0-9a-f]{8,64}\.(?:min\.)?[^/.]+$/;
 
 const DEV_EVENTS_PATH = "/__bw_dev/events";
 const DEV_SCRIPT = `<script>(()=>{const es=new EventSource("${DEV_EVENTS_PATH}");es.addEventListener("css",e=>{const rel="/"+String(e.data||"").replace(/^\\/+/, "");const t=String(Date.now());for(const el of document.querySelectorAll('link[rel~="stylesheet"][href]')){const u=new URL(el.getAttribute("href"),location.href);if(u.origin===location.origin&&u.pathname===rel){u.searchParams.set("t",t);el.setAttribute("href",u.pathname+u.search+u.hash);}}});es.addEventListener("reload",()=>location.reload());})();</script>`;

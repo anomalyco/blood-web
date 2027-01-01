@@ -19,7 +19,8 @@ priv const STOPS: i64 = 12
 
 /// Every signal that ever takes this way. It warms the card it leaves, catches on the edges it
 /// passes and floods the card it reaches, if there are any. Light for a `.No` turns amber where
-/// it lands, and with `from: .No` it's amber all the way. None of this is part of the finished
+/// it lands, and `from: .No` also turns the departure wash, edge light and halo amber (the trail
+/// and spark follow `--accent` and `--spark`, e.g. inside `.rough`). None of this is part of the finished
 /// picture.
 priv fn signal(
     mut f: Film, sends: [Send], way: [Spot], mut v: web.View<()>, answer: Answer = .Yes, from: Answer = .Yes,

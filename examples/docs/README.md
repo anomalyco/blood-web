@@ -76,7 +76,7 @@ The drawing itself is the still picture, and someone who asks for less motion se
 | give a wire its dot and ring | `signal` does. Call `plug` if the wire comes and goes with its card |
 | show what is costly to cross | `boundary`, and a `crossing` for each wire that does |
 | light a card that no wire reaches | `lit`, for a press or a change |
-| show a no | `.No` after the other arguments of either. The light turns amber where it lands, and after a second `.No` a signal is amber all the way |
+| show a no | `.No` after the other arguments of either. The light turns amber where it lands, and a second `.No` turns the departure wash, edge light and halo amber too (wrap in `.rough` to tint the trail and spark) |
 | say which way is better | `verdict`, with the `good` and `bad` styles |
 | change a text | `reads` |
 | hide a part until its moment | `returns` |

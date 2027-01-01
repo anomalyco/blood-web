@@ -150,4 +150,4 @@ The name of the folder decides what happens when you save:
 | anything else | Nothing |
 
 > [!WARNING]
-> `web.dev` stands between the page and your server. Pass `trust_forwarded_host: true` to `serve` and `room_push` while you develop, or they answer every save with 403. `require` takes it as `csrf: .{ trust_forwarded_host: true }`.
+> `web.dev` stands between the page and your server. Pass `trust_forwarded_host: true` to `serve` and `room_push` while you develop, or they answer every save with 403. `require` takes it after the scope (pass `""` when unscoped): `require(req, "", csrf: .{ trust_forwarded_host: true })`.

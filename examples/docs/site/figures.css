@@ -95,12 +95,12 @@
 .stage .wire { fill: none; stroke: var(--wire); stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
 .stage .tip { fill: var(--wire); }
 .stage .gate { fill: var(--wire); }
-.stage .gate.hot { fill: var(--spark); }
 /* Work that crosses a boundary piece by piece, and work that crosses it once. */
 .stage .rough { --accent: var(--diag-bad); --spark: light-dark(oklch(0.44 0.12 50), oklch(0.95 0.05 82)); --wire: color-mix(in oklab, var(--diag-bad) 62%, transparent); }
 .stage .smooth { --wire: color-mix(in oklch, var(--ink) 72%, transparent); }
 .stage .smooth .wire { stroke-width: 2; }
 .stage .smooth .gate { fill: var(--diag-good); }
+.stage .gate.hot { fill: var(--spark); }
 .stage .call { fill: color-mix(in oklch, var(--ink) 4%, transparent); stroke: var(--line-2); }
 .stage .leaves, .stage .enters { r: 2.5px; fill: var(--ink-3); stroke: var(--panel); stroke-width: 2.5; paint-order: stroke; }
 .stage .enters { fill: var(--bg); stroke: var(--ink-3); stroke-width: 1.25; paint-order: normal; }
