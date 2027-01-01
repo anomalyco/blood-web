@@ -6,8 +6,8 @@ namespace docs.site
 priv fn brotli_bytes(name: str) -> Option<u64> {
     match name {
         "tap" => .Some(1_021),
-        "boot" => .Some(10_590),
-        "boot-slots" => .Some(6_551),
+        "boot" => .Some(11_155),
+        "boot-slots" => .Some(6_554),
         "motion" => .Some(912),
         "net" => .Some(2_412),
         "host" => .Some(12_145),
@@ -27,7 +27,7 @@ priv fn brotli_bytes(name: str) -> Option<u64> {
     }
 }
 
-/// `"tap+boot"` -> `"11.6 kB"`.
+/// `"tap+boot"` -> `"12.2 kB"`.
 priv fn size_of(names: str) -> Option<str> {
     let .Some(bytes) = total_of(names) else { return .None }
     .Some(in_kb(bytes))
@@ -51,7 +51,7 @@ priv fn in_kb(bytes: u64) -> str {
 test "sizes add up and round to one decimal" {
     assert size_of("motion") == .Some("912 B")
     assert size_of("tap") == .Some("1.0 kB")
-    assert size_of("tap+boot") == .Some("11.6 kB")
+    assert size_of("tap+boot") == .Some("12.2 kB")
     assert size_of("tap+nothing") == .None
     assert in_kb(9_950) == "10.0 kB"
 }
