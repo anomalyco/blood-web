@@ -7779,8 +7779,10 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
     repeat: false,
     isComposing: false,
     defaultPrevented: false,
+    propagationStopped: false,
     target: { nodeType: 1, tagName: "BODY" },
     preventDefault() { this.defaultPrevented = true; },
+    stopPropagation() { this.propagationStopped = true; },
     ...extra,
   });
   const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -7837,9 +7839,13 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       });
       assert.equal(doc.listeners.get("keydown")?.size, 1);
 
-      // Extra modifiers do not match mod+k.
+      // Extra modifiers (including Ctrl+Meta+K) do not match mod+k.
       doc.dispatchEvent(mkKey("k", { [mod]: true, shiftKey: true }));
       doc.dispatchEvent(mkKey("k", { [mod]: true, altKey: true }));
+      const both = mkKey("k", { ctrlKey: true, metaKey: true });
+      doc.dispatchEvent(both);
+      assert.equal(both.defaultPrevented, false, "Ctrl+Meta+K must not preventDefault for mod+k");
+      assert.equal(both.propagationStopped, false, "Ctrl+Meta+K must not stopPropagation for mod+k");
       assert.equal(starts, 0);
 
       // mod+k works even while focused inside an <input>.
@@ -7991,6 +7997,193 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0);
       doc.dispatchEvent(mkKey("k", { metaKey: true }));
       assert.equal(starts, 0);
+    }
+
+    // 44g. Matching wake key calls stopPropagation() so existing window listeners see it once (on replay).
+    {
+      const doc = mkTarget();
+      const win = mkTarget();
+      const dispatchBubbling = (ev) => {
+        doc.dispatchEvent(ev);
+        if (!ev.propagationStopped) win.dispatchEvent(ev);
+      };
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+      const seen = [];
+      win.addEventListener("keydown", (e) => seen.push({ key: e.key, replayed: !!e.__bwReplayed }));
+
+      const root = mkRoot({ "data-bw-key": "mod+k" });
+      let resolveBoot;
+      scheduleBoot(root, () => new Promise((r) => { resolveBoot = r; }));
+
+      // Non-matching key still bubbles to window.
+      const other = mkKey("j", { metaKey: true });
+      dispatchBubbling(other);
+      assert.equal(other.propagationStopped, false);
+      assert.deepEqual(seen, [{ key: "j", replayed: false }]);
+      seen.length = 0;
+
+      // Matching key stops propagation before reaching window, then replays once on window.
+      const ev = mkKey("k", { metaKey: true });
+      dispatchBubbling(ev);
+      assert.equal(ev.defaultPrevented, true);
+      assert.equal(ev.propagationStopped, true);
+      assert.equal(seen.length, 0, "original keydown must not bubble to window");
+
+      root.setAttribute("data-bw-hydrated", "1");
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.deepEqual(seen, [{ key: "k", replayed: true }], "window listener must see shortcut once on replay");
+    }
+
+    // 44h. Detached island root is not strongly retained by the document keydown listener.
+    if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
+      const doc = mkTarget();
+      const win = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+      const attachAndDrop = (n) => {
+        const refs = [];
+        for (let i = 0; i < n; i++) {
+          const root = mkRoot({ "data-bw-key": "mod+k" });
+          scheduleBoot(root, () => Promise.resolve({}));
+          root.isConnected = false;
+          refs.push(new WeakRef(root));
+        }
+        return refs;
+      };
+      const refs = attachAndDrop(16);
+      assert.equal(doc.listeners.get("keydown")?.size, 16);
+      // Run GC inside fresh timer turns without calling deref() first (TC39 WeakRef kept-alive-during-job
+      // and JSC conservative stack scanning can pin a single slot in a large async module frame).
+      for (let i = 0; i < 4; i++) {
+        await new Promise((r) => setTimeout(() => { Bun.gc(true); r(); }, 10));
+      }
+      await flush();
+      const alive = refs.filter((wr) => wr.deref() !== undefined).length;
+      assert.ok(alive < refs.length, `detached roots must be garbage-collectable (alive=${alive}/${refs.length})`);
+      assert.equal(doc.listeners.get("keydown")?.size ?? 0, alive, "FinalizationRegistry must remove collected wake listeners");
+      if (alive > 0) {
+        doc.dispatchEvent(mkKey("k", { metaKey: true }));
+        assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0);
+      }
+    }
+
+    // 44i. data-bw-key preloads blood-net before mountIsland even when data-bw-feat omits "net".
+    {
+      const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      // BWOP v4 OPEN frame with CMD_SHORTCUTS (31): [{ id: "k:24", key: "k", flags: 8 | 16 }].
+      const strs = new TextEncoder().encode("k:24k");
+      const body = new Uint8Array([31, 1, 0, 0, 4, 4, 1, 8 | 16]);
+      const openFrame = new Uint8Array(24 + body.length + strs.length);
+      const dv = new DataView(openFrame.buffer);
+      dv.setUint32(0, 0x504f5742, true);
+      dv.setUint16(4, 4, true);
+      dv.setUint16(6, 1, true);
+      dv.setUint32(8, 1, true);
+      dv.setUint32(12, 1, true);
+      dv.setUint32(16, body.length, true);
+      dv.setUint32(20, strs.length, true);
+      openFrame.set(body, 24);
+      openFrame.set(strs, 24 + body.length);
+
+      const mkWasmExports = (events) => {
+        const memory = new WebAssembly.Memory({ initial: 2 });
+        let bump = 256;
+        return {
+          memory,
+          blood_alloc(cap) { const p = bump; bump += (cap + 15) & ~15; return p; },
+          blood_free() {},
+          bw_call(op, _h, _arg, _inPtr, _inLen, outPtr) {
+            if (op === 0) return 1n;
+            if (op === 3) {
+              new Uint8Array(memory.buffer, outPtr, openFrame.length).set(openFrame);
+              return BigInt(openFrame.length);
+            }
+            if (op === 2) events.push(op);
+            return 0n;
+          },
+        };
+      };
+
+      const origFetch = globalThis.fetch;
+      const origInst = WebAssembly.instantiate;
+      try {
+        // Fresh bundle instances so module-scoped netMod starts null in each case.
+        for (const [tag, extraAttrs, viaPointerFirst] of [
+          ["no-feat", {}, false],
+          ["motion-only", { "data-bw-feat": "motion" }, false],
+          ["pointer-first", {}, true],
+        ]) {
+          delete globalThis.document;
+          delete globalThis.window;
+          const fresh = await import(`./blood-boot-prod.min.js?wake-net=${tag}`);
+          const doc = mkTarget();
+          const win = mkTarget();
+          Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+          Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+          const events = [];
+          let releaseFetch;
+          globalThis.fetch = () => new Promise((resolve) => {
+            const resp = {
+              ok: true, status: 200, headers: { get: () => "" },
+              arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+            };
+            if (viaPointerFirst) releaseFetch = () => resolve(resp);
+            else resolve(resp);
+          });
+          WebAssembly.instantiate = async () => ({ exports: mkWasmExports(events) });
+
+          const root = mkRoot({
+            "data-bw-island": "search",
+            "data-bw-src": `/wake-${tag}.wasm`,
+            "data-bw-key": "mod+k",
+            ...extraAttrs,
+          });
+          fresh.scheduleBoot(root);
+          if (viaPointerFirst) {
+            root.dispatchEvent({ type: "pointerenter", target: root, bubbles: true });
+            doc.dispatchEvent(mkKey("k", { metaKey: true }));
+            releaseFetch();
+          } else {
+            doc.dispatchEvent(mkKey("k", { metaKey: true }));
+          }
+          for (let i = 0; i < 20 && root.getAttribute("data-bw-hydrated") !== "1"; i++) {
+            await flush();
+          }
+          await flush();
+          assert.equal(root.getAttribute("data-bw-hydrated"), "1", `${tag}: island must hydrate`);
+          assert.equal(events.length, 1, `${tag}: first mod+k must reach setShortcuts without data-bw-feat="net"`);
+        }
+
+        // Control: without data-bw-key or data-bw-feat, net is NOT preloaded before mountIsland returns.
+        {
+          delete globalThis.document;
+          delete globalThis.window;
+          const fresh = await import("./blood-boot-prod.min.js?wake-net=ctrl");
+          const doc = mkTarget();
+          const win = mkTarget();
+          Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+          Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+          globalThis.fetch = async () => ({
+            ok: true, status: 200, headers: { get: () => "" },
+            arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+          });
+          WebAssembly.instantiate = async () => ({ exports: mkWasmExports([]) });
+          const root = mkRoot({ "data-bw-island": "search", "data-bw-src": "/wake-ctrl.wasm" });
+          const h = await fresh.bootIsland(root);
+          assert.ok(h);
+          assert.equal(win.listeners.get("keydown")?.size ?? 0, 0, "control: net loads lazily without data-bw-key");
+          await flush();
+          h.unmount();
+        }
+      } finally {
+        globalThis.fetch = origFetch;
+        WebAssembly.instantiate = origInst;
+      }
     }
   } finally {
     restore("document", origDoc);

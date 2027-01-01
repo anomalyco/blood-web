@@ -37,7 +37,10 @@ export async function bootIsland(root) {
   root.__bwBooting = true;
   return (root.__bwBootP = (async () => {
     const props = hexToBytes(root.getAttribute("data-bw-props") || "");
-    const feat = root.getAttribute("data-bw-feat") || "";
+    let feat = root.getAttribute("data-bw-feat") || "";
+    if (BW_REPLAY && !feat.includes("net") && (root.getAttribute("data-bw-key") || "").trim()) {
+      feat = feat ? `${feat},net` : "net";
+    }
     try {
       const noStore = root.hasAttribute("data-bw-dev");
       let p = getRuntime(src, noStore);
@@ -200,6 +203,37 @@ function actionlessForm(root, ev) {
   return isNativeSubmit(form, ev.submitter) ? null : form;
 }
 
+let wakeFns;
+let wakeReg;
+function watchWakeKey(doc, root, fn) {
+  if (!wakeFns) {
+    wakeFns = new WeakMap();
+    wakeReg = typeof FinalizationRegistry === "function"
+      ? new FinalizationRegistry((off) => off())
+      : null;
+  }
+  const ref = new WeakRef(root);
+  let active = true;
+  const off = () => {
+    if (!active) return;
+    active = false;
+    doc.removeEventListener?.("keydown", onKey);
+    wakeReg?.unregister(ref);
+    const el = ref.deref();
+    if (el) wakeFns.delete(el);
+  };
+  const onKey = (ev) => {
+    const el = ref.deref();
+    const cb = el && el.isConnected !== false ? wakeFns.get(el) : null;
+    if (!cb) return off();
+    cb(ev);
+  };
+  wakeFns.set(root, fn);
+  wakeReg?.register(root, off, ref);
+  doc.addEventListener?.("keydown", onKey);
+  return off;
+}
+
 function scheduleBootReplay(root, mode, start) {
   const isInteract = mode === "interact";
   let started = false;
@@ -210,11 +244,9 @@ function scheduleBootReplay(root, mode, start) {
   let pendingSubmit = null;
   let pendingKey = null;
   const isHydrated = () => root.getAttribute?.("data-bw-hydrated") === "1";
-  let keySpecs = isInteract && typeof document !== "undefined" && !isHydrated()
+  const keySpecs = isInteract && typeof document !== "undefined" && !isHydrated()
     ? (root.getAttribute?.("data-bw-key") || "").trim() : "";
-  const removeKey = () => {
-    if (keySpecs) { keySpecs = ""; document.removeEventListener?.("keydown", onKey); }
-  };
+  let removeKey = () => {};
   const cleanup = () => {
     if (io) { io.disconnect(); io = null; }
     root.removeEventListener?.("submit", onSubmit);
@@ -349,7 +381,7 @@ function scheduleBootReplay(root, mode, start) {
     return begin();
   }
   const onKey = (ev) => {
-    if (root.isConnected === false || isHydrated()) return removeKey();
+    if (isHydrated()) return removeKey();
     if (!ev || ev.__bwReplayed || ev.defaultPrevented || ev.repeat || ev.isComposing) return;
     const k = ev.key?.toLowerCase?.();
     if (!k) return;
@@ -364,10 +396,11 @@ function scheduleBootReplay(root, mode, start) {
         m |= 1 << i;
       }
       return s === !!(m & 1) && a === !!(m & 4) &&
-        (m & 16 ? g || c : c === !!(m & 2) && g === !!(m & 8)) &&
+        (m & 16 ? g !== c : c === !!(m & 2) && g === !!(m & 8)) &&
         (m || !(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/i.test(t.tagName))));
     })) return;
     ev.preventDefault?.();
+    ev.stopPropagation?.();
     removeKey();
     pendingKey = { key: ev.key, code: ev.code || "", ctrlKey: c, metaKey: g, altKey: a, shiftKey: s };
     begin();
@@ -377,7 +410,7 @@ function scheduleBootReplay(root, mode, start) {
     root.addEventListener("focusin", onFocus, { passive: true });
     // Non-passive so an action-less island-owned <form> submit can call preventDefault() until hydrated.
     root.addEventListener("click", onClick);
-    if (keySpecs) document.addEventListener?.("keydown", onKey);
+    if (keySpecs) removeKey = watchWakeKey(document, root, onKey);
     return null;
   }
   return begin();
