@@ -41,6 +41,80 @@ priv fn push_asset_dedup(mut s: Site, logical: str, move bytes: Vec<u8>) -> str 
     ret_url
 }
 
+priv enum LogicalSlot {
+    Free
+    Same(str)
+    Conflict
+}
+
+priv fn check_logical_slot(assets: [AssetEntry], logical: str, hash: str, bytes: [u8]) -> LogicalSlot {
+    let out_rel = "assets/${hashed_filename(logical, hash)}"
+    let seen_conflict = false
+    for i in 0..assets.len() {
+        let a = assets[i]
+        if a.logical == logical {
+            if !a.is_runtime && a.out_rel == out_rel && a.bytes == bytes {
+                return .Same(a.url.clone())
+            }
+            seen_conflict = true
+        }
+    }
+    if seen_conflict { .Conflict } else { .Free }
+}
+
+/// Registers an island `.wasm` asset, deduplicating identical `(logical, bytes)` entries and
+/// avoiding duplicate `build-manifest.json` keys when a different asset already owns `logical`
+/// (falling back to `"${name}.wasm"` when it is a safe filename segment, then `<stem>-<n><ext>`).
+priv fn push_island_asset(mut s: Site, name: str, move bytes: Vec<u8>, logical: str) -> str {
+    let hash = content_hash(bytes)
+    let named = "${name}.wasm"
+    let preferred = if logical.is_empty() { named.clone() } else { logical.clone() }
+    let chosen = match check_logical_slot(s.assets, preferred, hash, bytes) {
+        .Same(url) => return url,
+        .Free => preferred,
+        .Conflict => {
+            let named_safe = is_safe_rel_segment(named)
+            let base = if named_safe { named.clone() } else { asset_leaf_name(preferred) }
+            let from_named: Option<str> = if named_safe && named != preferred {
+                match check_logical_slot(s.assets, named, hash, bytes) {
+                    .Same(url) => return url,
+                    .Free => .Some(named),
+                    .Conflict => .None,
+                }
+            } else {
+                .None
+            }
+            match from_named {
+                .Some(c) => c,
+                .None => {
+                    let (stem, ext) = leaf_stem_ext(base)
+                    let idx: u64 = 2u64
+                    loop {
+                        let cand = "${stem}-${idx}${ext}"
+                        match check_logical_slot(s.assets, cand, hash, bytes) {
+                            .Same(url) => return url,
+                            .Free => break cand,
+                            .Conflict => idx += 1u64,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let hashed = hashed_filename(chosen, hash)
+    let out_rel = "assets/${hashed}"
+    let url = join_base(s.base_path, "/${out_rel}")
+    let ret_url = url.clone()
+    s.assets.push(AssetEntry {
+        logical: move chosen,
+        out_rel: move out_rel,
+        url: move url,
+        bytes: move bytes,
+        is_runtime: false,
+    })
+    ret_url
+}
+
 priv fn resolve_tap_file(configured: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if configured.is_empty() { return "" }
     if std.sys.Fs.exists(configured)? { return configured.clone() }
