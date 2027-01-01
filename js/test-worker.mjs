@@ -745,6 +745,29 @@ async function runV2Suite(modPath) {
     const uuidOut = await oneCall(stepCall(7));
     assert.match(uuidOut, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 
+    // Non-2xx asset responses must not receive worker-supplied or default immutable Cache-Control.
+    await withV2(() => stepReply(2, (w) => w.str("/assets/missing.js").pairs([["x-a", "1"], ["Cache-Control", "public, max-age=31536000, immutable"]]).bool(true).bool(true)), {}, async (w) => {
+      const r404 = await w.fetch(new Request("https://example.test/assets/missing.js?v=2"), {
+        ASSETS: { async fetch() { return new Response("nope", { status: 404, headers: { "content-type": "text/plain" } }); } },
+      });
+      assert.equal(r404.status, 404);
+      assert.equal(r404.headers.get("cache-control"), null);
+      assert.equal(r404.headers.get("x-a"), "1");
+      assert.equal(r404.headers.get("x-robots-tag"), "noindex, nofollow");
+
+      const r404Keep = await w.fetch(new Request("https://example.test/assets/missing.js"), {
+        ASSETS: { async fetch() { return new Response("nope", { status: 404, headers: { "cache-control": "no-store" } }); } },
+      });
+      assert.equal(r404Keep.headers.get("cache-control"), "no-store");
+
+      // 304 revalidation keeps the worker-supplied Cache-Control (RFC 9110 §15.4.5 / RFC 9111 §3.2).
+      const r304 = await w.fetch(new Request("https://example.test/assets/missing.js"), {
+        ASSETS: { async fetch() { return new Response(null, { status: 304, headers: { "cache-control": "public, max-age=0" } }); } },
+      });
+      assert.equal(r304.status, 304);
+      assert.equal(r304.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    });
+
     // Asset with path_override + immutable + noindex.
     let assetUrl = "";
     await withV2(() => stepReply(2, (w) => w.str("/assets/app.js").pairs([["x-a", "1"]]).bool(true).bool(true)), {}, async (w) => {
