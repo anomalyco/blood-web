@@ -239,22 +239,24 @@ pub fn Site.add_css_bundle(mut s: Site, logical: str, src_paths: [str]) -> str n
 /// Registers an in-memory `.wasm` bundle for island `name` (the `data-bw-island` name passed to
 /// `web.App.new`) and returns its public content-hashed URL (including `base_path`).
 /// Pass `logical` when several islands share one `.wasm` file (e.g. `"islands.wasm"`) so the
-/// identical `(logical, content hash)` asset is emitted once; defaults to `"${name}.wasm"`.
+/// identical `(logical, bytes)` asset is emitted once; defaults to `"${name}.wasm"`. When a
+/// different asset already uses `logical`, falls back to `"${name}.wasm"` (or `<stem>-<n><ext>`)
+/// so `build-manifest.json` keys stay unique.
 pub fn Site.add_island_bytes(
     mut s: Site,
     name: str,
     move bytes: Vec<u8>,
     logical: str = "",
 ) -> str {
-    let eff_logical = if logical.is_empty() { "${name}.wasm" } else { logical.clone() }
-    let url = push_asset_dedup(mut s, eff_logical, move bytes)
+    let url = push_island_asset(mut s, name, move bytes, logical)
     s.islands.insert(name.clone(), url.clone())
     url
 }
 
 /// Reads `wasm_path`, registers it as a content-hashed asset (deduplicated by file leaf name and
-/// content hash so multiple islands sharing one `.wasm` emit it once), binds island `name` to its
-/// public URL for `v.mount(app)` without `src:`, and returns that URL (including `base_path`).
+/// bytes so multiple islands sharing one `.wasm` emit it once; distinct files sharing a leaf name
+/// fall back to `"${name}.wasm"` or `<stem>-<n><ext>`), binds island `name` to its public URL for
+/// `v.mount(app)` without `src:`, and returns that URL (including `base_path`).
 pub fn Site.add_island(
     mut s: Site,
     name: str,
@@ -399,23 +401,30 @@ pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.Io
     let flavor = std.path.host_flavor()
     let out_dir = validate_site(s, flavor)?
 
-    let (rep, external_manifest) = if s.clean {
-        let _ = check_existing_clean_target(out_dir)?
-        ensure_parent(flavor, out_dir)?
-        let (stage_dir, old_dir) = pick_stage_paths(flavor, out_dir)?
-        let built = try {
-            write_site_into(mut s, flavor, stage_dir, out_dir, true)?
-        } catch {
-            e => {
-                remove_tree_quiet(stage_dir)
-                fail e
+    // Keep assets appended during a build (auto-discovered `islands_dir` bundles and emitted
+    // runtime chunks) local to this call so repeated `Site.build()` calls stay idempotent.
+    let base_assets_len = s.assets.len()
+    let built_res: Result<(Report, str), std.sys.IoError> = try {
+        if s.clean {
+            let _ = check_existing_clean_target(out_dir)?
+            ensure_parent(flavor, out_dir)?
+            let (stage_dir, old_dir) = pick_stage_paths(flavor, out_dir)?
+            let built = try {
+                write_site_into(mut s, flavor, stage_dir, out_dir, true)?
+            } catch {
+                e => {
+                    remove_tree_quiet(stage_dir)
+                    fail e
+                }
             }
+            swap_staged_dir(stage_dir, old_dir, out_dir)?
+            built
+        } else {
+            write_site_into(mut s, flavor, out_dir, out_dir, false)?
         }
-        swap_staged_dir(stage_dir, old_dir, out_dir)?
-        built
-    } else {
-        write_site_into(mut s, flavor, out_dir, out_dir, false)?
     }
+    s.assets.truncate(base_assets_len)
+    let (rep, external_manifest) = built_res?
 
     if !external_manifest.is_empty() {
         ensure_parent(flavor, s.manifest_path)?

@@ -63,6 +63,46 @@ priv fn is_safe_island_name(name: str) -> bool {
     is_safe_rel_segment(name)
 }
 
+/// Decodes the basic HTML attribute character references (`&amp;`, `&quot;`, `&#39;`, `&apos;`,
+/// `&lt;`, `&gt;`) in a single pass so escaped `data-bw-island` values match registered names.
+priv fn decode_html_attr(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == '&' {
+            if css_at(raw, i, "&amp;") {
+                out.push_byte('&')
+                i += 5u64
+            } else if css_at(raw, i, "&quot;") {
+                out.push_byte('"')
+                i += 6u64
+            } else if css_at(raw, i, "&#39;") {
+                out.push_byte('\'')
+                i += 5u64
+            } else if css_at(raw, i, "&apos;") {
+                out.push_byte('\'')
+                i += 6u64
+            } else if css_at(raw, i, "&lt;") {
+                out.push_byte('<')
+                i += 4u64
+            } else if css_at(raw, i, "&gt;") {
+                out.push_byte('>')
+                i += 4u64
+            } else {
+                out.push_byte('&')
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Parses a single opening tag `html[at..end]` (ending in `>`) and returns an `IslandSlot` when it
 /// has `data-bw-island` and no `data-bw-src`.
 priv fn parse_island_slot(html: str, at: u64, end: u64) -> Option<IslandSlot> {
@@ -111,7 +151,7 @@ priv fn parse_island_slot(html: str, at: u64, end: u64) -> Option<IslandSlot> {
             if web.eq_ci(aname, "data-bw-src") {
                 has_src = true
             } else if web.eq_ci(aname, "data-bw-island") && island_name.is_none() {
-                island_name = .Some(move val)
+                island_name = .Some(decode_html_attr(val))
             }
         }
     }

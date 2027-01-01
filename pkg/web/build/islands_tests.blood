@@ -128,6 +128,11 @@ test "Site.islands_dir auto-discovers <name>.wasm, honors add_island, and reject
             v.div { v => v.attr("data-bw-island", "a..b") }
             v.div { v => v.attr("data-bw-island", "a\\b") }
             v.div { v => v.attr("data-bw-island", "CON") }
+            v.div { v => v.attr("data-bw-island", "nul.bar") }
+            v.div { v => v.attr("data-bw-island", "COM1") }
+            v.div { v => v.attr("data-bw-island", "lpt9") }
+            v.div { v => v.attr("data-bw-island", ".") }
+            v.div { v => v.attr("data-bw-island", "foo.") }
             v.div { v => v.attr("data-bw-island", "") }
         }
 
@@ -137,7 +142,7 @@ test "Site.islands_dir auto-discovers <name>.wasm, honors add_island, and reject
         assert rep.pages[0u64].wasm.raw == 20u64
         assert rep.pages[1u64].wasm.raw == 12u64
         assert rep.pages[2u64].wasm.raw == 0u64
-        assert rep.warnings.len() == 7u64
+        assert rep.warnings.len() == 12u64
         for i in 0..rep.warnings.len() {
             assert rep.warnings[i].contains("/bad: ")
             assert rep.warnings[i].contains("not a safe island name")
@@ -251,5 +256,168 @@ test "unresolved island warns when resolution is configured and stays silent oth
         }
         let ru = unconfigured.build()?
         assert ru.warnings.is_empty()
+    }
+}
+
+priv fn count_substr(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() || haystack.len() < needle.len() { return 0u64 }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + needle.len() <= haystack.len() {
+        if css_at(haystack, i, needle) {
+            count += 1u64
+            i += needle.len()
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+test "data-bw-island decodes basic HTML attribute character references before matching" {
+    provide { std.sys.MemFs } {
+        let site = Site.new("dist")
+        site.islands_dir = "wasm"
+        let amp_url = site.add_island_bytes("a&b", std.bytes.of_str("AMP"), "amp.wasm")
+        let quot_url = site.add_island_bytes("a\"b", std.bytes.of_str("QUOT"), "quot.wasm")
+        let apos_url = site.add_island_bytes("a'b", std.bytes.of_str("APOS"), "apos.wasm")
+        let lt_url = site.add_island_bytes("a<b", std.bytes.of_str("LT"), "lt.wasm")
+        let gt_url = site.add_island_bytes("a>b", std.bytes.of_str("GT"), "gt.wasm")
+        let dbl_url = site.add_island_bytes("x&lt;y", std.bytes.of_str("DBL"), "dbl.wasm")
+
+        site.add_page("/", web.Head { title: "Entities" }) { v =>
+            v.mount(stub_app("a&b"))
+            v.mount(stub_app("a\"b"))
+            v.mount(stub_app("a'b"))
+            v.mount(stub_app("a<b"))
+            v.mount(stub_app("a>b"))
+        }
+        site.add_html(
+            "/raw",
+            "<html><head></head><body><div data-bw-island=\"a&apos;b\"></div><div data-bw-island=\"x&amp;lt;y\"></div><div data-bw-island=\"u&amp;v\"></div></body></html>",
+        )
+
+        let rep = site.build()?
+        assert rep.warnings.len() == 1u64
+        assert rep.warnings[0u64].contains("/raw: ")
+        assert rep.warnings[0u64].contains("u&v")
+        assert rep.warnings[0u64].contains("not a safe island name")
+
+        let home = std.sys.Fs.read_text("dist/index.html")?
+        assert home.contains("data-bw-src=\"${amp_url}\"")
+        assert home.contains("data-bw-src=\"${quot_url}\"")
+        assert home.contains("data-bw-src=\"${apos_url}\"")
+        assert home.contains("data-bw-src=\"${lt_url}\"")
+        assert home.contains("data-bw-src=\"${gt_url}\"")
+
+        let raw = std.sys.Fs.read_text("dist/raw/index.html")?
+        assert raw.contains("<div data-bw-island=\"a&apos;b\" data-bw-src=\"${apos_url}\"></div>")
+        assert raw.contains("<div data-bw-island=\"x&amp;lt;y\" data-bw-src=\"${dbl_url}\"></div>")
+        assert raw.contains("<div data-bw-island=\"u&amp;v\"></div>")
+    }
+}
+
+test "repeated Site.build keeps islands_dir discovery and rewritten HTML local to each call" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("wasm")?
+        std.sys.write_text("wasm/counter.wasm", "V1")?
+
+        let site = Site.new("dist")
+        site.islands_dir = "wasm"
+        site.add_page("/", web.Head { title: "Rebuild" }) { v =>
+            v.mount(stub_app("counter"))
+        }
+
+        let r1 = site.build()?
+        assert r1.warnings.is_empty()
+        assert r1.wasm.raw == 2u64
+        let h1 = content_hash(std.bytes.of_str("V1"))
+        let url1 = "/assets/counter.${h1}.wasm"
+        let html1 = std.sys.Fs.read_text("dist/index.html")?
+        assert html1.contains("data-bw-src=\"${url1}\"")
+        assert std.sys.Fs.exists("dist${url1}")?
+
+        // Update the discovered .wasm and rebuild the same Site instance.
+        std.sys.write_text("wasm/counter.wasm", "VERSION_TWO")?
+        let r2 = site.build()?
+        assert r2.warnings.is_empty()
+        assert r2.wasm.raw == 11u64
+        assert r2.pages[0u64].wasm.raw == 11u64
+        assert r2.assets_written == r1.assets_written
+        let h2 = content_hash(std.bytes.of_str("VERSION_TWO"))
+        let url2 = "/assets/counter.${h2}.wasm"
+        assert url1 != url2
+        let html2 = std.sys.Fs.read_text("dist/index.html")?
+        assert html2.contains("data-bw-src=\"${url2}\"")
+        assert !html2.contains(url1)
+        assert std.sys.Fs.exists("dist${url2}")?
+        assert !std.sys.Fs.exists("dist${url1}")?
+        let man2 = std.sys.Fs.read_text("dist/build-manifest.json")?
+        assert count_substr(man2, "\"counter.wasm\":") == 1u64
+        assert count_substr(man2, "\"blood-boot.js\":") == 1u64
+        assert man2.contains("\"counter.wasm\": \"${url2}\"")
+
+        // Removing the discovered .wasm is also reflected on the next build (no stale cached URL).
+        std.sys.Fs.remove("wasm/counter.wasm")?
+        let r3 = site.build()?
+        assert r3.wasm.raw == 0u64
+        assert r3.warnings.len() == 1u64
+        assert r3.warnings[0u64].contains("counter")
+        let html3 = std.sys.Fs.read_text("dist/index.html")?
+        assert !html3.contains("data-bw-src=")
+    }
+}
+
+test "add_island disambiguates distinct .wasm files sharing a leaf name while deduplicating identical bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("a")?
+        std.sys.Fs.make_dir_all("b")?
+        std.sys.Fs.make_dir_all("c")?
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.Fs.make_dir_all("e")?
+        std.sys.write_text("a/index.wasm", "ALPHA")?
+        std.sys.write_text("b/index.wasm", "BETA")?
+        std.sys.write_text("c/index.wasm", "ALPHA")?
+        std.sys.write_text("d/index.wasm", "DELTA")?
+        std.sys.write_text("e/index.wasm", "EPSILON")?
+
+        let site = Site.new("dist")
+        let taken_delta = site.add_asset_bytes("delta.wasm", std.bytes.of_str("EXISTING"))
+        let alpha_url = site.add_island("alpha", "a/index.wasm")?
+        let beta_url = site.add_island("beta", "b/index.wasm")?
+        let alpha_dup_url = site.add_island("alpha_dup", "c/index.wasm")?
+        let delta_url = site.add_island("delta", "d/index.wasm")?
+        let unsafe_url = site.add_island("x<y", "e/index.wasm")?
+
+        assert alpha_url.starts_with("/assets/index.")
+        assert alpha_dup_url == alpha_url
+        assert beta_url.starts_with("/assets/beta.")
+        assert delta_url.starts_with("/assets/delta-2.")
+        assert unsafe_url.starts_with("/assets/index-2.")
+
+        site.add_page("/", web.Head { title: "Collide" }) { v =>
+            v.mount(stub_app("alpha"))
+            v.mount(stub_app("beta"))
+            v.mount(stub_app("alpha_dup"))
+            v.mount(stub_app("delta"))
+            v.mount(stub_app("x<y"))
+        }
+
+        let rep = site.build()?
+        assert rep.warnings.is_empty()
+        // EXISTING (8) + ALPHA (5) + BETA (4) + DELTA (5) + EPSILON (7) = 29B.
+        assert rep.wasm.raw == 29u64
+
+        let man = std.sys.Fs.read_text("dist/build-manifest.json")?
+        assert count_substr(man, "\"index.wasm\":") == 1u64
+        assert count_substr(man, "\"beta.wasm\":") == 1u64
+        assert count_substr(man, "\"delta.wasm\":") == 1u64
+        assert count_substr(man, "\"delta-2.wasm\":") == 1u64
+        assert count_substr(man, "\"index-2.wasm\":") == 1u64
+        assert man.contains("\"index.wasm\": \"${alpha_url}\"")
+        assert man.contains("\"beta.wasm\": \"${beta_url}\"")
+        assert man.contains("\"delta.wasm\": \"${taken_delta}\"")
+        assert man.contains("\"delta-2.wasm\": \"${delta_url}\"")
+        assert man.contains("\"index-2.wasm\": \"${unsafe_url}\"")
     }
 }

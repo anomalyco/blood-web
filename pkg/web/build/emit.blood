@@ -174,9 +174,13 @@ priv fn resolve_island_url(
     flavor: std.path.PathFlavor,
     route: str,
     name: str,
+    mut discovered: std.Map<str, str>,
     mut warnings: Vec<str>,
 ) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     if s.islands.get_cloned_str(name) is .Some(url) {
+        return .Some(url)
+    }
+    if discovered.get_cloned_str(name) is .Some(url) {
         return .Some(url)
     }
     if !s.islands_dir.is_empty() {
@@ -189,39 +193,52 @@ priv fn resolve_island_url(
         let path = std.path.join_in(flavor, dir, file)
         if std.sys.Fs.exists(path)? {
             let bytes = std.sys.Fs.read(path)?
-            return .Some(s.add_island_bytes(name, move bytes, file))
+            let url = push_island_asset(mut s, name, move bytes, file)
+            discovered.insert(name.clone(), url.clone())
+            return .Some(url)
         }
     }
     warnings.push("${route}: island \"${name}\" has no data-bw-src and no matching .wasm was registered")
     .None
 }
 
-/// Fills in missing `data-bw-src` attributes on Tier 2 pages when `Site.add_island*` or
-/// `Site.islands_dir` is configured. Leaves pages untouched (and emits no warnings) when neither
-/// is configured, preserving callers that manage `data-bw-src` externally or omit it in tests.
+/// Computes per-page HTML with missing `data-bw-src` attributes filled in when `Site.add_island*`
+/// or `Site.islands_dir` is configured, without mutating `s.pages` or `s.islands` so repeated
+/// `Site.build()` calls re-discover updated `.wasm` files. Returns an empty `Vec` (and emits no
+/// warnings) when neither is configured.
 priv fn resolve_page_islands(
     mut s: Site,
     flavor: std.path.PathFlavor,
     mut warnings: Vec<str>,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if s.islands.is_empty() && s.islands_dir.is_empty() { return }
+) -> Vec<Option<str>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.islands.is_empty() && s.islands_dir.is_empty() { return [] }
+    let discovered: std.Map<str, str> = std.Map.new()
+    let out: Vec<Option<str>> = Vec.with_capacity(s.pages.len())
     for i in 0..s.pages.len() {
-        if s.pages[i].island_count == 0u64 { continue }
+        if s.pages[i].island_count == 0u64 {
+            out.push(.None)
+            continue
+        }
         let slots = scan_island_slots(s.pages[i].html)
-        if slots.is_empty() { continue }
+        if slots.is_empty() {
+            out.push(.None)
+            continue
+        }
         let route = s.pages[i].route.clone()
         let edits: Vec<(u64, str)> = []
         for j in 0..slots.len() {
             let slot = slots[j]
-            if resolve_island_url(mut s, flavor, route, slot.name, mut warnings)? is .Some(url) {
+            if resolve_island_url(mut s, flavor, route, slot.name, mut discovered, mut warnings)? is .Some(url) {
                 edits.push((slot.insert_at, move url))
             }
         }
-        if !edits.is_empty() {
-            let next = inject_island_srcs(s.pages[i].html, edits)
-            s.pages[i].html = move next
+        if edits.is_empty() {
+            out.push(.None)
+        } else {
+            out.push(.Some(inject_island_srcs(s.pages[i].html, edits)))
         }
     }
+    out
 }
 
 priv fn write_site_into(
@@ -250,7 +267,7 @@ priv fn write_site_into(
 
     // Resolve `data-bw-island` tags missing `data-bw-src` before tracking/writing assets so
     // bundles auto-discovered from `islands_dir` are hashed, emitted, and counted in `Report.wasm`.
-    resolve_page_islands(mut s, flavor, mut warnings)?
+    let page_htmls = resolve_page_islands(mut s, flavor, mut warnings)?
 
     let (user_js_total, wasm_total) = collect_tracked_user_files(s, mut tracked)
 
@@ -308,7 +325,15 @@ priv fn write_site_into(
             .None => "",
         }
         let scripts = PageScripts { include_tap, boot_src: page_boot }
-        let html = inject_head_assets(p.html, page_preloads[i], scripts, rt.tap_url)
+        let src_html = if i < page_htmls.len() {
+            match page_htmls[i] {
+                .Some(rewritten) => rewritten,
+                .None => p.html,
+            }
+        } else {
+            p.html
+        }
+        let html = inject_head_assets(src_html, page_preloads[i], scripts, rt.tap_url)
         let html_bytes = html.len()
         let dst = join_host_rel(flavor, write_dir, p.out_rel)
         ensure_parent(flavor, dst)?
