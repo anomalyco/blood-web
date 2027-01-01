@@ -321,10 +321,10 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
     out.build()?.format_table()
 }
 
-/// The search island. `.Idle`, because an island has to be awake to hear Cmd+K.
+/// The search island. `.Interact` with `wake_key` fetches no Wasm until opened or Cmd/Ctrl+K.
 priv fn draw_search(site: web.docs.Site, mut v: web.View<()>) {
     let src = site.asset("search")
-    v.mount(web.docs.search.app(site.asset("index")), src: src, boot: .Idle)
+    v.mount(web.docs.search.app(site.asset("index")), src: src, boot: .Interact, wake_key: "mod+k")
 }
 
 pub fn main() -> u8 {

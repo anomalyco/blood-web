@@ -37,7 +37,10 @@ export async function bootIsland(root) {
   root.__bwBooting = true;
   return (root.__bwBootP = (async () => {
     const props = hexToBytes(root.getAttribute("data-bw-props") || "");
-    const feat = root.getAttribute("data-bw-feat") || "";
+    let feat = root.getAttribute("data-bw-feat") || "";
+    if (BW_REPLAY && !feat.includes("net") && (root.getAttribute("data-bw-key") || "").trim()) {
+      feat = feat ? `${feat},net` : "net";
+    }
     try {
       const noStore = root.hasAttribute("data-bw-dev");
       let p = getRuntime(src, noStore);
@@ -155,7 +158,7 @@ function classifyClick(root, ev) {
 
 function makeReplayEvent(type, init) {
   let ev;
-  const cancelable = type === "click" || type === "submit";
+  const cancelable = type !== "focusin";
   if (type === "click" && typeof MouseEvent === "function") {
     ev = new MouseEvent("click", {
       bubbles: true, cancelable: true,
@@ -168,6 +171,8 @@ function makeReplayEvent(type, init) {
       ev = new Event("submit", { bubbles: true, cancelable: true });
       if (init?.submitter) ev.submitter = init.submitter;
     }
+  } else if (type === "keydown" && typeof KeyboardEvent === "function") {
+    ev = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
   } else if (type === "focusin" && typeof FocusEvent === "function") {
     ev = new FocusEvent("focusin", { bubbles: true, cancelable: false });
   } else if (typeof Event === "function") {
@@ -178,6 +183,8 @@ function makeReplayEvent(type, init) {
       ev.clientY = init.clientY;
     } else if (type === "submit" && init?.submitter) {
       ev.submitter = init.submitter;
+    } else if (type === "keydown") {
+      Object.assign(ev, init);
     }
   } else {
     ev = { type, bubbles: true, cancelable, ...init };
@@ -185,6 +192,7 @@ function makeReplayEvent(type, init) {
   ev.__bwReplayed = true;
   return ev;
 }
+
 
 function actionlessForm(root, ev) {
   if (!ev || ev.__bwReplayed || ev.defaultPrevented) return null;
@@ -195,6 +203,37 @@ function actionlessForm(root, ev) {
   return isNativeSubmit(form, ev.submitter) ? null : form;
 }
 
+let wakeFns;
+let wakeReg;
+function watchWakeKey(doc, root, fn) {
+  if (!wakeFns) {
+    wakeFns = new WeakMap();
+    wakeReg = typeof FinalizationRegistry === "function"
+      ? new FinalizationRegistry((off) => off())
+      : null;
+  }
+  const ref = new WeakRef(root);
+  let active = true;
+  const off = () => {
+    if (!active) return;
+    active = false;
+    doc.removeEventListener?.("keydown", onKey);
+    wakeReg?.unregister(ref);
+    const el = ref.deref();
+    if (el) wakeFns.delete(el);
+  };
+  const onKey = (ev) => {
+    const el = ref.deref();
+    const cb = el && el.isConnected !== false ? wakeFns.get(el) : null;
+    if (!cb) return off();
+    cb(ev);
+  };
+  wakeFns.set(root, fn);
+  wakeReg?.register(root, off, ref);
+  doc.addEventListener?.("keydown", onKey);
+  return off;
+}
+
 function scheduleBootReplay(root, mode, start) {
   const isInteract = mode === "interact";
   let started = false;
@@ -203,7 +242,11 @@ function scheduleBootReplay(root, mode, start) {
   let pendingClick = null;
   let pendingFocus = null;
   let pendingSubmit = null;
+  let pendingKey = null;
   const isHydrated = () => root.getAttribute?.("data-bw-hydrated") === "1";
+  const keySpecs = isInteract && typeof document !== "undefined" && !isHydrated()
+    ? (root.getAttribute?.("data-bw-key") || "").trim() : "";
+  let removeKey = () => {};
   const cleanup = () => {
     if (io) { io.disconnect(); io = null; }
     root.removeEventListener?.("submit", onSubmit);
@@ -211,17 +254,20 @@ function scheduleBootReplay(root, mode, start) {
       root.removeEventListener("pointerenter", onPointer);
       root.removeEventListener("focusin", onFocus);
       root.removeEventListener("click", onClick);
+      removeKey();
     }
   };
   const clearPending = () => {
     pendingClick = null;
     pendingFocus = null;
     pendingSubmit = null;
+    pendingKey = null;
   };
   const replay = (handle) => {
     const fc = pendingFocus;
     const ck = pendingClick;
     const sb = pendingSubmit;
+    const ky = pendingKey;
     clearPending();
     cleanup();
     if (handle === null || handle === false) return;
@@ -250,6 +296,7 @@ function scheduleBootReplay(root, mode, start) {
         }));
       }
     }
+    if (ky && typeof window !== "undefined") window.dispatchEvent?.(makeReplayEvent("keydown", ky));
   };
   const begin = () => {
     if (started) return bootP;
@@ -333,11 +380,37 @@ function scheduleBootReplay(root, mode, start) {
     }
     return begin();
   }
+  const onKey = (ev) => {
+    if (isHydrated()) return removeKey();
+    if (!ev || ev.__bwReplayed || ev.defaultPrevented || ev.repeat || ev.isComposing) return;
+    const k = ev.key?.toLowerCase?.();
+    if (!k) return;
+    const s = !!ev.shiftKey, c = !!ev.ctrlKey, a = !!ev.altKey, g = !!ev.metaKey, t = ev.target;
+    if (!keySpecs.split(",").some((raw) => {
+      const ps = raw.trim().toLowerCase().split("+");
+      if (ps.pop() !== k) return false;
+      let m = 0;
+      for (const p of ps) {
+        const i = ["shift", "ctrl", "alt", "meta", "mod"].indexOf(p);
+        if (i < 0) return false;
+        m |= 1 << i;
+      }
+      return s === !!(m & 1) && a === !!(m & 4) &&
+        (m & 16 ? g !== c : c === !!(m & 2) && g === !!(m & 8)) &&
+        (m || !(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/i.test(t.tagName))));
+    })) return;
+    ev.preventDefault?.();
+    ev.stopPropagation?.();
+    removeKey();
+    pendingKey = { key: ev.key, code: ev.code || "", ctrlKey: c, metaKey: g, altKey: a, shiftKey: s };
+    begin();
+  };
   if (isInteract) {
     root.addEventListener("pointerenter", onPointer, { once: true, passive: true });
     root.addEventListener("focusin", onFocus, { passive: true });
     // Non-passive so an action-less island-owned <form> submit can call preventDefault() until hydrated.
     root.addEventListener("click", onClick);
+    if (keySpecs) removeKey = watchWakeKey(document, root, onKey);
     return null;
   }
   return begin();

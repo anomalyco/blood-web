@@ -76,7 +76,7 @@ async function buildOne(entry, outfile, keepLazy = false, flags = undefined, boo
   if (!keepLazy && flags?.BW_EXT === false && (code.includes("blood-motion") || code.includes("blood-net") || code.includes("blood-host"))) {
     throw new Error(`${outfile}: unexpected lazy motion/net/host import retained`);
   }
-  if (bootFlags?.BW_REPLAY === false && code.includes("__bwReplayed")) {
+  if (bootFlags?.BW_REPLAY === false && (code.includes("__bwReplayed") || code.includes("data-bw-key"))) {
     throw new Error(`${outfile}: unexpected interact replay helper retained`);
   }
   if (!code.endsWith("\n")) code += "\n";

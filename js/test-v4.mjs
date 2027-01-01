@@ -1705,7 +1705,8 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   assert.equal(prodCode.includes("./blood-motion.min.js"), true);
   assert.equal(prodCode.includes("./blood-net.min.js"), true);
   assert.equal(prodCode.includes("__bwReplayed"), true, "prod bundle must keep interact replay");
-  for (const tok of ["blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet", "__bwReplayed"]) {
+  assert.equal(prodCode.includes("data-bw-key"), true, "prod bundle must keep data-bw-key wake");
+  for (const tok of ["blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet", "__bwReplayed", "data-bw-key"]) {
     assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
   }
 
@@ -7727,4 +7728,468 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
   }
 }
 
-console.log("ok: test-v4.mjs (43/43 groups passed)");
+// 44. blood-boot: data-bw-key lazy shortcut-wake for .Interact islands (BW_REPLAY only).
+{
+  const { scheduleBoot } = await import("./blood-boot.js");
+  const { createNet } = await import("./blood-net.js");
+  const pure = await import("./blood-boot-slots-pure.min.js");
+
+  const mkTarget = () => {
+    const listeners = new Map();
+    return {
+      listeners,
+      addEventListener(type, fn) {
+        let s = listeners.get(type);
+        if (!s) { s = new Set(); listeners.set(type, s); }
+        s.add(fn);
+      },
+      removeEventListener(type, fn) {
+        const s = listeners.get(type);
+        if (s) { s.delete(fn); if (!s.size) listeners.delete(type); }
+      },
+      dispatchEvent(ev) {
+        const s = listeners.get(ev.type);
+        if (s) for (const fn of [...s]) fn(ev);
+        return !ev.defaultPrevented;
+      },
+    };
+  };
+  const mkRoot = (attrs = {}) => {
+    const t = mkTarget();
+    const map = new Map(Object.entries({ "data-bw-boot": "interact", ...attrs }));
+    return Object.assign(t, {
+      tagName: "DIV",
+      childNodes: [],
+      parentNode: null,
+      isConnected: true,
+      getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+      hasAttribute: (k) => map.has(k),
+      setAttribute: (k, v) => map.set(k, String(v)),
+      removeAttribute: (k) => map.delete(k),
+    });
+  };
+  const mkKey = (key, extra = {}) => ({
+    type: "keydown",
+    key,
+    code: extra.code ?? (key.length === 1 ? `Key${key.toUpperCase()}` : key),
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    repeat: false,
+    isComposing: false,
+    defaultPrevented: false,
+    propagationStopped: false,
+    target: { nodeType: 1, tagName: "BODY" },
+    preventDefault() { this.defaultPrevented = true; },
+    stopPropagation() { this.propagationStopped = true; },
+    ...extra,
+  });
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  const origDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const origWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const origKb = Object.getOwnPropertyDescriptor(globalThis, "KeyboardEvent");
+  const restore = (k, d) => {
+    if (d) Object.defineProperty(globalThis, k, d);
+    else delete globalThis[k];
+  };
+
+  class FakeKeyboardEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.bubbles = !!init.bubbles;
+      this.cancelable = !!init.cancelable;
+      this.key = init.key ?? "";
+      this.code = init.code ?? "";
+      this.ctrlKey = !!init.ctrlKey;
+      this.metaKey = !!init.metaKey;
+      this.altKey = !!init.altKey;
+      this.shiftKey = !!init.shiftKey;
+      this.defaultPrevented = false;
+    }
+    preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+  }
+
+  try {
+    Object.defineProperty(globalThis, "KeyboardEvent", { value: FakeKeyboardEvent, configurable: true, writable: true });
+
+    // 44a. mod+k (metaKey and ctrlKey) wakes, calls preventDefault, removes listener, and replays on window into blood-net setShortcuts.
+    for (const mod of ["metaKey", "ctrlKey"]) {
+      const doc = mkTarget();
+      const win = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+      const root = mkRoot({ "data-bw-key": "mod+k" });
+      const fired = [];
+      const replayed = [];
+      win.addEventListener("keydown", (e) => replayed.push(e));
+      const net = createNet({
+        root,
+        isCurrentGen: () => true,
+        sendShortcut: (id, e) => fired.push({ id, key: e.key, meta: e.metaKey, ctrl: e.ctrlKey }),
+      }, () => {});
+
+      let resolveBoot;
+      let starts = 0;
+      scheduleBoot(root, () => {
+        starts++;
+        return new Promise((r) => { resolveBoot = r; });
+      });
+      assert.equal(doc.listeners.get("keydown")?.size, 1);
+
+      // Extra modifiers (including Ctrl+Meta+K) do not match mod+k.
+      doc.dispatchEvent(mkKey("k", { [mod]: true, shiftKey: true }));
+      doc.dispatchEvent(mkKey("k", { [mod]: true, altKey: true }));
+      const both = mkKey("k", { ctrlKey: true, metaKey: true });
+      doc.dispatchEvent(both);
+      assert.equal(both.defaultPrevented, false, "Ctrl+Meta+K must not preventDefault for mod+k");
+      assert.equal(both.propagationStopped, false, "Ctrl+Meta+K must not stopPropagation for mod+k");
+      assert.equal(starts, 0);
+
+      // mod+k works even while focused inside an <input>.
+      const ev = mkKey("k", { [mod]: true, code: "KeyK", target: { nodeType: 1, tagName: "INPUT" } });
+      doc.dispatchEvent(ev);
+      assert.equal(ev.defaultPrevented, true, "wake key must preventDefault");
+      assert.equal(starts, 1, "wake key must trigger boot");
+      assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0, "listener removed immediately on match");
+      assert.equal(replayed.length, 0, "not replayed before hydration");
+
+      // Simulate mountIsland registering sub.shortcut synchronously (data-bw-feat="net" preloaded).
+      // flags: 8 = meta, 2 = ctrl, 16 = preventDefault, ignore_inputs: false (no 32).
+      net.setShortcuts([
+        { id: "k:24", key: "k", flags: 8 | 16 },
+        { id: "k:18", key: "k", flags: 2 | 16 },
+      ], 1);
+      root.setAttribute("data-bw-hydrated", "1");
+      resolveBoot({ unmount() {} });
+      await flush();
+
+      assert.equal(replayed.length, 1);
+      assert.equal(replayed[0] instanceof FakeKeyboardEvent, true);
+      assert.equal(replayed[0].bubbles, true);
+      assert.equal(replayed[0].cancelable, true);
+      assert.equal(replayed[0].code, "KeyK");
+      assert.equal(replayed[0].__bwReplayed, true);
+      assert.equal(fired.length, 1, "blood-net shortcut listener must receive synthetic replay");
+      assert.equal(fired[0].id, mod === "metaKey" ? "k:24" : "k:18");
+      net.setShortcuts([], 1);
+    }
+
+    // 44b. Bare "/" and comma-separated specs; ignored in editable elements and with modifiers.
+    {
+      const doc = mkTarget();
+      const win = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+      const root = mkRoot({ "data-bw-key": " Mod+K , / " });
+      let starts = 0;
+      scheduleBoot(root, () => { starts++; root.setAttribute("data-bw-hydrated", "1"); return Promise.resolve({}); });
+
+      for (const target of [
+        { nodeType: 1, tagName: "INPUT" },
+        { nodeType: 1, tagName: "TEXTAREA" },
+        { nodeType: 1, tagName: "SELECT" },
+        { nodeType: 1, tagName: "DIV", isContentEditable: true },
+      ]) {
+        const ev = mkKey("/", { code: "Slash", target });
+        doc.dispatchEvent(ev);
+        assert.equal(ev.defaultPrevented, false);
+        assert.equal(starts, 0, `bare / must be ignored in ${target.tagName}`);
+      }
+      for (const extra of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true }]) {
+        const ev = mkKey("/", { code: "Slash", ...extra });
+        doc.dispatchEvent(ev);
+        assert.equal(starts, 0, "bare / must be ignored with modifiers");
+      }
+      // defaultPrevented, repeat, isComposing ignored.
+      for (const extra of [{ defaultPrevented: true }, { repeat: true }, { isComposing: true }]) {
+        doc.dispatchEvent(mkKey("k", { metaKey: true, ...extra }));
+        assert.equal(starts, 0);
+      }
+      // Plain "/" on non-editable target wakes.
+      const ok = mkKey("/", { code: "Slash" });
+      doc.dispatchEvent(ok);
+      assert.equal(ok.defaultPrevented, true);
+      assert.equal(starts, 1);
+      await flush();
+    }
+
+    // 44c. Explicit ctrl+, meta+, alt+, shift+ modifiers and unknown modifier rejection.
+    {
+      const cases = [
+        ["ctrl+p", { ctrlKey: true }, { metaKey: true }],
+        ["meta+p", { metaKey: true }, { ctrlKey: true }],
+        ["alt+p", { altKey: true }, { ctrlKey: true }],
+        ["shift+p", { shiftKey: true }, { altKey: true }],
+        ["mod+shift+p", { metaKey: true, shiftKey: true }, { metaKey: true }],
+      ];
+      for (const [spec, good, bad] of cases) {
+        const doc = mkTarget();
+        const win = mkTarget();
+        Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+        Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+        const root = mkRoot({ "data-bw-key": `bogus+p,${spec}` });
+        let starts = 0;
+        scheduleBoot(root, () => { starts++; return Promise.resolve({}); });
+        doc.dispatchEvent(mkKey("p", bad));
+        doc.dispatchEvent(mkKey("p", {}));
+        assert.equal(starts, 0, `${spec} rejected mismatch`);
+        doc.dispatchEvent(mkKey("P", good));
+        assert.equal(starts, 1, `${spec} matched`);
+        await flush();
+      }
+    }
+
+    // 44d. Booting via click, pointerenter, or focusin cleans up the document keydown listener.
+    for (const evType of ["click", "pointerenter", "focusin"]) {
+      const doc = mkTarget();
+      const win = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+      const root = mkRoot({ "data-bw-key": "mod+k" });
+      let starts = 0;
+      scheduleBoot(root, () => { starts++; root.setAttribute("data-bw-hydrated", "1"); return Promise.resolve({}); });
+      assert.equal(doc.listeners.get("keydown")?.size, 1);
+      root.dispatchEvent({ type: evType, target: root, button: 0, bubbles: true });
+      await flush();
+      assert.equal(starts, 1);
+      assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0, `${evType} must clean up keydown listener`);
+    }
+
+    // 44e. Disconnected root cleans up without booting; disconnecting during boot skips replay.
+    {
+      const doc = mkTarget();
+      const win = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+      const root = mkRoot({ "data-bw-key": "mod+k" });
+      let starts = 0;
+      scheduleBoot(root, () => { starts++; return Promise.resolve({}); });
+      root.isConnected = false;
+      const ev = mkKey("k", { metaKey: true });
+      doc.dispatchEvent(ev);
+      assert.equal(starts, 0);
+      assert.equal(ev.defaultPrevented, false);
+      assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0);
+
+      const root2 = mkRoot({ "data-bw-key": "mod+k" });
+      let resolve2;
+      let replayed = 0;
+      win.addEventListener("keydown", () => replayed++);
+      scheduleBoot(root2, () => new Promise((r) => { resolve2 = r; }));
+      doc.dispatchEvent(mkKey("k", { metaKey: true }));
+      root2.isConnected = false;
+      resolve2({});
+      await flush();
+      assert.equal(replayed, 0, "disconnected root must not replay keydown");
+    }
+
+    // 44f. blood-boot-slots-pure.min.js (BW_REPLAY: false) ignores data-bw-key completely.
+    {
+      const doc = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      const root = mkRoot({ "data-bw-key": "mod+k" });
+      let starts = 0;
+      pure.scheduleBoot(root, () => { starts++; return Promise.resolve({}); });
+      assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0);
+      doc.dispatchEvent(mkKey("k", { metaKey: true }));
+      assert.equal(starts, 0);
+    }
+
+    // 44g. Matching wake key calls stopPropagation() so existing window listeners see it once (on replay).
+    {
+      const doc = mkTarget();
+      const win = mkTarget();
+      const dispatchBubbling = (ev) => {
+        doc.dispatchEvent(ev);
+        if (!ev.propagationStopped) win.dispatchEvent(ev);
+      };
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+      const seen = [];
+      win.addEventListener("keydown", (e) => seen.push({ key: e.key, replayed: !!e.__bwReplayed }));
+
+      const root = mkRoot({ "data-bw-key": "mod+k" });
+      let resolveBoot;
+      scheduleBoot(root, () => new Promise((r) => { resolveBoot = r; }));
+
+      // Non-matching key still bubbles to window.
+      const other = mkKey("j", { metaKey: true });
+      dispatchBubbling(other);
+      assert.equal(other.propagationStopped, false);
+      assert.deepEqual(seen, [{ key: "j", replayed: false }]);
+      seen.length = 0;
+
+      // Matching key stops propagation before reaching window, then replays once on window.
+      const ev = mkKey("k", { metaKey: true });
+      dispatchBubbling(ev);
+      assert.equal(ev.defaultPrevented, true);
+      assert.equal(ev.propagationStopped, true);
+      assert.equal(seen.length, 0, "original keydown must not bubble to window");
+
+      root.setAttribute("data-bw-hydrated", "1");
+      resolveBoot({ unmount() {} });
+      await flush();
+      assert.deepEqual(seen, [{ key: "k", replayed: true }], "window listener must see shortcut once on replay");
+    }
+
+    // 44h. Detached island root is not strongly retained by the document keydown listener.
+    if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
+      const doc = mkTarget();
+      const win = mkTarget();
+      Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+      const attachAndDrop = (n) => {
+        const refs = [];
+        for (let i = 0; i < n; i++) {
+          const root = mkRoot({ "data-bw-key": "mod+k" });
+          scheduleBoot(root, () => Promise.resolve({}));
+          root.isConnected = false;
+          refs.push(new WeakRef(root));
+        }
+        return refs;
+      };
+      const refs = attachAndDrop(16);
+      assert.equal(doc.listeners.get("keydown")?.size, 16);
+      // Run GC inside fresh timer turns without calling deref() first (TC39 WeakRef kept-alive-during-job
+      // and JSC conservative stack scanning can pin a single slot in a large async module frame).
+      for (let i = 0; i < 4; i++) {
+        await new Promise((r) => setTimeout(() => { Bun.gc(true); r(); }, 10));
+      }
+      await flush();
+      const alive = refs.filter((wr) => wr.deref() !== undefined).length;
+      assert.ok(alive < refs.length, `detached roots must be garbage-collectable (alive=${alive}/${refs.length})`);
+      assert.equal(doc.listeners.get("keydown")?.size ?? 0, alive, "FinalizationRegistry must remove collected wake listeners");
+      if (alive > 0) {
+        doc.dispatchEvent(mkKey("k", { metaKey: true }));
+        assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0);
+      }
+    }
+
+    // 44i. data-bw-key preloads blood-net before mountIsland even when data-bw-feat omits "net".
+    {
+      const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      // BWOP v4 OPEN frame with CMD_SHORTCUTS (31): [{ id: "k:24", key: "k", flags: 8 | 16 }].
+      const strs = new TextEncoder().encode("k:24k");
+      const body = new Uint8Array([31, 1, 0, 0, 4, 4, 1, 8 | 16]);
+      const openFrame = new Uint8Array(24 + body.length + strs.length);
+      const dv = new DataView(openFrame.buffer);
+      dv.setUint32(0, 0x504f5742, true);
+      dv.setUint16(4, 4, true);
+      dv.setUint16(6, 1, true);
+      dv.setUint32(8, 1, true);
+      dv.setUint32(12, 1, true);
+      dv.setUint32(16, body.length, true);
+      dv.setUint32(20, strs.length, true);
+      openFrame.set(body, 24);
+      openFrame.set(strs, 24 + body.length);
+
+      const mkWasmExports = (events) => {
+        const memory = new WebAssembly.Memory({ initial: 2 });
+        let bump = 256;
+        return {
+          memory,
+          blood_alloc(cap) { const p = bump; bump += (cap + 15) & ~15; return p; },
+          blood_free() {},
+          bw_call(op, _h, _arg, _inPtr, _inLen, outPtr) {
+            if (op === 0) return 1n;
+            if (op === 3) {
+              new Uint8Array(memory.buffer, outPtr, openFrame.length).set(openFrame);
+              return BigInt(openFrame.length);
+            }
+            if (op === 2) events.push(op);
+            return 0n;
+          },
+        };
+      };
+
+      const origFetch = globalThis.fetch;
+      const origInst = WebAssembly.instantiate;
+      try {
+        // Fresh bundle instances so module-scoped netMod starts null in each case.
+        for (const [tag, extraAttrs, viaPointerFirst] of [
+          ["no-feat", {}, false],
+          ["motion-only", { "data-bw-feat": "motion" }, false],
+          ["pointer-first", {}, true],
+        ]) {
+          delete globalThis.document;
+          delete globalThis.window;
+          const fresh = await import(`./blood-boot-prod.min.js?wake-net=${tag}`);
+          const doc = mkTarget();
+          const win = mkTarget();
+          Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+          Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+
+          const events = [];
+          let releaseFetch;
+          globalThis.fetch = () => new Promise((resolve) => {
+            const resp = {
+              ok: true, status: 200, headers: { get: () => "" },
+              arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+            };
+            if (viaPointerFirst) releaseFetch = () => resolve(resp);
+            else resolve(resp);
+          });
+          WebAssembly.instantiate = async () => ({ exports: mkWasmExports(events) });
+
+          const root = mkRoot({
+            "data-bw-island": "search",
+            "data-bw-src": `/wake-${tag}.wasm`,
+            "data-bw-key": "mod+k",
+            ...extraAttrs,
+          });
+          fresh.scheduleBoot(root);
+          if (viaPointerFirst) {
+            root.dispatchEvent({ type: "pointerenter", target: root, bubbles: true });
+            doc.dispatchEvent(mkKey("k", { metaKey: true }));
+            releaseFetch();
+          } else {
+            doc.dispatchEvent(mkKey("k", { metaKey: true }));
+          }
+          for (let i = 0; i < 20 && root.getAttribute("data-bw-hydrated") !== "1"; i++) {
+            await flush();
+          }
+          await flush();
+          assert.equal(root.getAttribute("data-bw-hydrated"), "1", `${tag}: island must hydrate`);
+          assert.equal(events.length, 1, `${tag}: first mod+k must reach setShortcuts without data-bw-feat="net"`);
+        }
+
+        // Control: without data-bw-key or data-bw-feat, net is NOT preloaded before mountIsland returns.
+        {
+          delete globalThis.document;
+          delete globalThis.window;
+          const fresh = await import("./blood-boot-prod.min.js?wake-net=ctrl");
+          const doc = mkTarget();
+          const win = mkTarget();
+          Object.defineProperty(globalThis, "document", { value: doc, configurable: true, writable: true });
+          Object.defineProperty(globalThis, "window", { value: win, configurable: true, writable: true });
+          globalThis.fetch = async () => ({
+            ok: true, status: 200, headers: { get: () => "" },
+            arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+          });
+          WebAssembly.instantiate = async () => ({ exports: mkWasmExports([]) });
+          const root = mkRoot({ "data-bw-island": "search", "data-bw-src": "/wake-ctrl.wasm" });
+          const h = await fresh.bootIsland(root);
+          assert.ok(h);
+          assert.equal(win.listeners.get("keydown")?.size ?? 0, 0, "control: net loads lazily without data-bw-key");
+          await flush();
+          h.unmount();
+        }
+      } finally {
+        globalThis.fetch = origFetch;
+        WebAssembly.instantiate = origInst;
+      }
+    }
+  } finally {
+    restore("document", origDoc);
+    restore("window", origWin);
+    restore("KeyboardEvent", origKb);
+  }
+}
+
+console.log("ok: test-v4.mjs (44/44 groups passed)");
