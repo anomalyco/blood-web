@@ -7,9 +7,9 @@ pub struct Levels { copy: i64, plus: [i64; 2], minus: [i64; 2] }
 priv const LEVELS: Levels = Levels { copy: 1_300, plus: [4_300, 5_100], minus: [6_600, 7_300] }
 
 priv const KINDS: [(str, str); 3] = [
-    ("HTML", "Text, links, forms"),
-    ("Tap", "Copy, tabs, menus, theme"),
-    ("App", "Your own code and state"),
+    ("Static HTML", "Text, links, forms"),
+    ("Built-in actions", "Copy, tabs, menus, theme"),
+    ("Interactive app", "Custom Blood code and state"),
 ]
 
 priv fn levels(mut v: web.View<()>) -> Film {
@@ -29,7 +29,8 @@ priv fn levels_wide(mut f: Film, mut v: web.View<()>) {
         say("dim", b.x, 28, use_for, mut v)
         level_page(mut f, i, b, mut v)
         say("big", b.x, 175, in_kb(level_bytes(i)), mut v)
-        meter(mut f, i, Spot { x: b.x, y: 187 }, 17, mut v)
+        end("dim", b.right(), 175, if i == 0 { "downloaded once" } else { "1 square = 1 kB" }, mut v)
+        meter(i, Spot { x: b.x, y: 187 }, 17, mut v)
         level_note(i, Spot { x: b.x, y: 264 }, false, mut v)
     }
     level_pointer(mut f, page(1), page(2), mut v)
@@ -44,7 +45,7 @@ priv fn levels_narrow(mut f: Film, mut v: web.View<()>) {
         say("dim", 170, b.y - 9, use_for, mut v)
         level_page(mut f, i, b, mut v)
         say("big", 170, b.y + 14, in_kb(level_bytes(i)), mut v)
-        meter(mut f, i, Spot { x: 170, y: b.y + 26 }, 11, mut v)
+        meter(i, Spot { x: 170, y: b.y + 26 }, 11, mut v)
         level_note(i, Spot { x: 170, y: b.y + 81 }, true, mut v)
     }
     level_pointer(mut f, page(1), page(2), mut v)
@@ -55,22 +56,13 @@ priv fn level_bytes(i: i64) -> u64 {
 }
 
 /// One square for every kilobyte, eleven in a row. All three have the same grid behind them.
-priv fn meter(mut f: Film, i: i64, corner: Spot, size: i64, mut v: web.View<()>) {
+priv fn meter(i: i64, corner: Spot, size: i64, mut v: web.View<()>) {
     let all = squares(level_bytes(2))
     let filled = squares(level_bytes(i))
     let script = if i == 1 { filled } else { squares(total_of("boot") ?? 0) }
     for n in 0..all {
         let class = if n >= filled { "square" } else if n < script { "square script" } else { "square code" }
         fill(class, square_at(corner, size, n), 3, mut v)
-    }
-    if i == 0 { return }
-    // The code that answers the press lights up with it.
-    let presses: Vec<i64> = if i == 1 { [LEVELS.copy] } else { clicks_on_app() }
-    let first = if i == 1 { 0 } else { script }
-    v.tag("g") { v =>
-        v.attr("opacity", "0")
-        f.play([flash("0.6", presses, 900)], mut v)
-        for n in first..filled { fill("square busy", square_at(corner, size, n), 3, mut v) }
     }
 }
 
@@ -82,23 +74,19 @@ priv fn square_at(corner: Spot, size: i64, n: u64) -> Box {
     Box { x: corner.x + column * (size + 3), y: corner.y + row * (size + 3), w: size, h: size }
 }
 
-priv fn clicks_on_app() -> Vec<i64> {
-    [LEVELS.plus[0], LEVELS.plus[1], LEVELS.minus[0], LEVELS.minus[1]]
-}
-
 priv fn level_note(i: i64, at: Spot, stacked: bool, mut v: web.View<()>) {
-    if i == 0 { say("dim", at.x, at.y, "Nothing else to load", mut v) }
+    if i == 0 { say("dim", at.x, at.y, "No script, no Wasm", mut v) }
     if i == 1 {
         key("square script", at, mut v)
-        say("", at.x + 15, at.y, "One script, no Wasm", mut v)
+        say("", at.x + 15, at.y, "Ready-made script, no Wasm", mut v)
     }
     if i == 2 {
-        let next = if stacked { Spot { x: at.x, y: at.y + 18 } } else { Spot { x: at.x + 92, y: at.y } }
+        let next = if stacked { Spot { x: at.x, y: at.y + 18 } } else { Spot { x: at.x + 104, y: at.y } }
         let script = squares(total_of("boot") ?? 0)
         key("square script", at, mut v)
-        say("", at.x + 15, at.y, "Script ${script} kB", mut v)
+        say("", at.x + 15, at.y, "Runtime ${script} kB", mut v)
         key("square code", next, mut v)
-        say("", next.x + 15, next.y, "Your code ${squares(level_bytes(i)) - script} kB", mut v)
+        say("", next.x + 15, next.y, "Your Wasm ${squares(level_bytes(i)) - script} kB", mut v)
     }
 }
 
@@ -136,7 +124,7 @@ priv fn level_page(mut f: Film, i: i64, b: Box, mut v: web.View<()>) {
         let step = stepper(b)
         say("small head", left, b.y + 24, "Concert", mut v)
         say("small quiet", left, b.y + 54, "Tickets", mut v)
-        frame("awake", step, 5, mut v)
+        frame("control", step, 5, mut v)
         mid("small", step.x + 14, step.y + 16, "−", mut v)
         mid("small", step.right() - 14, step.y + 16, "+", mut v)
         let counts = [
