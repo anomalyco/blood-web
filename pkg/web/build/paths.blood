@@ -26,8 +26,26 @@ pub fn content_hash(bytes: [u8]) -> str {
 
 /// Default Cloudflare Pages `_headers` rules for static sites built by `web.build`.
 pub fn cloudflare_headers() -> str {
-    // Emit only `/*.wasm`: Cloudflare's `*` crosses `/` and comma-joins duplicate Content-Type rules (breaking compileStreaming); single-segment hosts can add `/assets/*.wasm` via `Site.header`.
-    "/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n  X-Frame-Options: DENY\n\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n\n/*.wasm\n  Content-Type: application/wasm\n"
+    let empty: [HeaderRule; 0] = []
+    render_headers(true, empty)
+}
+
+/// Returns the strict `Content-Security-Policy` value for `tier`, matching `web.http.csp_for`
+/// verbatim. `'wasm-unsafe-eval'` is included only on `Tier.Island`.
+pub fn csp_for_tier(tier: Tier) -> str {
+    match tier {
+        .Static => "default-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        .Tap => "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        .Island => "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    }
+}
+
+/// Returns a site-wide `Content-Security-Policy` value matching `web.http.csp_for`:
+/// `Tier.Island` (with `'wasm-unsafe-eval'`) when `has_island` is `true`, and `Tier.Tap`
+/// (`script-src 'self'`, no `'wasm-unsafe-eval'`) otherwise. For pure Tier 0 sites with no
+/// scripts, use `csp_for_tier(.Static)` (which `Site.emit_csp` selects automatically).
+pub fn csp_for_site(has_island: bool) -> str {
+    csp_for_tier(if has_island { .Island } else { .Tap })
 }
 
 /// Maps a URL route (e.g. `"/"`, `"/privacy"`, `"/404.html"`) to its output-relative HTML file.

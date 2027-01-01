@@ -1,16 +1,19 @@
 /// Typed `<head>` metadata (`Icons`, `Social`, `SocialCard`, `PaintHold`), validation,
-/// and deterministic 14-tier Capo.js / Unhead v2 `<head>` emission.
+/// and deterministic Capo.js / Unhead v2 `<head>` emission.
 namespace web
 
 /// Capo.js / Unhead v2 priority weights (lower emits earlier inside `<head>`).
 ///
-/// `preload_fonts` and `preload` sit at tier `70`, immediately after tier `60`
-/// stylesheets, so render-blocking CSS is discovered first and critical fonts
-/// follow right after without delaying stylesheet fetches.
+/// `color-scheme` sits at tier `-5` (after `charset`/`viewport`/`base`, before
+/// `title`, sync scripts, and stylesheets) so the browser picks the right canvas
+/// color before first paint. `preload_fonts` and `preload` sit at tier `70`,
+/// immediately after tier `60` stylesheets, followed by `modulepreload` at `75`
+/// and `defer`/module scripts at `80`.
 pub const HEAD_WEIGHT_CSP: i32 = -30
 pub const HEAD_WEIGHT_CHARSET: i32 = -20
 pub const HEAD_WEIGHT_VIEWPORT: i32 = -15
 pub const HEAD_WEIGHT_BASE: i32 = -10
+pub const HEAD_WEIGHT_COLOR_SCHEME: i32 = -5
 pub const HEAD_WEIGHT_TITLE: i32 = 10
 pub const HEAD_WEIGHT_PRECONNECT: i32 = 20
 pub const HEAD_WEIGHT_ASYNC_SCRIPT: i32 = 30
@@ -18,6 +21,7 @@ pub const HEAD_WEIGHT_IMPORT_STYLE: i32 = 40
 pub const HEAD_WEIGHT_SYNC_SCRIPT: i32 = 50
 pub const HEAD_WEIGHT_STYLESHEET: i32 = 60
 pub const HEAD_WEIGHT_PRELOAD: i32 = 70
+pub const HEAD_WEIGHT_MODULEPRELOAD: i32 = 75
 pub const HEAD_WEIGHT_DEFER_SCRIPT: i32 = 80
 pub const HEAD_WEIGHT_PREFETCH: i32 = 90
 pub const HEAD_WEIGHT_REST: i32 = 100
@@ -67,9 +71,13 @@ pub struct Social {
     pub og_type: str = ""
 }
 
-/// Optional synchronous pre-paint `<script>` (tier `50`) that adds `class` to `<html>`
+/// Optional synchronous inline pre-paint `<script>` (tier `50`) that adds `class` to `<html>`
 /// before first paint and removes it after `timeout_ms`.
 /// Skips automatically when the user prefers reduced motion.
+///
+/// Note: because this emits an inline `<script>`, strict CSP (`script-src 'self'`, including
+/// `web.http.csp_for` and `web.build.Site.emit_csp`) blocks it; `Head.validate` emits a warning
+/// when active (`timeout_ms > 0`). Prefer `Head.color_scheme` or an external script.
 @derive(Eq, Show)
 pub struct PaintHold {
     /// Single CSS class token added to `document.documentElement`.
@@ -264,7 +272,9 @@ pub fn Head.Tag.weight(t: Head.Tag) -> i32 {
         }
         if tag_has_attr_ci(t, "charset") { return HEAD_WEIGHT_CHARSET }
         if tag_attr_ci(t, "name") is .Some(nm) {
-            if eq_ci(nm.trim(), "viewport") { return HEAD_WEIGHT_VIEWPORT }
+            let trimmed = nm.trim()
+            if eq_ci(trimmed, "viewport") { return HEAD_WEIGHT_VIEWPORT }
+            if eq_ci(trimmed, "color-scheme") { return HEAD_WEIGHT_COLOR_SCHEME }
         }
         return HEAD_WEIGHT_REST
     }
@@ -278,9 +288,8 @@ pub fn Head.Tag.weight(t: Head.Tag) -> i32 {
         let rel = tag_attr_ci(t, "rel") ?? ""
         if rel_has_token(rel, "preconnect") { return HEAD_WEIGHT_PRECONNECT }
         if rel_has_token(rel, "stylesheet") { return HEAD_WEIGHT_STYLESHEET }
-        if rel_has_token(rel, "preload") || rel_has_token(rel, "modulepreload") {
-            return HEAD_WEIGHT_PRELOAD
-        }
+        if rel_has_token(rel, "preload") { return HEAD_WEIGHT_PRELOAD }
+        if rel_has_token(rel, "modulepreload") { return HEAD_WEIGHT_MODULEPRELOAD }
         if rel_has_token(rel, "prefetch")
             || rel_has_token(rel, "dns-prefetch")
             || rel_has_token(rel, "prerender")
@@ -345,6 +354,8 @@ pub fn Head.validate(h: Head) -> Vec<str> {
     if h.hold is .Some(hold) {
         if !is_valid_class_token(hold.class) {
             out.push("Head.hold omitted (class must be a single non-empty token without whitespace)")
+        } else if hold.timeout_ms > 0u32 {
+            out.push("Head.hold emits an inline <script> blocked by strict CSP (script-src 'self'); prefer color-scheme or an external script")
         }
     }
     out
@@ -526,6 +537,12 @@ priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
     // -10: base
     emit_more_tier(head.more, weights, HEAD_WEIGHT_BASE, mut out)
 
+    // -5: color-scheme (early, before sync scripts and stylesheets)
+    if !head.color_scheme.is_empty() {
+        push_meta_name(mut out, "color-scheme", head.color_scheme)
+    }
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_COLOR_SCHEME, mut out)
+
     // 10: title
     if !head.title.is_empty() {
         out.push_str("<title>")
@@ -560,7 +577,7 @@ priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
     }
     emit_more_tier(head.more, weights, HEAD_WEIGHT_STYLESHEET, mut out)
 
-    // 70: preload (fonts, fetch, modulepreload)
+    // 70: preload (fonts, fetch, image, ...)
     for i in 0..head.preload_fonts.len() {
         let href = head.preload_fonts[i]
         if is_safe_head_url(href) {
@@ -579,6 +596,9 @@ priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
     }
     emit_more_tier(head.more, weights, HEAD_WEIGHT_PRELOAD, mut out)
 
+    // 75: modulepreload
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_MODULEPRELOAD, mut out)
+
     // 80: defer / module scripts
     emit_more_tier(head.more, weights, HEAD_WEIGHT_DEFER_SCRIPT, mut out)
 
@@ -588,9 +608,6 @@ priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
     // 100: rest (meta, canonical, icons, social, JSON-LD, manifest, alternate, ...)
     if !head.description.is_empty() {
         push_meta_name(mut out, "description", head.description)
-    }
-    if !head.color_scheme.is_empty() {
-        push_meta_name(mut out, "color-scheme", head.color_scheme)
     }
     if !head.theme_color.is_empty() {
         push_meta_name(mut out, "theme-color", head.theme_color)
