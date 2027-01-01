@@ -13,6 +13,8 @@ priv struct Options {
     pub base_path: str
     @cli.Command(long: "origin", default: "", help: "Address of the site, such as https://example.com")
     pub origin: str
+    @cli.Command(long: "clean", help: "Replace the output folder before writing")
+    pub clean: bool
 }
 
 @derive(Show)
@@ -31,7 +33,22 @@ priv fn groups() -> Vec<docs.Group> {
 /// `pkg/...` paths read framework source; everything else lives next to this site.
 /// The tutorial's packages are named `tasks1` to `tasks6`, since a workspace can't hold six
 /// packages with one name. Readers write a single app, so they see `tasks`.
+priv fn safe_source_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("//") {
+        return false
+    }
+    let allowed = path.starts_with("pkg/")
+        || path.starts_with("content/")
+        || path.starts_with("demos/")
+        || path.starts_with("samples/")
+        || path.starts_with("site/")
+        || path.starts_with("tutorial/")
+    if !allowed { return false }
+    !has_bad_segment(path)
+}
+
 priv fn source_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !safe_source_path(path) { return .None }
     let full = if path.starts_with("pkg/") { path.clone() } else { "${ROOT}/${path}" }
     let text: Option<str> = try std.sys.Fs.read_text(full)
     let .Some(found) = text else { return .None }
@@ -122,13 +139,68 @@ priv fn check_live_copy() needs { std.sys.Fs } fails { BuildError } {
     }
 }
 
+priv fn has_bad_segment(s: str) -> bool {
+    let start = 0
+    for i in 0..=s.len() {
+        if i == s.len() || s.byte(i) == '/' {
+            let n = i - start
+            if n == 0 { return true }
+            if n == 1 && s.byte(start) == '.' { return true }
+            if n == 2 && s.byte(start) == '.' && s.byte(start + 1) == '.' { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn is_base_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '/' || b == '-' || b == '_' || b == '.'
+}
+
+priv fn is_host_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '.' || b == '-' || b == '_' || b == ':' || b == '[' || b == ']'
+}
+
 /// `/docs/web/` -> `/docs/web`, and `/` -> nothing.
 priv fn clean_base(raw: str) -> str fails { BuildError } {
     let base = cut_slash(raw)
-    if !base.is_empty() && (!base.starts_with("/") || base.contains("//")) {
+    if base.is_empty() { return base }
+    if !base.starts_with("/") || base.contains("//") {
+        fail BuildError { why: "--base-path has to look like /docs/web, not ${raw}" }
+    }
+    for i in 0..base.len() {
+        if !is_base_byte(base.byte(i)) {
+            fail BuildError { why: "--base-path has to look like /docs/web, not ${raw}" }
+        }
+    }
+    if has_bad_segment(base[1..]) {
         fail BuildError { why: "--base-path has to look like /docs/web, not ${raw}" }
     }
     base
+}
+
+/// `https://blood-lang.org/` -> `https://blood-lang.org`, and empty stays empty.
+priv fn clean_origin(raw: str) -> str fails { BuildError } {
+    let origin = cut_slash(raw)
+    if origin.is_empty() { return origin }
+    let host = if origin.starts_with("https://") {
+        origin["https://".len()..]
+    } else if origin.starts_with("http://") {
+        origin["http://".len()..]
+    } else {
+        fail BuildError { why: "--origin has to start with https:// or http://, not ${raw}" }
+    }
+    if host.is_empty() {
+        fail BuildError { why: "--origin needs a host name, not ${raw}" }
+    }
+    for i in 0..host.len() {
+        if !is_host_byte(host.byte(i)) {
+            fail BuildError { why: "--origin has to be a bare origin like https://example.com, not ${raw}" }
+        }
+    }
+    origin
 }
 
 priv fn cut_slash(raw: str) -> str {
@@ -138,22 +210,23 @@ priv fn cut_slash(raw: str) -> str {
 }
 
 /// Inside a bigger site, that site owns `robots.txt` and `_headers`.
-priv fn open_site(o: Options, base: str) -> web.build.Site {
+priv fn open_site(o: Options, base: str, origin: str) -> web.build.Site {
     let out = if base.is_empty() {
         web.build.Site.new(o.out_dir)
     } else {
         web.build.Site.for_subpath(o.out_dir, base)
     }
-    out.origin = cut_slash(o.origin)
-    out.clean = true
-    out.prune = false // `clean` starts from an empty folder, so there is nothing to prune.
+    out.origin = origin.clone()
+    out.clean = o.clean
+    out.prune = false // Keep `.bw-manifest` out of the published folder; pass `--clean` to replace it.
     out.public_dir = "${ROOT}/site/public"
     out
 }
 
 priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let base = clean_base(o.base_path)?
-    let out = open_site(o, base)
+    let origin = clean_origin(o.origin)?
+    let out = open_site(o, base, origin)
 
     let css = out.add_css_bundle("docs.css", ["${ROOT}/site/styles.css", "${ROOT}/site/figures.css"])?
     let search = out.add_asset("search.wasm", "target/docs-search.wasm")?
@@ -229,9 +302,24 @@ test "a base path is taken with or without its last slash" {
     assert clean_base("/")? == ""
     assert clean_base("/docs/web")? == "/docs/web"
     assert clean_base("/docs/web/")? == "/docs/web"
-    for bad in ["docs/web", "//docs", "https://blood-lang.org/docs"] {
+    for bad in ["docs/web", "//docs", "https://blood-lang.org/docs", "/docs/../web", "/docs/./web", "/docs?x=1", "/docs#top", "/docs web", "/docs\\web"] {
         let got: Option<str> = try clean_base(bad)
         assert got is .None
+    }
+}
+
+test "origins and included source paths are checked" {
+    assert clean_origin("")? == ""
+    assert clean_origin("https://blood-lang.org/")? == "https://blood-lang.org"
+    assert clean_origin("http://127.0.0.1:8080")? == "http://127.0.0.1:8080"
+    for bad in ["blood-lang.org", "javascript:alert(1)", "https://", "https://blood-lang.org/docs", "https://blood-lang.org?x=1", "https://blood-lang.org#a", "https://a b.com"] {
+        let got: Option<str> = try clean_origin(bad)
+        assert got is .None
+    }
+    assert safe_source_path("samples/ui/intro.blood")
+    assert safe_source_path("pkg/web/app.blood")
+    for bad in ["", "/etc/passwd", "../secret", "samples/../secret", "samples/./a.blood", "samples\\a.blood", "other/a.blood", "samples//a.blood", "samples/"] {
+        assert !safe_source_path(bad)
     }
 }
 
