@@ -2,7 +2,7 @@
 namespace docs.site
 
 /// Draws a diagram and returns its timeline.
-priv fn diagram(name: str, mut v: web.View<()>) -> Option<Film> {
+priv fn diagram(name: str, mut v: web.View<()>) -> Option<web.docs.diagram.Film> {
     match name {
         "adopt" => .Some(adopt(mut v)),
         "app-vs-slots" => .Some(app_vs_slots(mut v)),
@@ -60,8 +60,8 @@ priv fn motion_css(page: web.docs.Page) -> str fails { BuildError } {
     "@media screen and (prefers-reduced-motion:no-preference){${out}}"
 }
 
-priv fn film_of(name: str) -> Option<Film> {
-    let film: Option<Film> = .None
+priv fn film_of(name: str) -> Option<web.docs.diagram.Film> {
+    let film: Option<web.docs.diagram.Film> = .None
     let _ = web.render_html { v => film = diagram(name, mut v) }
     film
 }

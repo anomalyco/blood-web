@@ -2,26 +2,29 @@
 ///
 /// Each layout has one soft light and one clip with all of its edges, so a signal lights up the
 /// near side of every card it leaves, passes or reaches. At rest there is no light at all.
-namespace docs.site
+namespace web.docs.diagram
 
 /// A card that light can fall on. `clip` is the `id` of its shape, once something shines in it.
-pub struct Pane { b: Box, round: i64, clip: str }
+priv struct Pane { b: Box, round: i64, clip: str }
 
 /// Light is coral. For a no it's amber.
 @derive(Copy, Eq)
 pub enum Answer { Yes, No }
 
-/// `1 - (1 - t)³`, `1 - (1 - t)²` and `3t² - 2t³`.
+/// Cubic ease-out: `1 - (1 - t)³`.
 priv const OUT: Ease = .Bezier(0.333, 1.0, 0.667, 1.0)
-priv const SOFT_OUT: Ease = .Bezier(0.333, 0.667, 0.667, 1.0)
-priv const SMOOTH: Ease = .Bezier(0.333, 0.0, 0.667, 1.0)
+/// Quadratic ease-out: `1 - (1 - t)²`.
+pub const SOFT_OUT: Ease = .Bezier(0.333, 0.667, 0.667, 1.0)
+/// Smoothstep ease-in-out: `3t² - 2t³`.
+pub const SMOOTH: Ease = .Bezier(0.333, 0.0, 0.667, 1.0)
 
 /// A frame that light can fall on. Signals find it by the wire that touches it.
-priv fn card(mut f: Film, class: str, b: Box, round: i64, mut v: web.View<()>) {
+pub fn card(mut f: Film, class: str, b: Box, round: i64, mut v: web.View<()>) {
     let _ = f.pane(b, round)
     frame(class, b, round, mut v)
 }
 
+/// Registers a box as a light-receiving pane in the current layout and returns its index.
 pub fn Film.pane(mut f: Film, b: Box, round: i64) -> u64 {
     for i in 0..f.panes.len() {
         if f.panes[i].b == b { return i }
@@ -31,7 +34,7 @@ pub fn Film.pane(mut f: Film, b: Box, round: i64) -> u64 {
 }
 
 /// The card that has `port` on its border, because a wire starts or ends there.
-pub fn Film.pane_at(f: Film, port: Spot) -> Option<u64> {
+priv fn pane_at(f: Film, port: Spot) -> Option<u64> {
     for i in 0..f.panes.len() {
         let b = f.panes[i].b
         let near = port.x >= b.x && port.x <= b.right() && port.y >= b.y && port.y <= b.bottom()
@@ -44,16 +47,16 @@ pub fn Film.pane_at(f: Film, port: Spot) -> Option<u64> {
 /// The sockets of a wire: a dot on the card it leaves, and a ring on the card it goes to. They belong
 /// on top of both cards and under all light. `signal` puts them there, so this is only for a wire
 /// that comes, goes or dims together with its card.
-priv fn plug(mut f: Film, way: [Spot], mut v: web.View<()>) {
+pub fn plug(mut f: Film, way: [Spot], mut v: web.View<()>) {
     for (port, class) in [(way[0], "leaves"), (last(way), "enters")] {
-        if f.pane_at(port) is .None || f.sockets.any({ s => s == port }) { continue }
+        if pane_at(f, port) is .None || f.sockets.any({ s => s == port }) { continue }
         f.sockets.push(port)
         circle(class, port, mut v)
     }
 }
 
 /// Light on a box, from `port`: someone pressed it, or something in it changed.
-priv fn lit(
+pub fn lit(
     mut f: Film, b: Box, round: i64, port: Spot, hits: [i64], mut v: web.View<()>, answer: Answer = .Yes,
 ) {
     let (pane, beats) = (f.pane(b, round), beats_of(hits))
@@ -80,20 +83,20 @@ priv fn wash(
     v.cls("circle", "light") { v =>
         at("cx", port.x, mut v)
         at("cy", port.y, mut v)
-        v.attr("fill", "url(#${f.glow(answer)})")
+        v.attr("fill", "url(#${glow(f, answer)})")
         v.attr("clip-path", "url(#${clip})")
         f.play(tracks, mut v, start)
     }
 }
 
 /// Light on all the edges around it. `place` says where it is.
-priv fn on_edges(
+pub fn on_edges(
     mut f: Film, answer: Answer, mut v: web.View<()>, place: (mut Film, mut web.View<()>) -> (),
 ) {
     v.el("g") { v =>
         v.attr("clip-path", "url(#${f.sheet}-edges)")
         v.cls("circle", "light edge") { v =>
-            v.attr("fill", "url(#${f.glow(answer)})")
+            v.attr("fill", "url(#${glow(f, answer)})")
             place(mut f, mut v)
         }
     }
@@ -140,14 +143,14 @@ priv fn room(beats: [i64], i: u64, full: i64) -> i64 {
 }
 
 /// The `id` of the light itself. It's drawn at the end of the layout.
-pub fn Film.glow(f: Film, answer: Answer) -> str { "${f.sheet}-${if answer == .Yes { "yes" } else { "no" }}" }
+priv fn glow(f: Film, answer: Answer) -> str { "${f.sheet}-${if answer == .Yes { "yes" } else { "no" }}" }
 
 /// The light, the edges and the shapes of the cards, for everything in this layout to refer to.
 priv fn draw_light(f: Film, mut v: web.View<()>) {
     if f.panes.is_empty() { return }
     for answer in [Answer.Yes, .No] {
         v.cls("radialGradient", if answer == .Yes { "glow" } else { "glow no" }) { v =>
-            v.attr("id", f.glow(answer))
+            v.attr("id", glow(f, answer))
             for (offset, alpha) in [("0", "1"), ("0.25", "0.72"), ("0.5", "0.32"), ("0.75", "0.08"), ("1", "0")] {
                 v.el("stop") { v =>
                     v.attr("offset", offset)
@@ -192,10 +195,10 @@ test "a signal finds the card at either end of its wire" {
     for b in [left, right, inner] { let _ = f.pane(b, CARD) }
     assert f.pane(right, CARD) == 1
     assert f.panes.len() == 3
-    assert f.pane_at(Spot { x: 100, y: 30 }) == .Some(0)
-    assert f.pane_at(Spot { x: 200, y: 30 }) == .Some(1)
-    assert f.pane_at(Spot { x: 210, y: 30 }) == .Some(2)
-    assert f.pane_at(Spot { x: 150, y: 30 }) == .None
+    assert pane_at(f, Spot { x: 100, y: 30 }) == .Some(0)
+    assert pane_at(f, Spot { x: 200, y: 30 }) == .Some(1)
+    assert pane_at(f, Spot { x: 210, y: 30 }) == .Some(2)
+    assert pane_at(f, Spot { x: 150, y: 30 }) == .None
 }
 
 test "two signals on one wire share its sockets, and a wire that ends nowhere has no ring" {

@@ -1,24 +1,32 @@
 /// The shapes every diagram is drawn with. One unit is one CSS pixel.
-namespace docs.site
+namespace web.docs.diagram
 
-/// How round a corner is, from the outside in: a panel, a card on it, and what's inside a card.
-priv const PANEL: i64 = 4
-priv const CARD: i64 = 3
-priv const CONTROL: i64 = 2
+/// Corner radius for an outer panel.
+pub const PANEL: i64 = 4
+/// Corner radius for a card inside a panel.
+pub const CARD: i64 = 3
+/// Corner radius for a control inside a card.
+pub const CONTROL: i64 = 2
 
+/// A point in diagram coordinates (one unit is one CSS pixel).
 @derive(Copy, Eq)
-pub struct Spot { x: i64, y: i64 }
+pub struct Spot { pub x: i64, pub y: i64 }
 
+/// A rectangle in diagram coordinates (one unit is one CSS pixel).
 @derive(Copy, Eq)
-pub struct Box { x: i64, y: i64, w: i64, h: i64 }
+pub struct Box { pub x: i64, pub y: i64, pub w: i64, pub h: i64 }
 
+/// Right edge coordinate (`x + w`).
 pub fn Box.right(b: Box) -> i64 { b.x + b.w }
+/// Bottom edge coordinate (`y + h`).
 pub fn Box.bottom(b: Box) -> i64 { b.y + b.h }
+/// Horizontal center coordinate.
 pub fn Box.cx(b: Box) -> i64 { b.x + b.w / 2 }
+/// Vertical center coordinate.
 pub fn Box.cy(b: Box) -> i64 { b.y + b.h / 2 }
 
 /// The same diagram laid out twice: for a column of text, and for a phone. CSS shows one.
-priv fn stage(
+pub fn stage(
     mut f: Film, wide: i64, narrow: i64, mut v: web.View<()>,
     draw: (bool, mut Film, mut web.View<()>) -> (),
 ) {
@@ -45,10 +53,11 @@ priv fn sheet(
     }
 }
 
-priv fn at(name: str, n: i64, mut v: web.View<()>) { v.attr(name, "${n}") }
+/// Sets an integer-valued SVG attribute on the current element.
+pub fn at(name: str, n: i64, mut v: web.View<()>) { v.attr(name, "${n}") }
 
 /// Lines sit on half pixels, so a stroke of one pixel stays one pixel.
-priv fn frame(class: str, b: Box, round: i64, mut v: web.View<()>) {
+pub fn frame(class: str, b: Box, round: i64, mut v: web.View<()>) {
     v.cls("rect", class) { v => place(b, round, mut v) }
 }
 
@@ -61,7 +70,7 @@ priv fn place(b: Box, round: i64, mut v: web.View<()>) {
 }
 
 /// A filled shape without an outline, such as a line of text too small to read.
-priv fn fill(class: str, b: Box, round: i64, mut v: web.View<()>) {
+pub fn fill(class: str, b: Box, round: i64, mut v: web.View<()>) {
     v.cls("rect", class) { v => measures(b, round, mut v) }
 }
 
@@ -73,13 +82,14 @@ priv fn measures(b: Box, round: i64, mut v: web.View<()>) {
     at("rx", round, mut v)
 }
 
-priv fn button(b: Box, label: str, mut v: web.View<()>) {
+/// A small labeled button frame.
+pub fn button(b: Box, label: str, mut v: web.View<()>) {
     frame("control", b, CONTROL, mut v)
     mid("small", b.cx(), b.cy() + 4, label, mut v)
 }
 
 /// A minus and a plus around a number, which `reads` can change.
-priv fn plus_minus(class: str, text: str, b: Box, mut v: web.View<()>) {
+pub fn plus_minus(class: str, text: str, b: Box, mut v: web.View<()>) {
     let side = b.w / 3
     frame(class, b, CONTROL, mut v)
     for x in [b.x + side, b.right() - side - 1] {
@@ -90,14 +100,14 @@ priv fn plus_minus(class: str, text: str, b: Box, mut v: web.View<()>) {
 }
 
 /// A checkbox.
-priv fn task_box(corner: Spot, done: bool, mut v: web.View<()>) {
+pub fn task_box(corner: Spot, done: bool, mut v: web.View<()>) {
     let b = Box { x: corner.x, y: corner.y, w: 11, h: 11 }
     frame(if done { "ticked" } else { "tick-box" }, b, CONTROL, mut v)
     if done { v.cls("path", "tick") { v => v.attr("d", "M${b.x + 3} ${b.y + 6}l2 2 3.5 -4.5") } }
 }
 
 /// Text that starts at `x`.
-priv fn say(class: str, x: i64, y: i64, text: str, mut v: web.View<()>) {
+pub fn say(class: str, x: i64, y: i64, text: str, mut v: web.View<()>) {
     v.cls("text", class) { v =>
         at("x", x, mut v)
         at("y", y, mut v)
@@ -106,16 +116,17 @@ priv fn say(class: str, x: i64, y: i64, text: str, mut v: web.View<()>) {
 }
 
 /// Text around `x`.
-priv fn mid(class: str, x: i64, y: i64, text: str, mut v: web.View<()>) {
+pub fn mid(class: str, x: i64, y: i64, text: str, mut v: web.View<()>) {
     anchored("middle", class, x, y, text, mut v)
 }
 
 /// Text that ends at `x`.
-priv fn end(class: str, x: i64, y: i64, text: str, mut v: web.View<()>) {
+pub fn end(class: str, x: i64, y: i64, text: str, mut v: web.View<()>) {
     anchored("end", class, x, y, text, mut v)
 }
 
-priv fn anchored(side: str, class: str, x: i64, y: i64, text: str, mut v: web.View<()>) {
+/// Text anchored with SVG `text-anchor` set to `side` (`"start"`, `"middle"`, or `"end"`).
+pub fn anchored(side: str, class: str, x: i64, y: i64, text: str, mut v: web.View<()>) {
     v.cls("text", class) { v =>
         at("x", x, mut v)
         at("y", y, mut v)
@@ -125,7 +136,7 @@ priv fn anchored(side: str, class: str, x: i64, y: i64, text: str, mut v: web.Vi
 }
 
 /// Text that runs down from `top`, next to something upright.
-priv fn upright(class: str, top: Spot, text: str, mut v: web.View<()>) {
+pub fn upright(class: str, top: Spot, text: str, mut v: web.View<()>) {
     v.cls("text", class) { v =>
         v.attr("transform", "translate(${top.x} ${top.y}) rotate(90)")
         v.text(text)
@@ -137,7 +148,7 @@ priv const BEND: i64 = 9
 
 /// A line through `way` with round corners, and the arrow that goes into the socket at its end. A way
 /// runs from the border of one card to the border of the next.
-priv fn wire(way: [Spot], mut v: web.View<()>) {
+pub fn wire(way: [Spot], mut v: web.View<()>) {
     v.cls("path", "wire") { v => v.attr("d", path_of(short_of(way, 9))) }
     v.cls("path", "tip") { v => v.attr("d", tip_of(way)) }
 }
@@ -184,7 +195,7 @@ priv fn tip_of(way: [Spot]) -> str {
 }
 
 /// Around a box, clockwise from its top left corner. This is the middle of its border.
-priv fn outline_of(b: Box, round: i64) -> str { around(b, round, "${b.y}.5", "${round}") }
+pub fn outline_of(b: Box, round: i64) -> str { around(b, round, "${b.y}.5", "${round}") }
 
 /// The border itself: its outer side and its inner side.
 priv fn edge_of(b: Box, round: i64) -> str {

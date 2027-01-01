@@ -2,7 +2,7 @@
 ///
 /// The drawing itself is the one picture that says the most, and every loop starts and ends on it.
 /// Someone who asks for less motion, prints the page or uses an old browser gets that picture.
-namespace docs.site
+namespace web.docs.diagram
 
 /// How a value gets from one pose to the next.
 @derive(Copy, Eq)
@@ -22,29 +22,31 @@ pub enum Ease {
 }
 
 /// The property heads for `to` at time `at`, and takes `over` to get there.
-pub struct Move { at: i64, over: i64, to: str, ease: Ease }
+pub struct Move { pub at: i64, pub over: i64, pub to: str, pub ease: Ease }
 
 /// One CSS property of one element. `rest` is its value in the finished picture.
-pub struct Track { prop: str, rest: str, moves: Vec<Move> }
+pub struct Track { pub prop: str, pub rest: str, pub moves: Vec<Move> }
 
+/// A diagram's collected CSS classes, deduplicated keyframes, and per-layout lighting state.
 pub struct Film {
-    name: str
-    length: i64
+    priv name: str
+    priv length: i64
     /// What goes inside each `@keyframes`. Equal ones are written once.
-    frames: Vec<str>
+    priv frames: Vec<str>
     /// What goes inside each class.
-    styles: Vec<str>
-    ids: i64
+    priv styles: Vec<str>
+    priv ids: i64
     /// The layout that is being drawn, the cards in it that light can fall on, the sockets that are
     /// in place, and whether a top edge shines.
-    sheet: str
-    panes: Vec<Pane>
-    sockets: Vec<Spot>
-    rims: bool
+    priv sheet: str
+    priv panes: Vec<Pane>
+    priv sockets: Vec<Spot>
+    priv rims: bool
     /// The first track that breaks a rule. The build stops on it.
-    fault: Option<str>
+    pub fault: Option<str>
 }
 
+/// Creates a looping timeline named `name` lasting `length` milliseconds.
 pub fn Film.new(name: str, length: i64) -> Film {
     Film {
         name: name.clone(), length, frames: [], styles: [], ids: 0, sheet: "", panes: [], sockets: [],
@@ -52,11 +54,14 @@ pub fn Film.new(name: str, length: i64) -> Film {
     }
 }
 
-priv fn cut(at: i64, to: str) -> Move { Move { at, over: 0, to: to.clone(), ease: .Cut } }
+/// Jumps straight to `to` at `at` ms with no interpolation.
+pub fn cut(at: i64, to: str) -> Move { Move { at, over: 0, to: to.clone(), ease: .Cut } }
 
-priv fn go(at: i64, over: i64, to: str, ease: Ease) -> Move { Move { at, over, to: to.clone(), ease } }
+/// Interpolates to `to` starting at `at` ms over `over` ms with `ease`.
+pub fn go(at: i64, over: i64, to: str, ease: Ease) -> Move { Move { at, over, to: to.clone(), ease } }
 
-priv fn track(prop: str, rest: str, move moves: Vec<Move>) -> Track {
+/// Builds one property track whose still-picture value is `rest`.
+pub fn track(prop: str, rest: str, move moves: Vec<Move>) -> Track {
     Track { prop: prop.clone(), rest: rest.clone(), moves: move moves }
 }
 
@@ -114,7 +119,7 @@ priv fn index_of(mut all: Vec<str>, one: str) -> u64 {
 }
 
 /// A value at a moment, and how it moves on from there.
-pub struct Frame { at: i64, value: str, curve: str }
+priv struct Frame { at: i64, value: str, curve: str }
 
 priv fn keyframes(t: Track, length: i64) -> str {
     let frames: Vec<Frame> = [Frame { at: 0, value: t.rest.clone(), curve: "" }]
@@ -150,6 +155,7 @@ priv fn keyframes(t: Track, length: i64) -> str {
     out
 }
 
+/// Emits the scoped duration rule, helper classes, and `@keyframes` for this diagram.
 pub fn Film.css(f: Film) -> str {
     let out = ".film-${f.name} .m{animation-duration:${f.length}ms}"
     for i in 0..f.styles.len() { out.push(".${f.name}${i}{${f.styles[i]}}") }

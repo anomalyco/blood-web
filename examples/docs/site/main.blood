@@ -265,10 +265,10 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
 
     let css_buf = std.bytes.Bytes.new()
     css_buf.push_bytes(std.bytes.of_str(web.docs.stylesheet()))
-    for path in ["${ROOT}/site/styles.css", "${ROOT}/site/figures.css"] {
-        css_buf.push_byte('\n')
-        css_buf.push_bytes(std.sys.Fs.read(path)?)
-    }
+    css_buf.push_byte('\n')
+    css_buf.push_bytes(std.sys.Fs.read("${ROOT}/site/styles.css")?)
+    css_buf.push_byte('\n')
+    css_buf.push_bytes(std.bytes.of_str(web.docs.diagram.figures_stylesheet()))
     if !o.extra_css.is_empty() {
         css_buf.push_byte('\n')
         css_buf.push_bytes(std.sys.Fs.read(o.extra_css)?)

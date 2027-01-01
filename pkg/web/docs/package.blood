@@ -1,5 +1,6 @@
 /// Static docs sites from Markdown: parser, build-time highlighter, page shell, search index,
-/// and default `@layer docs` stylesheet. Pure `caps: []`, zero FFI/unsafe.
+/// animated SVG diagram kit (`web.docs.diagram`), and default `@layer docs` stylesheets.
+/// Pure `caps: []`, zero FFI/unsafe.
 Package {
     name: "web.docs"
     src: "."

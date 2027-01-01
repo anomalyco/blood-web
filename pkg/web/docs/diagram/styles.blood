@@ -1,4 +1,8 @@
-/* Diagrams. The drawings and their timelines are in `site/diagrams/`; this is their ink.
+/// Default `@layer docs` stylesheet for `web.docs.diagram` SVG figures and their pause control.
+/// Append `figures_stylesheet()` after `web.docs.stylesheet()` as a static CSS asset.
+namespace web.docs.diagram
+
+priv const FIGURES_CSS: str = r##"/* Diagrams. The drawings and their timelines are in `site/diagrams/`; this is their ink.
    Everything here is the finished picture. The keyframes come from the build and only apply when
    someone hasn't asked for less motion. */
 @layer docs {
@@ -154,4 +158,56 @@
 @keyframes in-view { from, to { --play: running; } }
 @media (prefers-reduced-motion: reduce) { .pause { display: none; } }
 @media print { .pause { display: none; } }
+}
+"##
+
+/// Returns the default `@layer docs` stylesheet for animated docs diagrams.
+/// Unlayered site CSS and later layers override these rules without `!important`.
+pub fn figures_stylesheet() -> str {
+    FIGURES_CSS.clone()
+}
+
+test "figures_stylesheet is layered, balanced, and orders .gate.hot after .smooth .gate" {
+    let css = figures_stylesheet()
+    assert !css.is_empty()
+    assert css.contains("@layer docs {")
+    assert css.contains(".stage")
+    assert css.contains("--diag-good")
+    let smooth_gate = css.find(".smooth .gate")?
+    let gate_hot = css.find(".gate.hot")?
+    assert gate_hot > smooth_gate
+    let depth: i64 = 0
+    for i in 0..css.len() {
+        let b = css.byte(i)
+        if b == '{' { depth += 1 }
+        if b == '}' {
+            depth -= 1
+            assert depth >= 0
+        }
+    }
+    assert depth == 0
+}
+
+test "a minimal Film and signal render both layouts and scoped keyframes" {
+    let f = Film.new("demo", 4_000)
+    let html = web.render_html { v =>
+        stage(mut f, 80, 80, mut v) { _, f, v =>
+            let left = Box { x: 0, y: 10, w: 80, h: 48 }
+            let right = Box { x: 180, y: 10, w: 80, h: 48 }
+            let way = [Spot { x: left.right(), y: left.cy() }, Spot { x: right.x, y: right.cy() }]
+            card(mut f, "card", left, CARD, mut v)
+            card(mut f, "card", right, CARD, mut v)
+            wire(way, mut v)
+            signal(mut f, [Send { at: 400, flight: 500 }], way, mut v)
+        }
+    }
+    assert f.fault is .None
+    assert html.contains("class=\"stage\"")
+    assert html.contains("class=\"wire\"")
+    assert html.contains("class=\"leaves\"")
+    assert html.contains("class=\"enters\"")
+    assert html.contains("class=\"spark ")
+    let css = f.css()
+    assert css.starts_with(".film-demo .m{animation-duration:4000ms}")
+    assert css.contains("@keyframes demo-0{")
 }
