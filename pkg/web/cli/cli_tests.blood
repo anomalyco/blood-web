@@ -399,6 +399,47 @@ test "validate_site_out refuses unsafe destinations and accepts target/dist" {
     }
 }
 
+test "validate_out_dir and validate_site_out reject any .git path segment" {
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("nested-git")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let repo = "${base}/repo"
+        let root = "${repo}/sub"
+        let cwd = "${base}/caller"
+        let out = "${root}/target"
+        std.sys.Fs.make_dir_all("${repo}/.git/objects")?
+        std.sys.Fs.make_dir_all(out)?
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.symlink("${repo}/.git", "${root}/link-parent-git")?
+
+        let members: [str; 1] = ["."]
+        let bad_paths: [str; 6] = [
+            "../.git",
+            "../.git/foo",
+            "${repo}/.git",
+            "${repo}/.git/foo",
+            "${base}/other/.git/out",
+            "link-parent-git",
+        ]
+        for i in 0u64..6u64 {
+            let p = bad_paths[i]
+            let resolved_arg = resolve_under(root, p)
+            let out_res: Result<str, Error> = try { validate_out_dir(root, resolved_arg, p)? }
+            assert out_res is .Err(_)
+            assert site_out_refused(p, root, cwd, out, members)?
+        }
+
+        // Segments that merely contain `.git` as a substring are allowed.
+        let ok_sub_out: Result<str, Error> = try {
+            validate_out_dir(root, "${root}/target/foo.git", "target/foo.git")?
+        }
+        assert ok_sub_out is .Ok(_)
+        assert !site_out_refused("target/foo.git", root, cwd, out, members)?
+        assert !site_out_refused("target/.github-out", root, cwd, out, members)?
+    }
+}
+
 test "stages standalone package.blood lifting toolchain and grants without mutating source" {
     provide { std.sys.SystemFs } {
         let root = temp_dir("stage-standalone")?

@@ -1,4 +1,4 @@
-/// `blood-web dev`: starts the `web.dev` hot-reload supervisor.
+/// `blood-web dev`: starts the `web.dev` hot-reload supervisor or the static-site dev server.
 namespace web.cli
 
 /// Flags for `blood-web dev`.
@@ -6,8 +6,14 @@ namespace web.cli
 pub struct DevArgs {
     @cli.Command(long: "server", value_name: "ENTRY", default: "", help: "Server entry function (e.g. todo.server.main)")
     pub server: str
+    @cli.Command(long: "site", value_name: "ENTRY", default: "", help: "Static site entry function (e.g. landing.main)")
+    pub site: str = ""
     @cli.Command(long: "island", value_name: "PKG", default: "", help: "Island package name (e.g. todo.wasm or todo.ui)")
     pub island: str
+    @cli.Command(short: "o", long: "out", value_name: "DIR", default: "target", help: "Output directory for built artifacts (static-site mode)")
+    pub out: str = "target"
+    @cli.Command(long: "site-out", value_name: "DIR", default: "target/dist", help: "Output directory built and served in static-site mode")
+    pub site_out: str = "target/dist"
     @cli.Command(short: "p", long: "port", value_name: "PORT", default: "3000", help: "Port to listen on (127.0.0.1)")
     pub port: u16
     @cli.Command(long: "root", value_name: "DIR", default: ".", help: "Workspace or package root directory")
@@ -22,20 +28,77 @@ pub struct DevArgs {
     pub x64: bool
 }
 
-/// Resolves `DevArgs` into a validated `web.dev.Config`, generating a `Dev`-profile `bw_call`
-/// entry package when the chosen island does not export `bw_call`.
-pub fn resolve_dev_config(args: DevArgs) -> web.dev.Config
-    needs { std.sys.Fs }
-    fails { Error, std.sys.IoError }
-{
+/// Selected `blood-web dev` execution mode before resolving full build/server paths.
+@derive(Eq, Show)
+pub enum DevMode {
+    /// Full-stack `web.dev` supervisor mode.
+    Server
+    /// Pure-Blood static-site build, serve, and live-reload mode.
+    StaticSite { site_entry: str, explicit_site: bool }
+}
+
+/// Fully validated execution plan for `blood-web dev`.
+pub enum DevPlan {
+    /// Full-stack `web.dev` supervisor configuration.
+    Server(web.dev.Config)
+    /// Static-site dev server configuration.
+    StaticSite(StaticDevConfig)
+}
+
+/// Selects between full-stack server mode and static-site mode from `args` and `ws`.
+///
+/// - Passing both `--server` and `--site` fails with a clear error.
+/// - Passing `--server`, or discovering at least one server package without `--site`, selects
+///   `DevMode.Server`.
+/// - Passing `--site`, or discovering 0 servers and 1 site package, selects `DevMode.StaticSite`.
+/// - Discovering 0 servers and multiple site packages fails asking for `--site <entry>`.
+pub fn select_dev_mode(args: DevArgs, ws: WorkspaceInfo) -> DevMode fails { Error } {
+    if !args.server.is_empty() && !args.site.is_empty() {
+        fail Error { message: "pass either --server or --site, not both" }
+    }
+    if !args.server.is_empty() {
+        return .Server
+    }
+    if !args.site.is_empty() {
+        validate_entry_path(args.site)?
+        return .StaticSite { site_entry: args.site.clone(), explicit_site: true }
+    }
+    let servers = auto_select_servers(ws)
+    if !servers.is_empty() {
+        return .Server
+    }
+    let sites = auto_select_sites(ws)
+    if sites.len() == 1u64 {
+        return .StaticSite { site_entry: "${sites[0u64].name}.main", explicit_site: false }
+    }
+    if sites.len() > 1u64 {
+        let entries: Vec<str> = []
+        for i in 0u64..sites.len() {
+            entries.push("${sites[i].name}.main")
+        }
+        fail Error {
+            message: "found ${sites.len()} site packages (${join_csv(entries.view_of())}) in '${args.root}'; pass --site <entry>",
+        }
+    }
+    fail Error {
+        message: "found 0 server or site packages in '${args.root}'; pass --server <entry> or --site <entry>",
+    }
+}
+
+priv fn validate_common_dev_args(args: DevArgs) fails { Error } {
     validate_path_arg("--root", args.root)?
     validate_path_arg("--blood", args.blood)?
-    validate_path_arg("--db", args.db)?
-    validate_path_arg("--js-dir", args.js_dir)?
+    validate_path_arg("--out", args.out)?
+    validate_path_arg("--site-out", args.site_out)?
     if args.port == 0u16 {
         fail Error { message: "--port must be between 1 and 65535" }
     }
+}
 
+priv fn resolve_dev_dirs(args: DevArgs) -> (str, str, str)
+    needs { std.sys.Fs }
+    fails { Error }
+{
     let abs_cwd = std.sys.Fs.resolve(".") catch {
         _ => fail Error { message: "failed to resolve current working directory" },
     }
@@ -43,7 +106,39 @@ pub fn resolve_dev_config(args: DevArgs) -> web.dev.Config
     let abs_root = std.sys.Fs.resolve(args.root) catch {
         _ => fail Error { message: "root directory '${args.root}' does not exist" },
     }
-    let ws = discover_workspace(abs_root)?
+    (abs_cwd, blood_bin, abs_root)
+}
+
+priv fn validate_dev_out_dirs(
+    args: DevArgs,
+    abs_root: str,
+    abs_cwd: str,
+    ws: WorkspaceInfo,
+) -> (str, str)
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let out_dir = resolve_under(abs_root, args.out)
+    let abs_out = validate_out_dir(abs_root, out_dir, args.out)?
+    let pkg_dirs: Vec<str> = []
+    for i in 0u64..ws.packages.len() {
+        pkg_dirs.push(ws.packages[i].rel_dir.clone())
+    }
+    let abs_site_out = validate_site_out(args.site_out, abs_root, abs_cwd, abs_out, pkg_dirs.view_of())?
+    (abs_out, abs_site_out)
+}
+
+priv fn build_server_dev_config(
+    args: DevArgs,
+    blood_bin: str,
+    abs_root: str,
+    ws: WorkspaceInfo,
+) -> web.dev.Config
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    validate_path_arg("--db", args.db)?
+    validate_path_arg("--js-dir", args.js_dir)?
 
     let island_pkg = if !args.island.is_empty() {
         validate_pkg_name(args.island)?
@@ -95,8 +190,8 @@ pub fn resolve_dev_config(args: DevArgs) -> web.dev.Config
 
     web.dev.Config {
         port: args.port,
-        root_dir: abs_root,
-        blood_bin,
+        root_dir: abs_root.clone(),
+        blood_bin: blood_bin.clone(),
         wasm_entry,
         wasm_out: "target/${stem}.wasm",
         release_wasm_out: "target/${stem}.release.wasm",
@@ -110,15 +205,111 @@ pub fn resolve_dev_config(args: DevArgs) -> web.dev.Config
     }
 }
 
+priv fn build_static_dev_config(
+    args: DevArgs,
+    abs_cwd: str,
+    blood_bin: str,
+    abs_root: str,
+    ws: WorkspaceInfo,
+    site_entry: str,
+    explicit_site: bool,
+) -> StaticDevConfig
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let (abs_out, abs_site_out) = validate_dev_out_dirs(args, abs_root, abs_cwd, ws)?
+
+    let islands: Vec<str> = []
+    if !args.island.is_empty() {
+        validate_pkg_name(args.island)?
+        let .Some(p) = find_package(ws, args.island) else {
+            fail Error { message: "island package '${args.island}' was not found in '${args.root}'" }
+        }
+        if p.island is .None {
+            fail Error {
+                message: "package '${p.name}' does not export `pub fn bw_call`, `pub fn app`, or `pub fn mounts`",
+            }
+        }
+        islands.push(p.name)
+    } else if !explicit_site {
+        // Mirror `blood-web build`: auto-discovered single-site workspaces build all discovered
+        // islands; an explicit `--site` without `--island` builds only the chosen site entry.
+        let found = auto_select_islands(ws)
+        for i in 0u64..found.len() {
+            islands.push(found[i].name.clone())
+        }
+    }
+
+    let sites: [str; 1] = [site_entry.clone()]
+    let empty: [str; 0] = []
+    validate_build_targets(islands.view_of(), empty, empty, sites, explicit_site || !args.island.is_empty())?
+
+    let expected_root = resolve_path_for_check(abs_root)
+    let expected_out = resolve_path_for_check(abs_out)
+    let expected_site_out = resolve_path_for_check(abs_site_out)
+
+    StaticDevConfig {
+        port: args.port,
+        root_disp: args.root.clone(),
+        abs_root: abs_root.clone(),
+        abs_cwd: resolve_path_for_check(abs_cwd),
+        blood_bin: blood_bin.clone(),
+        out_disp: args.out.clone(),
+        abs_out,
+        site_out_disp: args.site_out.clone(),
+        abs_site_out,
+        expected_root,
+        expected_out,
+        expected_site_out,
+        site_entry: site_entry.clone(),
+        islands,
+    }
+}
+
+/// Resolves `DevArgs` into a validated `web.dev.Config`, generating a `Dev`-profile `bw_call`
+/// entry package when the chosen island does not export `bw_call`.
+pub fn resolve_dev_config(args: DevArgs) -> web.dev.Config
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    validate_common_dev_args(args)?
+    let (_abs_cwd, blood_bin, abs_root) = resolve_dev_dirs(args)?
+    let ws = discover_workspace(abs_root)?
+    build_server_dev_config(args, blood_bin, abs_root, ws)?
+}
+
+/// Resolves `DevArgs` into either a full-stack `web.dev.Config` or a `StaticDevConfig`.
+pub fn resolve_dev_plan(args: DevArgs) -> DevPlan
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    validate_common_dev_args(args)?
+    let (abs_cwd, blood_bin, abs_root) = resolve_dev_dirs(args)?
+    let ws = discover_workspace(abs_root)?
+    match select_dev_mode(args, ws)? {
+        .Server => {
+            if args.out != "target" || args.site_out != "target/dist" {
+                let _ = validate_dev_out_dirs(args, abs_root, abs_cwd, ws)?
+            }
+            .Server(resolve_dev_config(args)?)
+        },
+        .StaticSite { site_entry, explicit_site } => {
+            .StaticSite(build_static_dev_config(args, abs_cwd, blood_bin, abs_root, ws, site_entry, explicit_site)?)
+        },
+    }
+}
+
 /// Runs `blood-web dev`.
 pub fn run_dev(args: DevArgs)
     needs {
         std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
         std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
-        std.sys.Signals, std.os.Libc, std.tasks.Tasks
+        std.sys.Signals, std.os.Libc, std.tasks.Tasks, http.SseHub
     }
     fails { Error, std.sys.IoError }
 {
-    let config = resolve_dev_config(args)?
-    web.dev.run(config)?
+    match resolve_dev_plan(args)? {
+        .Server(config) => web.dev.run(config)?,
+        .StaticSite(config) => run_static_dev(config)?,
+    }
 }
