@@ -322,11 +322,11 @@ pub fn decode_bcrr(bytes: [u8]) -> Result<DecodedBcrr, crdt.Error> {
     let num_agents: u64 = num_agents_u32.to_u64()
     if num_agents > c.end - c.off { return .Err(.UnexpectedEof) }
     let agents: Vec<str> = Vec.with_capacity<str>(num_agents)
+    let seen_agents: std.BTreeMap<str, u32> = std.BTreeMap.new()
     for _i: u64 in 0..num_agents {
         let name: str = read_str(bytes, mut c)?
-        for j: u64 in 0..agents.len() {
-            if agents[j] == name { return .Err(.DuplicateAgent) }
-        }
+        if seen_agents.get_view(name) is .Some(_) { return .Err(.DuplicateAgent) }
+        let _ = seen_agents.insert(name.clone(), 0u32)
         agents.push(move name)
     }
 
@@ -334,6 +334,7 @@ pub fn decode_bcrr(bytes: [u8]) -> Result<DecodedBcrr, crdt.Error> {
     // Each encoded mark requires at least 8 bytes.
     if num_marks > (c.end - c.off) / 8 { return .Err(.UnexpectedEof) }
     let marks: Vec<Mark> = Vec.with_capacity<Mark>(num_marks)
+    let seen_marks: std.BTreeMap<u64, u64> = std.BTreeMap.new()
     for _i: u64 in 0..num_marks {
         let lamport: u64 = read_u64_leb(bytes, mut c)?
         if lamport == std.u64.MAX { return .Err(.Overflow) }
@@ -354,14 +355,15 @@ pub fn decode_bcrr(bytes: [u8]) -> Result<DecodedBcrr, crdt.Error> {
             key: move key,
             value: move value,
         }
-        let dup: bool = for j: u64 in 0..marks.len() {
-            if marks[j].id.agent == ai && marks[j].id.seq == seq {
-                if marks[j] != cand { return .Err(.ConflictingOp) }
-                break true
-            }
-        } else { false }
-        if !dup {
-            marks.push(move cand)
+        let op_key: u64 = (ai.to_u64() << 32) | seq.to_u64()
+        match seen_marks.get_view(op_key) {
+            .Some(idx) => {
+                if marks[idx] != cand { return .Err(.ConflictingOp) }
+            },
+            .None => {
+                let _ = seen_marks.insert(op_key, marks.len())
+                marks.push(move cand)
+            },
         }
     }
 
@@ -369,6 +371,7 @@ pub fn decode_bcrr(bytes: [u8]) -> Result<DecodedBcrr, crdt.Error> {
     // Each encoded block op requires at least 5 bytes.
     if num_blocks > (c.end - c.off) / 5 { return .Err(.UnexpectedEof) }
     let blocks: Vec<BlockOp> = Vec.with_capacity<BlockOp>(num_blocks)
+    let seen_blocks: std.BTreeMap<u64, u64> = std.BTreeMap.new()
     for _i: u64 in 0..num_blocks {
         let lamport: u64 = read_u64_leb(bytes, mut c)?
         if lamport == std.u64.MAX { return .Err(.Overflow) }
@@ -381,20 +384,19 @@ pub fn decode_bcrr(bytes: [u8]) -> Result<DecodedBcrr, crdt.Error> {
             return .Err(.InvalidOp)
         }
         let kind: BlockKind = read_block_kind(bytes, mut c)?
-        for j: u64 in 0..marks.len() {
-            if marks[j].id.agent == ai && marks[j].id.seq == seq {
-                return .Err(.ConflictingOp)
-            }
+        let op_key: u64 = (ai.to_u64() << 32) | seq.to_u64()
+        if seen_marks.get_view(op_key) is .Some(_) {
+            return .Err(.ConflictingOp)
         }
         let cand: BlockOp = BlockOp { id: OpId { lamport, agent: ai, seq }, anchor, kind }
-        let dup: bool = for j: u64 in 0..blocks.len() {
-            if blocks[j].id.agent == ai && blocks[j].id.seq == seq {
-                if blocks[j] != cand { return .Err(.ConflictingOp) }
-                break true
-            }
-        } else { false }
-        if !dup {
-            blocks.push(cand)
+        match seen_blocks.get_view(op_key) {
+            .Some(idx) => {
+                if blocks[idx] != cand { return .Err(.ConflictingOp) }
+            },
+            .None => {
+                let _ = seen_blocks.insert(op_key, blocks.len())
+                blocks.push(cand)
+            },
         }
     }
 
