@@ -37,9 +37,9 @@ Measured Dec 31, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.29`, `--opt z --lto f
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
 | `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 2,155 B | 1,080 B | **928 B** |
-| `blood-boot-slots-pure.min.js` | Tier 2, pure `web.slots` (no VDOM or lazy chunks) | 18,468 B | 7,273 B | **6,531 B** |
-| `blood-boot-prod.min.js` | Tier 2 default (boot + core; no HMR, trap names, or trace) | 32,367 B | 11,786 B | **10,552 B** |
-| `blood-boot.min.js` | Tier 2 dev/HMR (boot + core + HMR swap + `bw:trace`) | 34,665 B | 12,747 B | **11,391 B** |
+| `blood-boot-slots-pure.min.js` | Tier 2, pure `web.slots` (no VDOM or lazy chunks) | 18,531 B | 7,313 B | **6,551 B** |
+| `blood-boot-prod.min.js` | Tier 2 default (boot + core; no HMR, trap names, or trace) | 32,430 B | 11,824 B | **10,590 B** |
+| `blood-boot.min.js` | Tier 2 dev/HMR (boot + core + HMR swap + `bw:trace`) | 34,944 B | 12,815 B | **11,469 B** |
 | `blood-motion.min.js` | Lazy, when an island uses motion | 2,283 B | 1,019 B | **912 B** |
 | `blood-net.min.js` | Lazy, when an island uses fetch/SSE/routes/timers | 6,809 B | 2,712 B | **2,412 B** |
 | `blood-host.min.js` | Lazy, when an island uses browser hooks/observers | 38,588 B | 13,514 B | **12,145 B** |
@@ -59,7 +59,7 @@ Measured Dec 31, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.29`, `--opt z --lto f
 | `crud.wasm` (`web.host.dispatch`, routes, auth, forms, 1k rows) | 195,080 B | 82,957 B | **70,971 B** |
 | `todo.release.wasm` (full-stack To-Do showcase) | 292,846 B | 120,015 B | **100,893 B** |
 
-Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **36,443 B** raw, **16,227 B** gzip (-9), and **14,735 B** (14.39 KiB) Brotli (-11). Pass `--wasm-opt` to `bun scripts/sizes.mjs` to also measure `wasm-opt -Oz` when Binaryen is installed.
+Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **36,506 B** raw, **16,267 B** gzip (-9), and **14,755 B** (14.41 KiB) Brotli (-11). Pass `--wasm-opt` to `bun scripts/sizes.mjs` to also measure `wasm-opt -Oz` when Binaryen is installed.
 
 `web.host.dispatch_bare` is for single-`App` production islands that do not need HMR snapshot/restore, springs, or `net`/SSE/timer/route/shortcut effects. It supports `init`, `App.on_mount`, DOM events, `Cmds.send`, `Cmds.focus`, and `Cmds.skip_draw`; other `Cmds.*` calls are ignored, so use `web.host.dispatch` for those. For tiny standalone islands or large flat keyed lists, use `pkg/web/slots` (`web.slots.dispatch`).
 
