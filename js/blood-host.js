@@ -1035,7 +1035,7 @@ export function createHost(host) {
         const dlg = hit('dialog,[popover],[role="dialog"]');
         const widget = ed || hit(WIDGET_SEL);
         const cf = (ed ? 1 : 0) | (ctrl ? 2 : 0) | (dlg ? 4 : 0) | (widget ? 8 : 0);
-        send(new W(32).str(e.key || "").u8(mods).u8(cf).done(), e);
+        send(new W(32).str(e.key || "").u8(mods).str(e.code || "").u8(cf).done(), e);
       };
       window.addEventListener(name, fn, cap);
       entry.stop = () => window.removeEventListener(name, fn, cap);

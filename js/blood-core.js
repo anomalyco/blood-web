@@ -383,7 +383,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     const composing = !!(e.isComposing || e.keyCode === 229);
     const m = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0)
       | (e.metaKey ? 8 : 0) | (composing ? 16 : 0) | (e.repeat ? 32 : 0);
-    return new Writer(32).str(e.key || "").u8(m).done();
+    return new Writer(32).str(e.key || "").u8(m).str(e.code || "").done();
   }
 
   function encodeDomPayload(evCode, e, el) {

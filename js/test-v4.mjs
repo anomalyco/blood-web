@@ -263,10 +263,10 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     return mkPatch(++epoch, 1, new Uint8Array(bytes.splice(0)), `value${val}`);
   };
   const mkEmptyDraw = () => mkPatch(++epoch, 0, new Uint8Array(0)); // a draw that changed nothing
-  // 1: div (h=1, click id=10 + input id=11), 2: button (h=2, click id=20, flags=3 prevent|stop), 3: input (h=3, input id=30)
+  // 1: div (h=1, click id=10 + input id=11 + keydown id=12 + keyup id=13), 2: button (h=2, click id=20, flags=3 prevent|stop), 3: input (h=3, input id=30)
   u8(1); u32(1); str("div"); u64(101);
   u8(8); u32(1); str("class"); str("box");
-  u8(12); u32(1); u16(2); u8(1); u8(0); u64(10); u8(12); u8(0); u64(11);
+  u8(12); u32(1); u16(4); u8(1); u8(0); u64(10); u8(12); u8(0); u64(11); u8(10); u8(0); u64(12); u8(11); u8(0); u64(13);
   u8(1); u32(2); str("button"); u64(0);
   u8(12); u32(2); u16(1); u8(1); u8(3); u64(20);
   u8(4); u32(1); u32(2);
@@ -290,6 +290,12 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
           const n = dv.getUint32(18, true);
           rec.value = new TextDecoder().decode(input.subarray(22, 22 + n));
           rec.composing = input[23 + n] === 1;
+        } else if (rec.ev === 10 || rec.ev === 11) { // KeyEvent: str key, u8 mods, str code
+          const n = dv.getUint32(18, true), c = dv.getUint32(23 + n, true);
+          rec.key = new TextDecoder().decode(input.subarray(22, 22 + n));
+          rec.mods = input[22 + n];
+          rec.code = new TextDecoder().decode(input.subarray(27 + n, 27 + n + c));
+          assert.equal(27 + n + c, input.length);
         }
         events.push(rec);
         const r = nextReply;
@@ -316,6 +322,15 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.equal(prev, true);
     assert.equal(stop, true);
     assert.deepEqual(events, [{ ev: 1, hid: 20 }]);
+
+    // Key handlers get the physical `code` next to the logical `key`; a missing code is "".
+    events.length = 0;
+    for (const [name, ev, hid] of [["keydown", 10, 12], ["keyup", 11, 13]]) {
+      for (const [key, code] of [["Shift", "ShiftLeft"], ["Shift", "ShiftRight"], ["Enter", "Enter"], ["Enter", "NumpadEnter"], ["a", undefined]]) {
+        root.listeners.get(name)({ target: inp, key, code, shiftKey: true, repeat: true, preventDefault() {}, stopPropagation() {} });
+        assert.deepEqual(events.splice(0), [{ ev, hid, key, mods: 33, code: code ?? "" }]);
+      }
+    }
 
     // Input handlers on the input and its ancestors both get the edited control's value and composing flag.
     const fire = (name, props) => root.listeners.get(name)({ target: inp, ...props });
@@ -4974,6 +4989,21 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
       { ed: true, ctrl: true, dlg: false, widget: true },
     );
     hxKey.stop();
+
+    // HK_WIN_KEY payload: key, modifier bits, physical code ("" when missing), focus-context flags.
+    for (const [name, flag] of [["keydown", 0], ["keyup", 1]]) {
+      const sent = [];
+      const hx = createHost({
+        root: null, nodeByKey: () => null, isMounted: () => true, isCurrentGen: (g) => g === 1,
+        sendHost(_kind, _key, pl) { sent.push(pl.slice()); },
+      });
+      hx.exec(1, mkW().u8(8).str("wk").bytes(new Uint8Array([flag])).done(), 1);
+      for (const [key, code] of [["Shift", "ShiftLeft"], ["Shift", "ShiftRight"], ["Enter", "Enter"], ["Enter", "NumpadEnter"], ["a", undefined]]) {
+        for (const fn of bubbleMap.get(name)) fn({ key, code, shiftKey: true, repeat: true, target: mkNode("button") });
+        assert.deepEqual(sent.splice(0), [mkW().str(key).u8(33).str(code ?? "").u8(2).done()]);
+      }
+      hx.stop();
+    }
 
     // 2. HC_RAF_ONCE consecutive-frame dt_ms, idle reset, HK_RAF handoff, and [0, 100] clamping
     const dts = [];

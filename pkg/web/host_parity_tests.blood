@@ -1,4 +1,4 @@
-/// Tests for `WindowKeyEvent.in_widget`, `Cmds.boot_islands`, and `Subs` timer inspection.
+/// Tests for `KeyEvent.code`, `WindowKeyEvent.in_widget`, `Cmds.boot_islands`, and `Subs` timer inspection.
 namespace web
 
 priv enum HpMsg {
@@ -7,10 +7,11 @@ priv enum HpMsg {
     Child(u32)
 }
 
-priv fn route_win_key(key: str, mods: u8, cf: u8) -> Vec<HpMsg> {
+priv fn route_win_key(key: str, mods: u8, cf: u8, code: str = "") -> Vec<HpMsg> {
     let w = WireOut.new()
     w.str(key)
     w.u8(mods)
+    w.str(code)
     w.u8(cf)
     let sub = subs_route<HpMsg>(.Host { kind: HK_WIN_KEY, key: scoped_key("", "k") }, w.into_vec())
     sub.window_key("k") { move e => .Key(move e) }
@@ -42,6 +43,34 @@ test "WindowKeyEvent.in_widget defaults false and decodes bit 3 independently" {
     assert m3.len() == 1u64
     let .Key(e3) = m3[0u64] else { assert false; return }
     assert e3.in_editable && e3.in_control && e3.in_dialog && e3.in_widget
+}
+
+test "KeyEvent.code reaches element and window key handlers" {
+    for (key, code) in [("Shift", "ShiftLeft"), ("Shift", "ShiftRight"), ("Enter", "Enter"), ("Enter", "NumpadEnter"), ("a", "")] {
+        // Element payload as written by `encodeKeyPayload`: key, modifier bits, code.
+        let w = WireOut.new()
+        w.str(key)
+        w.u8(33u8)
+        w.str(code)
+        let want = KeyEvent { key: key.clone(), code: code.clone(), shift: true, repeat: true }
+        assert encode_raw(want) == w.into_vec()
+        for on in [KEY_DOWN, KEY_UP] {
+            let v = view_from_core<KeyEvent>(ViewCore.new_route(
+                Store.new(),
+                .Dom { handler_id: wire_mix(wire_mix(Id.root().child("k").raw(), 0u64), on.code.to_u64()), ev_code: on.code },
+                encode_raw(want),
+            ))
+            v.div(key: "k") { v => v.on(on) { ev => .Some(ev.clone()) } }
+            assert v.routed == [want.clone()]
+        }
+
+        // The window payload appends the focus-context flags after the code.
+        let ms = route_win_key(key, 33u8, 8u8, code)
+        assert ms.len() == 1u64
+        let .Key(e) = ms[0u64] else { assert false; return }
+        assert e.key == want
+        assert !e.in_editable && !e.in_control && !e.in_dialog && e.in_widget
+    }
 }
 
 test "Cmds.boot_islands decodes queued boot_island commands in order" {
