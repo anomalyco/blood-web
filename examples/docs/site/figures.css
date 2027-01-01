@@ -1,13 +1,11 @@
 /* Diagrams. The drawings and their timelines are in `site/diagrams/`; this is their ink.
    Everything here is the finished picture. The keyframes come from the build and only apply when
    someone hasn't asked for less motion. */
-@property --head { syntax: "<number>"; inherits: false; initial-value: 0; }
-@property --tail { syntax: "<number>"; inherits: false; initial-value: 0; }
-
 @layer docs {
 
+/* `--spark` is the hottest the coral gets: nearly white at night, and a deep red on paper. */
 :root { --spark: oklch(0.985 0.012 70); --wire: oklch(0.95 0.01 60 / 0.34); }
-:root[data-theme="light"] { --spark: var(--accent); --wire: oklch(0.2 0.01 40 / 0.4); }
+:root[data-theme="light"] { --spark: oklch(0.44 0.17 24); --wire: oklch(0.2 0.01 40 / 0.4); }
 
 .film { container: film / inline-size; display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 1.5rem; }
 .stage { grid-column: 1 / -1; }
@@ -71,17 +69,32 @@
 .stage .busy { fill: var(--spark); }
 
 .stage .wire { fill: none; stroke: var(--wire); stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
-.stage .trail {
-  fill: none; stroke: var(--accent); stroke-width: 2;
-  stroke-dasharray: 0 calc(var(--tail) * 1px) calc((var(--head) - var(--tail)) * 1px) 999px;
-}
-.stage .hot { stroke: var(--spark); }
-.stage .spark { fill: var(--spark); }
-.stage .ring { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
-.stage .glow { stop-color: var(--accent); }
-.stage .ring.no { stroke: var(--warn); }
-.stage .glow.no { stop-color: var(--warn); }
-.stage .lit { fill-opacity: 0.16; stroke-width: 1.25; }
+
+/* A signal is a dot, the line it draws and the light it throws. Nothing of it shows at rest. */
+.stage .spark { fill: none; stroke: var(--spark); stroke-width: 0; stroke-opacity: 0; offset-rotate: 0deg; }
+.stage .press { stroke: var(--accent); }
+.stage .trail { fill: none; stroke-width: 1.75; }
+.stage .trail, .stage .drawn { stroke-dasharray: 100 200; stroke-dashoffset: 100; }
+.stage .light { fill-opacity: 0; }
+.stage .edge { r: 80px; offset-rotate: 0deg; }
+.stage .near { r: 28px; }
+.stage .glow stop { stop-color: var(--accent); }
+.stage .glow stop:first-child { stop-color: var(--spark); }
+.stage .glow.no stop { stop-color: var(--warn); }
+
+/* Each stop of a trail cools by its own clock. The first starts at `--at`, the next ones `--by` apart. */
+.stage .heat stop { --nth: 0; stop-color: var(--accent); stop-opacity: 0; animation: inherit; animation-delay: calc(var(--at) + var(--nth) * var(--by)); }
+.stage .heat :nth-child(2) { --nth: 1; }
+.stage .heat :nth-child(3) { --nth: 2; }
+.stage .heat :nth-child(4) { --nth: 3; }
+.stage .heat :nth-child(5) { --nth: 4; }
+.stage .heat :nth-child(6) { --nth: 5; }
+.stage .heat :nth-child(7) { --nth: 6; }
+.stage .heat :nth-child(8) { --nth: 7; }
+.stage .heat :nth-child(9) { --nth: 8; }
+.stage .heat :nth-child(10) { --nth: 9; }
+.stage .heat :nth-child(11) { --nth: 10; }
+.stage .heat :nth-child(12) { --nth: 11; }
 .stage .pointer { fill: var(--ink); stroke: var(--bg); stroke-width: 2.5; stroke-linejoin: round; paint-order: stroke; }
 
 /* Pausing is a checkbox, so it works without a script. */

@@ -4,20 +4,20 @@ namespace docs.site
 priv const SYNC_REWIND: i64 = 900
 priv const DROPS: i64 = 1_500
 priv const TYPED: i64 = 2_300
-priv const TRY: Send = Send { at: 2_500, gather: 200, flight: 320 }
+priv const TRY: Send = Send { at: 2_400, flight: 320 }
 priv const BACK: i64 = 4_100
 priv const PUSH: Send = Send { at: 4_500, flight: 440 }
 priv const SAVED: Send = Send { at: 5_350, flight: 440 }
 priv const NEWS: Send = Send { at: 6_350, flight: 440 }
-priv const ASK: Send = Send { at: 7_150, gather: 180, flight: 440 }
-priv const SHARE: Send = Send { at: 7_900, gather: 200, flight: 440 }
+priv const ASK: Send = Send { at: 7_200, flight: 440 }
+priv const SHARE: Send = Send { at: 8_050, flight: 440 }
 
 /// The three places, and the five ways between them.
 pub struct Round { me: Box, server: Box, other: Box, ways: [Vec<Spot>; 5] }
 
 priv fn sync_round(mut v: web.View<()>) -> Film {
     let f = Film.new("sync-round", 12_800)
-    stage(152, 330, mut v) { wide, v =>
+    stage(mut f, 152, 330, mut v) { wide, f, v =>
         if wide { round_wide(mut f, mut v) } else { round_narrow(mut f, mut v) }
     }
     f
@@ -39,7 +39,7 @@ priv fn round_wide(mut f: Film, mut v: web.View<()>) {
         Spot { x: 452, y: 48 }, Spot { x: 458, y: 84 }, Spot { x: 452, y: 120 },
     ], "middle", mut v)
     lost(mut f, [Spot { x: 238, y: 68 }, Spot { x: 238, y: 116 }], Spot { x: 238, y: 96 }, mut v)
-    stopped(mut f, [TRY], level(192, 231, 68), mut v)
+    signal(mut f, [TRY], level(192, 231, 68), mut v, .No)
 }
 
 priv fn round_narrow(mut f: Film, mut v: web.View<()>) {
@@ -58,7 +58,7 @@ priv fn round_narrow(mut f: Film, mut v: web.View<()>) {
     ], "start", mut v)
     say("small head", 14, 258, "Your server", mut v)
     lost(mut f, [Spot { x: 20, y: 193 }, Spot { x: 92, y: 193 }], Spot { x: 56, y: 197 }, mut v)
-    stopped(mut f, [TRY], plumb(20, 148, 186), mut v)
+    signal(mut f, [TRY], plumb(20, 148, 186), mut v, .No)
 }
 
 priv fn round_parts(mut f: Film, r: Round, row: i64, labels: [Spot; 5], side: str, mut v: web.View<()>) {
@@ -85,10 +85,6 @@ priv fn round_parts(mut f: Film, r: Round, row: i64, labels: [Spot; 5], side: st
 
     let me = r.me
     lit(mut f, me, 8, Spot { x: me.x + 20, y: me.y + 74 }, [TYPED], mut v)
-    lit(mut f, me, 8, r.ways[1][1], [SAVED.lands()], mut v)
-    lit(mut f, r.server, 8, r.ways[0][1], [PUSH.lands()], mut v)
-    lit(mut f, r.server, 8, r.ways[3][1], [ASK.lands()], mut v)
-    lit(mut f, r.other, 8, r.ways[2][1], [NEWS.lands(), SHARE.lands()], mut v)
     for i in 0..5 { signal(mut f, [sends[i]], r.ways[i], mut v) }
 
     // Only the tab that made the change has to wait for an answer.
@@ -106,7 +102,7 @@ priv fn round_parts(mut f: Film, r: Round, row: i64, labels: [Spot; 5], side: st
 
 /// The list in a tab. Its last row arrives at `milk`.
 priv fn synced_tab(mut f: Film, b: Box, milk: i64, mut v: web.View<()>) {
-    frame("window", b, 8, mut v)
+    card(mut f, "window", b, 8, mut v)
     for (i, name) in [(0i64, "Bread"), (1, "Eggs"), (2, "Milk")] {
         let y = b.y + 30 + i * 24
         let shown: Vec<Track> = if i == 2 { [returns(SYNC_REWIND, milk)] } else { [] }
@@ -121,7 +117,7 @@ priv fn synced_tab(mut f: Film, b: Box, milk: i64, mut v: web.View<()>) {
 
 /// What the server keeps: every change, numbered in the order it arrived.
 priv fn change_log(mut f: Film, b: Box, row: i64, mut v: web.View<()>) {
-    frame("card", b, 8, mut v)
+    card(mut f, "card", b, 8, mut v)
     let first = b.bottom() - 2 * row - if row > 20 { 52 } else { 16 }
     for (i, change) in [(0i64, "Add Bread"), (1, "Add Eggs"), (2, "Add Milk")] {
         let y = first + i * row

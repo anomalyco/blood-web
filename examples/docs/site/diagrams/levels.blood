@@ -14,7 +14,7 @@ priv const KINDS: [(str, str); 3] = [
 
 priv fn levels(mut v: web.View<()>) -> Film {
     let f = Film.new("levels", 10_000)
-    stage(268, 418, mut v) { wide, v =>
+    stage(mut f, 268, 418, mut v) { wide, f, v =>
         if wide { levels_wide(mut f, mut v) } else { levels_narrow(mut f, mut v) }
     }
     f

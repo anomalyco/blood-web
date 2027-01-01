@@ -68,8 +68,10 @@ The drawing itself is the still picture, and someone who asks for less motion se
 
 | To… | Call |
 | --- | --- |
-| send a light along a wire | `signal`, and start whatever it causes at `lands()` |
-| warm the box it reached | `lit`, or `refused` for a no |
+| draw a box that catches light | `card`. A `frame` stays dark |
+| send a signal along a wire | `signal`. It lights the cards at both ends, and what it causes starts at `lands()` |
+| light a card that no wire reaches | `lit`, for a press or a change |
+| show a no | `.No` as the last argument of either. The light turns amber where it lands |
 | change a text | `reads` |
 | hide a part until its moment | `returns` |
 | move a pointer and press a button | `pointer`, at `press_on(button)` |

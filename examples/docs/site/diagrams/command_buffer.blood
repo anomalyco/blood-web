@@ -17,15 +17,15 @@ priv const COUNT: i64 = 5
 
 priv const CROSS_REWIND: i64 = 900
 
-priv fn call(i: i64) -> Send { Send { at: 1_600 + i * 400, gather: 100, flight: 320 } }
+priv fn call(i: i64) -> Send { Send { at: 1_400 + i * 400, flight: 320 } }
 
 /// When each change is on the list, and the one trip it takes.
 priv fn listed_at(i: i64) -> i64 { 4_900 + i * 110 }
-priv const LIST: Send = Send { at: 5_700, flight: 480 }
+priv const LIST: Send = Send { at: 5_700, flight: 320 }
 
 priv fn command_buffer(mut v: web.View<()>) -> Film {
     let f = Film.new("command-buffer", 10_000)
-    stage(196, 420, mut v) { wide, v =>
+    stage(mut f, 196, 420, mut v) { wide, f, v =>
         if wide {
             by_calls(mut f, Box { x: 0, y: 0, w: 332, h: 196 }, mut v)
             by_list(mut f, Box { x: 362, y: 0, w: 332, h: 196 }, mut v)
@@ -49,11 +49,9 @@ priv fn by_calls(mut f: Film, b: Box, mut v: web.View<()>) {
     for i in 1i64..6 { counts.push((call(i).lands(), "${i + 1} crossings")) }
     reads(mut f, "end", "number strong", Spot { x: b.right(), y: b.y + 11 }, "6 crossings", counts, mut v)
 
-    frame("card", wasm, 8, mut v)
+    card(mut f, "card", wasm, 8, mut v)
     say("small head", wasm.x + 12, wasm.y + 21, "WebAssembly", mut v)
     task_page(mut f, page, (call(ROW).lands(), call(COUNT).lands()), mut v)
-    let hits: Vec<i64> = []
-    for i in 0i64..6 { hits.push(call(i).lands()) }
     for i in 0i64..6 {
         let y = change_y(b, i)
         let way = [Spot { x: wasm.right(), y }, Spot { x: page.x - 4, y }]
@@ -64,7 +62,6 @@ priv fn by_calls(mut f: Film, b: Box, mut v: web.View<()>) {
         }
         signal(mut f, [call(i)], way, mut v)
     }
-    lit(mut f, page, 8, Spot { x: page.x, y: page.cy() }, hits, mut v)
 }
 
 priv fn by_list(mut f: Film, b: Box, mut v: web.View<()>) {
@@ -77,9 +74,9 @@ priv fn by_list(mut f: Film, b: Box, mut v: web.View<()>) {
         (CROSS_REWIND + 200, "0 crossings"), (LIST.lands(), "1 crossing"),
     ], mut v)
 
-    frame("card", wasm, 8, mut v)
+    card(mut f, "card", wasm, 8, mut v)
     say("small head", wasm.x + 12, wasm.y + 21, "WebAssembly", mut v)
-    frame("window", list, 5, mut v)
+    card(mut f, "window", list, 5, mut v)
     task_page(mut f, page, (LIST.lands(), LIST.lands()), mut v)
     for i in 0i64..6 {
         v.tag("g") { v =>
@@ -91,15 +88,13 @@ priv fn by_list(mut f: Film, b: Box, mut v: web.View<()>) {
     mid("", middle + 4, list.cy() - 8, "one list", mut v)
     mid("dim", middle + 4, list.cy() + 18, "applied in", mut v)
     mid("dim", middle + 4, list.cy() + 33, "one pass", mut v)
-    lit(mut f, list, 5, way[0], [LIST.leaves()], mut v)
-    lit(mut f, page, 8, way[1], [LIST.lands()], mut v)
     signal(mut f, [LIST], way, mut v)
 }
 
 /// A short list that gains a row, and then its count.
 priv fn task_page(mut f: Film, b: Box, changes: (i64, i64), mut v: web.View<()>) {
     let (row, count) = changes
-    frame("window", b, 8, mut v)
+    card(mut f, "window", b, 8, mut v)
     say("small head", b.x + 14, b.y + 24, "Tasks", mut v)
     for (i, name) in [(0i64, "Bread"), (1, "Eggs"), (2, "Milk")] {
         let y = b.y + 50 + i * 22

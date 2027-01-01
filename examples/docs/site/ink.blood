@@ -4,7 +4,7 @@ namespace docs.site
 @derive(Copy)
 pub struct Spot { x: i64, y: i64 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Box { x: i64, y: i64, w: i64, h: i64 }
 
 pub fn Box.right(b: Box) -> i64 { b.x + b.w }
@@ -14,19 +14,27 @@ pub fn Box.cy(b: Box) -> i64 { b.y + b.h / 2 }
 
 /// The same diagram laid out twice: for a column of text, and for a phone. CSS shows one.
 priv fn stage(
-    wide: i64, narrow: i64, mut v: web.View<()>, draw: (bool, mut web.View<()>) -> (),
+    mut f: Film, wide: i64, narrow: i64, mut v: web.View<()>,
+    draw: (bool, mut Film, mut web.View<()>) -> (),
 ) {
     v.cls("div", "stage") { v =>
-        sheet("wide", 694, wide, mut v) { v => draw(true, mut v) }
-        sheet("narrow", 324, narrow, mut v) { v => draw(false, mut v) }
+        sheet(mut f, "wide", 694, wide, mut v) { f, v => draw(true, mut f, mut v) }
+        sheet(mut f, "narrow", 324, narrow, mut v) { f, v => draw(false, mut f, mut v) }
     }
 }
 
-priv fn sheet(class: str, w: i64, h: i64, mut v: web.View<()>, body: (mut web.View<()>) -> ()) {
+/// One layout, and the light that everything in it shares. The other one can't borrow that,
+/// since a browser doesn't draw what it hides.
+priv fn sheet(
+    mut f: Film, class: str, w: i64, h: i64, mut v: web.View<()>, body: (mut Film, mut web.View<()>) -> (),
+) {
+    f.sheet = f.id()
+    f.panes = []
     v.el("svg", decorative: true) { v =>
         v.class(class)
         v.attr("viewBox", "0 0 ${w} ${h}")
-        body(mut v)
+        body(mut f, mut v)
+        draw_light(f, mut v)
     }
 }
 
@@ -47,13 +55,15 @@ priv fn place(b: Box, round: i64, mut v: web.View<()>) {
 
 /// A filled shape without an outline, such as a line of text too small to read.
 priv fn fill(class: str, b: Box, round: i64, mut v: web.View<()>) {
-    v.cls("rect", class) { v =>
-        at("x", b.x, mut v)
-        at("y", b.y, mut v)
-        at("width", b.w, mut v)
-        at("height", b.h, mut v)
-        at("rx", round, mut v)
-    }
+    v.cls("rect", class) { v => measures(b, round, mut v) }
+}
+
+priv fn measures(b: Box, round: i64, mut v: web.View<()>) {
+    at("x", b.x, mut v)
+    at("y", b.y, mut v)
+    at("width", b.w, mut v)
+    at("height", b.h, mut v)
+    at("rx", round, mut v)
 }
 
 priv fn button(b: Box, label: str, mut v: web.View<()>) {
@@ -136,8 +146,18 @@ priv fn head_of(way: [Spot]) -> str {
     else { "M${tip.x - 4} ${back.y}L${tip.x} ${tip.y}L${tip.x + 4} ${back.y}" }
 }
 
-/// Around a box, clockwise from its top left corner.
-priv fn outline_of(b: Box, r: i64) -> str {
-    let (w, h) = (b.w - 1 - 2 * r, b.h - 1 - 2 * r)
-    "M${b.x + r}.5 ${b.y}.5h${w}a${r} ${r} 0 0 1 ${r} ${r}v${h}a${r} ${r} 0 0 1 -${r} ${r}h-${w}a${r} ${r} 0 0 1 -${r} -${r}v-${h}a${r} ${r} 0 0 1 ${r} -${r}Z"
+/// Around a box, clockwise from its top left corner. This is the middle of its border.
+priv fn outline_of(b: Box, round: i64) -> str { around(b, round, "${b.y}.5", "${round}") }
+
+/// The border itself: its outer side and its inner side.
+priv fn edge_of(b: Box, round: i64) -> str {
+    "${around(b, round, "${b.y}", "${round}.5")}${around(b, round, "${b.y + 1}", "${round - 1}.5")}"
+}
+
+/// The straight sides of a border are as long inside as they are outside. Only `top` and the
+/// radius of the corners differ.
+priv fn around(b: Box, round: i64, top: str, r: str) -> str {
+    let (w, h) = (b.w - 1 - 2 * round, b.h - 1 - 2 * round)
+    let corner = "a${r} ${r} 0 0 1"
+    "M${b.x + round}.5 ${top}h${w}${corner} ${r} ${r}v${h}${corner} -${r} ${r}h-${w}${corner} -${r} -${r}v-${h}${corner} ${r} -${r}Z"
 }

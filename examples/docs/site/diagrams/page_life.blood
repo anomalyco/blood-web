@@ -6,7 +6,7 @@ pub struct Life { rewind: i64, html: Send, code: Send, click: i64, save: i64, re
 
 priv fn life() -> Life {
     let save: i64 = 8_300
-    let request = Send { at: save + 40, flight: 480 }
+    let request = Send { at: save + 40, flight: 520 }
     Life {
         rewind: 900,
         html: Send { at: 1_600, flight: 520 },
@@ -14,14 +14,14 @@ priv fn life() -> Life {
         click: 6_200,
         save,
         request,
-        reply: Send { at: request.lands() + 260, flight: 480 },
+        reply: Send { at: request.lands() + 260, flight: 520 },
     }
 }
 
 priv fn page_life(mut v: web.View<()>) -> Film {
     let f = Film.new("page-life", 13_000)
     let t = life()
-    stage(233, 472, mut v) { wide, v =>
+    stage(mut f, 233, 472, mut v) { wide, f, v =>
         if wide { life_wide(mut f, t, mut v) } else { life_narrow(mut f, t, mut v) }
     }
     f
@@ -59,11 +59,10 @@ priv fn life_wide(mut f: Film, t: Life, mut v: web.View<()>) {
                 wire(up(x + 24), mut v)
                 say("mono", x + 36, 171, if i == 0 { "HTML" } else { "counter.wasm" }, mut v)
             }
-            life_window(mut f, t, i, Box { x, y: 40, w: 160, h: 96 }, Spot { x: x + 24, y: 136 }, mut v)
+            life_window(mut f, t, i, Box { x, y: 40, w: 160, h: 96 }, mut v)
         }
     }
-    frame("card", server, 8, mut v)
-    lit(mut f, server, 8, Spot { x: 558, y: 197 }, [t.request.lands()], mut v)
+    card(mut f, "card", server, 8, mut v)
     say("head", 14, 219, "Your server", mut v)
 
     signal(mut f, [t.html], up(24), mut v)
@@ -97,11 +96,10 @@ priv fn life_narrow(mut f: Film, t: Life, mut v: web.View<()>) {
                 wire(left(y + 62), mut v)
                 mid("mono", 219, y + 53, if i == 0 { "HTML" } else { "counter.wasm" }, mut v)
             }
-            life_window(mut f, t, i, Box { x: 0, y: y + 20, w: 154, h: 80 }, Spot { x: 154, y: y + 62 }, mut v)
+            life_window(mut f, t, i, Box { x: 0, y: y + 20, w: 154, h: 80 }, mut v)
         }
     }
-    frame("card", server, 8, mut v)
-    lit(mut f, server, 8, Spot { x: 288, y: 418 }, [t.request.lands()], mut v)
+    card(mut f, "card", server, 8, mut v)
     v.cls("text", "head") { v =>
         v.attr("transform", "translate(302 14) rotate(90)")
         v.text("Your server")
@@ -119,13 +117,13 @@ priv fn step_light(t: Life, i: i64) -> Track {
     track("opacity", "1", [go(t.rewind, 320, "0.3", .Exit), go(on, 260, "1", .Enter)])
 }
 
-/// The same small page four times, each one a moment further. The network reaches it at `port`.
-priv fn life_window(mut f: Film, t: Life, i: i64, b: Box, port: Spot, mut v: web.View<()>) {
+/// The same small page four times, each one a moment further.
+priv fn life_window(mut f: Film, t: Life, i: i64, b: Box, mut v: web.View<()>) {
     let step = Box { x: b.x + 12, y: b.y + 31, w: 76, h: 24 }
     let save = Box { x: b.right() - 60, y: b.y + 31, w: 48, h: 24 }
     let number = Spot { x: step.cx(), y: step.y + 16 }
     let label = Spot { x: save.cx(), y: save.y + 16 }
-    frame("window", b, 8, mut v)
+    card(mut f, "window", b, 8, mut v)
 
     let shown: Vec<Track> = if i == 0 { [returns(t.rewind, t.html.lands())] } else { [] }
     v.tag("g") { v =>
@@ -151,7 +149,7 @@ priv fn life_window(mut f: Film, t: Life, i: i64, b: Box, port: Spot, mut v: web
     }
 
     match i {
-        0 => lit(mut f, b, 8, port, [t.html.lands()], mut v),
+        0 => {},
         1 => {
             lit(mut f, step, 5, Spot { x: step.cx(), y: step.cy() }, [t.code.lands()], mut v)
             lit(mut f, save, 5, Spot { x: save.cx(), y: save.cy() }, [t.code.lands()], mut v)

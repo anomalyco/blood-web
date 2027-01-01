@@ -2,13 +2,13 @@
 namespace docs.site
 
 priv const DEAL_REWIND: i64 = 900
-priv const COMPILE: Send = Send { at: 1_500, flight: 500 }
+priv const COMPILE: Send = crosses(1_500)
 priv const SAVE: i64 = 3_300
 priv const SAVE_AGAIN: i64 = 6_500
 
-priv fn crosses(at: i64) -> Send { Send { at, gather: 220, flight: 560 } }
-priv fn saved_as_7() -> Send { crosses(crosses(SAVE).lands() + 240) }
-priv fn title_taken() -> Send { crosses(crosses(SAVE_AGAIN).lands() + 240) }
+priv fn crosses(at: i64) -> Send { Send { at, flight: 560 } }
+priv fn saved_as_7() -> Send { crosses(crosses(SAVE).lands() + 120) }
+priv fn title_taken() -> Send { crosses(crosses(SAVE_AGAIN).lands() + 120) }
 
 pub struct Deal {
     contract: Box, browser: Box, server: Box
@@ -18,7 +18,7 @@ pub struct Deal {
 
 priv fn contract(mut v: web.View<()>) -> Film {
     let f = Film.new("contract", 12_200)
-    stage(226, 360, mut v) { wide, v =>
+    stage(mut f, 226, 360, mut v) { wide, f, v =>
         if wide { contract_wide(mut f, mut v) } else { contract_narrow(mut f, mut v) }
     }
     f
@@ -73,7 +73,7 @@ priv fn deal_parts(mut f: Film, d: Deal, mut v: web.View<()>) {
     wire(d.ask, mut v)
     wire(d.yes, mut v)
     wire(d.no, mut v)
-    frame("window", c, 8, mut v)
+    card(mut f, "window", c, 8, mut v)
     say("mono strong", c.x + 14, c.y + 23, "create_note()", mut v)
     end("small quiet", c.right() - 14, c.y + 23, "contract.blood", mut v)
     say("mono", c.x + 14, c.y + 43, "Endpoint<NewNote, Note, NoteError>", mut v)
@@ -81,7 +81,7 @@ priv fn deal_parts(mut f: Film, d: Deal, mut v: web.View<()>) {
     let field = Box { x: b.x + 14, y: b.y + 36, w: b.w - 88, h: 26 }
     let save = Box { x: b.right() - 64, y: field.y, w: 50, h: 26 }
     let answer = Spot { x: field.x, y: field.bottom() + 23 }
-    frame("window", b, 8, mut v)
+    card(mut f, "window", b, 8, mut v)
     say("small head", b.x + 14, b.y + 24, "Browser", mut v)
     frame("control", field, 5, mut v)
     say("small", field.x + 9, field.y + 17, "Milk", mut v)
@@ -97,22 +97,17 @@ priv fn deal_parts(mut f: Film, d: Deal, mut v: web.View<()>) {
         say("small amber", answer.x, answer.y + 15, "with that title.", mut v)
     }
 
-    frame("card", s, 8, mut v)
+    card(mut f, "card", s, 8, mut v)
     say("small head", s.x + 14, s.y + 24, "Server", mut v)
 
-    lit(mut f, b, 8, last(d.to_browser), [COMPILE.lands()], mut v)
-    lit(mut f, s, 8, last(d.to_server), [COMPILE.lands()], mut v)
-    lit(mut f, s, 8, last(d.ask), [crosses(SAVE).lands()], mut v)
-    refused(mut f, s, 8, last(d.ask), [crosses(SAVE_AGAIN).lands()], mut v)
-    lit(mut f, b, 8, last(d.yes), [saved_as_7().lands()], mut v)
-    refused(mut f, b, 8, last(d.no), [title_taken().lands()], mut v)
     lit(mut f, save, 5, Spot { x: save.cx(), y: save.cy() }, [SAVE, SAVE_AGAIN], mut v)
 
     signal(mut f, [COMPILE], d.to_browser, mut v)
     signal(mut f, [COMPILE], d.to_server, mut v)
-    signal(mut f, [crosses(SAVE), crosses(SAVE_AGAIN)], d.ask, mut v)
+    signal(mut f, [crosses(SAVE)], d.ask, mut v)
     signal(mut f, [saved_as_7()], d.yes, mut v)
-    signal(mut f, [title_taken()], d.no, mut v)
+    signal(mut f, [crosses(SAVE_AGAIN)], d.ask, mut v, .No)
+    signal(mut f, [title_taken()], d.no, mut v, .No)
     let rest = press_on(save)
     pointer(mut f, rest, [
         Hop { at: DEAL_REWIND, over: 420, to: Spot { x: rest.x - 20, y: rest.y + 34 } },

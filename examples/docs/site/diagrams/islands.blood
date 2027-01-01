@@ -13,7 +13,7 @@ priv const SCROLL: i64 = 88
 
 priv fn islands(mut v: web.View<()>) -> Film {
     let f = Film.new("islands", 11_400)
-    stage(236, 438, mut v) { wide, v =>
+    stage(mut f, 236, 438, mut v) { wide, f, v =>
         if wide {
             product_page(mut f, Box { x: 0, y: 0, w: 404, h: 236 }, 116, mut v)
             boot_list(mut f, Spot { x: 432, y: 0 }, 694, 61, mut v)
@@ -84,14 +84,28 @@ priv fn product_page(mut f: Film, b: Box, picture: i64, mut v: web.View<()>) {
 
 /// A part of the page that is plain HTML until its code has loaded.
 priv fn sleeper(mut f: Film, b: Box, load: Send, mut v: web.View<()>) {
-    frame("control", b, 6, mut v)
+    card(mut f, "control", b, 6, mut v)
     v.tag("g") { v =>
         f.play([returns(ISLANDS_REWIND, load.lands())], mut v)
         frame("awake", b, 6, mut v)
     }
+    // The light draws the outline of a part that is awake, and the real one takes over from it.
     let line = outline_of(b, 6)
-    trail("trail", mut f, [load], line, 200, mut v)
-    trail("trail hot", mut f, [load], line, 70, mut v)
+    v.cls("path", "held drawn") { v =>
+        v.attr("d", line)
+        v.attr("pathLength", "100")
+        f.play([track("stroke-dashoffset", "100", [
+            go(0, load.flight, "0", .Glide), cut(load.flight + 220, "100"),
+        ])], mut v, load.at)
+    }
+    on_edges(mut f, .Yes, mut v) { f, v =>
+        v.class("near")
+        f.style("offset-path:path(\"${line}\")", mut v)
+        f.play([
+            track("offset-distance", "0%", [go(0, load.flight, "100%", .Glide), cut(load.flight + 500, "0%")]),
+            track("fill-opacity", "0", [go(0, 120, "1", SMOOTH), go(load.flight, 500, "0", SOFT_OUT)]),
+        ], mut v, load.at)
+    }
     lit(mut f, b, 6, Spot { x: b.x, y: b.y }, [load.lands()], mut v)
 }
 

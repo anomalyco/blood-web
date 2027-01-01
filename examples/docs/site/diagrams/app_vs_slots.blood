@@ -3,18 +3,18 @@ namespace docs.site
 
 priv const STYLES_REWIND: i64 = 900
 priv const APP_CLICK: i64 = 1_900
-priv const SLOTS_CLICK: i64 = 5_600
+priv const SLOTS_CLICK: i64 = 5_900
 
 /// The stops after a click, each set off by the one before.
 priv fn trip(click: i64, stops: i64) -> Vec<Send> {
     let out: Vec<Send> = []
     let at = click + 40
-    for i in 0..stops {
-        let s = Send { at, gather: 160, flight: if i == 0 { 420 } else { 340 } }
+    for _ in 0..stops {
+        let s = Send { at, flight: 340 }
         out.push(s)
-        at = s.lands() + 120
+        at = s.lands()
     }
-    out.push(Send { at, gather: 180, flight: 720 })
+    out.push(Send { at, flight: 720 })
     out
 }
 
@@ -27,8 +27,8 @@ priv const APP_STOPS: [(str, str); 3] = [
 priv const SLOTS_STOPS: [(str, str); 1] = [("on", "changes and writes")]
 
 priv fn app_vs_slots(mut v: web.View<()>) -> Film {
-    let f = Film.new("app-vs-slots", 9_800)
-    stage(200, 312, mut v) { wide, v =>
+    let f = Film.new("app-vs-slots", 10_100)
+    stage(mut f, 200, 312, mut v) { wide, f, v =>
         let (app, slots) = if wide {
             (wide_course(0, 3), wide_course(112, 1))
         } else {
@@ -91,21 +91,19 @@ priv fn course(mut f: Film, c: Course, names: [(str, str)], click: i64, mut v: w
     let done = sends[sends.len() - 1].lands()
     for way in c.ways { wire(way, mut v) }
     mid("small quiet", c.note.x, c.note.y, "one change", mut v)
-    frame("control", b, 8, mut v)
+    card(mut f, "control", b, 8, mut v)
     mid("face", b.x + 17, b.cy() + 5, "−", mut v)
     mid("face", b.right() - 17, b.cy() + 5, "+", mut v)
     reads(mut f, "middle", "face number", Spot { x: b.cx(), y: b.cy() + 5 }, "1", [
         (STYLES_REWIND + 200, "0"), (done, "1"),
     ], mut v)
     lit(mut f, b, 8, Spot { x: b.right() - 17, y: b.cy() }, [click], mut v)
-    lit(mut f, b, 8, last(c.ways[c.ways.len() - 1]), [done], mut v)
     for i in 0..c.stops.len() {
         let stop = c.stops[i]
-        frame("card", stop, 7, mut v)
+        card(mut f, "card", stop, 7, mut v)
         // Your own functions are in the code font.
         mid(if names[i].0 == "blood-web" { "strong" } else { "mono strong" }, stop.cx(), stop.y + 18, names[i].0, mut v)
         mid("small quiet", stop.cx(), stop.y + 33, names[i].1, mut v)
-        lit(mut f, stop, 7, last(c.ways[i]), [sends[i].lands()], mut v)
     }
     for i in 0..c.ways.len() { signal(mut f, [sends[i]], c.ways[i], mut v) }
 }

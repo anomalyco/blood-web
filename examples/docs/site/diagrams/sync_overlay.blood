@@ -12,7 +12,7 @@ pub struct Sum { sure: Box, queue: Box, view: Box, plus: Spot, equals: Spot, ind
 
 priv fn sync_overlay(mut v: web.View<()>) -> Film {
     let f = Film.new("sync-overlay", 9_600)
-    stage(206, 372, mut v) { wide, v =>
+    stage(mut f, 206, 372, mut v) { wide, f, v =>
         let s = if wide { sum_wide() } else { sum_narrow() }
         say("head", s.sure.x, s.sure.y - 11, "Confirmed", mut v)
         say("head", s.queue.x + s.indent, s.queue.y - 11, "Waiting", mut v)
@@ -54,13 +54,13 @@ priv fn sum_narrow() -> Sum {
 priv fn overlay_parts(mut f: Film, s: Sum, mut v: web.View<()>) {
     let no = ANSWER.lands()
     let (sure, queue, view) = (s.sure, s.queue, s.view)
-    frame("card", sure, 8, mut v)
+    card(mut f, "card", sure, 8, mut v)
     task_row(Spot { x: sure.x + 14, y: sure.y + 28 }, "Bread", false, mut v)
     task_row(Spot { x: sure.x + 14, y: sure.y + 51 }, "Eggs", false, mut v)
 
     // The first change is refused, and the second one stays.
     let (first, second) = (queue.y + 28, queue.y + if queue.h > 100 { 74 } else { 68 })
-    frame("card", queue, 8, mut v)
+    card(mut f, "card", queue, 8, mut v)
     v.tag("g") { v =>
         f.play([returns(OVER_REWIND, ADDS)], mut v)
         say("small", queue.x + 14, first, "Add Milk", mut v)
@@ -85,7 +85,7 @@ priv fn overlay_parts(mut f: Film, s: Sum, mut v: web.View<()>) {
         end("small quiet", queue.right() - 14, second, "waiting", mut v)
     }
 
-    frame("window", view, 8, mut v)
+    card(mut f, "window", view, 8, mut v)
     let bread = Spot { x: view.x + 14, y: view.y + 28 }
     task_row(bread, "Bread", false, mut v)
     v.tag("g") { v =>
@@ -108,9 +108,8 @@ priv fn overlay_parts(mut f: Film, s: Sum, mut v: web.View<()>) {
     lit(mut f, view, 8, milk, [ADDS], mut v)
     lit(mut f, queue, 8, Spot { x: queue.x + 20, y: second }, [TICKS], mut v)
     lit(mut f, view, 8, Spot { x: bread.x + 6, y: bread.y - 4 }, [TICKS], mut v)
-    refused(mut f, queue, 8, s.way[1], [no], mut v)
-    refused(mut f, view, 8, milk, [no], mut v)
-    signal(mut f, [ANSWER], s.way, mut v)
+    lit(mut f, view, 8, milk, [no], mut v, .No)
+    signal(mut f, [ANSWER], s.way, mut v, .No)
 
     let box = Spot { x: bread.x + 9, y: bread.y }
     pointer(mut f, box, [

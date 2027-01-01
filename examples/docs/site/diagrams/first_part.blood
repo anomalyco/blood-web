@@ -15,7 +15,7 @@ priv const ASKED: i64 = 7_800
 
 priv fn first_part(mut v: web.View<()>) -> Film {
     let f = Film.new("first-part", ASKED + STILL)
-    stage(192, 412, mut v) { wide, v =>
+    stage(mut f, 192, 412, mut v) { wide, f, v =>
         let w = if wide { 332i64 } else { 324 }
         let second = if wide { Spot { x: 362, y: 0 } } else { Spot { x: 0, y: 220 } }
         slow_page(mut f, Spot { x: 0, y: 0 }, w, "In one piece", ROWS, mut v)

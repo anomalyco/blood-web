@@ -1,183 +1,251 @@
-/// What moves in the diagrams: a signal along a wire, light where it lands, and a pointer.
+/// What moves in the diagrams: signals along the wires, parts that come and go, and a pointer.
 namespace docs.site
 
 /// One signal. It gathers where it starts, flies and lands. Whatever it causes starts at `lands`.
 @derive(Copy)
-pub struct Send { at: i64, gather: i64 = 260, flight: i64 }
+pub struct Send { at: i64, gather: i64 = 340, flight: i64 }
 
 pub fn Send.leaves(s: Send) -> i64 { s.at + s.gather }
 pub fn Send.lands(s: Send) -> i64 { s.at + s.gather + s.flight }
 
-/// Every signal that ever takes this way: a spark, the trail cooling behind it, and a ring where
-/// it lands. None of it is part of the finished picture.
-priv fn signal(mut f: Film, sends: [Send], way: [Spot], mut v: web.View<()>) {
-    flight("ring", mut f, sends, way, mut v)
-}
+/// How long the ring takes to open and fade after a signal has landed.
+priv const LANDING: i64 = 720
+/// How long a spot on the wire glows after a signal has passed it, and one stop more.
+priv const COOLING: i64 = 1_155
+/// The time between two stops of that glow, and how many of them `figures.css` has a clock for. A
+/// flight too long for that many spreads them further apart.
+priv const STEP: i64 = 55
+priv const STOPS: i64 = 12
 
-/// A signal that gets no further than the end of `way`.
-priv fn stopped(mut f: Film, sends: [Send], way: [Spot], mut v: web.View<()>) {
-    flight("ring no", mut f, sends, way, mut v)
-}
-
-priv fn flight(landing: str, mut f: Film, sends: [Send], way: [Spot], mut v: web.View<()>) {
-    let line = path_of(way)
-    trail("trail", mut f, sends, line, 240, mut v)
-    trail("trail hot", mut f, sends, line, 80, mut v)
-    ring(landing, mut f, sends, way[way.len() - 1], mut v)
-    spark(mut f, sends, way, mut v)
-}
-
-/// The part of the wire between the spark and wherever it was `lag` ago.
-priv fn trail(class: str, mut f: Film, sends: [Send], line: str, lag: i64, mut v: web.View<()>) {
-    let head: Vec<Move> = []
-    let tail: Vec<Move> = []
-    for s in sends {
-        head.push(go(s.leaves(), s.flight, "100", .Glide))
-        tail.push(go(s.leaves() + lag, s.flight, "100", .Glide))
-        let cold = s.lands() + lag + 60
-        head.push(cut(cold, "0"))
-        tail.push(cut(cold, "0"))
-    }
-    let tracks = [track("--head", "0", move head), track("--tail", "0", move tail)]
-    v.cls("path", class) { v =>
-        v.attr("d", line)
-        v.attr("pathLength", "100")
-        f.play(tracks, mut v)
-    }
-}
-
-priv fn spark(mut f: Film, sends: [Send], way: [Spot], mut v: web.View<()>) {
-    let legs = legs_of(way)
-    let start = shift(way[0])
-    let place: Vec<Move> = []
-    let size: Vec<Move> = []
-    let light: Vec<Move> = []
-    for s in sends {
-        light.push(cut(s.at, "1"))
-        size.push(go(s.at, s.gather, "1", .Enter))
-        // Each leg ends at a round millisecond, and its curve is cut at that same moment.
-        let begin = s.leaves()
-        for leg in legs {
-            let done = s.leaves() + (leg.time * s.flight.to_f64()).round().to_i64()
-            place.push(go(begin, done - begin, shift(leg.to), .Part { from: leg.from, to: leg.until }))
-            begin = done
+/// Every signal that ever takes this way. It warms the card it leaves, catches on the edges it
+/// passes and floods the card it reaches, if there are any. Light for a `.No` turns amber where
+/// it lands. None of this is part of the finished picture.
+priv fn signal(
+    mut f: Film, sends: [Send], way: [Spot], mut v: web.View<()>, answer: Answer = .Yes,
+) {
+    let s = sends[0]
+    let times: Vec<i64> = []
+    for other in sends {
+        times.push(other.at)
+        if other.flight != s.flight || other.gather != s.gather {
+            f.fault = .Some("the signals on one wire don't all take the same time")
         }
-        light.push(cut(s.lands(), "0"))
-        size.push(cut(s.lands() + 20, "0"))
-        place.push(cut(s.lands() + 20, start))
     }
-    let tracks = [
-        track("translate", start, move place),
-        track("scale", "0", move size),
-        track("opacity", "0", move light),
-    ]
+    let beats = beats_of(times)
+    if f.pane_at(way[0]) is .Some(pane) { wash(mut f, pane, way[0], ember(beats), s.at, .Yes, mut v) }
+    if f.pane_at(last(way)) is .Some(pane) { wash(mut f, pane, last(way), flood(beats), s.lands(), answer, mut v) }
+    let follows = "offset-path:path(\"${path_of(way)}\")"
+    on_edges(mut f, .Yes, mut v) { f, v =>
+        f.style(follows, mut v)
+        f.play([travels(s, beats), glows(s, beats)], mut v, s.at)
+    }
+    trail(mut f, s, beats, way, mut v)
+    halo(mut f, s, beats, way[0], mut v)
     v.cls("circle", "spark") { v =>
-        at("r", 4, mut v)
-        v.attr("opacity", "0")
-        f.play(tracks, mut v)
+        f.style(follows, mut v)
+        let tracks = spark(s, beats, answer)
+        tracks.push(travels(s, beats))
+        f.play(tracks, mut v, s.at)
     }
 }
 
-priv fn shift(s: Spot) -> str { "${s.x}px ${s.y}px" }
-
-/// The spark becomes the ring: both are 4 pixels wide when it lands.
-priv fn ring(class: str, mut f: Film, sends: [Send], center: Spot, mut v: web.View<()>) {
-    let light: Vec<Move> = []
-    let size: Vec<Move> = []
-    for s in sends {
-        light.push(cut(s.lands(), "0.9"))
-        light.push(go(s.lands() + 20, 620, "0", .Cool))
-        size.push(go(s.lands(), 640, "1", .Cool))
-        size.push(cut(s.lands() + 660, "0.3"))
+priv fn travels(s: Send, beats: [i64]) -> Track {
+    let place: Vec<Move> = []
+    for b in beats {
+        place.push(go(b + s.gather, s.flight, "100%", .Glide))
+        place.push(cut(b + s.gather + s.flight + LANDING, "0%"))
     }
-    let tracks = [track("opacity", "0", move light), track("scale", "0.3", move size)]
-    v.el("g") { v =>
-        v.attr("transform", "translate(${center.x} ${center.y})")
-        v.cls("circle", class) { v =>
-            at("r", 13, mut v)
-            v.attr("opacity", "0")
-            f.play(tracks, mut v)
+    track("offset-distance", "0%", move place)
+}
+
+/// Only the edges get this light, and they get most of it.
+priv fn glows(s: Send, beats: [i64]) -> Track {
+    let light: Vec<Move> = []
+    for b in beats {
+        light.push(go(b, s.gather, "0.6", CONDENSE))
+        light.push(go(b + s.gather + s.flight, LANDING, "0", SOFT_OUT))
+    }
+    track("fill-opacity", "0", move light)
+}
+
+/// Within 1% of `OUT` to the power of 1.5: a dot is faint until it has nearly formed.
+priv const CONDENSE: Ease = .Bezier(0.21, 0.17, 0.34, 1.07)
+
+/// A dot that opens into a ring where it lands. It's one circle all the way: a stroke so thick
+/// that it fills the circle, until the radius grows and the stroke gets thin.
+priv fn spark(s: Send, beats: [i64], answer: Answer) -> Vec<Track> {
+    let (radius, width): (Vec<Move>, Vec<Move>) = ([], [])
+    let (light, color): (Vec<Move>, Vec<Move>) = ([], [])
+    for i in 0..beats.len() {
+        let b = beats[i]
+        let lands = b + s.gather + s.flight
+        let over = b + room(beats, i, s.gather + s.flight + LANDING)
+        let open = lands + (over - lands) * 6 / 25
+        if s.gather == 0 {
+            radius.push(cut(b, "2px"))
+            width.push(cut(b, "4px"))
+            light.push(cut(b, "1"))
+        } else {
+            radius.push(go(b, s.gather, "2px", OUT))
+            width.push(go(b, s.gather, "4px", OUT))
+            light.push(go(b, s.gather, "1", CONDENSE))
+        }
+        radius.push(go(lands, open - lands, "7.844px", .Bezier(0.333, 0.249, 0.667, 0.811)))
+        radius.push(go(open, over - open, "13.1px", SOFT_OUT))
+        width.push(go(lands, open - lands, "1.5px", SMOOTH))
+        light.push(go(lands, open - lands, "0.133", .Bezier(0.28, 0.2, 0.58, 0.95)))
+        light.push(go(open, over - open, "0", .Bezier(0.39, 0.99, 0.76, 1.0)))
+        radius.push(cut(over, "0px"))
+        width.push(cut(over, "0px"))
+        if answer == .No {
+            color.push(go(lands, 90, "var(--warn)", SOFT_OUT))
+            color.push(cut(over, "var(--spark)"))
         }
     }
+    [
+        track("r", "0px", move radius), track("stroke-width", "0px", move width),
+        track("stroke-opacity", "0", move light), track("stroke", "var(--spark)", move color),
+    ]
 }
 
-/// A straight piece of a way. `from` and `until` are parameters of the glide, and `time` is how
-/// much of the flight has passed at its end.
-pub struct Leg { to: Spot, from: f64, until: f64, time: f64 }
-
-priv fn legs_of(way: [Spot]) -> Vec<Leg> {
-    let stops: Vec<Spot> = [way[0]]
-    for i in 1..(way.len() - 1) {
-        // Three stops follow a round corner closely enough.
-        let (a, c, b) = (toward(way[i], way[i - 1], BEND), way[i], toward(way[i], way[i + 1], BEND))
-        stops.push(a)
-        stops.push(Spot { x: (a.x + 2 * c.x + b.x) / 4, y: (a.y + 2 * c.y + b.y) / 4 })
-        stops.push(b)
+/// A soft disc that shrinks onto the port while the dot forms in the middle of it.
+priv fn halo(mut f: Film, s: Send, beats: [i64], port: Spot, mut v: web.View<()>) {
+    let (size, light): (Vec<Move>, Vec<Move>) = ([], [])
+    for b in beats {
+        size.push(go(b, s.gather, "4px", OUT))
+        size.push(cut(b + s.gather, "18px"))
+        // Half a sine wave over the same way.
+        let peak = s.gather * 206 / 1000
+        light.push(go(b, peak, "0.5", .Bezier(0.33, 0.65, 0.61, 1.0)))
+        light.push(go(b + peak, s.gather - peak, "0", .Bezier(0.24, 0.07, 0.31, 1.07)))
     }
-    stops.push(way[way.len() - 1])
+    let shrinks = [track("r", "18px", move size), track("fill-opacity", "0", move light)]
+    v.cls("circle", "light") { v =>
+        at("cx", port.x, mut v)
+        at("cy", port.y, mut v)
+        v.attr("fill", "url(#${f.glow(.Yes)})")
+        f.play(shrinks, mut v, s.at)
+    }
+}
 
-    let whole = 0.0f64
-    for i in 1..stops.len() { whole += apart(stops[i - 1], stops[i]) }
-    let out: Vec<Leg> = []
-    let (gone, from) = (0.0f64, 0.0f64)
-    for i in 1..stops.len() {
-        gone += apart(stops[i - 1], stops[i])
-        let until = if i + 1 == stops.len() { 1.0f64 } else { glide_at(gone / whole) }
-        out.push(Leg { to: stops[i], from, until, time: bezier(0.5, 0.5, until, until, until) })
-        from = until
+/// The wire glows where the signal has been, and cools from there. Every stop of the gradient has
+/// a clock of its own that starts as the signal passes, so the glow has no steps and no edge. A
+/// clock starts one stop early, and the end of the line hides that.
+priv fn trail(mut f: Film, s: Send, beats: [i64], way: [Spot], mut v: web.View<()>) {
+    let flight = s.flight.to_f64()
+    let (whole, gone) = (length_of(way), 0.0f64)
+    for piece in pieces_of(way) {
+        let long = length_of(piece)
+        let from = glide_at(gone / whole, glide_share)
+        let to = glide_at((gone + long) / whole, glide_share)
+        let begins = (glide_time(from, from, from) * flight).round().to_i64()
+        let over = (glide_time(to, to, to) * flight).round().to_i64() - begins
+        let steps = std.num.max(1, std.num.min((over + STEP / 2) / STEP, STOPS - 1))
+        let by = over.to_f64() / steps.to_f64()
+
+        let id = f.id()
+        let (start, end) = axis_of(piece)
+        v.cls("linearGradient", "heat") { v =>
+            v.attr("id", id)
+            v.attr("gradientUnits", "userSpaceOnUse")
+            at("x1", start.x, mut v)
+            at("y1", start.y, mut v)
+            at("x2", end.x, mut v)
+            at("y2", end.y, mut v)
+            f.style("--at:${decimal((s.leaves() + begins).to_f64() - by)}ms;--by:${decimal(by)}ms", mut v)
+            f.play(cools(beats), mut v)
+            for k in 0..=steps {
+                let now = glide_at((begins.to_f64() + k.to_f64() * by) / flight, glide_time)
+                let done = glide_share(now, now, now) * whole - gone
+                v.el("stop") { v => v.attr("offset", decimal(share_of(piece, done))) }
+            }
+        }
+        let line: Vec<Move> = []
+        for b in beats {
+            line.push(go(b, over, "0", part_of_glide(from, to)))
+            line.push(cut(b + over + COOLING, "100"))
+        }
+        let draws = [track("stroke-dashoffset", "100", move line)]
+        v.cls("path", "trail") { v =>
+            v.attr("d", path_of(piece))
+            // The dash is 100 long. If the line were too, a browser could round the dash down and
+            // leave a gap before the next piece.
+            v.attr("pathLength", "99.5")
+            v.attr("stroke", "url(#${id})")
+            f.play(draws, mut v, s.leaves() + begins)
+        }
+        gone += long
+    }
+}
+
+/// White hot, then coral, and then the wire's own ink shows through.
+priv fn cools(beats: [i64]) -> Vec<Track> {
+    let (heat, color): (Vec<Move>, Vec<Move>) = ([], [])
+    for b in beats {
+        heat.push(cut(b, "0.869"))
+        // Within 1% of (1 - t) to the power of 1.7.
+        heat.push(go(b, COOLING, "0", .Bezier(0.49, 0.83, 0.84, 0.99)))
+        color.push(cut(b, "var(--spark)"))
+        color.push(go(b, COOLING / 3, "var(--accent)", SOFT_OUT))
+    }
+    [track("stop-opacity", "0", move heat), track("stop-color", "var(--accent)", move color)]
+}
+
+/// One gradient can follow a way around one corner. A way with more of them is cut halfway
+/// between each two.
+priv fn pieces_of(way: [Spot]) -> Vec<Vec<Spot>> {
+    if way.len() == 2 { return [[way[0], way[1]]] }
+    let out: Vec<Vec<Spot>> = []
+    let from = way[0]
+    for i in 1..(way.len() - 1) {
+        let (corner, next) = (way[i], way[i + 1])
+        let to = if i + 2 == way.len() { next } else {
+            Spot { x: (corner.x + next.x) / 2, y: (corner.y + next.y) / 2 }
+        }
+        out.push([from, corner, to])
+        from = to
     }
     out
 }
 
-priv fn apart(a: Spot, b: Spot) -> f64 {
-    let (x, y) = ((a.x - b.x).to_f64(), (a.y - b.y).to_f64())
-    (x * x + y * y).sqrt()
+/// A round corner is a curve of 14.61 pixels in place of two straight sides of 9.
+priv const ROUND: f64 = 14.61
+priv const SIDES: f64 = 18.0
+
+/// How far a signal travels on `way`.
+priv fn length_of(way: [Spot]) -> f64 {
+    let sides = 0i64
+    for i in 1..way.len() { sides += apart(way[i - 1], way[i]) }
+    sides.to_f64() - (way.len() - 2).to_f64() * (SIDES - ROUND)
 }
 
-/// Light on a box, brightest where the signal touched it. The outline takes most of it.
-priv fn lit(mut f: Film, b: Box, round: i64, port: Spot, hits: [i64], mut v: web.View<()>) {
-    light("glow", mut f, b, round, port, hits, mut v)
+priv fn apart(a: Spot, b: Spot) -> i64 { (a.x - b.x).abs() + (a.y - b.y).abs() }
+
+/// Where the gradient for `piece` starts and ends. Around a corner it runs at 45 degrees, so its
+/// offset grows by as much for a pixel on one leg as for a pixel on the other.
+priv fn axis_of(piece: [Spot]) -> (Spot, Spot) {
+    let (a, b) = (piece[0], last(piece))
+    if piece.len() == 2 { return (a, b) }
+    let half = apart(a, b) / 2
+    (a, Spot { x: if b.x > a.x { a.x + half } else { a.x - half }, y: if b.y > a.y { a.y + half } else { a.y - half } })
 }
 
-/// The same in amber, for a no.
-priv fn refused(mut f: Film, b: Box, round: i64, port: Spot, hits: [i64], mut v: web.View<()>) {
-    light("glow no", mut f, b, round, port, hits, mut v)
-}
-
-priv fn light(
-    class: str, mut f: Film, b: Box, round: i64, port: Spot, hits: [i64], mut v: web.View<()>,
-) {
-    let id = f.id()
-    v.el("radialGradient") { v =>
-        v.attr("id", id)
-        v.attr("gradientUnits", "userSpaceOnUse")
-        at("cx", port.x, mut v)
-        at("cy", port.y, mut v)
-        at("r", if b.w > b.h { b.w } else { b.h }, mut v)
-        for (offset, alpha) in [("0", "1"), ("0.35", "0.55"), ("1", "0")] {
-            v.cls("stop", class) { v =>
-                v.attr("offset", offset)
-                v.attr("stop-opacity", alpha)
-            }
-        }
-    }
-    v.cls("rect", "lit") { v =>
-        place(b, round, mut v)
-        v.attr("fill", "url(#${id})")
-        v.attr("stroke", "url(#${id})")
-        v.attr("opacity", "0")
-        f.play([flash("1", hits, 950)], mut v)
-    }
+/// Which share of the gradient for `piece` is behind a signal after `done` pixels.
+priv fn share_of(piece: [Spot], done: f64) -> f64 {
+    let sides = apart(piece[0], last(piece)).to_f64()
+    if piece.len() == 2 { return done / sides }
+    let bend = (apart(piece[0], piece[1]) - BEND).to_f64()
+    if done < bend { return done / sides }
+    if done < bend + ROUND { return (bend + (done - bend) * SIDES / ROUND) / sides }
+    (done + SIDES - ROUND) / sides
 }
 
 /// Light at once, then it cools. It cools faster if the next hit is close behind.
 priv fn flash(peak: str, hits: [i64], over: i64) -> Track {
     let moves: Vec<Move> = []
     for i in 0..hits.len() {
-        let h = hits[i]
-        let until = if i + 1 == hits.len() || h + 30 + over < hits[i + 1] { h + 30 + over } else { hits[i + 1] }
-        moves.push(cut(h, peak))
-        moves.push(go(h + 30, until - h - 30, "0", .Cool))
+        moves.push(cut(hits[i], peak))
+        moves.push(go(hits[i] + 30, room(hits, i, over) - 30, "0", .Cool))
     }
     track("opacity", "0", move moves)
 }
@@ -231,7 +299,10 @@ pub struct Hop { at: i64, over: i64, to: Spot }
 /// Where a pointer presses a button: near the corner, clear of the label.
 priv fn press_on(b: Box) -> Spot { Spot { x: b.right() - 5, y: b.bottom() - 6 } }
 
-/// A pointer that rests at `rest` and presses at each of `presses`.
+priv fn shift(s: Spot) -> str { "${s.x}px ${s.y}px" }
+
+/// A pointer that rests at `rest` and presses at each of `presses`. A press opens the same ring
+/// as a signal that lands.
 priv fn pointer(mut f: Film, rest: Spot, hops: [Hop], presses: [i64], mut v: web.View<()>) {
     let path: Vec<Move> = []
     for h in hops {
@@ -239,29 +310,41 @@ priv fn pointer(mut f: Film, rest: Spot, hops: [Hop], presses: [i64], mut v: web
         path.push(go(h.at, h.over, shift(by), .Glide))
     }
     let push: Vec<Move> = []
-    let (light, size): (Vec<Move>, Vec<Move>) = ([], [])
     for p in presses {
         push.push(go(p - 70, 70, "0.84", .Exit))
         push.push(go(p + 30, 220, "1", .Enter))
-        light.push(cut(p, "0.9"))
-        light.push(go(p + 20, 520, "0", .Cool))
-        size.push(go(p, 540, "1", .Cool))
-        size.push(cut(p + 560, "0.3"))
     }
     let moves = [track("translate", "0px 0px", move path)]
-    let glow = [track("opacity", "0", move light), track("scale", "0.3", move size)]
     let give = [track("scale", "1", move push)]
     v.el("g") { v =>
         v.attr("transform", "translate(${rest.x} ${rest.y})")
         f.play(moves, mut v)
-        v.cls("circle", "ring") { v =>
-            at("r", 13, mut v)
-            v.attr("opacity", "0")
-            f.play(glow, mut v)
+        if !presses.is_empty() {
+            let press = Send { at: presses[0], gather: 0, flight: 0 }
+            v.cls("circle", "spark press") { v => f.play(spark(press, beats_of(presses), .Yes), mut v, press.at) }
         }
         v.cls("path", "pointer") { v =>
             v.attr("d", "M0 0V14.2L3.7 10.9 6.1 16.4 8.5 15.3 6.1 9.9H11Z")
             f.play(give, mut v)
         }
     }
+}
+
+test "a way is cut so that no piece has two corners" {
+    let way = [Spot { x: 0, y: 0 }, Spot { x: 0, y: 20 }, Spot { x: -100, y: 20 }, Spot { x: -100, y: 0 }]
+    let pieces = pieces_of(way)
+    assert pieces.len() == 2
+    assert path_of(pieces[0]) == "M0 0L0 11Q0 20 -9 20L-50 20"
+    assert path_of(pieces[1]) == "M-50 20L-91 20Q-100 20 -100 11L-100 0"
+    let sum = length_of(pieces[0]) + length_of(pieces[1])
+    assert decimal(sum) == decimal(length_of(way))
+}
+
+test "a gradient around a corner starts and ends with its piece" {
+    let piece = [Spot { x: 10, y: 50 }, Spot { x: 110, y: 50 }, Spot { x: 110, y: 10 }]
+    assert share_of(piece, 0.0) == 0.0
+    assert decimal(share_of(piece, length_of(piece))) == "1"
+    assert decimal(share_of(piece, 91.0)) == "0.65"
+    let (_, end) = axis_of(piece)
+    assert end.x == 80 && end.y == -20
 }

@@ -11,7 +11,7 @@ priv const TOUR: [(str, str, i64); 4] = [
 
 priv fn tap_tour(mut v: web.View<()>) -> Film {
     let f = Film.new("tap-tour", 10_800)
-    stage(128, 282, mut v) { wide, v =>
+    stage(mut f, 128, 282, mut v) { wide, f, v =>
         let buttons: Vec<Box> = []
         for i in 0i64..4 {
             let b = if wide { Box { x: i * 178, y: 22, w: 160, h: 106 } }
