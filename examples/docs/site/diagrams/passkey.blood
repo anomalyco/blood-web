@@ -17,8 +17,8 @@ priv fn sign_in() -> SignIn {
 
 priv fn passkey(mut v: web.View<()>) -> Film {
     let f = Film.new("passkey", 12_400)
-    stage(268, 268, mut v) { wide, v =>
-        let w = if wide { 186i64 } else { 112 }
+    stage(mut f, 268, 268, mut v) { wide, f, v =>
+        let w = if wide { 186i64 } else { 122 }
         let h: i64 = if wide { 694 } else { 324 }
         let device = Box { x: 0, y: 22, w, h: 246 }
         let server = Box { x: h - w, y: 22, w, h: 246 }
@@ -31,32 +31,32 @@ priv fn passkey(mut v: web.View<()>) -> Film {
 
 priv fn ceremony(mut f: Film, device: Box, server: Box, wide: bool, mut v: web.View<()>) {
     let t = sign_in()
-    frame("window", device, 8, mut v)
-    frame("card", server, 8, mut v)
-    key_row(mut f, device, "private key", "private", t.signs, mut v)
-    key_row(mut f, server, "public key", "public", t.signed.lands() + 220, mut v)
+    card(mut f, "window", device, CARD, mut v)
+    card(mut f, "card", server, CARD, mut v)
+    key_row(mut f, device, if wide { "private key" } else { "private" }, "private", t.signs, mut v)
+    key_row(mut f, server, if wide { "public key" } else { "public" }, "public", t.signed.lands() + 220, mut v)
 
     // Time runs down. A step sits between the message that caused it and the one it sends.
     step(mut f, server, 105, if wide { "makes a new challenge" } else { "new challenge" }, t.ask.lands() + 160, mut v)
-    step(mut f, device, 151, if wide { "asks for face or finger" } else { "face or finger" }, t.touch, mut v)
+    step(mut f, device, 151, if wide { "asks for face or finger" } else { "fingerprint" }, t.touch, mut v)
     step(mut f, server, 197, if wide { "checks the signature" } else { "checks it" }, t.signed.lands() + 160, mut v)
     step(mut f, device, 243, "signed in", t.cookie.lands(), mut v)
 
     let (a, b) = (device.right(), server.x)
     let messages = [
-        (82i64, true, "sign me in", "sign me in", t.ask),
+        (82i64, true, "sign me in", "sign in", t.ask),
         (128, false, "challenge q7Rk", "challenge", t.challenge),
         (174, true, "q7Rk, signed", "signed", t.signed),
         (220, false, "session cookie", "cookie", t.cookie),
     ]
     for (y, right, long, short, send) in messages {
-        let way = if right { [Spot { x: a, y }, Spot { x: b - 4, y }] } else { [Spot { x: b, y }, Spot { x: a + 4, y }] }
+        let way = if right { [Spot { x: a, y }, Spot { x: b, y }] } else { [Spot { x: b, y }, Spot { x: a, y }] }
         v.tag("g") { v =>
             f.play([track("opacity", "1", [go(KEY_REWIND, 320, "0.25", .Exit), go(send.at, 220, "1", .Enter)])], mut v)
             wire(way, mut v)
-            mid("", (a + b) / 2, y - 8, if wide { long } else { short }, mut v)
+            plug(mut f, way, mut v)
+            mid(if wide { "" } else { "small soft" }, (a + b) / 2, y - 8, if wide { long } else { short }, mut v)
         }
-        lit(mut f, if right { server } else { device }, 8, last(way), [send.lands()], mut v)
         signal(mut f, [send], way, mut v)
     }
 }
@@ -64,19 +64,19 @@ priv fn ceremony(mut f: Film, device: Box, server: Box, wide: bool, mut v: web.V
 /// A key at the top of its box. It lights up when it's used.
 priv fn key_row(mut f: Film, b: Box, name: str, class: str, used: i64, mut v: web.View<()>) {
     let row = Box { x: b.x + 8, y: b.y + 8, w: b.w - 16, h: 28 }
-    frame("shelf", row, 5, mut v)
+    frame("shelf", row, CONTROL, mut v)
     v.cls("path", class) { v =>
         v.attr("transform", "translate(${row.x + 13} ${row.cy()})")
         v.attr("d", "M3.5 0A3.5 3.5 0 1 1 -3.5 0A3.5 3.5 0 1 1 3.5 0H12.5V3.5M9 0V3")
     }
     say("small", row.x + 32, row.cy() + 4, name, mut v)
-    lit(mut f, row, 5, Spot { x: row.x + 13, y: row.cy() }, [used], mut v)
+    lit(mut f, row, CONTROL, Spot { x: row.x + 13, y: row.cy() }, [used], mut v)
 }
 
 priv fn step(mut f: Film, b: Box, middle: i64, text: str, at: i64, mut v: web.View<()>) {
     v.tag("g") { v =>
         f.play([returns(KEY_REWIND, at)], mut v)
-        frame("control", Box { x: b.x + 8, y: middle - 13, w: b.w - 16, h: 26 }, 5, mut v)
-        say("small", b.x + 17, middle + 4, text, mut v)
+        frame("control", Box { x: b.x + 8, y: middle - 13, w: b.w - 16, h: 26 }, CONTROL, mut v)
+        say("small", b.x + 16, middle + 4, text, mut v)
     }
 }

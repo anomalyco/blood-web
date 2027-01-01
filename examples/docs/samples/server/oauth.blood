@@ -22,7 +22,7 @@ pub fn start() -> http.Response
     let verifier = web.auth.pkce_verifier(std.sys.Random.bytes(32)?)?
     let challenge = web.auth.pkce_challenge_s256(verifier)
     let cookie = web.http.session_cookie_header(
-        "${state}.${verifier}", .{ name: "__Host-oauth", max_age_s: 600 },
+        "${state}.${verifier}", name: "__Host-oauth", max_age_s: 600,
     )
     http.Response.empty(303)
         .with_header("Location", web.auth.authorize_url(github(), state, challenge))

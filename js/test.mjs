@@ -6,7 +6,8 @@
 // 5. blood-gpu.js vertex attributes after buffer delete/replace
 // 6. blood-worker.js bounded bodies (413), alloc failure (503), and cached FETCH
 import { createHash } from "node:crypto";
-import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, statSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
 import { createRuntime } from "./blood-core.js";
@@ -276,6 +277,44 @@ if (existsSync(dist)) {
       assert(badPct === 400, `expected 400 for malformed percent encoding, got ${badPct}`);
     } finally {
       server.stop(true);
+    }
+  }
+  {
+    const tmp = mkdtempSync(join(tmpdir(), "bw-serve-cc-"));
+    try {
+      mkdirSync(join(tmp, "fonts"), { recursive: true });
+      mkdirSync(join(tmp, "assets"), { recursive: true });
+      writeFileSync(join(tmp, "index.html"), "<!doctype html><p>hi</p>");
+      writeFileSync(join(tmp, "fonts", "mono.woff2"), "font");
+      writeFileSync(join(tmp, "fonts", "fonts.css"), "body{}");
+      writeFileSync(join(tmp, "assets", "app.0123456789ab.js"), "");
+      writeFileSync(join(tmp, "assets", "app.0123456789ab.min.js"), "");
+      writeFileSync(join(tmp, "assets", "report.20270101.draft.json"), "{}");
+      writeFileSync(join(tmp, "assets", "plain.css"), "");
+      const srv = startServer(tmp, 0);
+      try {
+        const cc = async (u) => (await fetch(`http://127.0.0.1:${srv.port}${u}`)).headers.get("cache-control");
+        const imm = "public, max-age=31536000, immutable";
+        assert((await cc("/")) === "no-cache", "HTML should be no-cache");
+        assert((await cc("/fonts/mono.woff2?v=1")) === imm, "woff2 should be immutable");
+        assert((await cc("/fonts/fonts.css")) === null, "unhashed /fonts/fonts.css must not be immutable");
+        assert((await cc("/assets/app.0123456789ab.js")) === imm, "hashed asset should be immutable");
+        assert((await cc("/assets/app.0123456789ab.min.js")) === imm, "hashed .min.js should be immutable");
+        assert((await cc("/assets/report.20270101.draft.json")) === null, "multi-dot unhashed asset must not be immutable");
+        assert((await cc("/assets/plain.css")) === null, "unhashed asset must not be immutable");
+        assert((await cc("/missing.woff2")) === null, "404 must not set Cache-Control");
+      } finally {
+        srv.stop(true);
+      }
+      const devSrv = startServer(tmp, 0, { dev: true });
+      try {
+        const r = await fetch(`http://127.0.0.1:${devSrv.port}/fonts/mono.woff2`);
+        assert(r.headers.get("cache-control") !== "public, max-age=31536000, immutable", "dev mode must not be immutable");
+      } finally {
+        devSrv.stop(true);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   }
   console.log("PASS serve.mjs path safety + 127.0.0.1 HTTP smoke");

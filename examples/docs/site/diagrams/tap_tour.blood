@@ -5,13 +5,13 @@ priv const TOUR_REWIND: i64 = 900
 priv const TOUR: [(str, str, i64); 4] = [
     ("Copy", ".Copy", 1_900),
     ("Tabs", ".Tab", 3_700),
-    ("Show and hide", ".Toggle", 5_300),
+    ("Menu", ".Toggle", 5_300),
     ("Theme", ".DocAttr", 6_900),
 ]
 
 priv fn tap_tour(mut v: web.View<()>) -> Film {
     let f = Film.new("tap-tour", 10_800)
-    stage(128, 282, mut v) { wide, v =>
+    stage(mut f, 128, 282, mut v) { wide, f, v =>
         let buttons: Vec<Box> = []
         for i in 0i64..4 {
             let b = if wide { Box { x: i * 178, y: 22, w: 160, h: 106 } }
@@ -30,25 +30,25 @@ priv fn tap_tour(mut v: web.View<()>) -> Film {
 priv fn tour_page(mut f: Film, i: i64, b: Box, mut v: web.View<()>) -> Box {
     let at = TOUR[i.to_u64()].2
     let left = b.x + 14
-    frame("window", b, 8, mut v)
+    frame("window", b, CARD, mut v)
     match i {
         0 => {
             let copy = Box { x: b.right() - 68, y: b.y + 42, w: 50, h: 24 }
             say("small head", left, b.y + 26, "Your voucher", mut v)
-            frame("control", Box { x: left, y: b.y + 38, w: b.w - 28, h: 32 }, 6, mut v)
+            frame("control", Box { x: left, y: b.y + 38, w: b.w - 28, h: 32 }, CONTROL, mut v)
             say("mono small", left + 10, b.y + 58, "WINTER", mut v)
-            frame("key", copy, 5, mut v)
+            frame("key", copy, CONTROL, mut v)
             reads(mut f, "middle", "small", Spot { x: copy.cx(), y: copy.cy() + 4 }, "Copy", [
                 (at, "Copied"), (at + 1_400, "Copy"),
             ], mut v)
-            say("small quiet", left, b.y + 90, "Valid until 31 January", mut v)
-            lit(mut f, copy, 5, Spot { x: copy.cx(), y: copy.cy() }, [at], mut v)
+            say("small quiet", left, b.y + 90, "Until 31 January", mut v)
+            lit(mut f, copy, CONTROL, Spot { x: copy.cx(), y: copy.cy() }, [at], mut v)
             copy
         },
         1 => {
             let (mac, linux) = (Box { x: left, y: b.y + 11, w: 44, h: 26 }, Box { x: left + 56, y: b.y + 11, w: 32, h: 26 })
             fill("rule", Box { x: b.x + 1, y: b.y + 36, w: b.w - 2, h: 1 }, 0, mut v)
-            for (n, tab, name, line) in [(0i64, mac, "macOS", "Open the disk image."), (1, linux, "Linux", "Run install.sh.")] {
+            for (n, tab, name, line) in [(0i64, mac, "macOS", "Open app.dmg."), (1, linux, "Linux", "Run install.sh.")] {
                 say("small quiet", tab.x, tab.y + 16, name, mut v)
                 v.tag("g") { v =>
                     if n == 0 { v.attr("opacity", "0") }
@@ -70,16 +70,16 @@ priv fn tour_page(mut f: Film, i: i64, b: Box, mut v: web.View<()>) -> Box {
             v.tag("g") { v =>
                 f.play([returns(TOUR_REWIND, at)], mut v)
                 let panel = Box { x: b.right() - 90, y: menu.bottom() + 4, w: 76, h: 58 }
-                frame("control", panel, 6, mut v)
+                frame("control", panel, CONTROL, mut v)
                 for (n, name) in [(0i64, "Shop"), (1, "Cart"), (2, "Help")] {
                     say("small", panel.x + 11, panel.y + 18 + n * 16, name, mut v)
                 }
             }
-            lit(mut f, menu, 5, Spot { x: menu.cx(), y: menu.cy() }, [at], mut v)
+            lit(mut f, menu, CONTROL, Spot { x: menu.cx(), y: menu.cy() }, [at], mut v)
             menu
         },
         _ => {
-            let theme = Box { x: left, y: b.y + 68, w: 84, h: 24 }
+            let theme = Box { x: left, y: b.y + 68, w: 100, h: 24 }
             v.tag("g") { v =>
                 v.attr("opacity", "0")
                 f.play([flips(false, [TOUR_REWIND + 200, at])], mut v)
@@ -87,7 +87,7 @@ priv fn tour_page(mut f: Film, i: i64, b: Box, mut v: web.View<()>) -> Box {
             }
             v.tag("g") { v =>
                 f.play([flips(true, [TOUR_REWIND + 200, at])], mut v)
-                frame("flipped", b, 8, mut v)
+                frame("flipped", b, CARD, mut v)
                 night_or_day("flipped-control", "small flipped-text", "flipped-line", b, theme, mut v)
             }
             theme
@@ -99,7 +99,7 @@ priv fn night_or_day(control: str, text: str, line: str, b: Box, theme: Box, mut
     say("${text} head", theme.x, b.y + 26, "Good evening", mut v)
     fill(line, Box { x: theme.x, y: b.y + 40, w: b.w - 36, h: 4 }, 2, mut v)
     fill(line, Box { x: theme.x, y: b.y + 50, w: b.w - 66, h: 4 }, 2, mut v)
-    frame(control, theme, 5, mut v)
+    frame(control, theme, CONTROL, mut v)
     mid(text, theme.cx(), theme.cy() + 4, "Switch theme", mut v)
 }
 

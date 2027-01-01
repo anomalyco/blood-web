@@ -5,17 +5,17 @@ namespace docs.site
 /// heading can leave at once, and the rows have to wait for the query.
 priv const HEADING: i64 = 450
 priv const ROWS: i64 = 4_700
-priv const BAR: i64 = 6_200
+priv const BAR: i64 = 6_500
 /// The moment that says the most: one page is still blank, and the other has its heading.
 priv const STILL: i64 = 2_600
 
 /// The loop starts and ends at that moment, with time running.
-priv const PART_REWIND: i64 = 6_400
-priv const ASKED: i64 = 7_800
+priv const PART_REWIND: i64 = 6_600
+priv const ASKED: i64 = 8_000
 
 priv fn first_part(mut v: web.View<()>) -> Film {
     let f = Film.new("first-part", ASKED + STILL)
-    stage(192, 412, mut v) { wide, v =>
+    stage(mut f, 196, 416, mut v) { wide, f, v =>
         let w = if wide { 332i64 } else { 324 }
         let second = if wide { Spot { x: 362, y: 0 } } else { Spot { x: 0, y: 220 } }
         slow_page(mut f, Spot { x: 0, y: 0 }, w, "In one piece", ROWS, mut v)
@@ -30,7 +30,7 @@ priv fn slow_page(mut f: Film, corner: Spot, w: i64, title: str, heading: i64, m
     let (left, right) = (b.x + 16, b.right() - 16)
     let early = heading < STILL
     say("head", corner.x, corner.y + 11, title, mut v)
-    frame("window", b, 8, mut v)
+    frame("window", b, CARD, mut v)
     v.tag("g") { v =>
         if !early { v.attr("opacity", "0") }
         f.play([if early { returns(PART_REWIND, ASKED + heading) } else { comes(ROWS - STILL) }], mut v)
@@ -46,7 +46,7 @@ priv fn slow_page(mut f: Film, corner: Spot, w: i64, title: str, heading: i64, m
     }
     let arrivals: Vec<i64> = [ROWS - STILL]
     if early { arrivals.push(ASKED + heading) }
-    lit(mut f, b, 8, Spot { x: b.x + 40, y: b.y }, arrivals, mut v)
+    lit(mut f, b, CARD, Spot { x: b.x + 40, y: b.y }, arrivals, mut v)
 
     let x: fn(i64, i64) -> i64 = { w, t => t * w / BAR }
     let bar = b.bottom() + 16
@@ -75,6 +75,6 @@ priv fn comes(at: i64) -> Track {
 /// A stretch of time, named if the name fits.
 priv fn span(name: str, class: str, from: i64, to: i64, y: i64, mut v: web.View<()>) {
     let b = Box { x: from, y, w: to - from, h: 24 }
-    frame(class, b, 4, mut v)
+    frame(class, b, CONTROL, mut v)
     if b.w > 70 { say("small", b.x + 10, b.cy() + 4, name, mut v) }
 }

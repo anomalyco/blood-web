@@ -24,15 +24,15 @@ This is a complete interactive component. The server calls `draw` to write the H
 
 ![What the smallest page of each kind downloads on top of its HTML. One square is a kilobyte, compressed with Brotli.](diagram:levels)
 
-A page is plain HTML until you add something to it. A copy button or a theme switch adds Tap, a small ready-made script. Your own code goes to the browser only when you put an App on the page.
+A page is plain HTML until you add something to it. A copy button, tab bar, menu or theme switch adds one tiny ready-made script, with no custom logic and no WebAssembly. Your own Blood code goes to the browser only when you put an App on the page.
 
 You choose for each page, so an article can stay at 0 B on a site whose editor is an App.
 
 | If the page… | Use | Learn it in |
 | --- | --- | --- |
-| shows text, links and forms that post to a server | HTML | [Views](/views/) |
-| has copy buttons, tabs, a menu or a theme switch | Tap | [Small actions](/tap/) |
-| keeps state, loads data or updates live | App | [State and events](/state/) |
+| shows text, links and forms that post to a server | Static HTML | [Views](/views/) |
+| has copy buttons, tabs, a menu or a theme switch | Built-in actions | [Small actions](/tap/) |
+| keeps state, loads data or updates live | Interactive app | [State and events](/state/) |
 
 ## Start here
 

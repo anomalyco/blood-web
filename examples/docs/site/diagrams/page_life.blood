@@ -6,111 +6,115 @@ pub struct Life { rewind: i64, html: Send, code: Send, click: i64, save: i64, re
 
 priv fn life() -> Life {
     let save: i64 = 8_300
-    let request = Send { at: save + 40, flight: 480 }
+    let request = Send { at: save + 40, flight: 560 }
     Life {
         rewind: 900,
-        html: Send { at: 1_600, flight: 520 },
-        code: Send { at: 3_700, flight: 520 },
+        html: Send { at: 1_600, flight: 560 },
+        code: Send { at: 3_700, flight: 560 },
         click: 6_200,
         save,
         request,
-        reply: Send { at: request.lands() + 260, flight: 480 },
+        reply: Send { at: request.lands() + 260, flight: 560 },
+    }
+}
+
+priv const LIFE: [(str, str); 4] = [
+    ("First load", "Readable HTML"),
+    ("Wake up", "Wasm attaches"),
+    ("Click", "Stays in the tab"),
+    ("Save", "One round trip"),
+]
+
+/// What goes over the network for a step: its name, when it goes, and whether it goes to the server.
+priv fn traffic(t: Life, i: i64) -> Vec<(str, Send, bool)> {
+    match i {
+        0 => [("HTML", t.html, false)],
+        1 => [("counter.wasm", t.code, false)],
+        2 => [],
+        _ => [("save 1", t.request, true), ("saved", t.reply, false)],
     }
 }
 
 priv fn page_life(mut v: web.View<()>) -> Film {
     let f = Film.new("page-life", 13_000)
     let t = life()
-    stage(233, 472, mut v) { wide, v =>
+    stage(mut f, 260, 496, mut v) { wide, f, v =>
         if wide { life_wide(mut f, t, mut v) } else { life_narrow(mut f, t, mut v) }
     }
     f
 }
 
-priv const LIFE: [(str, str); 4] = [
-    ("First load", "The page is readable"),
-    ("Waking up", "The counter comes alive"),
-    ("A click", "Answered in the tab"),
-    ("A save", "One request, one reply"),
-]
-
 /// Time runs to the right, and the network runs up and down.
 priv fn life_wide(mut f: Film, t: Life, mut v: web.View<()>) {
-    let server = Box { x: 0, y: 197, w: 694, h: 36 }
-    let down: fn(i64) -> Vec<Spot> = { x => [Spot { x, y: 136 }, Spot { x, y: 193 }] }
-    let up: fn(i64) -> Vec<Spot> = { x => [Spot { x, y: 197 }, Spot { x, y: 140 }] }
+    let (low, line, rail): (i64, i64, i64) = (142, 184, 224)
+    card(mut f, "card", Box { x: 0, y: rail, w: 694, h: 36 }, CARD, mut v)
+    light(true, Spot { x: 17, y: rail + 18 }, mut v)
+    say("eyebrow strong", 29, rail + 22, "Your server", mut v)
+    end("mono small soft", 680, rail + 22, "HTML · Wasm · API", mut v)
+    // Nothing crosses the line below the third step, so its name fits there.
+    boundary(Spot { x: 0, y: line }, Spot { x: 346, y: line }, mut v)
+    say("eyebrow", 356, line + 4, "Network", mut v)
+    boundary(Spot { x: 422, y: line }, Spot { x: 693, y: line }, mut v)
 
+    let ways: Vec<(Send, [Spot; 2])> = []
     for i in 0i64..4 {
         let x = i * 178
-        let (title, note) = LIFE[i.to_u64()]
         v.tag("g") { v =>
             f.play([step_light(t, i)], mut v)
-            say("count", x, 11, "${i + 1}", mut v)
-            say("head", x + 14, 11, title, mut v)
-            say("dim", x, 28, note, mut v)
-            if i == 2 { say("dim", x + 12, 171, "Nothing is sent", mut v) }
-            if i == 3 {
-                wire(down(x + 24), mut v)
-                say("mono", x + 36, 171, "save 1", mut v)
-                wire(up(x + 96), mut v)
-                say("mono", x + 108, 171, "saved", mut v)
+            step_name(i, Spot { x, y: 11 }, mut v)
+            say("dim", x, 28, LIFE[i.to_u64()].1, mut v)
+            life_window(mut f, t, i, Box { x, y: 40, w: 160, h: 102 }, mut v)
+            if i == 2 { no_requests(mut f, t, Spot { x, y: 151 }, mut v) }
+            let at = x + 24
+            for (name, send, asks) in traffic(t, i) {
+                let (from, to) = if asks { (low, rail) } else { (rail, low) }
+                let way = [Spot { x: at, y: from }, Spot { x: at, y: to }]
+                wire(way, mut v)
+                plug(mut f, way, mut v)
+                crossing(mut f, send, way, Spot { x: at, y: line }, mut v)
+                say("mono small soft", at + 12, line - 15, name, mut v)
+                ways.push((send, way))
+                at += 72
             }
-            if i < 2 {
-                wire(up(x + 24), mut v)
-                say("mono", x + 36, 171, if i == 0 { "HTML" } else { "counter.wasm" }, mut v)
-            }
-            life_window(mut f, t, i, Box { x, y: 40, w: 160, h: 96 }, Spot { x: x + 24, y: 136 }, mut v)
         }
     }
-    frame("card", server, 8, mut v)
-    lit(mut f, server, 8, Spot { x: 558, y: 197 }, [t.request.lands()], mut v)
-    say("head", 14, 219, "Your server", mut v)
-
-    signal(mut f, [t.html], up(24), mut v)
-    signal(mut f, [t.code], up(202), mut v)
-    signal(mut f, [t.request], down(558), mut v)
-    signal(mut f, [t.reply], up(630), mut v)
+    for (send, way) in ways { signal(mut f, [send], way, mut v) }
 }
 
 /// Time runs down, and the network runs from side to side.
 priv fn life_narrow(mut f: Film, t: Life, mut v: web.View<()>) {
-    let server = Box { x: 288, y: 0, w: 36, h: 472 }
-    let left: fn(i64) -> Vec<Spot> = { y => [Spot { x: 288, y }, Spot { x: 158, y }] }
-    let right: fn(i64) -> Vec<Spot> = { y => [Spot { x: 154, y }, Spot { x: 284, y }] }
+    let (side, line, rail): (i64, i64, i64) = (144, 262, 294)
+    card(mut f, "card", Box { x: rail, y: 0, w: 30, h: 496 }, CARD, mut v)
+    light(true, Spot { x: rail + 15, y: 16 }, mut v)
+    upright("eyebrow strong", Spot { x: rail + 11, y: 28 }, "Your server", mut v)
+    boundary(Spot { x: line, y: 0 }, Spot { x: line, y: 290 }, mut v)
+    upright("eyebrow", Spot { x: line - 3, y: 300 }, "Network", mut v)
+    boundary(Spot { x: line, y: 366 }, Spot { x: line, y: 495 }, mut v)
 
+    let ways: Vec<(Send, [Spot; 2])> = []
     for i in 0i64..4 {
-        let y = i * 124
-        let (title, note) = LIFE[i.to_u64()]
+        let y = i * 130
         v.tag("g") { v =>
             f.play([step_light(t, i)], mut v)
-            say("count", 0, y + 11, "${i + 1}", mut v)
-            say("head", 14, y + 11, title, mut v)
-            end("dim", 274, y + 11, note, mut v)
-            if i == 2 { mid("dim", 219, y + 66, "Nothing is sent", mut v) }
-            if i == 3 {
-                wire(right(y + 46), mut v)
-                mid("mono", 219, y + 37, "save 1", mut v)
-                wire(left(y + 80), mut v)
-                mid("mono", 219, y + 71, "saved", mut v)
+            step_name(i, Spot { x: 0, y: y + 11 }, mut v)
+            end("dim", line - 12, y + 11, LIFE[i.to_u64()].1, mut v)
+            life_window(mut f, t, i, Box { x: 0, y: y + 22, w: side, h: 84 }, mut v)
+            if i == 2 { no_requests(mut f, t, Spot { x: 154, y: y + 53 }, mut v) }
+            let moves = traffic(t, i)
+            let at = if moves.len() == 1 { y + 70 } else { y + 52 }
+            for (name, send, asks) in moves {
+                let (from, to) = if asks { (side, rail) } else { (rail, side) }
+                let way = [Spot { x: from, y: at }, Spot { x: to, y: at }]
+                wire(way, mut v)
+                plug(mut f, way, mut v)
+                crossing(mut f, send, way, Spot { x: line, y: at }, mut v)
+                mid("mono small soft", (side + line) / 2, at - 9, name, mut v)
+                ways.push((send, way))
+                at += 36
             }
-            if i < 2 {
-                wire(left(y + 62), mut v)
-                mid("mono", 219, y + 53, if i == 0 { "HTML" } else { "counter.wasm" }, mut v)
-            }
-            life_window(mut f, t, i, Box { x: 0, y: y + 20, w: 154, h: 80 }, Spot { x: 154, y: y + 62 }, mut v)
         }
     }
-    frame("card", server, 8, mut v)
-    lit(mut f, server, 8, Spot { x: 288, y: 418 }, [t.request.lands()], mut v)
-    v.cls("text", "head") { v =>
-        v.attr("transform", "translate(302 14) rotate(90)")
-        v.text("Your server")
-    }
-
-    signal(mut f, [t.html], left(62), mut v)
-    signal(mut f, [t.code], left(186), mut v)
-    signal(mut f, [t.request], right(418), mut v)
-    signal(mut f, [t.reply], left(452), mut v)
+    for (send, way) in ways { signal(mut f, [send], way, mut v) }
 }
 
 /// Every step dims at the rewind and lights up again when its moment comes.
@@ -119,53 +123,76 @@ priv fn step_light(t: Life, i: i64) -> Track {
     track("opacity", "1", [go(t.rewind, 320, "0.3", .Exit), go(on, 260, "1", .Enter)])
 }
 
-/// The same small page four times, each one a moment further. The network reaches it at `port`.
-priv fn life_window(mut f: Film, t: Life, i: i64, b: Box, port: Spot, mut v: web.View<()>) {
-    let step = Box { x: b.x + 12, y: b.y + 31, w: 76, h: 24 }
-    let save = Box { x: b.right() - 60, y: b.y + 31, w: 48, h: 24 }
-    let number = Spot { x: step.cx(), y: step.y + 16 }
-    let label = Spot { x: save.cx(), y: save.y + 16 }
-    frame("window", b, 8, mut v)
+priv fn step_name(i: i64, corner: Spot, mut v: web.View<()>) {
+    say("eyebrow number", corner.x, corner.y, "0${i + 1}", mut v)
+    say("head", corner.x + 24, corner.y, LIFE[i.to_u64()].0, mut v)
+}
+
+/// What there is to say about the network after a click.
+priv fn no_requests(mut f: Film, t: Life, corner: Spot, mut v: web.View<()>) {
+    let b = Box { x: corner.x, y: corner.y, w: 98, h: 22 }
+    v.tag("g") { v =>
+        f.play([returns(t.rewind, t.click + 320)], mut v)
+        frame("badge good", b, CONTROL, mut v)
+        verdict(true, Spot { x: b.x + 13, y: b.cy() }, mut v)
+        mid("small number good", b.cx() + 7, b.cy() + 4, "0 requests", mut v)
+    }
+}
+
+/// The same small page four times, each one a moment further.
+priv fn life_window(mut f: Film, t: Life, i: i64, b: Box, mut v: web.View<()>) {
+    let roomy = b.w > 150
+    let (top, h): (i64, i64) = if roomy { (b.y + 30, 26) } else { (b.y + 28, 24) }
+    let step = Box { x: b.x + 12, y: top, w: if roomy { 78 } else { 66 }, h }
+    let save = Box { x: b.right() - 59, y: top, w: 47, h }
+    let number = Spot { x: step.cx(), y: step.cy() + 4 }
+    let label = Spot { x: save.cx(), y: save.cy() + 4 }
+    tab(mut f, b, "Counter", mut v)
 
     let shown: Vec<Track> = if i == 0 { [returns(t.rewind, t.html.lands())] } else { [] }
     v.tag("g") { v =>
         f.play(shown, mut v)
-        say("small head", b.x + 12, b.y + 21, "Counter", mut v)
-        frame("control", step, 5, mut v)
-        frame("control", save, 5, mut v)
-        for (at, short) in [(b.y + 66, 24i64), (b.y + 75, 64)] {
-            if at + 10 < b.bottom() { fill("line", Box { x: b.x + 12, y: at, w: b.w - short, h: 4 }, 2, mut v) }
+        plus_minus("control", "small soft", step, mut v)
+        frame("control", save, CONTROL, mut v)
+        if i == 0 {
+            mid("small number soft", number.x, number.y, "0", mut v)
+            mid("small soft", label.x, label.y, "Save", mut v)
         }
-        if i > 0 {
-            let awake: Vec<Track> = if i == 1 { [returns(t.rewind, t.code.lands())] } else { [] }
-            v.tag("g") { v =>
-                f.play(awake, mut v)
-                frame("awake", step, 5, mut v)
-                frame("awake", save, 5, mut v)
-            }
+        for (down, short) in [(18i64, 24i64), (29, 64)] {
+            let y = top + h + down - 4
+            if y + 10 < b.bottom() { fill("line", Box { x: b.x + 12, y, w: b.w - short, h: 3 }, 1, mut v) }
         }
-        mid("small", step.x + 14, step.y + 16, "−", mut v)
-        mid("small", step.right() - 14, step.y + 16, "+", mut v)
+    }
+    if i == 0 { return }
+    let awake: Vec<Track> = if i == 1 { [returns(t.rewind, t.code.lands())] } else { [] }
+    v.tag("g") { v =>
+        f.play(awake, mut v)
+        light(true, light_of(b), mut v)
+        plus_minus("awake", "small", step, mut v)
+        frame("awake", save, CONTROL, mut v)
+    }
+    let brightens: Vec<Track> = if i == 1 {
+        [track("opacity", "1", [go(t.rewind, 320, "0.6", .Exit), go(t.code.lands(), 160, "1", .Enter)])]
+    } else { [] }
+    v.tag("g") { v =>
+        f.play(brightens, mut v)
         if i != 2 { mid("small number", number.x, number.y, if i == 3 { "1" } else { "0" }, mut v) }
-        if i < 3 { mid("small", label.x, label.y, "Save", mut v) }
+        if i != 3 { mid("small", label.x, label.y, "Save", mut v) }
     }
 
-    match i {
-        0 => lit(mut f, b, 8, port, [t.html.lands()], mut v),
-        1 => {
-            lit(mut f, step, 5, Spot { x: step.cx(), y: step.cy() }, [t.code.lands()], mut v)
-            lit(mut f, save, 5, Spot { x: save.cx(), y: save.cy() }, [t.code.lands()], mut v)
-        },
-        2 => {
-            reads(mut f, "middle", "small number", number, "1", [(t.rewind + 200, "0"), (t.click, "1")], mut v)
-            lit(mut f, step, 5, Spot { x: step.right() - 14, y: step.cy() }, [t.click], mut v)
-            press(mut f, t, Spot { x: step.right() - 9, y: step.y + 18 }, t.click, mut v)
-        },
-        _ => {
-            reads(mut f, "middle", "small", label, "Saved", [(t.rewind + 200, "Save"), (t.reply.lands(), "Saved")], mut v)
-            lit(mut f, save, 5, Spot { x: save.cx(), y: save.cy() }, [t.save, t.reply.lands()], mut v)
-            press(mut f, t, press_on(save), t.save, mut v)
-        },
+    let plus = Spot { x: step.right() - step.w / 6, y: step.cy() }
+    if i == 1 {
+        for control in [step, save] {
+            lit(mut f, control, CONTROL, Spot { x: control.cx(), y: control.cy() }, [t.code.lands()], mut v)
+        }
+    } else if i == 2 {
+        reads(mut f, "middle", "small number", number, "1", [(t.rewind + 200, "0"), (t.click, "1")], mut v)
+        lit(mut f, step, CONTROL, plus, [t.click], mut v)
+        press(mut f, t, Spot { x: plus.x + 4, y: plus.y + 6 }, t.click, mut v)
+    } else {
+        reads(mut f, "middle", "small", label, "Saved", [(t.rewind + 200, "Save"), (t.reply.lands(), "Saved")], mut v)
+        lit(mut f, save, CONTROL, Spot { x: save.cx(), y: save.cy() }, [t.save, t.reply.lands()], mut v)
+        press(mut f, t, Spot { x: save.right() - 13, y: save.bottom() - 5 }, t.save, mut v)
     }
 }
 

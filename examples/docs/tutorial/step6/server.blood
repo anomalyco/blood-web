@@ -120,7 +120,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
     } {
         create_tables()?
         std.sys.Stdio.eprintln("http://localhost:8080")
-        http.serve_exchange(8080, .{ tick_ms: .Some(15_000) })? //!hl
+        http.serve_exchange(8080, tick_ms: .Some(15_000))? //!hl
     }
 }
 // docs:end main

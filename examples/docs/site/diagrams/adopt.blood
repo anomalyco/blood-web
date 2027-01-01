@@ -12,33 +12,33 @@ priv const ADOPT_REWIND: i64 = 900
 priv fn drawn_at(i: i64) -> i64 { 1_800 + i * 130 }
 
 /// Then each part finds its element, one after another.
-priv fn adopts(i: i64) -> Send { Send { at: 2_900 + i * 700, gather: 220, flight: 400 } }
+priv fn adopts(i: i64) -> Send { Send { at: 2_800 + i * 700, flight: 440 } }
 
 priv fn adopt(mut v: web.View<()>) -> Film {
     let f = Film.new("adopt", 8_600)
-    stage(188, 262, mut v) { wide, v =>
+    stage(mut f, 212, 298, mut v) { wide, f, v =>
         if wide { adopt_wide(mut f, mut v) } else { adopt_narrow(mut f, mut v) }
     }
     f
 }
 
 priv fn adopt_wide(mut f: Film, mut v: web.View<()>) {
-    say("head", 0, 37, "On the page", mut v)
-    say("dim", 0, 54, "HTML from the server", mut v)
-    say("dim", 266, 110, "same place, same tag", mut v)
-    say("head", 0, 157, "First draw", mut v)
-    say("dim", 0, 174, "in the browser", mut v)
-    frame("window", Box { x: 166, y: 0, w: 528, h: 86 }, 8, mut v)
+    say("head", 0, 46, "On the page", mut v)
+    say("dim", 0, 64, "HTML from the server", mut v)
+    say("head", 0, 182, "First draw", mut v)
+    say("dim", 0, 200, "in the browser", mut v)
+    page_wakes(mut f, Box { x: 166, y: 0, w: 528, h: 98 }, mut v)
     for i in 0i64..3 {
-        let x = i * 176 + 254
-        let on_page = Box { x: x - 36, y: 36, w: 72, h: 30 }
-        mid("mono", x, 23, "<${PARTS[i.to_u64()].0}>", mut v)
-        let way = [Spot { x, y: 136 }, Spot { x, y: 70 }]
-        adopted(mut f, i, on_page, way[1], mut v)
-        drawn(mut f, i, Box { x: x - 80, y: 136, w: 160, h: 52 }, way, mut v)
+        let x = i * 181 + 249
+        let way = [Spot { x, y: 160 }, Spot { x, y: 82 }]
+        mid("mono small soft", x, 41, "<${PARTS[i.to_u64()].0}>", mut v)
+        adopted(mut f, i, Box { x: x - 36, y: 52, w: 72, h: 30 }, mut v)
+        drawn(mut f, i, Box { x: x - 83, y: 160, w: 166, h: 52 }, way, mut v)
         signal(mut f, [adopts(i)], way, mut v)
+        matched(mut f, i, Spot { x, y: 129 }, mut v)
     }
-    adopt_score(mut f, Spot { x: 0, y: 110 }, mut v)
+    say("dim", 265, 133, "same place, same tag", mut v)
+    adopt_score(mut f, Spot { x: 0, y: 118 }, mut v)
 }
 
 priv fn adopt_narrow(mut f: Film, mut v: web.View<()>) {
@@ -46,29 +46,39 @@ priv fn adopt_narrow(mut f: Film, mut v: web.View<()>) {
     say("dim", 0, 28, "HTML from the server", mut v)
     say("head", 196, 11, "First draw", mut v)
     say("dim", 196, 28, "in the browser", mut v)
-    frame("window", Box { x: 0, y: 42, w: 144, h: 190 }, 8, mut v)
+    page_wakes(mut f, Box { x: 0, y: 42, w: 146, h: 216 }, mut v)
     for i in 0i64..3 {
-        let y = i * 60 + 77
-        let way = [Spot { x: 196, y }, Spot { x: 136, y }]
-        say("mono", 12, y + 4, "<${PARTS[i.to_u64()].0}>", mut v)
-        adopted(mut f, i, Box { x: 76, y: y - 15, w: 56, h: 30 }, way[1], mut v)
+        let y = i * 62 + 97
+        let way = [Spot { x: 196, y }, Spot { x: 134, y }]
+        say("mono small soft", 12, y + 4, "<${PARTS[i.to_u64()].0}>", mut v)
+        adopted(mut f, i, Box { x: 78, y: y - 15, w: 56, h: 30 }, mut v)
         drawn(mut f, i, Box { x: 196, y: y - 25, w: 128, h: 50 }, way, mut v)
         signal(mut f, [adopts(i)], way, mut v)
+        matched(mut f, i, Spot { x: 171, y }, mut v)
     }
-    adopt_score(mut f, Spot { x: 0, y: 257 }, mut v)
+    adopt_score(mut f, Spot { x: 0, y: 274 }, mut v)
 }
 
-/// An element from the server. It turns coral once the browser's code has it.
-priv fn adopted(mut f: Film, i: i64, b: Box, port: Spot, mut v: web.View<()>) {
-    let lands = adopts(i).lands()
-    let is_button = i != 1
-    if is_button { frame("control", b, 6, mut v) }
+/// The page. Its light goes on with the first element that the code has.
+priv fn page_wakes(mut f: Film, b: Box, mut v: web.View<()>) {
+    tab(mut f, b, "Counter", mut v)
     v.tag("g") { v =>
-        f.play([returns(ADOPT_REWIND, lands)], mut v)
-        frame(if is_button { "awake" } else { "held" }, b, 6, mut v)
+        f.play([returns(ADOPT_REWIND, adopts(0).lands())], mut v)
+        light(true, light_of(b), mut v)
+    }
+}
+
+/// An element from the server. It stays where it is, and stands out once the browser's code has it.
+priv fn adopted(mut f: Film, i: i64, b: Box, mut v: web.View<()>) {
+    let is_button = i != 1
+    // The span has no border yet. As the signal gets close, its light brings one out.
+    let _ = f.pane(b, CONTROL)
+    if is_button { frame("control", b, CONTROL, mut v) }
+    v.tag("g") { v =>
+        f.play([returns(ADOPT_REWIND, adopts(i).lands())], mut v)
+        frame(if is_button { "awake" } else { "held" }, b, CONTROL, mut v)
     }
     mid("face number", b.cx(), b.cy() + 5, PARTS[i.to_u64()].1, mut v)
-    lit(mut f, b, 6, port, [lands], mut v)
 }
 
 /// The same part, as `draw` describes it.
@@ -76,18 +86,30 @@ priv fn drawn(mut f: Film, i: i64, b: Box, way: [Spot], mut v: web.View<()>) {
     let (tag, face, does) = PARTS[i.to_u64()]
     v.tag("g") { v =>
         f.play([returns(ADOPT_REWIND, drawn_at(i))], mut v)
+        hero(mut f, b, CARD, mut v)
         wire(way, mut v)
-        frame("card", b, 7, mut v)
-        mid("mono strong", b.cx(), b.y + 21, "${tag} \"${face}\"", mut v)
-        mid("mono dim", b.cx(), b.y + 39, does, mut v)
+        plug(mut f, way, mut v)
+        mid("mono strong", b.cx(), b.y + 22, "${tag} \"${face}\"", mut v)
+        mid("mono small soft", b.cx(), b.y + 39, does, mut v)
     }
 }
 
-priv fn adopt_score(mut f: Film, at: Spot, mut v: web.View<()>) {
-    reads(mut f, "start", "number strong", at, "3 taken over, 0 created", [
-        (ADOPT_REWIND + 200, "0 taken over, 0 created"),
-        (adopts(0).lands(), "1 taken over, 0 created"),
-        (adopts(1).lands(), "2 taken over, 0 created"),
-        (adopts(2).lands(), "3 taken over, 0 created"),
-    ], mut v)
+/// The part and the element turned out to be the same one.
+priv fn matched(mut f: Film, i: i64, middle: Spot, mut v: web.View<()>) {
+    v.tag("g") { v =>
+        f.play([returns(ADOPT_REWIND, adopts(i).lands())], mut v)
+        let b = Box { x: middle.x - 8, y: middle.y - 8, w: 17, h: 17 }
+        fill("gap", b, CONTROL, mut v)
+        frame("badge good", b, CONTROL, mut v)
+        verdict(true, middle, mut v)
+    }
+}
+
+priv fn adopt_score(mut f: Film, corner: Spot, mut v: web.View<()>) {
+    let b = Box { x: corner.x, y: corner.y, w: 98, h: 22 }
+    let counts: Vec<(i64, str)> = [(ADOPT_REWIND + 200, "0 taken over")]
+    for i in 0i64..3 { counts.push((adopts(i).lands(), "${i + 1} taken over")) }
+    frame("badge good", b, CONTROL, mut v)
+    reads(mut f, "middle", "small number good", Spot { x: b.cx(), y: b.cy() + 4 }, "3 taken over", counts, mut v)
+    say("small number soft", b.right() + 9, b.cy() + 4, "0 created", mut v)
 }
