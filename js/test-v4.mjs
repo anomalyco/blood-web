@@ -6165,7 +6165,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
 
     // 37h. double-load guard skips re-registering listeners on the same document.
     const before = ts4.counts();
-    assert.equal(before.docAdds, 3);
+    assert.equal(before.docAdds, 4);
     assert.equal(before.winAdds, 2);
     await ts4.reloadSameDoc();
     assert.deepEqual(ts4.counts(), before, "re-importing blood-tap.js on the same document must not duplicate listeners");
@@ -6178,6 +6178,89 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     assert.equal(t5.linux.getAttribute("tabindex"), "0");
     assert.equal(t5.mac.getAttribute("tabindex"), "-1");
     assert.equal(t5.pLinux.hidden, false);
+
+    // 37j. disabled tab guard: ?tab= on init/popstate and click must not select a disabled tab or steal tabindex="0".
+    const t6 = mkTabs();
+    t6.linux.disabled = true;
+    const ts6 = await loadTap({ nodes: t6.all, href: "https://example.com/docs?os=linux" });
+    assert.equal(t6.mac.getAttribute("aria-selected"), "true");
+    assert.equal(t6.mac.getAttribute("tabindex"), "0");
+    assert.equal(t6.linux.getAttribute("aria-selected"), "false");
+    assert.equal(t6.linux.getAttribute("tabindex"), "-1");
+    assert.equal(t6.pMac.hidden, false);
+    assert.equal(t6.pLinux.hidden, true);
+    ts6.click(t6.linux);
+    assert.equal(t6.mac.getAttribute("tabindex"), "0");
+    assert.equal(t6.linux.getAttribute("aria-selected"), "false");
+    assert.equal(ts6.replaced.length, 0);
+    ts6.setHref("https://example.com/docs?os=linux");
+    ts6.fireWin("popstate");
+    assert.equal(t6.mac.getAttribute("aria-selected"), "true");
+    assert.equal(t6.mac.getAttribute("tabindex"), "0");
+    assert.equal(t6.linux.getAttribute("tabindex"), "-1");
+
+    // 37k. held-key repeat commits final tab URL once on keyup; cleared by non-repeat keydown, click, or sync.
+    const t7 = mkTabs();
+    const ts7 = await loadTap({ nodes: t7.all, href: "https://example.com/docs?os=mac" });
+    assert.equal(ts7.keydown(t7.mac, "ArrowRight", { repeat: true }), true);
+    assert.equal(ts7.keydown(t7.linux, "ArrowRight", { repeat: true }), true);
+    assert.equal(t7.win.getAttribute("aria-selected"), "true");
+    assert.equal(ts7.replaced.length, 0, "held-key repeats must defer replaceState until keyup");
+    ts7.fireDoc("keyup", { key: "ArrowRight" });
+    assert.equal(ts7.replaced.length, 1);
+    assert.equal(ts7.replaced[0], "https://example.com/docs?os=win");
+    ts7.fireDoc("keyup", { key: "ArrowRight" });
+    assert.equal(ts7.replaced.length, 1, "subsequent keyup must be a no-op");
+
+    // Non-repeat keydown clears pending repeat.
+    assert.equal(ts7.keydown(t7.win, "ArrowLeft", { repeat: true }), true);
+    assert.equal(ts7.keydown(t7.linux, "ArrowLeft", { repeat: false }), true);
+    assert.equal(ts7.replaced.length, 2);
+    assert.equal(ts7.replaced[1], "https://example.com/docs?os=mac");
+    ts7.fireDoc("keyup", { key: "ArrowLeft" });
+    assert.equal(t7.mac.getAttribute("aria-selected"), "true");
+    assert.equal(ts7.replaced.length, 2);
+
+    // Click clears pending repeat so keyup does not revert to the repeated tab.
+    assert.equal(ts7.keydown(t7.mac, "ArrowRight", { repeat: true }), true);
+    ts7.click(t7.win);
+    assert.equal(ts7.replaced.length, 3);
+    assert.equal(ts7.replaced[2], "https://example.com/docs?os=win");
+    ts7.fireDoc("keyup", { key: "ArrowRight" });
+    assert.equal(t7.win.getAttribute("aria-selected"), "true");
+    assert.equal(ts7.replaced.length, 3);
+
+    // popstate sync clears pending repeat (including when query is unknown).
+    assert.equal(ts7.keydown(t7.win, "ArrowLeft", { repeat: true }), true);
+    ts7.setHref("https://example.com/docs?os=mac");
+    ts7.fireWin("popstate");
+    ts7.fireDoc("keyup", { key: "ArrowLeft" });
+    assert.equal(t7.mac.getAttribute("aria-selected"), "true");
+    assert.equal(ts7.replaced.length, 3);
+
+    assert.equal(ts7.keydown(t7.mac, "ArrowRight", { repeat: true }), true);
+    ts7.setHref("https://example.com/docs?os=plan9");
+    ts7.fireWin("popstate");
+    ts7.fireDoc("keyup", { key: "ArrowRight" });
+    assert.equal(ts7.replaced.length, 3, "keyup after popstate to unknown query must not overwrite URL");
+
+    // 37l. popstate removing ?tab= restores the initially selected tab (and unknown value leaves current alone).
+    const t8 = mkTabs();
+    const ts8 = await loadTap({ nodes: t8.all, href: "https://example.com/docs?os=linux" });
+    assert.equal(t8.linux.getAttribute("aria-selected"), "true");
+    ts8.setHref("https://example.com/docs?os=plan9");
+    ts8.fireWin("popstate");
+    assert.equal(t8.linux.getAttribute("aria-selected"), "true", "unknown query leaves current tab selected");
+    assert.equal(t8.linux.getAttribute("tabindex"), "0");
+    ts8.setHref("https://example.com/docs");
+    ts8.fireWin("popstate");
+    assert.equal(t8.mac.getAttribute("aria-selected"), "true", "removing query restores initial aria-selected tab");
+    assert.equal(t8.mac.getAttribute("tabindex"), "0");
+    assert.equal(t8.linux.getAttribute("aria-selected"), "false");
+    assert.equal(t8.linux.getAttribute("tabindex"), "-1");
+    assert.equal(t8.pMac.hidden, false);
+    assert.equal(t8.pLinux.hidden, true);
+    assert.equal(ts8.replaced.length, 0);
   } finally {
     if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
     if (origCSS === undefined) delete globalThis.CSS; else globalThis.CSS = origCSS;

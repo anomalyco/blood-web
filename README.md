@@ -36,7 +36,7 @@ Measured Dec 31, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.30`, `--opt z --lto f
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 2,403 B | 1,179 B | **1,016 B** |
+| `blood-tap.min.js` | Tier 1 (declarative actions, 0 WASM) | 2,350 B | 1,175 B | **1,021 B** |
 | `blood-boot-slots-pure.min.js` | Tier 2, pure `web.slots` (no VDOM or lazy chunks) | 18,531 B | 7,313 B | **6,551 B** |
 | `blood-boot-prod.min.js` | Tier 2 default (boot + core; no HMR, trap names, or trace) | 32,430 B | 11,824 B | **10,590 B** |
 | `blood-boot.min.js` | Tier 2 dev/HMR (boot + core + HMR swap + `bw:trace`) | 34,944 B | 12,815 B | **11,469 B** |
@@ -68,7 +68,7 @@ Combined `slots-counter.wasm` + `blood-boot-slots-pure.min.js` is **36,506 B** r
 | Route | Tier | JS | WASM |
 | --- | --- | --- | --- |
 | `/privacy`, `/404.html` | 0 | **0 B** (no `<script>` tag) | **0 B** |
-| `/` | 1 | `blood-tap` (1,016 B br) | **0 B** |
+| `/` | 1 | `blood-tap` (1,021 B br) | **0 B** |
 | `/demo` | 2 | `blood-tap` + `blood-boot-prod` | 2 lazy islands (`counter`, `todo-mini`) |
 
 ## Layout
