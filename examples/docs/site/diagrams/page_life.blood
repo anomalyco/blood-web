@@ -1,0 +1,179 @@
+/// How it works: the four moments of a page, and which of them reach the server.
+namespace docs.site
+
+/// The storyboard. Each step sets off the next thing on its row, so only the starts are by hand.
+pub struct Life { rewind: i64, html: Send, code: Send, click: i64, save: i64, request: Send, reply: Send }
+
+priv fn life() -> Life {
+    let save: i64 = 8_300
+    let request = Send { at: save + 40, flight: 480 }
+    Life {
+        rewind: 900,
+        html: Send { at: 1_600, flight: 520 },
+        code: Send { at: 3_700, flight: 520 },
+        click: 6_200,
+        save,
+        request,
+        reply: Send { at: request.lands() + 260, flight: 480 },
+    }
+}
+
+priv fn page_life(mut v: web.View<()>) -> Film {
+    let f = Film.new("page-life", 13_000)
+    let t = life()
+    stage(233, 472, mut v) { wide, v =>
+        if wide { life_wide(mut f, t, mut v) } else { life_narrow(mut f, t, mut v) }
+    }
+    f
+}
+
+priv const LIFE: [(str, str); 4] = [
+    ("First load", "The page is readable"),
+    ("Waking up", "The counter comes alive"),
+    ("A click", "Answered in the tab"),
+    ("A save", "One request, one reply"),
+]
+
+/// Time runs to the right, and the network runs up and down.
+priv fn life_wide(mut f: Film, t: Life, mut v: web.View<()>) {
+    let server = Box { x: 0, y: 197, w: 694, h: 36 }
+    let down: fn(i64) -> Vec<Spot> = { x => [Spot { x, y: 136 }, Spot { x, y: 193 }] }
+    let up: fn(i64) -> Vec<Spot> = { x => [Spot { x, y: 197 }, Spot { x, y: 140 }] }
+
+    for i in 0i64..4 {
+        let x = i * 178
+        let (title, note) = LIFE[i.to_u64()]
+        v.tag("g") { v =>
+            f.play([step_light(t, i)], mut v)
+            say("count", x, 11, "${i + 1}", mut v)
+            say("head", x + 14, 11, title, mut v)
+            say("dim", x, 28, note, mut v)
+            if i == 2 { say("dim", x + 12, 171, "Nothing is sent", mut v) }
+            if i == 3 {
+                wire(down(x + 24), mut v)
+                say("mono", x + 36, 171, "save 1", mut v)
+                wire(up(x + 96), mut v)
+                say("mono", x + 108, 171, "saved", mut v)
+            }
+            if i < 2 {
+                wire(up(x + 24), mut v)
+                say("mono", x + 36, 171, if i == 0 { "HTML" } else { "counter.wasm" }, mut v)
+            }
+            life_window(mut f, t, i, Box { x, y: 40, w: 160, h: 96 }, Spot { x: x + 24, y: 136 }, mut v)
+        }
+    }
+    frame("card", server, 8, mut v)
+    lit(mut f, server, 8, Spot { x: 558, y: 197 }, [t.request.lands()], mut v)
+    say("head", 14, 219, "Your server", mut v)
+
+    signal(mut f, [t.html], up(24), mut v)
+    signal(mut f, [t.code], up(202), mut v)
+    signal(mut f, [t.request], down(558), mut v)
+    signal(mut f, [t.reply], up(630), mut v)
+}
+
+/// Time runs down, and the network runs from side to side.
+priv fn life_narrow(mut f: Film, t: Life, mut v: web.View<()>) {
+    let server = Box { x: 288, y: 0, w: 36, h: 472 }
+    let left: fn(i64) -> Vec<Spot> = { y => [Spot { x: 288, y }, Spot { x: 158, y }] }
+    let right: fn(i64) -> Vec<Spot> = { y => [Spot { x: 154, y }, Spot { x: 284, y }] }
+
+    for i in 0i64..4 {
+        let y = i * 124
+        let (title, note) = LIFE[i.to_u64()]
+        v.tag("g") { v =>
+            f.play([step_light(t, i)], mut v)
+            say("count", 0, y + 11, "${i + 1}", mut v)
+            say("head", 14, y + 11, title, mut v)
+            end("dim", 274, y + 11, note, mut v)
+            if i == 2 { mid("dim", 219, y + 66, "Nothing is sent", mut v) }
+            if i == 3 {
+                wire(right(y + 46), mut v)
+                mid("mono", 219, y + 37, "save 1", mut v)
+                wire(left(y + 80), mut v)
+                mid("mono", 219, y + 71, "saved", mut v)
+            }
+            if i < 2 {
+                wire(left(y + 62), mut v)
+                mid("mono", 219, y + 53, if i == 0 { "HTML" } else { "counter.wasm" }, mut v)
+            }
+            life_window(mut f, t, i, Box { x: 0, y: y + 20, w: 154, h: 80 }, Spot { x: 154, y: y + 62 }, mut v)
+        }
+    }
+    frame("card", server, 8, mut v)
+    lit(mut f, server, 8, Spot { x: 288, y: 418 }, [t.request.lands()], mut v)
+    v.cls("text", "head") { v =>
+        v.attr("transform", "translate(302 14) rotate(90)")
+        v.text("Your server")
+    }
+
+    signal(mut f, [t.html], left(62), mut v)
+    signal(mut f, [t.code], left(186), mut v)
+    signal(mut f, [t.request], right(418), mut v)
+    signal(mut f, [t.reply], left(452), mut v)
+}
+
+/// Every step dims at the rewind and lights up again when its moment comes.
+priv fn step_light(t: Life, i: i64) -> Track {
+    let on = match i { 0 => t.html.at, 1 => t.code.at, 2 => t.click - 800, _ => t.save - 800 }
+    track("opacity", "1", [go(t.rewind, 320, "0.3", .Exit), go(on, 260, "1", .Enter)])
+}
+
+/// The same small page four times, each one a moment further. The network reaches it at `port`.
+priv fn life_window(mut f: Film, t: Life, i: i64, b: Box, port: Spot, mut v: web.View<()>) {
+    let step = Box { x: b.x + 12, y: b.y + 31, w: 76, h: 24 }
+    let save = Box { x: b.right() - 60, y: b.y + 31, w: 48, h: 24 }
+    let number = Spot { x: step.cx(), y: step.y + 16 }
+    let label = Spot { x: save.cx(), y: save.y + 16 }
+    frame("window", b, 8, mut v)
+
+    let shown: Vec<Track> = if i == 0 { [returns(t.rewind, t.html.lands())] } else { [] }
+    v.tag("g") { v =>
+        f.play(shown, mut v)
+        say("small head", b.x + 12, b.y + 21, "Counter", mut v)
+        frame("control", step, 5, mut v)
+        frame("control", save, 5, mut v)
+        for (at, short) in [(b.y + 66, 24i64), (b.y + 75, 64)] {
+            if at + 10 < b.bottom() { fill("line", Box { x: b.x + 12, y: at, w: b.w - short, h: 4 }, 2, mut v) }
+        }
+        if i > 0 {
+            let awake: Vec<Track> = if i == 1 { [returns(t.rewind, t.code.lands())] } else { [] }
+            v.tag("g") { v =>
+                f.play(awake, mut v)
+                frame("awake", step, 5, mut v)
+                frame("awake", save, 5, mut v)
+            }
+        }
+        mid("small", step.x + 14, step.y + 16, "−", mut v)
+        mid("small", step.right() - 14, step.y + 16, "+", mut v)
+        if i != 2 { mid("small number", number.x, number.y, if i == 3 { "1" } else { "0" }, mut v) }
+        if i < 3 { mid("small", label.x, label.y, "Save", mut v) }
+    }
+
+    match i {
+        0 => lit(mut f, b, 8, port, [t.html.lands()], mut v),
+        1 => {
+            lit(mut f, step, 5, Spot { x: step.cx(), y: step.cy() }, [t.code.lands()], mut v)
+            lit(mut f, save, 5, Spot { x: save.cx(), y: save.cy() }, [t.code.lands()], mut v)
+        },
+        2 => {
+            reads(mut f, "middle", "small number", number, "1", [(t.rewind + 200, "0"), (t.click, "1")], mut v)
+            lit(mut f, step, 5, Spot { x: step.right() - 14, y: step.cy() }, [t.click], mut v)
+            press(mut f, t, Spot { x: step.right() - 9, y: step.y + 18 }, t.click, mut v)
+        },
+        _ => {
+            reads(mut f, "middle", "small", label, "Saved", [(t.rewind + 200, "Save"), (t.reply.lands(), "Saved")], mut v)
+            lit(mut f, save, 5, Spot { x: save.cx(), y: save.cy() }, [t.save, t.reply.lands()], mut v)
+            press(mut f, t, press_on(save), t.save, mut v)
+        },
+    }
+}
+
+/// The pointer backs off at the rewind and returns just in time.
+priv fn press(mut f: Film, t: Life, rest: Spot, on: i64, mut v: web.View<()>) {
+    let away = Spot { x: rest.x - 16, y: rest.y + 26 }
+    pointer(mut f, rest, [
+        Hop { at: t.rewind, over: 420, to: away },
+        Hop { at: on - 640, over: 500, to: rest },
+    ], [on], mut v)
+}

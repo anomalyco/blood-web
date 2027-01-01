@@ -1,0 +1,128 @@
+/// Sync: what a person sees is what the server confirmed, plus the changes that still wait.
+namespace docs.site
+
+priv const OVER_REWIND: i64 = 900
+priv const ADDS: i64 = 1_700
+priv const TICKS: i64 = 3_100
+priv const ANSWER: Send = Send { at: 4_700, flight: 460 }
+
+/// The three boxes, the signs between them and the way the server's answer comes in. On a phone
+/// the signs stand in front of the headings.
+pub struct Sum { sure: Box, queue: Box, view: Box, plus: Spot, equals: Spot, indent: i64, way: Vec<Spot> }
+
+priv fn sync_overlay(mut v: web.View<()>) -> Film {
+    let f = Film.new("sync-overlay", 9_600)
+    stage(206, 372, mut v) { wide, v =>
+        let s = if wide { sum_wide() } else { sum_narrow() }
+        say("head", s.sure.x, s.sure.y - 11, "Confirmed", mut v)
+        say("head", s.queue.x + s.indent, s.queue.y - 11, "Waiting", mut v)
+        say("head", s.view.x + s.indent, s.view.y - 11, "What you see", mut v)
+        mid("sign", s.plus.x, s.plus.y, "+", mut v)
+        mid("sign", s.equals.x, s.equals.y, "=", mut v)
+        if wide { say("dim", s.way[0].x + 10, 190, "your server's answer", mut v) }
+        else { end("dim", 324, s.way[0].y - 9, "your server", mut v) }
+        wire(s.way, mut v)
+        overlay_parts(mut f, s, mut v)
+    }
+    f
+}
+
+priv fn sum_wide() -> Sum {
+    Sum {
+        sure: Box { x: 0, y: 22, w: 182, h: 126 },
+        queue: Box { x: 222, y: 22, w: 236, h: 126 },
+        view: Box { x: 498, y: 22, w: 196, h: 126 },
+        plus: Spot { x: 202, y: 91 },
+        equals: Spot { x: 478, y: 91 },
+        indent: 0,
+        way: [Spot { x: 340, y: 204 }, Spot { x: 340, y: 152 }],
+    }
+}
+
+priv fn sum_narrow() -> Sum {
+    Sum {
+        sure: Box { x: 0, y: 22, w: 232, h: 62 },
+        queue: Box { x: 0, y: 126, w: 232, h: 92 },
+        view: Box { x: 0, y: 260, w: 232, h: 112 },
+        plus: Spot { x: 5, y: 116 },
+        equals: Spot { x: 5, y: 250 },
+        indent: 17,
+        way: [Spot { x: 324, y: 158 }, Spot { x: 236, y: 158 }],
+    }
+}
+
+priv fn overlay_parts(mut f: Film, s: Sum, mut v: web.View<()>) {
+    let no = ANSWER.lands()
+    let (sure, queue, view) = (s.sure, s.queue, s.view)
+    frame("card", sure, 8, mut v)
+    task_row(Spot { x: sure.x + 14, y: sure.y + 28 }, "Bread", false, mut v)
+    task_row(Spot { x: sure.x + 14, y: sure.y + 51 }, "Eggs", false, mut v)
+
+    // The first change is refused, and the second one stays.
+    let (first, second) = (queue.y + 28, queue.y + if queue.h > 100 { 74 } else { 68 })
+    frame("card", queue, 8, mut v)
+    v.tag("g") { v =>
+        f.play([returns(OVER_REWIND, ADDS)], mut v)
+        say("small", queue.x + 14, first, "Add Milk", mut v)
+        reads(mut f, "end", "small quiet", Spot { x: queue.right() - 14, y: first }, "", [
+            (ADDS, "waiting"), (no, ""),
+        ], mut v)
+    }
+    v.tag("g") { v =>
+        f.play([refusal(no)], mut v)
+        // Only the line shows. It's part of the text, so it's as long as the words in any font.
+        v.cls("text", "small struck") { v =>
+            at("x", queue.x + 14, mut v)
+            at("y", first, mut v)
+            v.tag("tspan") { v => v.text("Add Milk") }
+        }
+        end("small amber", queue.right() - 14, first, "refused", mut v)
+        say("small amber", queue.x + 14, first + 17, "The list is full.", mut v)
+    }
+    v.tag("g") { v =>
+        f.play([returns(OVER_REWIND, TICKS)], mut v)
+        say("small", queue.x + 14, second, "Tick Bread", mut v)
+        end("small quiet", queue.right() - 14, second, "waiting", mut v)
+    }
+
+    frame("window", view, 8, mut v)
+    let bread = Spot { x: view.x + 14, y: view.y + 28 }
+    task_row(bread, "Bread", false, mut v)
+    v.tag("g") { v =>
+        f.play([returns(OVER_REWIND, TICKS)], mut v)
+        task_row(bread, "", true, mut v)
+    }
+    task_row(Spot { x: bread.x, y: bread.y + 23 }, "Eggs", false, mut v)
+    v.tag("g") { v =>
+        v.attr("opacity", "0")
+        f.play([track("opacity", "0", [go(ADDS, 160, "1", .Enter), go(no, 260, "0", .Exit)])], mut v)
+        task_row(Spot { x: bread.x, y: bread.y + 46 }, "Milk", false, mut v)
+    }
+    v.tag("g") { v =>
+        f.play([refusal(no)], mut v)
+        say("small amber", bread.x, view.bottom() - 14, "Milk: the list is full.", mut v)
+    }
+
+    let milk = Spot { x: bread.x + 6, y: bread.y + 42 }
+    lit(mut f, queue, 8, Spot { x: queue.x + 20, y: first }, [ADDS], mut v)
+    lit(mut f, view, 8, milk, [ADDS], mut v)
+    lit(mut f, queue, 8, Spot { x: queue.x + 20, y: second }, [TICKS], mut v)
+    lit(mut f, view, 8, Spot { x: bread.x + 6, y: bread.y - 4 }, [TICKS], mut v)
+    refused(mut f, queue, 8, s.way[1], [no], mut v)
+    refused(mut f, view, 8, milk, [no], mut v)
+    signal(mut f, [ANSWER], s.way, mut v)
+
+    let box = Spot { x: bread.x + 9, y: bread.y }
+    pointer(mut f, box, [
+        Hop { at: OVER_REWIND, over: 540, to: Spot { x: view.x + 108, y: view.y + 62 } },
+        Hop { at: TICKS - 640, over: 540, to: box },
+    ], [TICKS], mut v)
+}
+
+/// What the server's refusal leaves behind.
+priv fn refusal(no: i64) -> Track { returns(OVER_REWIND, no) }
+
+priv fn task_row(at: Spot, name: str, done: bool, mut v: web.View<()>) {
+    task_box(Spot { x: at.x, y: at.y - 9 }, done, mut v)
+    if !name.is_empty() { say("small", at.x + 19, at.y, name, mut v) }
+}
