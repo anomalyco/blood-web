@@ -44,6 +44,7 @@ priv fn meta_value(meta: str, name: str) -> str {
 }
 
 /// Position in a batch. `closing` counts lists an `EndList` still has to close.
+@derive(Copy)
 priv struct Cursor {
     at: u64 = 0
     closing: u64 = 0

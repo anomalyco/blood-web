@@ -331,7 +331,7 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
     site.tap_file = "js/blood-tap.min.js"
     site.runtime_file = "js/blood-boot-prod.min.js"
 
-    let css_url = site.add_asset("styles.css", "examples/landing/styles.css")?
+    let css_url = site.add_css_bundle("styles.css", ["examples/landing/styles.css"])?
     let counter_url = site.add_asset("counter.wasm", "target/counter.wasm")?
     let todo_url = site.add_asset("todo-mini.wasm", "target/todo-mini.wasm")?
 
