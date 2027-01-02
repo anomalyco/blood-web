@@ -36,16 +36,22 @@ priv const EXCERPT: u64 = 150
 
 pub fn Index.build(pages: [Page], base: str = "") -> Index {
     let out: Vec<Entry> = []
+    let seen_terms: std.Set<str> = std.Set.new()
+    let seen_words: std.Set<str> = std.Set.new()
     for p in pages {
+        seen_terms.clear()
+        seen_words.clear()
         let e = entry(p.path(), p.nav, "")
         e.text = p.description.clone()
         for b in p.blocks {
             if b is .Heading { level, id, text } && level <= 3 {
                 out.push(move e)
+                seen_terms.clear()
+                seen_words.clear()
                 e = entry("${p.path()}#${id}", p.nav, plain(text))
-                add_terms(text, "", mut e.terms)
+                add_terms(text, "", mut seen_terms, mut e.terms)
             } else {
-                add_block(b, mut e)
+                add_block(b, mut seen_terms, mut seen_words, mut e)
             }
         }
         out.push(move e)
@@ -54,53 +60,57 @@ pub fn Index.build(pages: [Page], base: str = "") -> Index {
     Index { base: base.clone(), entries: move out }
 }
 
-priv fn add_block(b: Block, mut e: Entry) {
+priv fn add_block(b: Block, mut seen_terms: std.Set<str>, mut seen_words: std.Set<str>, mut e: Entry) {
     match b {
         .Para(text) => {
             if e.text.len() < EXCERPT {
                 if !e.text.is_empty() { e.text.push(" ") }
                 e.text.push(plain(text))
             }
-            add_terms(text, "", mut e.terms)
-            add_words(plain(text), .All, mut e.words)
+            add_terms(text, "", mut seen_terms, mut e.terms)
+            add_words(plain(text), .All, mut seen_words, mut e.words)
         },
         .List { items, .. } => {
             for item in items {
-                for kid in item { add_block(kid, mut e) }
+                for kid in item { add_block(kid, mut seen_terms, mut seen_words, mut e) }
             }
         },
-        .Callout { body, .. } => { for kid in body { add_block(kid, mut e) } },
+        .Callout { body, .. } => {
+            for kid in body { add_block(kid, mut seen_terms, mut seen_words, mut e) }
+        },
         .Table { rows, .. } => {
             for row in rows {
                 for i in 0..row.len() {
-                    add_terms(row[i], if i == 0 { "=" } else { "" }, mut e.terms)
-                    add_words(plain(row[i]), .All, mut e.words)
+                    add_terms(row[i], if i == 0 { "=" } else { "" }, mut seen_terms, mut e.terms)
+                    add_words(plain(row[i]), .All, mut seen_words, mut e.words)
                 }
             }
         },
-        .Code(listings) => { for l in listings { add_words(l.text, .Names, mut e.words) } },
+        .Code(listings) => {
+            for l in listings { add_words(l.text, .Names, mut seen_words, mut e.words) }
+        },
         _ => (),
     }
 }
 
-priv fn add_terms(spans: [Inline], mark: str, mut out: str) {
+priv fn add_terms(spans: [Inline], mark: str, mut seen: std.Set<str>, mut out: str) {
     for s in spans {
         match s {
             .Code(t) => {
                 let name = std.text.ascii_lower_str(t)
-                add_once("${mark}${name} ", mut out)
+                add_once("${mark}${name} ", mut seen, mut out)
                 let parts = name.split(".")
-                add_once("${mark}${parts[parts.len() - 1]} ", mut out)
+                add_once("${mark}${parts[parts.len() - 1]} ", mut seen, mut out)
             },
-            .Strong(kids) | .Em(kids) => add_terms(kids, mark, mut out),
-            .Link { body, .. } => add_terms(body, mark, mut out),
+            .Strong(kids) | .Em(kids) => add_terms(kids, mark, mut seen, mut out),
+            .Link { body, .. } => add_terms(body, mark, mut seen, mut out),
             _ => (),
         }
     }
 }
 
-priv fn add_once(s: str, mut out: str) {
-    if !out.contains(s) { out.push(s) }
+priv fn add_once(s: str, mut seen: std.Set<str>, mut out: str) {
+    if seen.insert_str_view(s) { out.push(s) }
 }
 
 /// Examples only add names like `typed_form` and `FromForm`. Their other words would match
@@ -108,14 +118,14 @@ priv fn add_once(s: str, mut out: str) {
 @derive(Copy)
 priv enum Pick { All, Names }
 
-priv fn add_words(text: str, pick: Pick, mut out: str) {
+priv fn add_words(text: str, pick: Pick, mut seen: std.Set<str>, mut out: str) {
     let low = std.text.ascii_lower_str(text)
     let from: u64 = 0
     for i in 0..(low.len() + 1) {
         if i < low.len() && is_word(low.byte(i)) { continue }
         // Only a whole word is safe to cut out. Between two, `from` can be inside a character.
         if i >= from + 3 {
-            if pick is .All || is_name(text[from..i]) { add_once(" ${low[from..i]}", mut out) }
+            if pick is .All || is_name(text[from..i]) { add_once(" ${low[from..i]}", mut seen, mut out) }
         }
         from = i + 1
     }
@@ -232,4 +242,13 @@ test "find prefers the table that explains a name" {
     let b = parse("b", "---\ntitle: B\ndescription: d\n---\n\n## Calls\n\n| Call | Use |\n| --- | --- |\n| `run` | Starts it |\n")?
     let ix = Index.build([a, b])
     assert ix.url(ix.find("run", 8)[0]) == "/b/#calls"
+}
+
+test "build deduplicates exact tokens per section without dropping substrings" {
+    let p = parse("a", "---\ntitle: A\ndescription: d\n---\nformat form format `my_run` `run` `run`.\n\n## Next\n\nformat `run`.\n")?
+    let ix = Index.build([p])
+    assert ix.entries[0].words == " format form my_run run"
+    assert ix.entries[0].terms == "my_run run "
+    assert ix.entries[1].words == " format run"
+    assert ix.entries[1].terms == "run "
 }

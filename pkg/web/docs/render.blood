@@ -46,6 +46,7 @@ pub fn draw_inlines(spans: [Inline], mut v: web.View<()>) {
 priv fn draw_list(site: Site, start: Option<u64>, items: [Vec<Block>], mut v: web.View<()>) {
     let tag = if start is .Some(_) { "ol" } else { "ul" }
     v.tag(tag) { v =>
+        if start is .Some(n) && n != 1 { v.attr("start", "${n}") }
         for item in items {
             v.li { v =>
                 // A one-paragraph item reads better without the extra <p>.
