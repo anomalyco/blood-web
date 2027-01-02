@@ -8,16 +8,17 @@ priv fn is_transform_prop(p: Prop) -> bool {
     }
 }
 
+
 /// Evaluates one spring term under the reduced-motion `Lane` policy:
 /// - `.Essential` always uses the live `val.x` for every property.
-/// - `.Fade` uses the live `val.x` for opacity (`allow_fade`) and snaps to `val.to` otherwise.
+/// - `.Fade` uses the live `val.x` for opacity (`.Allow`) and snaps to `val.to` otherwise.
 /// - `.Geometry` snaps to `val.to` whenever `store.reduced_motion` is true.
-priv fn spring_slot_val(slot: SpringSlot, reduced_motion: bool, allow_fade: bool) -> Option<f32> {
+priv fn spring_slot_val(slot: SpringSlot, reduced_motion: bool, fade: FadePolicy) -> Option<f32> {
     if !slot.initialized { return .None }
     if reduced_motion {
         match slot.lane {
             .Essential => .Some(slot.val.x),
-            .Fade => if allow_fade { .Some(slot.val.x) } else { .Some(slot.val.to) },
+            .Fade => match fade { .Allow => .Some(slot.val.x), .Deny => .Some(slot.val.to) },
             .Geometry => .Some(slot.val.to),
         }
     } else {
@@ -25,14 +26,14 @@ priv fn spring_slot_val(slot: SpringSlot, reduced_motion: bool, allow_fade: bool
     }
 }
 
-priv fn lookup_spring_for_prop(store: Store, id: u64, allow_fade: bool) -> Option<f32> {
+priv fn lookup_spring_for_prop(store: Store, id: u64, fade: FadePolicy) -> Option<f32> {
     let .Some(i) = store.spring_idx.lookup(id) else { return .None }
-    spring_slot_val(store.springs[i], store.reduced_motion, allow_fade)
+    spring_slot_val(store.springs[i], store.reduced_motion, fade)
 }
 
 /// Evaluates `n` only when `force_all` or at least one referenced spring is dirty,
 /// fusing the dirty check and value lookup into one `spring_idx` probe for single-spring `Num`s.
-priv fn eval_num_if_dirty(store: Store, n: Num, allow_fade: bool, force_all: bool) -> Option<f32> {
+priv fn eval_num_if_dirty(store: Store, n: Num, fade: FadePolicy, force_all: bool) -> Option<f32> {
     if !force_all && n.extra.is_empty() {
         if n.spring_id == 0u64 || store.dirty_ids.is_empty() { return .None }
         if store.dirty_ids.len() <= 4u64 && !Store.is_spring_dirty(store, n.spring_id) {
@@ -41,22 +42,22 @@ priv fn eval_num_if_dirty(store: Store, n: Num, allow_fade: bool, force_all: boo
         let .Some(i) = store.spring_idx.lookup(n.spring_id) else { return .None }
         let slot = store.springs[i]
         if !slot.dirty { return .None }
-        let .Some(x) = spring_slot_val(slot, store.reduced_motion, allow_fade) else { return .None }
+        let .Some(x) = spring_slot_val(slot, store.reduced_motion, fade) else { return .None }
         return .Some(n.offset + x * n.scale)
     }
     if !force_all && !Store.num_is_dirty(store, n) { return .None }
-    eval_num_for_prop(store, n, allow_fade)
+    eval_num_for_prop(store, n, fade)
 }
 
-priv fn eval_num_for_prop(store: Store, n: Num, allow_fade: bool) -> Option<f32> {
+priv fn eval_num_for_prop(store: Store, n: Num, fade: FadePolicy) -> Option<f32> {
     let acc = n.offset
     if n.spring_id != 0u64 {
-        let .Some(x) = lookup_spring_for_prop(store, n.spring_id, allow_fade) else { return .None }
+        let .Some(x) = lookup_spring_for_prop(store, n.spring_id, fade) else { return .None }
         acc += x * n.scale
     }
     for i in 0..n.extra.len() {
         let t = n.extra[i]
-        let .Some(x) = lookup_spring_for_prop(store, t.spring_id, allow_fade) else { return .None }
+        let .Some(x) = lookup_spring_for_prop(store, t.spring_id, fade) else { return .None }
         acc += x * t.scale
     }
     .Some(acc)
@@ -175,8 +176,8 @@ priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_al
             }
             continue
         }
-        let allow_fade = b.prop is .Opacity
-        let .Some(val) = eval_num_if_dirty(store, b.num, allow_fade, force_all) else { continue }
+        let fade: FadePolicy = if b.prop is .Opacity { .Allow } else { .Deny }
+        let .Some(val) = eval_num_if_dirty(store, b.num, fade, force_all) else { continue }
         emit_scalar_prop(mut ops, n.dom_id, b.prop, val)
     }
     if !has_tf_binding || !tf_dirty { return }
@@ -189,7 +190,7 @@ priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_al
     for j in 0..bindings.len() {
         let b = bindings[j]
         if !is_transform_prop(b.prop) { continue }
-        let .Some(val) = eval_num_for_prop(store, b.num, false) else { continue }
+        let .Some(val) = eval_num_for_prop(store, b.num, .Deny) else { continue }
         if !started_tf {
             ops.body.push_byte(web.internal.OP_SET_STYLE)
             ops.body.push_u32_le(n.dom_id)

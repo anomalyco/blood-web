@@ -420,11 +420,8 @@ priv fn render_manifest(
     s: Site,
     reports: Vec<PageReport>,
     runtime_url: str,
-    theme_url: str,
-    tap_url: str,
-    boot_url: str,
+    rt: EmittedRuntimes,
     runtime_js: ByteSize,
-    lazy_js: ByteSize,
     user_js: ByteSize,
     wasm: ByteSize,
 ) -> str {
@@ -434,15 +431,15 @@ priv fn render_manifest(
     out.push_str(",\n  \"runtime\": ")
     std.json.push_str(mut out, runtime_url)
     out.push_str(",\n  \"theme_runtime\": ")
-    std.json.push_str(mut out, theme_url)
+    std.json.push_str(mut out, rt.theme_url)
     out.push_str(",\n  \"tap_runtime\": ")
-    std.json.push_str(mut out, tap_url)
+    std.json.push_str(mut out, rt.tap_url)
     out.push_str(",\n  \"boot_runtime\": ")
-    std.json.push_str(mut out, boot_url)
+    std.json.push_str(mut out, rt.primary_boot_url)
     out.push_str(",\n  \"bytes\": {\"runtime_js\":")
     push_size_json(mut out, runtime_js)
     out.push_str(",\"lazy_js\":")
-    push_size_json(mut out, lazy_js)
+    push_size_json(mut out, rt.lazy_total)
     out.push_str(",\"user_js\":")
     push_size_json(mut out, user_js)
     out.push_str(",\"wasm\":")

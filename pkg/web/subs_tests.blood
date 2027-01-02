@@ -468,8 +468,9 @@ test "Response.headers bounds, Response.header case-insensitivity, and Query ide
     assert c.host.len() == 1u64 && c.host[0u64].timeout_ms == 9000u32
 }
 
-@derive(Default, Eq, Show, Wire)
+@derive(Copy, Default, Eq, Show, Wire)
 priv struct ModState { hits: u32 = 0u32 }
+@derive(Copy)
 priv enum ModMsg { Open }
 priv fn mod_on(mut s: ModState, move m: ModMsg, mut _c: Cmds<ModMsg>) {
     match m { .Open => { s.hits += 1u32 } }
@@ -528,8 +529,9 @@ test "ShortcutOptions.mod expands to meta XOR ctrl and skips SSR" {
     assert app.state().hits == 3u32
 }
 
-@derive(Default, Eq, Show, Wire)
+@derive(Copy, Default, Eq, Show, Wire)
 priv struct CacheState {}
+@derive(Copy)
 priv enum CacheMsg { Go }
 priv fn cache_on(mut _s: CacheState, move m: CacheMsg, mut c: Cmds<CacheMsg>) {
     match m {

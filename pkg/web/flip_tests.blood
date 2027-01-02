@@ -1,11 +1,12 @@
 /// Tests for `View.flip`, `FlipOptions`, `FlipAxis`, and `OP_FLIP` (50) emission.
 namespace web
 
-@derive(Eq, Show, Default, Wire)
+@derive(Copy, Eq, Show, Default, Wire)
 priv struct FlipTestState {
     pub rev: bool = false
 }
 
+@derive(Copy)
 priv enum FlipTestMsg { Toggle }
 
 priv fn flip_test_on(mut s: FlipTestState, move _m: FlipTestMsg, mut _c: Cmds<FlipTestMsg>) {

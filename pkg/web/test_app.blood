@@ -179,7 +179,7 @@ pub fn TestApp.send<S: Storable, M: Storable>(mut t: TestApp<S, M>, move msg: M)
 }
 
 priv enum FoundHandlers {
-    None
+    Absent
     Disabled
     Ids(Vec<u64>)
 }
@@ -207,7 +207,7 @@ priv fn test_app_collect_node_handlers(tree: Tree, idx: u64, ev_code: u8) -> Fou
         let hs = tree.handlers[off + j]
         if hs.ev_code == ev_code { ids.push(hs.id) }
     }
-    if ids.is_empty() { return .None }
+    if ids.is_empty() { return .Absent }
     if test_app_node_disabled(tree, idx) { return .Disabled }
     .Ids(move ids)
 }
@@ -217,17 +217,17 @@ priv fn test_app_find_keyed(tree: Tree, target_id: u64, ev_code: u8) -> FoundHan
         let node = tree.nodes[i]
         if (node.kind is .Elem) && node.key_id == target_id {
             let res = test_app_collect_node_handlers(tree, i, ev_code)
-            if !(res is .None) { return res }
+            if !(res is .Absent) { return res }
         }
     }
-    .None
+    .Absent
 }
 
 priv fn test_app_find_in_scope(tree: Tree, target_id: u64, ev_code: u8, extra_ords: u64) -> FoundHandlers {
     let has_ev = for i in 0..tree.handlers.len() {
         if tree.handlers[i].ev_code == ev_code { break true }
     } else { false }
-    if !has_ev { return .None }
+    if !has_ev { return .Absent }
     let bindings: u64 = 0u64
     for i in 0..tree.extras.len() {
         bindings += tree.extras[i].bindings.len()
@@ -250,7 +250,7 @@ priv fn test_app_find_in_scope(tree: Tree, target_id: u64, ev_code: u8, extra_or
             }
         }
     }
-    .None
+    .Absent
 }
 
 priv fn test_app_has_memo_key(memo_subs: [Option<MemoSub>], key: u64) -> bool {
@@ -301,14 +301,14 @@ priv fn test_app_find_handlers(
         match test_app_find_keyed(tree, target_id, ev_code) {
             .Ids(ids) => return ids,
             .Disabled => return [],
-            .None => (),
+            .Absent => (),
         }
         for mi in 0..memo_subs.len() {
             if memo_subs[mi] is .Some(sub) {
                 match test_app_find_keyed(sub.tree, target_id, ev_code) {
                     .Ids(ids) => return ids,
                     .Disabled => return [],
-                    .None => (),
+                    .Absent => (),
                 }
             }
         }
@@ -320,14 +320,14 @@ priv fn test_app_find_handlers(
         match test_app_find_in_scope(tree, target_id, ev_code, extra_ords) {
             .Ids(ids) => return ids,
             .Disabled => return [],
-            .None => (),
+            .Absent => (),
         }
         for mi in 0..memo_subs.len() {
             if memo_subs[mi] is .Some(sub) {
                 match test_app_find_in_scope(sub.tree, target_id, ev_code, extra_ords) {
                     .Ids(ids) => return ids,
                     .Disabled => return [],
-                    .None => (),
+                    .Absent => (),
                 }
             }
         }
