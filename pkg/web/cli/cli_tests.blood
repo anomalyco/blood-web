@@ -305,7 +305,7 @@ test "resolve_dev_config generates dev entry when workspace includes target/bw-e
             js_dir: "js",
             x64: false,
         })?
-        assert rel_cfg.blood_bin == "${cwd}/bin/blood"
+        assert rel_cfg.blood_bin == join_path(join_path(cwd, "bin"), "blood")
     }
 }
 
@@ -338,7 +338,6 @@ test "validate_site_out refuses unsafe destinations and accepts target/dist" {
         std.sys.Fs.make_dir_all("${root}/pkg/lib")?
         std.sys.Fs.make_dir_all(out)?
         std.sys.Fs.make_dir_all(cwd)?
-        std.sys.Fs.symlink(root, "${root}/link-root")?
 
         let with_git = "${base}/with-git"
         let with_pkg = "${base}/with-pkg"
@@ -350,7 +349,7 @@ test "validate_site_out refuses unsafe destinations and accepts target/dist" {
         std.sys.write_text("${with_ws}/workspace.blood", "Workspace { members: [] }\n")?
 
         let members: [str; 2] = ["app", "pkg/lib"]
-        let bad: [str; 19] = [
+        let bad: [str; 18] = [
             ".",
             "./",
             "..",
@@ -367,27 +366,31 @@ test "validate_site_out refuses unsafe destinations and accepts target/dist" {
             "pkg",
             ".git",
             ".git/objects",
-            "link-root",
             with_git,
             with_pkg,
         ]
-        for i in 0u64..19u64 {
+        for i in 0u64..18u64 {
             assert site_out_refused(bad[i], root, cwd, out, members)?
+        }
+        if std.path.host_flavor() is .Posix {
+            std.sys.Fs.symlink(root, "${root}/link-root")?
+            assert site_out_refused("link-root", root, cwd, out, members)?
         }
         assert site_out_refused(with_ws, root, cwd, out, members)?
 
         let abs_root = std.sys.Fs.resolve(root)?
+        let expected_dist = join_path(join_path(abs_root, "target"), "dist")
         let ok_dist = validate_site_out("target/dist", root, cwd, out, members)?
-        assert ok_dist == "${abs_root}/target/dist"
+        assert ok_dist == expected_dist
         let ok_nested = validate_site_out("target/dist/sub/", root, cwd, out, members)?
-        assert ok_nested == "${abs_root}/target/dist/sub"
+        assert ok_nested == join_path(expected_dist, "sub")
 
         // Standalone root package at `.` is exempt from the "inside" check so target/dist works.
         let standalone: [str; 1] = ["."]
         assert site_out_refused(".", root, cwd, out, standalone)?
         assert site_out_refused(root, root, cwd, out, standalone)?
         let ok_standalone = validate_site_out("target/dist", root, cwd, out, standalone)?
-        assert ok_standalone == "${abs_root}/target/dist"
+        assert ok_standalone == expected_dist
 
         // --out must not point at the project root or inside .git.
         let bad_out_root: Result<str, Error> = try { validate_out_dir(root, root, ".")? }
@@ -411,23 +414,30 @@ test "validate_out_dir and validate_site_out reject any .git path segment" {
         std.sys.Fs.make_dir_all("${repo}/.git/objects")?
         std.sys.Fs.make_dir_all(out)?
         std.sys.Fs.make_dir_all(cwd)?
-        std.sys.Fs.symlink("${repo}/.git", "${root}/link-parent-git")?
 
         let members: [str; 1] = ["."]
-        let bad_paths: [str; 6] = [
+        let bad_paths: [str; 5] = [
             "../.git",
             "../.git/foo",
             "${repo}/.git",
             "${repo}/.git/foo",
             "${base}/other/.git/out",
-            "link-parent-git",
         ]
-        for i in 0u64..6u64 {
+        for i in 0u64..5u64 {
             let p = bad_paths[i]
             let resolved_arg = resolve_under(root, p)
             let out_res: Result<str, Error> = try { validate_out_dir(root, resolved_arg, p)? }
             assert out_res is .Err(_)
             assert site_out_refused(p, root, cwd, out, members)?
+        }
+        if std.path.host_flavor() is .Posix {
+            std.sys.Fs.symlink("${repo}/.git", "${root}/link-parent-git")?
+            let resolved_link = resolve_under(root, "link-parent-git")
+            let link_out: Result<str, Error> = try {
+                validate_out_dir(root, resolved_link, "link-parent-git")?
+            }
+            assert link_out is .Err(_)
+            assert site_out_refused("link-parent-git", root, cwd, out, members)?
         }
 
         // Segments that merely contain `.git` as a substring are allowed.
@@ -540,12 +550,13 @@ test "validate_build_targets rejects stem collisions and ambiguous auto-discover
 }
 
 test "resolve_blood_bin anchors relative paths to caller cwd and keeps bare names" {
+    let flavor = std.path.host_flavor()
     assert resolve_blood_bin("blood", "/home/u/work") == "blood"
-    assert resolve_blood_bin("./bin/blood", "/home/u/work") == "/home/u/work/bin/blood"
-    assert resolve_blood_bin("../dist/blood", "/home/u/work") == "/home/u/dist/blood"
-    assert resolve_blood_bin("tools/blood", "/home/u/work") == "/home/u/work/tools/blood"
-    assert resolve_blood_bin("/opt/blood/blood", "/home/u/work") == "/opt/blood/blood"
-    assert resolve_blood_bin("bin\\blood", "/home/u/work").starts_with("/home/u/work")
+    assert resolve_blood_bin("./bin/blood", "/home/u/work") == std.path.normalize_in(flavor, "/home/u/work/bin/blood")
+    assert resolve_blood_bin("../dist/blood", "/home/u/work") == std.path.normalize_in(flavor, "/home/u/dist/blood")
+    assert resolve_blood_bin("tools/blood", "/home/u/work") == std.path.normalize_in(flavor, "/home/u/work/tools/blood")
+    assert resolve_blood_bin("/opt/blood/blood", "/home/u/work") == std.path.normalize_in(flavor, "/opt/blood/blood")
+    assert resolve_blood_bin("bin\\blood", "/home/u/work").starts_with(std.path.normalize_in(flavor, "/home/u/work"))
 }
 
 test "site_builder_env inherits environment and overrides BW_ISLANDS_DIR" {
