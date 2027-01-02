@@ -269,13 +269,7 @@ pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
         return has_key
     }
     if c.is_route() { return has_key }
-    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
-    let tsp = Tree.intern(mut c.tree, tag)
-    let ao = c.tree.attrs.len().to_u32()
-    let ho = c.tree.handlers.len().to_u32()
-    let idx = Tree.push_node(mut c.tree, parent, Node.new(.Elem, tsp, key_id, ao, ho))
-    c.open_stack.push(idx)
-    let iu = idx.to_u64()
+    let iu = open_cls_keyed(mut c, tag, "", key_id)
     if !a.id.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "id", a.id) }
     if !a.class.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "class", a.class) }
     if !a.role.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "role", a.role) }

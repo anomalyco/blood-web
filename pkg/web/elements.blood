@@ -4,21 +4,52 @@ namespace web
 // ── Zero-`Attrs` fast paths ──────────────────────────────────────────────────
 
 @inline(never)
+priv fn open_cls_keyed(mut c: ViewCore, tag: str, class: str, key_id: u64) -> u64 {
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let tsp = Tree.intern(mut c.tree, tag)
+    let ao = c.tree.attrs.len().to_u32()
+    let ho = c.tree.handlers.len().to_u32()
+    let idx = Tree.push_node(mut c.tree, parent, Node.new(.Elem, tsp, key_id, ao, ho))
+    c.open_stack.push(idx)
+    let iu = idx.to_u64()
+    if !class.is_empty() {
+        Tree.push_attr_unchecked(mut c.tree, iu, "class", class)
+    }
+    iu
+}
+
+@inline(never)
 priv fn open_cls(mut c: ViewCore, tag: str, class: str) {
     if use_ssr_sink(c) {
         SsrSink.open_cls(mut c.ssr, tag, class)
         return
     }
     if ViewCore.is_route(c) { return }
-    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
-    let tsp = Tree.intern(mut c.tree, tag)
-    let ao = c.tree.attrs.len().to_u32()
-    let ho = c.tree.handlers.len().to_u32()
-    let idx = Tree.push_node(mut c.tree, parent, Node.new(.Elem, tsp, 0u64, ao, ho))
-    c.open_stack.push(idx)
-    if !class.is_empty() {
-        Tree.push_attr_unchecked(mut c.tree, idx.to_u64(), "class", class)
+    let _ = open_cls_keyed(mut c, tag, class, 0u64)
+}
+
+@inline(never)
+priv fn open_button(mut c: ViewCore, key: str, o: ButtonOptions) -> (bool, bool) {
+    let has_key = !key.is_empty()
+    let key_id: u64 = if has_key { c.push_scope(key).raw() } else { 0u64 }
+    if use_ssr_sink(c) {
+        SsrSink.open_el(mut c.ssr, "button", Attrs {
+            key,
+            class: o.class,
+            label: o.label,
+            title: o.title,
+            disabled: o.disabled,
+        })
+        SsrSink.set_attr(mut c.ssr, "type", "button")
+    } else if !ViewCore.is_route(c) {
+        let iu = open_cls_keyed(mut c, "button", o.class, key_id)
+        if !o.label.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "aria-label", o.label) }
+        if !o.title.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "title", o.title) }
+        if o.disabled { Tree.push_attr_unchecked(mut c.tree, iu, "disabled", "") }
+        Tree.push_attr_unchecked(mut c.tree, iu, "type", "button")
     }
+    let flags: u8 = if o.stop { 2u8 } else { 0u8 }
+    (has_key, ViewCore.register_handler(mut c, EV_CLICK, flags))
 }
 
 @inline(never)
@@ -169,16 +200,8 @@ pub fn View.button_with<M>(
     body: (mut View<M>) -> (),
 ) {
     if v.route_done() { return }
-    let had_key = ViewCore.open_el(mut v.core, "button", Attrs {
-        key,
-        class: o.class,
-        label: o.label,
-        title: o.title,
-        disabled: o.disabled,
-    })
-    ViewCore.set_attr_known(mut v.core, "type", "button")
-    let flags: u8 = if o.stop { 2u8 } else { 0u8 }
-    if ViewCore.register_handler(mut v.core, EV_CLICK, flags) {
+    let (had_key, matched) = open_button(mut v.core, key, o)
+    if matched {
         v.routed.push(move msg)
         ViewCore.close_el(mut v.core, had_key)
         return

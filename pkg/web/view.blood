@@ -111,18 +111,8 @@ pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut V
 
 pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: ButtonOptions = ButtonOptions {}) {
     if v.route_done() { return }
-    let had_key = ViewCore.open_el(mut v.core, "button", Attrs {
-        key,
-        class: o.class,
-        label: o.label,
-        title: o.title,
-        disabled: o.disabled,
-    })
-    ViewCore.set_attr_known(mut v.core, "type", "button")
-    let flags: u8 = if o.stop { 2u8 } else { 0u8 }
-    if ViewCore.register_handler(mut v.core, EV_CLICK, flags) {
-        v.routed.push(move msg)
-    }
+    let (had_key, matched) = open_button(mut v.core, key, o)
+    if matched { v.routed.push(move msg) }
     ViewCore.push_text(mut v.core, text)
     ViewCore.close_el(mut v.core, had_key)
 }
