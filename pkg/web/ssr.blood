@@ -307,9 +307,10 @@ pub fn SsrSink.push_cls_text(mut s: SsrSink, tag: str, class: str, text: str) {
             if !class.is_empty() {
                 s.out.push_str(" class=\"")
                 push_escaped(mut s.out, class)
-                s.out.push_byte('"')
+                s.out.push_str("\">")
+            } else {
+                s.out.push_byte('>')
             }
-            s.out.push_byte('>')
             push_escaped(mut s.out, text)
             s.out.push_str("</")
             s.out.push_str(tag)
@@ -569,7 +570,7 @@ pub fn SsrSink.set_bool_prop(mut s: SsrSink, name: str, val: bool) {
 
 /// Renders a typed SSR HTML fragment directly to a UTF-8 string (zero `Tree` allocation).
 pub fn render_view<M>(body: (mut View<M>) -> ()) -> str {
-    let v = view_from_core<M>(ViewCore.new_ssr(1024u64))
+    let v = view_from_core<M>(ViewCore.new_ssr(4096u64))
     body(mut v)
     let View { core, routed: _ } = v
     ViewCore.into_ssr_html(move core)
@@ -577,7 +578,7 @@ pub fn render_view<M>(body: (mut View<M>) -> ()) -> str {
 
 /// Renders an SSR HTML fragment directly to a UTF-8 string (zero `Tree` allocation).
 pub fn render_html(body: (mut View<()>) -> ()) -> str {
-    let v = view_from_core<()>(ViewCore.new_ssr(1024u64))
+    let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
     body(mut v)
     let View { core, routed: _ } = v
     ViewCore.into_ssr_html(move core)

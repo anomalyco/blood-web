@@ -155,17 +155,12 @@ priv fn push_f32_2(mut out: std.bytes.Bytes, x: f32) {
     let whole = scaled / 100u64
     let frac = scaled % 100u64
     if neg && scaled > 0u64 { out.push_byte('-') }
-    out.push_u64(whole)
+    push_ascii_u64(mut out, whole)
     if frac > 0u64 {
         out.push_byte('.')
-        if frac < 10u64 {
-            out.push_byte('0')
-            out.push_u64(frac)
-        } else if frac % 10u64 == 0u64 {
-            out.push_u64(frac / 10u64)
-        } else {
-            out.push_u64(frac)
-        }
+        out.push_byte('0' + (frac / 10u64).to_u8())
+        let ones = frac % 10u64
+        if ones != 0u64 { out.push_byte('0' + ones.to_u8()) }
     }
 }
 
@@ -177,12 +172,12 @@ priv fn push_f32_3(mut out: std.bytes.Bytes, x: f32) {
     let whole = scaled / 1000u64
     let frac = scaled % 1000u64
     if neg && scaled > 0u64 { out.push_byte('-') }
-    out.push_u64(whole)
+    push_ascii_u64(mut out, whole)
     if frac > 0u64 {
         out.push_byte('.')
-        if frac < 10u64 { out.push_str("00"); out.push_u64(frac) }
-        else if frac < 100u64 { out.push_byte('0'); out.push_u64(frac) }
-        else { out.push_u64(frac) }
+        out.push_byte('0' + (frac / 100u64).to_u8())
+        out.push_byte('0' + ((frac / 10u64) % 10u64).to_u8())
+        out.push_byte('0' + (frac % 10u64).to_u8())
     }
 }
 

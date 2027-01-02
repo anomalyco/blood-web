@@ -59,56 +59,49 @@ pub fn OpBuffer.push_var(mut b: OpBuffer, val: u32) {
     b.body.push_byte(v.to_u8())
 }
 
-pub fn OpBuffer.push_str_bytes(mut b: OpBuffer, xs: [u8]) {
-    let n = xs.len()
-    if n == 0u64 {
+priv fn finish_str(mut b: OpBuffer, start: u64) {
+    let u16_n: u32 = 0u32
+    let non_ascii = false
+    let empty = false
+    {
+        let xs = b.strs.view_of()
+        let end = xs.len()
+        if end == start {
+            empty = true
+        } else {
+            for i in start..end {
+                let ch = xs[i]
+                if ch < 0x80u8 {
+                    u16_n += 1u32
+                } else if (ch & 0xc0u8) != 0x80u8 {
+                    non_ascii = true
+                    u16_n += if ch >= 0xf0u8 { 2u32 } else { 1u32 }
+                }
+            }
+        }
+    }
+    if empty {
         b.body.push_byte(0u8)
         b.body.push_byte(0u8)
         return
     }
-    let u16_n: u32 = 0u32
-    let non_ascii = false
-    for i in 0..n {
-        let ch = xs[i]
-        if ch < 0x80u8 {
-            u16_n += 1u32
-        } else if (ch & 0xc0u8) != 0x80u8 {
-            non_ascii = true
-            u16_n += if ch >= 0xf0u8 { 2u32 } else { 1u32 }
-        }
-    }
     if non_ascii { b.flags = b.flags | web.internal.FLAG_NON_ASCII }
     let off = b.utf16_len
-    b.strs.push_bytes(xs)
     b.utf16_len = off + u16_n
     b.push_var(off)
     b.push_var(u16_n)
 }
 
+pub fn OpBuffer.push_str_bytes(mut b: OpBuffer, xs: [u8]) {
+    let start = b.strs.len()
+    b.strs.push_bytes(xs)
+    finish_str(mut b, start)
+}
+
 pub fn OpBuffer.push_str(mut b: OpBuffer, s: str) {
-    let n = s.len()
-    if n == 0u64 {
-        b.body.push_byte(0u8)
-        b.body.push_byte(0u8)
-        return
-    }
-    let u16_n: u32 = 0u32
-    let non_ascii = false
-    for i in 0..n {
-        let ch = s.byte(i)
-        if ch < 0x80u8 {
-            u16_n += 1u32
-        } else if (ch & 0xc0u8) != 0x80u8 {
-            non_ascii = true
-            u16_n += if ch >= 0xf0u8 { 2u32 } else { 1u32 }
-        }
-    }
-    if non_ascii { b.flags = b.flags | web.internal.FLAG_NON_ASCII }
-    let off = b.utf16_len
+    let start = b.strs.len()
     b.strs.push_str(s)
-    b.utf16_len = off + u16_n
-    b.push_var(off)
-    b.push_var(u16_n)
+    finish_str(mut b, start)
 }
 
 pub fn OpBuffer.push_bin(mut b: OpBuffer, data: [u8]) {
@@ -219,8 +212,9 @@ pub fn OpBuffer.set_text_b(mut b: OpBuffer, h: u32, text: [u8]) {
     b.count += 1u32
 }
 
-priv fn push_ascii_int(mut b: OpBuffer, neg: bool, val: u64) {
-    let off = b.utf16_len
+/// Appends `val` as decimal ASCII without pulling in `std.bytes.Bytes.push_u64`
+/// or `std.text.push_u64` SWAR formatting and digit lookup tables.
+priv fn push_ascii_u64(mut out: std.bytes.Bytes, val: u64) {
     let digits: [u8; 20] = [0u8; 20]
     let n: u64 = 0u64
     let v = val
@@ -230,13 +224,18 @@ priv fn push_ascii_int(mut b: OpBuffer, neg: bool, val: u64) {
         v = v / 10u64
         if v == 0u64 { break }
     }
-    if neg { b.strs.push_byte('-') }
-    let i = n
-    while i > 0u64 {
-        i -= 1u64
-        b.strs.push_byte(digits[i])
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(digits[n])
     }
-    let len = (if neg { n + 1u64 } else { n }).to_u32()
+}
+
+priv fn push_ascii_int(mut b: OpBuffer, neg: bool, val: u64) {
+    let off = b.utf16_len
+    let start = b.strs.len()
+    if neg { b.strs.push_byte('-') }
+    push_ascii_u64(mut b.strs, val)
+    let len = (b.strs.len() - start).to_u32()
     b.utf16_len = off + len
     b.push_var(off)
     b.push_var(len)
@@ -637,28 +636,16 @@ pub fn OpBuffer.encode(b: OpBuffer) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn put_u16_le(mut out: [u8], off: u64, v: u16) {
-    out[off] = (v & 0xffu16).to_u8()
-    out[off + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
-}
-
-priv fn put_u32_le(mut out: [u8], off: u64, v: u32) {
-    out[off] = (v & 0xffu32).to_u8()
-    out[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
-    out[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
-    out[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
-}
-
 pub fn OpBuffer.write_into(b: OpBuffer, mut out: [u8]) -> u64 {
     let total = b.encoded_len()
     if out.len() < total { return total }
-    put_u32_le(mut out, 0u64, web.internal.BWOP_MAGIC)
-    put_u16_le(mut out, 4u64, web.internal.BWOP_VERSION)
-    put_u16_le(mut out, 6u64, b.flags)
-    put_u32_le(mut out, 8u64, b.epoch)
-    put_u32_le(mut out, 12u64, b.count)
-    put_u32_le(mut out, 16u64, b.body.len().to_u32())
-    put_u32_le(mut out, 20u64, b.strs.len().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 0u64, web.internal.BWOP_MAGIC)
+    std.bytes.store_u16_le_slice(mut out, 4u64, web.internal.BWOP_VERSION)
+    std.bytes.store_u16_le_slice(mut out, 6u64, b.flags)
+    std.bytes.store_u32_le_slice(mut out, 8u64, b.epoch)
+    std.bytes.store_u32_le_slice(mut out, 12u64, b.count)
+    std.bytes.store_u32_le_slice(mut out, 16u64, b.body.len().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 20u64, b.strs.len().to_u32())
     let o1 = web.internal.BWOP_HEADER_LEN + b.body.len()
     let _ = std.slice.copy_bytes(mut out[web.internal.BWOP_HEADER_LEN..o1], b.body.view_of())
     let o2 = o1 + b.strs.len()
