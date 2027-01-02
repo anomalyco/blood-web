@@ -406,3 +406,51 @@ test "tape: Head.more tags always emit in non-decreasing Capo.js weight order" (
         }
     }
 }
+
+test "is_valid_theme_attr and render_page validate, dedup, and detect remembered doc-attr" {
+    assert is_valid_theme_attr("data-theme")
+    assert is_valid_theme_attr("DATA-Theme-2")
+    assert is_valid_theme_attr("data-a")
+    assert !is_valid_theme_attr("")
+    assert !is_valid_theme_attr("data-")
+    assert !is_valid_theme_attr("onclick")
+    assert !is_valid_theme_attr("style")
+    assert !is_valid_theme_attr("class")
+    assert !is_valid_theme_attr("data-foo bar")
+    assert !is_valid_theme_attr("data-foo_bar")
+    assert !is_valid_theme_attr("data-é")
+    assert !is_valid_theme_attr(" data-theme")
+
+    let rp = render_page(Head {
+        title: "Theme",
+        theme: ["data-theme", "onclick", "style", "data-foo bar", "data-density", "data-theme", "data-"],
+    }) { v =>
+        // Remembered doc-attr (duplicate of Head.theme + new valid + invalid).
+        v.tap_button(.DocAttr { name: "data-theme", value: "dark", remember: true }) { v => v.text("Dark") }
+        v.tap_button(.DocAttr { name: "data-accent", value: "red", remember: true }) { v => v.text("Red") }
+        v.tap_button(.DocAttr { name: "onclick", value: "x", remember: true }) { v => v.text("Bad") }
+        // Non-remembered doc-attr must not be collected.
+        v.tap_button(.DocAttr { name: "data-ephemeral", value: "1", remember: false }) { v => v.text("Tmp") }
+        // Decoys in text and textarea must be ignored.
+        v.p { v => v.text("<button data-bw-tap=\"doc-attr\" data-bw-name=\"data-decoy\" data-bw-remember=\"1\">") }
+        v.el("textarea") { v => v.html(Html.trusted("<button data-bw-tap=\"doc-attr\" data-bw-name=\"data-raw\" data-bw-remember=\"1\">")) }
+    }
+    assert rp.has_tap
+    assert rp.theme_attrs == ["data-theme", "data-density", "data-accent"]
+
+    // Head.theme alone does not set has_tap.
+    let only_theme = render_page(Head { title: "Only", theme: ["data-theme"] }) { v =>
+        v.p { v => v.text("Hello") }
+    }
+    assert !only_theme.has_tap
+    assert only_theme.island_count == 0u64
+    assert only_theme.theme_attrs == ["data-theme"]
+
+    // theme_head_insert_at places after leading meta/base and before title/link/style/</head>.
+    let doc = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><base href=\"/\"><title>T</title><link rel=\"stylesheet\" href=\"/a.css\"></head><body></body></html>"
+    let hend = doc.find("</head>") ?? doc.len()
+    let early = theme_head_insert_at(doc, hend)
+    let title_at = doc.find("<title>") ?? doc.len()
+    assert early == title_at
+    assert early <= hend
+}

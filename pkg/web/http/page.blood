@@ -123,7 +123,7 @@ priv fn is_bundle_basename(base: str, stem: str) -> bool {
     false
 }
 
-priv fn head_has_runtime_script(head: web.Head, exact_url: str, is_boot: bool) -> bool {
+priv fn head_has_runtime_script(head: web.Head, exact_url: str, stem: str) -> bool {
     for i in 0..head.more.len() {
         let t = head.more[i]
         if !web.eq_ci(t.kind, "script") { continue }
@@ -132,12 +132,12 @@ priv fn head_has_runtime_script(head: web.Head, exact_url: str, is_boot: bool) -
             if !web.eq_ci(k, "src") { continue }
             if v == exact_url { return true }
             let base = url_basename(v)
-            let matched = if is_boot {
+            let matched = if stem == "blood-boot" {
                 is_bundle_basename(base, "blood-boot")
                     || is_bundle_basename(base, "blood-boot-prod")
                     || is_bundle_basename(base, "blood-boot-slots-pure")
             } else {
-                is_bundle_basename(base, "blood-tap")
+                is_bundle_basename(base, stem)
             }
             if matched { return true }
         }
@@ -433,42 +433,52 @@ pub fn auto_page(
     body: (mut web.View<()>) -> (),
 ) -> http.Response {
     let rendered = web.render_page(head, body)
-    let (tier, need_tap, need_boot) = match options.tier {
-        .Some(.Static) => (Tier.Static, false, false),
-        .Some(.Tap) => (Tier.Tap, true, false),
-        .Some(.Island) => (Tier.Island, rendered.has_tap, true),
+    let has_theme = !rendered.theme_attrs.is_empty()
+    let (tier, need_tap, need_boot, need_theme) = match options.tier {
+        .Some(.Static) => (Tier.Static, false, false, false),
+        .Some(.Tap) => (Tier.Tap, true, false, has_theme),
+        .Some(.Island) => (Tier.Island, rendered.has_tap, true, has_theme),
         .None => {
             let has_island = rendered.island_count > 0u64
             let t = if has_island {
                 Tier.Island
-            } else if rendered.has_tap {
+            } else if rendered.has_tap || has_theme {
                 Tier.Tap
             } else {
                 Tier.Static
             }
-            (t, rendered.has_tap, has_island)
+            (t, rendered.has_tap, has_island, has_theme)
         },
     }
 
+    let theme_url = if need_theme { web.runtime.theme_url(options.assets_prefix) } else { "" }
     let tap_url = if need_tap { web.runtime.tap_url(options.assets_prefix) } else { "" }
     let boot_url = if need_boot { web.runtime.boot_url(options.assets_prefix, !options.dev) } else { "" }
-    let want_tap = need_tap && is_safe_asset_url(tap_url) && !head_has_runtime_script(head, tap_url, false)
-    let want_boot = need_boot && is_safe_asset_url(boot_url) && !head_has_runtime_script(head, boot_url, true)
+    let want_theme = need_theme && is_safe_asset_url(theme_url) && !head_has_runtime_script(head, theme_url, "blood-theme")
+    let want_tap = need_tap && is_safe_asset_url(tap_url) && !head_has_runtime_script(head, tap_url, "blood-tap")
+    let want_boot = need_boot && is_safe_asset_url(boot_url) && !head_has_runtime_script(head, boot_url, "blood-boot")
     let want_islands = rendered.island_count > 0u64
         && (!options.islands.is_empty() || !options.islands_prefix.is_empty())
 
-    let web.RenderedPage { html, has_tap: _, island_count: _ } = rendered
-    let markup = if want_tap || want_boot || want_islands {
+    let web.RenderedPage { html, has_tap: _, island_count: _, theme_attrs } = rendered
+    let markup = if want_theme || want_tap || want_boot || want_islands {
         let head_at = find_head_insert_at(html)
         let resolved = if want_islands {
             resolve_island_srcs(html, head_at, options.islands.view_of(), options.islands_prefix)
         } else {
             html
         }
-        if want_tap || want_boot {
-            let extra = tap_url.len() + boot_url.len() + 96u64
+        if want_theme || want_tap || want_boot {
+            let extra = theme_url.len() + tap_url.len() + boot_url.len() + 176u64
             let out = std.bytes.Bytes.with_capacity(resolved.len() + extra)
-            if head_at > 0u64 { out.push_str(resolved[0u64..head_at]) }
+            if want_theme {
+                let early = web.theme_head_insert_at(resolved, head_at)
+                if early > 0u64 { out.push_str(resolved[0u64..early]) }
+                web.push_theme_script(mut out, theme_url, theme_attrs.view_of())
+                if head_at > early { out.push_str(resolved[early..head_at]) }
+            } else if head_at > 0u64 {
+                out.push_str(resolved[0u64..head_at])
+            }
             if want_tap { push_module_script(mut out, tap_url) }
             if want_boot { push_module_script(mut out, boot_url) }
             if head_at < resolved.len() { out.push_str(resolved[head_at..resolved.len()]) }

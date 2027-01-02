@@ -601,6 +601,7 @@ pub struct RenderedPage {
     pub html: str
     pub has_tap: bool
     pub island_count: u64
+    pub theme_attrs: Vec<str> = []
 }
 
 priv fn is_literal_text_tag(tag: str) -> bool { eq_ci(tag, "script") || eq_ci(tag, "style") }
@@ -663,10 +664,11 @@ priv fn skip_raw_text_end(html: str, start: u64, tag: str) -> u64 {
     n
 }
 
-/// Scans real HTML start-tag attributes in `html[start..]` for `data-bw-tap` and `data-bw-island`,
-/// ignoring text nodes, comments, attribute values, and raw-text elements (`script`, `style`,
-/// `textarea`, `title`). Kept out of `SsrSink` so client Wasm builds pay 0 bytes.
-pub fn scan_runtime_attrs(html: str, start: u64 = 0u64) -> (bool, u64) {
+/// Scans real HTML start-tag attributes in `html[start..]` for `data-bw-tap`, `data-bw-island`,
+/// and remembered `doc-attr` names (`data-bw-tap="doc-attr"` + `data-bw-remember="1"`), ignoring
+/// text nodes, comments, attribute values, and raw-text elements (`script`, `style`, `textarea`,
+/// `title`). Kept out of `SsrSink` so client Wasm builds pay 0 bytes.
+pub fn scan_runtime_attrs_into(html: str, start: u64, mut theme_attrs: Vec<str>) -> (bool, u64) {
     let n = html.len()
     let i = start
     let has_tap = false
@@ -685,10 +687,7 @@ pub fn scan_runtime_attrs(html: str, start: u64 = 0u64) -> (bool, u64) {
             }
             continue
         }
-        if b1 == '/' || !((b1 >= 'a' && b1 <= 'z') || (b1 >= 'A' && b1 <= 'Z')) {
-            i += 1u64
-            continue
-        }
+        if b1 == '/' || !((b1 >= 'a' && b1 <= 'z') || (b1 >= 'A' && b1 <= 'Z')) { i += 1u64; continue }
         let ts = i + 1u64
         i = ts
         while i < n {
@@ -698,6 +697,10 @@ pub fn scan_runtime_attrs(html: str, start: u64 = 0u64) -> (bool, u64) {
         }
         let tag = html[ts..i]
         let tag_has_island = false
+        let tag_doc = false
+        let tag_rem = false
+        let name_s: u64 = 0u64
+        let name_e: u64 = 0u64
         while i < n {
             while i < n && (html.byte(i) <= 32u8 || html.byte(i) == '/') { i += 1u64 }
             if i >= n || html.byte(i) == '>' { break }
@@ -707,42 +710,57 @@ pub fn scan_runtime_attrs(html: str, start: u64 = 0u64) -> (bool, u64) {
                 if b <= 32u8 || b == '=' || b == '>' || b == '/' { break }
                 i += 1u64
             }
-            if i > ns {
-                let aname = html[ns..i]
-                if eq_ci(aname, "data-bw-tap") {
-                    has_tap = true
-                } else if eq_ci(aname, "data-bw-island") && !tag_has_island {
-                    tag_has_island = true
-                    islands += 1u64
-                }
-            }
+            let ne = i
+            let vs = i
+            let ve = i
             while i < n && html.byte(i) <= 32u8 { i += 1u64 }
             if i < n && html.byte(i) == '=' {
                 i += 1u64
                 while i < n && html.byte(i) <= 32u8 { i += 1u64 }
                 if i < n && (html.byte(i) == '"' || html.byte(i) == '\'') {
-                    let q = html.byte(i)
-                    i += 1u64
+                    let q = html.byte(i); i += 1u64; vs = i
                     while i < n && html.byte(i) != q { i += 1u64 }
+                    ve = i
                     if i < n { i += 1u64 }
                 } else {
+                    vs = i
                     while i < n && html.byte(i) > 32u8 && html.byte(i) != '>' { i += 1u64 }
+                    ve = i
+                }
+            }
+            if ne > ns {
+                let aname = html[ns..ne]
+                if eq_ci(aname, "data-bw-tap") {
+                    has_tap = true
+                    if html[vs..ve] == "doc-attr" { tag_doc = true }
+                } else if eq_ci(aname, "data-bw-island") && !tag_has_island {
+                    tag_has_island = true; islands += 1u64
+                } else if eq_ci(aname, "data-bw-remember") && html[vs..ve] == "1" {
+                    tag_rem = true
+                } else if eq_ci(aname, "data-bw-name") && name_s == 0u64 {
+                    name_s = vs; name_e = ve
                 }
             }
         }
+        if tag_doc && tag_rem && name_e > name_s && is_valid_theme_attr(html[name_s..name_e]) { push_theme_attr(mut theme_attrs, html[name_s..name_e].clone()) }
         if i < n && html.byte(i) == '>' { i += 1u64 }
-        if is_raw_text_tag(tag) {
-            i = skip_raw_text_end(html, i, tag)
-        }
+        if is_raw_text_tag(tag) { i = skip_raw_text_end(html, i, tag) }
     }
     (has_tap, islands)
 }
 
-/// Renders a full HTML document and reports whether `data-bw-tap` or `data-bw-island`
-/// start-tag attributes were emitted inside `<body>` (ignoring `<head>`, text, comments,
-/// attribute values, and raw-text elements).
+/// Scans real HTML start-tag attributes in `html[start..]` for `data-bw-tap` and `data-bw-island`.
+pub fn scan_runtime_attrs(html: str, start: u64 = 0u64) -> (bool, u64) {
+    let unused: Vec<str> = []
+    scan_runtime_attrs_into(html, start, mut unused)
+}
+
+/// Renders a full HTML document and reports `data-bw-tap`, `data-bw-island`, and remembered
+/// `data-*` theme attributes (from `head.theme` plus `<body>` `doc-attr` elements).
 pub fn render_page(head: Head, body: (mut View<()>) -> ()) -> RenderedPage {
     let include_tap = head.include_tap
+    let theme_attrs: Vec<str> = []
+    for i in 0..head.theme.len() { push_theme_attr(mut theme_attrs, head.theme[i]) }
     let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
     write_page_head(head, mut v.core.ssr.out)
     let body_start = v.core.ssr.out.len()
@@ -751,12 +769,8 @@ pub fn render_page(head: Head, body: (mut View<()>) -> ()) -> RenderedPage {
     v.core.ssr.out.push_str("</body></html>")
     let View { core, routed: _ } = v
     let html = ViewCore.into_ssr_html(move core)
-    let (has_tap, island_count) = scan_runtime_attrs(html, body_start)
-    RenderedPage {
-        html,
-        has_tap: has_tap || include_tap,
-        island_count,
-    }
+    let (has_tap, island_count) = scan_runtime_attrs_into(html, body_start, mut theme_attrs)
+    RenderedPage { html, has_tap: has_tap || include_tap, island_count, theme_attrs }
 }
 
 /// Renders a full HTML document directly into a UTF-8 `str` (zero `Tree` allocation).

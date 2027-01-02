@@ -881,6 +881,7 @@ if (existsSync(dist)) {
   };
 
   const leaves = [
+    ["THEME", "theme"],
     ["TAP", "tap"],
     ["MOTION", "motion"],
     ["NET", "net"],
@@ -931,4 +932,85 @@ if (existsSync(dist)) {
     assert(strConst(`${id}_HASHED_NAME`) === `blood-${slug}.${hash}.js`, `assets.blood ${id}_HASHED_NAME mismatch`);
   }
   console.log("PASS pkg/web/runtime/assets.blood matches js/blood-*.min.js and rewritten hashes");
+}
+
+// 7. blood-theme.min.js classic IIFE pre-paint bootstrap
+{
+  const root = resolve(import.meta.dir, "..");
+  const code = readFileSync(join(root, "js/blood-theme.min.js"), "utf8");
+  assert(!/\b(?:export|import)\b/.test(code), "blood-theme.min.js must be a classic script with no export/import");
+  assert(code.trim().startsWith("(()=>{"), "blood-theme.min.js must be an IIFE");
+
+  const runTheme = (attr, store, { throwStorage = false, noScript = false } = {}) => {
+    const attrs = new Map();
+    const style = {};
+    const doc = {
+      currentScript: noScript ? null : { getAttribute: (k) => (k === "data-bw-theme" ? attr : null) },
+      documentElement: {
+        setAttribute: (k, v) => attrs.set(k, v),
+        style,
+      },
+    };
+    const ls = throwStorage
+      ? { getItem() { throw new Error("SecurityError"); } }
+      : { getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null) };
+    // Execute as a classic script (not an ES module).
+    const fn = new Function("document", "localStorage", code);
+    fn(doc, ls);
+    return { attrs, style };
+  };
+
+  // Restores data-theme and sets style.colorScheme for dark and light.
+  const dark = runTheme("data-theme", { "bw:data-theme": "dark" });
+  assert(dark.attrs.get("data-theme") === "dark", "should restore data-theme=dark");
+  assert(dark.style.colorScheme === "dark", "should set colorScheme=dark");
+
+  const light = runTheme("DATA-THEME", { "bw:DATA-THEME": "light" });
+  assert(light.attrs.get("DATA-THEME") === "light", "should preserve ASCII case for data-theme");
+  assert(light.style.colorScheme === "light", "should set colorScheme=light case-insensitively");
+
+  // Non-dark/light theme value sets attribute without touching colorScheme.
+  const sepia = runTheme("data-theme", { "bw:data-theme": "sepia" });
+  assert(sepia.attrs.get("data-theme") === "sepia", "should restore custom data-theme");
+  assert(sepia.style.colorScheme === undefined, "should not set colorScheme for non-dark/light");
+
+  // Empty string stored in localStorage sets "" (matching blood-tap.js).
+  const emptyVal = runTheme("data-density", { "bw:data-density": "" });
+  assert(emptyVal.attrs.has("data-density") && emptyVal.attrs.get("data-density") === "", "empty stored value should set empty attribute");
+
+  // Multiple comma-separated attrs, whitespace trimmed, invalid names rejected.
+  const multi = runTheme(
+    " data-theme , onclick, style, class, data-, data-foo bar, data-density , data-accent-2, data-bad_name ",
+    {
+      "bw:data-theme": "dark",
+      "bw:onclick": "alert(1)",
+      "bw:style": "color:red",
+      "bw:class": "evil",
+      "bw:data-": "x",
+      "bw:data-foo bar": "x",
+      "bw:data-density": "compact",
+      "bw:data-accent-2": "crimson",
+      "bw:data-bad_name": "x",
+    },
+  );
+  assert(multi.attrs.size === 3, `expected 3 valid attrs, got ${multi.attrs.size}`);
+  assert(multi.attrs.get("data-theme") === "dark", "multi: data-theme");
+  assert(multi.attrs.get("data-density") === "compact", "multi: data-density");
+  assert(multi.attrs.get("data-accent-2") === "crimson", "multi: data-accent-2");
+  assert(multi.style.colorScheme === "dark", "multi: colorScheme");
+
+  // Missing localStorage item is a no-op.
+  const missing = runTheme("data-theme", {});
+  assert(missing.attrs.size === 0 && missing.style.colorScheme === undefined, "missing item must be a no-op");
+
+  // Throwing localStorage (private/sandboxed mode) does not throw.
+  const blocked = runTheme("data-theme", {}, { throwStorage: true });
+  assert(blocked.attrs.size === 0 && blocked.style.colorScheme === undefined, "throwing localStorage must not throw");
+
+  // Empty/null data-bw-theme and missing currentScript are no-ops.
+  assert(runTheme("", { "bw:data-theme": "dark" }).attrs.size === 0, "empty data-bw-theme must be a no-op");
+  assert(runTheme(null, { "bw:data-theme": "dark" }).attrs.size === 0, "null data-bw-theme must be a no-op");
+  assert(runTheme("data-theme", { "bw:data-theme": "dark" }, { noScript: true }).attrs.size === 0, "missing currentScript must be a no-op");
+
+  console.log("PASS blood-theme.min.js classic IIFE bootstrap");
 }

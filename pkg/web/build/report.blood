@@ -37,7 +37,7 @@ pub struct PageReport {
     pub html_bytes: u64
     /// Total eager raw JS referenced by this page (`runtime_js.raw + user_js.raw`).
     pub js_bytes: u64
-    /// Eager framework runtime JS injected on this page (`blood-tap` and/or `blood-boot`).
+    /// Eager framework runtime JS injected on this page (`blood-theme`, `blood-tap`, and/or `blood-boot`).
     pub runtime_js: ByteSize
     /// Lazy framework runtime JS chunks reachable from this page (`blood-motion`, `blood-net`, `blood-host`).
     pub lazy_js: ByteSize
@@ -57,13 +57,16 @@ pub struct Report {
     pub runtime_emitted: bool
     pub runtime_url: str
     pub runtime_bytes: u64
+    pub theme_emitted: bool = false
+    pub theme_url: str = ""
+    pub theme_bytes: u64 = 0u64
     pub tap_emitted: bool
     pub tap_url: str
     pub tap_bytes: u64
     pub boot_emitted: bool
     pub boot_url: str
     pub boot_bytes: u64
-    /// Eager framework runtime JS emitted (`blood-tap` + `blood-boot`).
+    /// Eager framework runtime JS emitted (`blood-theme` + `blood-tap` + `blood-boot`).
     pub runtime_js: ByteSize
     /// Lazy framework runtime JS chunks emitted (`blood-motion` + `blood-net` + `blood-host`).
     pub lazy_js: ByteSize
@@ -171,6 +174,13 @@ pub fn Report.format_table(r: Report) -> str {
     if !r.runtime_emitted {
         out.push_str("  runtime=none (0B)\n")
     } else {
+        if r.theme_emitted {
+            out.push_str("  theme=")
+            out.push_str(r.theme_url)
+            out.push_str(" (")
+            out.push_u64(r.theme_bytes)
+            out.push_str("B)")
+        }
         if r.tap_emitted {
             out.push_str("  tap=")
             out.push_str(r.tap_url)
@@ -410,6 +420,7 @@ priv fn render_manifest(
     s: Site,
     reports: Vec<PageReport>,
     runtime_url: str,
+    theme_url: str,
     tap_url: str,
     boot_url: str,
     runtime_js: ByteSize,
@@ -422,6 +433,8 @@ priv fn render_manifest(
     std.json.push_str(mut out, s.base_path)
     out.push_str(",\n  \"runtime\": ")
     std.json.push_str(mut out, runtime_url)
+    out.push_str(",\n  \"theme_runtime\": ")
+    std.json.push_str(mut out, theme_url)
     out.push_str(",\n  \"tap_runtime\": ")
     std.json.push_str(mut out, tap_url)
     out.push_str(",\n  \"boot_runtime\": ")
