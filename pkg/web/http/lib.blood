@@ -21,13 +21,43 @@ pub struct AssetSize {
     pub brotli: u64
 }
 
+/// Options for `csp_for`.
+@derive(Copy, Eq, Show)
+pub struct CspOptions {
+    /// Allow `'unsafe-inline'` in `style-src` on `Tier.Island` (default `true`).
+    /// Set to `false` when islands emit no inline `style=` attributes or `<style>` elements.
+    /// Ignored on `Tier.Static` and `Tier.Tap`, which never allow `'unsafe-inline'`.
+    pub inline_style: bool = true
+}
+
+/// Security header options for `html_bytes_response`, `html_response`, and `page`.
+///
+/// Empty, whitespace-only, or invalid header overrides (such as values containing CR/LF) fail
+/// closed to their strict default (`same-origin` or `csp_for(tier, CspOptions { inline_style })`),
+/// matching `StreamOptions`.
+@derive(Eq, Show)
+pub struct HtmlOptions {
+    /// `Referrer-Policy` header value (default `"same-origin"`).
+    pub referrer_policy: str = "same-origin"
+    /// Allow `'unsafe-inline'` in `style-src` on `Tier.Island` when `csp` is empty.
+    pub inline_style: bool = true
+    /// Optional explicit `Content-Security-Policy`; when empty,
+    /// `csp_for(tier, CspOptions { inline_style })` is used.
+    pub csp: str = ""
+}
+
 /// Returns the Content-Security-Policy string for `tier`.
-/// `'wasm-unsafe-eval'` is included only on `Tier.Island`.
-pub fn csp_for(tier: Tier) -> str {
+/// `'wasm-unsafe-eval'` is included only on `Tier.Island`; pass
+/// `CspOptions { inline_style: false }` to omit `'unsafe-inline'` from `style-src`.
+pub fn csp_for(tier: Tier, options: CspOptions = CspOptions {}) -> str {
     match tier {
         .Static => "default-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
         .Tap => "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-        .Island => "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        .Island => if options.inline_style {
+            "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        } else {
+            "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        },
     }
 }
 
@@ -77,9 +107,36 @@ pub fn accepts_gzip(req: http.Request) -> bool {
     accepts_encoding(req.header("Accept-Encoding") ?? "", "gzip")
 }
 
+priv fn with_header_or_default(move resp: http.Response, name: str, value: str, fallback: str) -> http.Response {
+    // Validate the untrimmed value so trailing CR/LF fails closed instead of being stripped.
+    let raw = std.bytes.of_str(value)
+    let trimmed = value.trim()
+    if !trimmed.is_empty() && http.field_value_end(raw, 0u64, raw.len()) == raw.len() {
+        return resp.with_header(name, trimmed)
+    }
+    resp.with_header(name, fallback)
+}
+
+priv fn apply_html_headers(move base: http.Response, tier: Tier, options: HtmlOptions) -> http.Response {
+    let resp = base.with_content_type("text/html; charset=utf-8")
+        .with_header("Vary", "Accept-Encoding")
+        .with_header("Cache-Control", DEFAULT_CACHE_CONTROL)
+        .with_header("X-Content-Type-Options", "nosniff")
+    let resp = with_header_or_default(move resp, "Referrer-Policy", options.referrer_policy, DEFAULT_REFERRER_POLICY)
+        .with_header("X-Frame-Options", "DENY")
+    let default_csp = csp_for(tier, CspOptions { inline_style: options.inline_style })
+    with_header_or_default(move resp, "Content-Security-Policy", options.csp, default_csp)
+}
+
 /// Wraps UTF-8 SSR HTML bytes into an `http.Response` with security headers, per-tier CSP,
 /// and optional gzip compression (level 4) when `gzip` is true and the body exceeds 1 KiB.
-pub fn html_bytes_response(status: u16, move markup: Vec<u8>, tier: Tier, gzip: bool = false) -> http.Response {
+pub fn html_bytes_response(
+    status: u16,
+    move markup: Vec<u8>,
+    tier: Tier,
+    gzip: bool = false,
+    options: HtmlOptions = HtmlOptions {},
+) -> http.Response {
     let base = if gzip && markup.len() > 1024u64 {
         let gz = std.compress.gzip.compress_level(markup, 4u8)
         http.Response.bytes(status, move gz)
@@ -87,18 +144,18 @@ pub fn html_bytes_response(status: u16, move markup: Vec<u8>, tier: Tier, gzip: 
     } else {
         http.Response.bytes(status, move markup)
     }
-    base.with_content_type("text/html; charset=utf-8")
-        .with_header("Vary", "Accept-Encoding")
-        .with_header("Cache-Control", "private, no-store")
-        .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Referrer-Policy", "same-origin")
-        .with_header("X-Frame-Options", "DENY")
-        .with_header("Content-Security-Policy", csp_for(tier))
+    apply_html_headers(move base, tier, options)
 }
 
 /// Wraps an SSR HTML string into an `http.Response` with security headers, per-tier CSP,
 /// and optional gzip compression (level 4) when `gzip` is true and the body exceeds 1 KiB.
-pub fn html_response(status: u16, move markup: str, tier: Tier, gzip: bool = false) -> http.Response {
+pub fn html_response(
+    status: u16,
+    move markup: str,
+    tier: Tier,
+    gzip: bool = false,
+    options: HtmlOptions = HtmlOptions {},
+) -> http.Response {
     let base = if gzip && markup.len() > 1024u64 {
         let raw = std.bytes.of_str(markup)
         let gz = std.compress.gzip.compress_level(raw, 4u8)
@@ -107,20 +164,20 @@ pub fn html_response(status: u16, move markup: str, tier: Tier, gzip: bool = fal
     } else {
         http.Response.text(status, move markup)
     }
-    base.with_content_type("text/html; charset=utf-8")
-        .with_header("Vary", "Accept-Encoding")
-        .with_header("Cache-Control", "private, no-store")
-        .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Referrer-Policy", "same-origin")
-        .with_header("X-Frame-Options", "DENY")
-        .with_header("Content-Security-Policy", csp_for(tier))
+    apply_html_headers(move base, tier, options)
 }
 
 /// Renders a `web.page_bytes` directly into an `http.Response` without an extra UTF-8 copy,
 /// gzip-compressing it when `gzip` is true and the body exceeds 1 KiB.
-pub fn page(head: web.Head, tier: Tier, gzip: bool = false, body: (mut web.View<()>) -> ()) -> http.Response {
+pub fn page(
+    head: web.Head,
+    tier: Tier,
+    gzip: bool = false,
+    options: HtmlOptions = HtmlOptions {},
+    body: (mut web.View<()>) -> (),
+) -> http.Response {
     let markup = web.page_bytes(head, body)
-    html_bytes_response(200u16, move markup, tier, gzip)
+    html_bytes_response(200u16, move markup, tier, gzip, options)
 }
 
 /// Builds a `303 See Other` redirect to a validated local path.
@@ -254,11 +311,66 @@ priv fn remove_stale_sibling(path: str) needs { std.sys.Fs } {
     }
 }
 
-/// Writes pre-compressed `<path>.gz` (level 9) and `<path>.br` siblings when strictly smaller
-/// than the raw file (and raw exceeds 256 bytes), removing any stale sibling when the file is
-/// `<= 256` bytes, no longer compresses strictly smaller, or fails to write. Returns true if
-/// `path` was read cleanly.
-pub fn precompress_file(path: str) -> bool needs { std.sys.Fs } {
+priv const MAX_BROTLI_QUALITY: u8 = 6u8
+
+/// Options for `precompress_file`.
+@derive(Copy, Eq, Show)
+pub struct PrecompressOptions {
+    /// Brotli quality passed to `pkg/brotli` (`0..=6`; values above `6` clamp to `6`).
+    pub brotli_quality: u8 = 6u8
+    /// Preserve an existing `<path>.gz` or `<path>.br` sibling when it is a non-empty regular
+    /// file strictly smaller than `path` and at least as new (`modified.ns >= src.modified.ns`,
+    /// requiring `src.modified.ns > 0`). Keeps deploy-time higher-quality sidecars (such as
+    /// Brotli quality 11) from being overwritten on startup.
+    pub keep_fresh: bool = true
+}
+
+priv fn compressed_sibling_is_fresh(
+    src_len: u64,
+    src_mtime_ns: i64,
+    sib_is_file: bool,
+    sib_len: u64,
+    sib_mtime_ns: i64,
+) -> bool {
+    src_len > 256u64
+        && src_mtime_ns > 0i64
+        && sib_is_file
+        && sib_len > 0u64
+        && sib_len < src_len
+        && sib_mtime_ns >= src_mtime_ns
+}
+
+priv fn has_fresh_sibling(path: str, src_len: u64, src_mtime_ns: i64) -> bool needs { std.sys.Fs } {
+    if src_mtime_ns <= 0i64 { return false }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    compressed_sibling_is_fresh(src_len, src_mtime_ns, st.kind is .File, st.len, st.modified.ns)
+}
+
+priv fn write_compressed_sibling(path: str, encoded: Vec<u8>, raw_len: u64) needs { std.sys.Fs } {
+    if encoded.len() < raw_len {
+        let _wrote = try { std.sys.Fs.write(path, encoded)?; true } catch {
+            std.sys.IoError { .. } => {
+                remove_stale_sibling(path)
+                false
+            },
+        }
+    } else {
+        remove_stale_sibling(path)
+    }
+}
+
+/// Writes pre-compressed `<path>.gz` (level 9) and `<path>.br` (Brotli quality 6 by default)
+/// siblings when strictly smaller than the raw file (and raw exceeds 256 bytes), removing any
+/// stale sibling when the file is `<= 256` bytes, no longer compresses strictly smaller, or fails
+/// to write. When `options.keep_fresh` is `true` (the default), each existing non-empty regular
+/// sibling strictly smaller than `path` and at least as new (when `src.modified.ns > 0`) is left
+/// untouched. Returns true if `path` was read cleanly.
+pub fn precompress_file(
+    path: str,
+    options: PrecompressOptions = PrecompressOptions {},
+) -> bool needs { std.sys.Fs } {
     let data = std.sys.Fs.read(path) catch {
         std.sys.IoError { .. } => return false,
     }
@@ -269,27 +381,29 @@ pub fn precompress_file(path: str) -> bool needs { std.sys.Fs } {
         remove_stale_sibling(br_path)
         return true
     }
-    let gz = std.compress.gzip.compress_level(data, 9u8)
-    if gz.len() < data.len() {
-        let _wrote = try { std.sys.Fs.write(gz_path, gz)?; true } catch {
-            std.sys.IoError { .. } => {
-                remove_stale_sibling(gz_path)
-                false
-            },
+    let src_mtime_ns: i64 = if options.keep_fresh {
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.stat(path)? }
+        match st_res {
+            .Ok(st) => if st.kind is .File && st.len == data.len() { st.modified.ns } else { 0i64 },
+            .Err(_) => 0i64,
         }
     } else {
-        remove_stale_sibling(gz_path)
+        0i64
     }
-    let br = brotli.compress(data)
-    if br.len() < data.len() {
-        let _wrote = try { std.sys.Fs.write(br_path, br)?; true } catch {
-            std.sys.IoError { .. } => {
-                remove_stale_sibling(br_path)
-                false
-            },
+    if !has_fresh_sibling(gz_path, data.len(), src_mtime_ns) {
+        let gz = std.compress.gzip.compress_level(data, 9u8)
+        write_compressed_sibling(gz_path, gz, data.len())
+    }
+    if !has_fresh_sibling(br_path, data.len(), src_mtime_ns) {
+        let q = if options.brotli_quality > MAX_BROTLI_QUALITY {
+            MAX_BROTLI_QUALITY
+        } else {
+            options.brotli_quality
         }
-    } else {
-        remove_stale_sibling(br_path)
+        let br = brotli.compress_with(data, brotli.EncodeOptions { quality: q }) catch {
+            brotli.EncodeError.InvalidQuality | brotli.EncodeError.InvalidWindowLog => brotli.compress(data),
+        }
+        write_compressed_sibling(br_path, br, data.len())
     }
     true
 }

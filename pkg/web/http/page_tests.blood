@@ -121,6 +121,30 @@ test "auto_page avoids duplicate script tags, skips decoy </head>, and respects 
         }
     }
     assert big.header("Content-Encoding") == .Some("gzip")
+
+    // Custom Referrer-Policy and strict Island CSP (no 'unsafe-inline'), failing closed on CRLF.
+    let strict_csp = csp_for(.Island, CspOptions { inline_style: false })
+    let strict = auto_page(
+        web.Head { title: "Strict" },
+        referrer_policy: "no-referrer",
+        inline_style: false,
+    ) { v =>
+        v.div { v => v.attr("data-bw-island", "counter") }
+    }
+    assert strict.header("Referrer-Policy") == .Some("no-referrer")
+    assert strict.header("Content-Security-Policy") == .Some(strict_csp.clone())
+
+    let bad_hdr = auto_page(
+        web.Head { title: "Bad" },
+        referrer_policy: "no-referrer\r\nX-Injected: 1",
+        inline_style: false,
+        csp: "default-src *\nX-Bad: 1",
+    ) { v =>
+        v.div { v => v.attr("data-bw-island", "counter") }
+    }
+    assert bad_hdr.header("Referrer-Policy") == .Some("same-origin")
+    assert bad_hdr.header("Content-Security-Policy") == .Some(strict_csp)
+    assert bad_hdr.header("X-Injected") is .None
 }
 
 test "auto_page resolves missing data-bw-src by islands map and islands_prefix" {
