@@ -53,6 +53,8 @@ void main() {
 const td = new TextDecoder("utf-8");
 const CONTEXT_OPTS = { antialias: false, depth: false, premultipliedAlpha: true };
 const states = new WeakMap();
+const scratchMat4 = new Float32Array(16);
+let scratchFv = new Float32Array(16);
 
 function createGpuState(canvas, gl, onContextEvent) {
   const st = {
@@ -380,10 +382,9 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       if (e) gl.uniform1i(uniformLoc(e, name), v);
     } else if (op === OP_UNIFORM_MAT4) {
       const name = strRef();
-      const vals = new Float32Array(16);
-      for (let k = 0; k < 16; k++) vals[k] = f();
+      for (let k = 0; k < 16; k++) scratchMat4[k] = f();
       const e = currentEntry(st);
-      if (e) gl.uniformMatrix4fv(uniformLoc(e, name), false, vals);
+      if (e) gl.uniformMatrix4fv(uniformLoc(e, name), false, scratchMat4);
     } else if (op === OP_BIND_TEXTURE) {
       const unit = u(), texId = u();
       const name = strRef();
@@ -458,16 +459,16 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       if (entry) { gl.deleteTexture(entry.tex); st.textures.delete(id); }
       const entry3d = st.textures3d.get(id);
       if (entry3d) { gl.deleteTexture(entry3d.tex); st.textures3d.delete(id); }
-    } else if (op === OP_UNIFORM_1FV) {
-      const name = strRef(), n = u(), vals = new Float32Array(n);
-      for (let k = 0; k < n; k++) vals[k] = f();
+    } else if (op === OP_UNIFORM_1FV || op === OP_UNIFORM_4FV) {
+      const name = strRef(), n = u();
+      if (n > scratchFv.length) scratchFv = new Float32Array(Math.max(n, scratchFv.length * 2));
+      for (let k = 0; k < n; k++) scratchFv[k] = f();
       const e = currentEntry(st);
-      if (e) gl.uniform1fv(uniformLoc(e, name), vals);
-    } else if (op === OP_UNIFORM_4FV) {
-      const name = strRef(), n = u(), vals = new Float32Array(n);
-      for (let k = 0; k < n; k++) vals[k] = f();
-      const e = currentEntry(st);
-      if (e) gl.uniform4fv(uniformLoc(e, name), vals);
+      if (e) {
+        const vals = scratchFv.subarray(0, n);
+        if (op === OP_UNIFORM_1FV) gl.uniform1fv(uniformLoc(e, name), vals);
+        else gl.uniform4fv(uniformLoc(e, name), vals);
+      }
     } else {
       throw new Error("blood-gpu: unknown BWGL op " + op);
     }

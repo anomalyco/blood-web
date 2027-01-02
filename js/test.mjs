@@ -1014,3 +1014,153 @@ if (existsSync(dist)) {
 
   console.log("PASS blood-theme.min.js classic IIFE bootstrap");
 }
+
+// 13. blood-gpu.js: OP_UNIFORM_MAT4, OP_UNIFORM_1FV, OP_UNIFORM_4FV reuse scratch Float32Arrays
+{
+  const matCalls = [], fv1Calls = [], fv4Calls = [];
+  const gl = {
+    isContextLost: () => false,
+    createVertexArray: () => ({}),
+    createShader: () => ({}),
+    shaderSource() {},
+    compileShader() {},
+    getShaderParameter: () => true,
+    deleteShader() {},
+    createProgram: () => ({}),
+    attachShader() {},
+    linkProgram() {},
+    getProgramParameter: () => true,
+    useProgram() {},
+    getUniformLocation: (_p, name) => name,
+    uniformMatrix4fv(loc, transpose, vals) {
+      matCalls.push({ loc, transpose, ref: vals, copy: [...vals] });
+    },
+    uniform1fv(loc, vals) {
+      fv1Calls.push({ loc, buf: vals.buffer, len: vals.length, copy: [...vals] });
+    },
+    uniform4fv(loc, vals) {
+      fv4Calls.push({ loc, buf: vals.buffer, len: vals.length, copy: [...vals] });
+    },
+  };
+  const canvas = { getContext: () => gl, addEventListener() {} };
+  const f32Bytes = (arr) => {
+    const b = new Uint8Array(arr.length * 4);
+    const dv = new DataView(b.buffer);
+    arr.forEach((v, i) => dv.setFloat32(i * 4, v, true));
+    return b;
+  };
+  const te = new TextEncoder();
+  const mkFrame = (ops, data) => {
+    const out = new Uint8Array(16 + ops.length + data.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x4c475742, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, ops.length, true);
+    dv.setUint32(12, data.length, true);
+    out.set(ops, 16);
+    out.set(data, 16 + ops.length);
+    return out;
+  };
+  const data = te.encode("m"); // off=0, len=1
+  const m1 = Array.from({ length: 16 }, (_, i) => i + 0.5);
+  const m2 = Array.from({ length: 16 }, (_, i) => 100 - i);
+  const big = Array.from({ length: 24 }, (_, i) => i * 0.25);
+  const ops = [
+    3, 1, 0, 0, // CREATE_FRAG_PROGRAM 1 ""
+    4, 1,       // USE_PROGRAM 1
+    19, 0, 1, ...f32Bytes(m1), // UNIFORM_MAT4 (unaligned offset)
+    19, 0, 1, ...f32Bytes(m2),
+    27, 0, 1, 3, ...f32Bytes([1.5, -2.25, 3.75]), // UNIFORM_1FV n=3
+    28, 0, 1, 4, ...f32Bytes([4, 5, 6, 7]),       // UNIFORM_4FV n=4 (fits same scratch)
+    28, 0, 1, 24, ...f32Bytes(big),               // UNIFORM_4FV n=24 (grows scratch)
+    27, 0, 1, 2, ...f32Bytes([9, 10]),            // UNIFORM_1FV n=2 (reuses grown scratch)
+  ];
+  applyGpu(canvas, mkFrame(ops, data));
+  assert(matCalls.length === 2 && matCalls[0].ref === matCalls[1].ref, "mat4 reuses scratch Float32Array(16)");
+  assert(matCalls[0].copy.join() === m1.join() && matCalls[1].copy.join() === m2.join(), "mat4 values exact");
+  assert(fv1Calls[0].buf === fv4Calls[0].buf, "1fv and 4fv share scratch buffer when fitting");
+  assert(fv1Calls[0].len === 3 && fv1Calls[0].copy.join() === "1.5,-2.25,3.75", "1fv values exact");
+  assert(fv4Calls[0].len === 4 && fv4Calls[0].copy.join() === "4,5,6,7", "4fv values exact");
+  assert(fv4Calls[1].len === 24 && fv4Calls[1].copy.join() === big.join(), "4fv grown values exact");
+  assert(fv1Calls[1].buf === fv4Calls[1].buf && fv1Calls[1].len === 2 && fv1Calls[1].copy.join() === "9,10", "grown scratch reused");
+  console.log("PASS blood-gpu.js uniform scratch Float32Array reuse");
+}
+
+// 14. blood-dev.js: rapid CSS swaps supersede pending <link>, ignore stale callbacks,
+//     remove all matching old <link>s on load, and remove failed pending <link> on error.
+{
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./blood-dev.js", import.meta.url), "utf8");
+  const head = {
+    children: [],
+    appendChild(el) { el.parentNode = head; head.children.push(el); },
+  };
+  const mkLink = (href = "") => {
+    const el = {
+      rel: "stylesheet",
+      href,
+      parentNode: null,
+      onload: null,
+      onerror: null,
+      getAttribute(k) { return k === "href" ? el.href : null; },
+      remove() {
+        const i = head.children.indexOf(el);
+        if (i !== -1) head.children.splice(i, 1);
+        el.parentNode = null;
+      },
+    };
+    return el;
+  };
+  const old1 = mkLink("/app.css");
+  const old2 = mkLink("/app.css?v=0");
+  const other = mkLink("/other.css");
+  head.appendChild(old1);
+  head.appendChild(old2);
+  head.appendChild(other);
+
+  const esListeners = new Map();
+  class FakeEventSource {
+    addEventListener(type, fn) { esListeners.set(type, fn); }
+  }
+  const fakeWin = { addEventListener() {}, dispatchEvent() {} };
+  const fakeDoc = {
+    head,
+    getElementById: () => null,
+    addEventListener() {},
+    createElement: () => mkLink(),
+    querySelectorAll: () => head.children.filter((l) => l.rel === "stylesheet"),
+  };
+  new Function("window", "document", "EventSource", "CustomEvent", src)(
+    fakeWin, fakeDoc, FakeEventSource, class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+  );
+  const sendCss = (path, v) => esListeners.get("css")({ data: JSON.stringify({ path, v }) });
+
+  // Rapid swap v1 -> v2 before v1 loads removes v1 and ignores its stale onload/onerror.
+  sendCss("/app.css", 1);
+  const v1 = head.children.find((l) => l.href === "/app.css?v=1");
+  const staleLoad = v1.onload;
+  const staleErr = v1.onerror;
+  sendCss("/app.css", 2);
+  const v2 = head.children.find((l) => l.href === "/app.css?v=2");
+  assert(!head.children.includes(v1), "superseded pending link removed");
+  staleLoad();
+  staleErr();
+  assert(head.children.includes(old1) && head.children.includes(v2), "stale callbacks ignored");
+
+  // v2 load removes ALL matching old links and leaves unrelated links untouched.
+  v2.onload();
+  assert(
+    head.children.map((l) => l.href).join(",") === "/other.css,/app.css?v=2",
+    `expected only /other.css and v2, got ${head.children.map((l) => l.href).join(",")}`,
+  );
+
+  // Failed v3 removes v3 and keeps live v2.
+  sendCss("/app.css", 3);
+  const v3 = head.children.find((l) => l.href === "/app.css?v=3");
+  v3.onerror();
+  assert(
+    head.children.map((l) => l.href).join(",") === "/other.css,/app.css?v=2",
+    `expected failed v3 removed, got ${head.children.map((l) => l.href).join(",")}`,
+  );
+  console.log("PASS blood-dev.js rapid CSS swap cleanup");
+}
