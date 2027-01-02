@@ -502,6 +502,8 @@ pub struct ShortcutOptions {
     pub ctrl: bool = false
     pub alt: bool = false
     pub meta: bool = false
+    /// Match either `meta` or `ctrl` (not both), overriding `ctrl`/`meta` like `mod+` in `wake_key`.
+    pub mod: bool = false
     /// Call `preventDefault()` synchronously in JS when the shortcut matches.
     pub prevent: bool = true
     /// Ignore keystrokes while focus is inside `input`, `textarea`, `select`, or `contenteditable`.

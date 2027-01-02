@@ -529,12 +529,14 @@ pub fn TestApp.cell_value<S, M>(t: TestApp<S, M>, cell: Cell) -> Option<f32> {
 }
 
 /// Fires a global keyboard shortcut through `App.listen`.
+/// Passing `mod: true` sends the `meta` binding; pass `meta: true` or `ctrl: true` to test each.
 pub fn TestApp.shortcut<S: Storable, M: Storable>(
     mut t: TestApp<S, M>,
     key: str,
     o: ShortcutOptions = ShortcutOptions {},
 ) {
-    let id = "${key}:${o.flags()}"
+    let flags = if o.mod { (o.flags() & SHORTCUT_NO_MOD_MASK) | SHORTCUT_META_BIT } else { o.flags() }
+    let id = "${key}:${flags}"
     test_app_route(mut t, .Shortcut { id }, [])
 }
 

@@ -467,3 +467,63 @@ test "Response.headers bounds, Response.header case-insensitivity, and Query ide
     q.refresh(mut c)
     assert c.host.len() == 1u64 && c.host[0u64].timeout_ms == 9000u32
 }
+
+@derive(Default, Eq, Show, Wire)
+priv struct ModState { hits: u32 = 0u32 }
+priv enum ModMsg { Open }
+priv fn mod_on(mut s: ModState, move m: ModMsg, mut _c: Cmds<ModMsg>) {
+    match m { .Open => { s.hits += 1u32 } }
+}
+priv fn mod_listen(_s: ModState, mut sub: Subs<ModMsg>) {
+    sub.shortcut("k", .Open, mod: true, ignore_inputs: false)
+}
+priv fn mod_draw(_s: ModState, mut v: View<ModMsg>) { v.div { _v => () } }
+
+test "ShortcutOptions.mod expands to meta XOR ctrl and skips SSR" {
+    let ssr = subs_collect<str>(true)
+    ssr.shortcut("k", "open", mod: true, ignore_inputs: false)
+    assert ssr.core.wants_net
+    assert ssr.core.shortcut_decls.is_empty()
+
+    let sub = subs_collect<str>(false)
+    sub.shortcut("k", "open", mod: true, shift: true, ignore_inputs: false)
+    assert sub.core.wants_net
+    assert sub.core.shortcut_decls.len() == 2u64
+    // shift (1) | meta (8) | prevent (16) = 25; shift (1) | ctrl (2) | prevent (16) = 19
+    assert sub.core.shortcut_decls[0u64].flags == 25u8
+    assert sub.core.shortcut_decls[1u64].flags == 19u8
+    assert sub.core.shortcut_decls[0u64].id == "k:25"
+    assert sub.core.shortcut_decls[1u64].id == "k:19"
+
+    // mod overrides explicit ctrl/meta so Ctrl+Meta is never emitted.
+    let ov = subs_collect<str>(false)
+    ov.shortcut("k", "open", mod: true, ctrl: true, meta: true)
+    assert ov.core.shortcut_decls.len() == 2u64
+    assert ov.core.shortcut_decls[0u64].flags == 56u8
+    assert ov.core.shortcut_decls[1u64].flags == 50u8
+
+    // Routes meta-only and ctrl-only, rejects bare and ctrl+meta.
+    let r_meta = subs_route<str>(.Shortcut { id: "k:25" }, [])
+    r_meta.shortcut("k", "hit", mod: true, shift: true, ignore_inputs: false)
+    assert r_meta.routed == ["hit"]
+
+    let r_ctrl = subs_route<str>(.Shortcut { id: "k:19" }, [])
+    r_ctrl.shortcut("k", "hit", mod: true, shift: true, ignore_inputs: false)
+    assert r_ctrl.routed == ["hit"]
+
+    let r_both = subs_route<str>(.Shortcut { id: "k:27" }, [])
+    r_both.shortcut("k", "hit", mod: true, shift: true, ignore_inputs: false)
+    assert r_both.routed.is_empty()
+
+    let r_bare = subs_route<str>(.Shortcut { id: "k:17" }, [])
+    r_bare.shortcut("k", "hit", mod: true, shift: true, ignore_inputs: false)
+    assert r_bare.routed.is_empty()
+
+    // TestApp.shortcut matches mod, meta, and ctrl, and ignores ctrl+meta.
+    let app = TestApp.new(App.new("mod", mod_draw, mod_on).listen(mod_listen), ())?
+    app.shortcut("k", mod: true, ignore_inputs: false)
+    app.shortcut("k", meta: true, ignore_inputs: false)
+    app.shortcut("k", ctrl: true, ignore_inputs: false)
+    app.shortcut("k", meta: true, ctrl: true, ignore_inputs: false)
+    assert app.state().hits == 3u32
+}

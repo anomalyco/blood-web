@@ -58,7 +58,7 @@ These are the browser's own dialogs, so focus, `Esc` and the backdrop already wo
 ```blood sample=samples/ui/browser.blood#keys
 ```
 
-A single key works too, as in `sub.shortcut("n", .New)`. A shortcut stays quiet while someone is typing. The page doesn't see the key, so an `n` that moves the focus to a field won't end up in it. `in_widget` is true when the focused element needs the key itself, such as a slider, a menu or a text field.
+`mod: true` matches either `Cmd` or `Ctrl`, never both. A single key works too, as in `sub.shortcut("n", .New)`. A shortcut stays quiet while someone is typing. The page doesn't see the key, so an `n` that moves the focus to a field won't end up in it. `in_widget` is true when the focused element needs the key itself, such as a slider, a menu or a text field.
 
 ## Watching the page
 
