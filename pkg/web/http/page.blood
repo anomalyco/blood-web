@@ -25,6 +25,13 @@ pub struct PageOptions {
     /// When `true` and the response status is `200`, attach an RFC 8288 `Link` preload header
     /// (for 103 Early Hints) covering `head` assets and auto-injected runtime module scripts.
     pub link_preload: bool = false
+    /// `Referrer-Policy` header value (default `"same-origin"`); empty or invalid values fail closed.
+    pub referrer_policy: str = "same-origin"
+    /// Allow `'unsafe-inline'` in `style-src` on `Tier.Island` when `csp` is empty.
+    pub inline_style: bool = true
+    /// Optional explicit `Content-Security-Policy`; empty or invalid values fail closed to
+    /// `csp_for(tier, CspOptions { inline_style })`.
+    pub csp: str = ""
 }
 
 /// Options for `web.http.serve_assets`.
@@ -478,7 +485,11 @@ pub fn auto_page(
     } else {
         500u16
     }
-    let resp = html_response(status, move markup, tier, options.gzip)
+    let resp = html_response(status, move markup, tier, options.gzip, HtmlOptions {
+        referrer_policy: options.referrer_policy.clone(),
+        inline_style: options.inline_style,
+        csp: options.csp.clone(),
+    })
     if options.link_preload && status == 200u16 {
         let scripts: Vec<str> = []
         if want_tap { scripts.push(tap_url) }
