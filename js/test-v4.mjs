@@ -1707,8 +1707,13 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   assert.equal(prodCode.includes("./blood-net.min.js"), true);
   assert.equal(prodCode.includes("__bwReplayed"), true, "prod bundle must keep interact replay");
   assert.equal(prodCode.includes("data-bw-key"), true, "prod bundle must keep data-bw-key wake");
+  for (const tok of ["BWAU", "BWGL", "BWC2", "applyAudio", "applyGpu", "applyCanvas2d", "rejected cap URL", "failed to load cap"]) {
+    assert.equal(prodCode.includes(tok), false, `prod bundle must not inline/retain ${tok}`);
+  }
+  assert.equal(prodCode.includes("data-bw-cap-"), true, "prod bundle must keep lazy CMD_CAP loader");
   for (const tok of [
     "blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet",
+    "data-bw-cap-", "bw-cap-", "__bw_caps", "BWAU", "BWGL", "BWC2",
     "__bwReplayed", "__bwRestoredFocus", "data-bw-key", "defaultValue", "defaultChecked", "defaultSelected",
     "setSelectionRange", "preventScroll", "input,textarea,select",
     "data-bw-feat", "pointerdown", "pointerover", "relatedTarget", "postCmds", "case 1:",
@@ -9117,11 +9122,11 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.deepEqual(seen, ["reord", "dupsame"]);
     }
 
-    // 45n. blood-boot-slots-pure.min.js stays 17,399 B raw with zero replay/dirty-sync code.
+    // 45n. blood-boot-slots-pure.min.js stays 17,133 B raw with zero replay/dirty-sync code.
     {
       const dir = dirname(fileURLToPath(import.meta.url));
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 17399, `expected slots-pure 17399 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 17133, `expected slots-pure 17133 B raw, got ${pureBuf.byteLength}`);
     }
   } finally {
     globalThis.fetch = origFetch;
@@ -10510,4 +10515,356 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
   }
 }
 
-console.log("ok: test-v4.mjs (47/47 groups passed)");
+// ── 48. blood-core: OP_CMD_CAP (38) lazy-load on first use ──
+{
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+
+  const tmp = mkdtempSync(join(tmpdir(), "bw-cap-test-"));
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origWarn = console.warn;
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on("unhandledRejection", onUnhandled);
+
+  const mkFrame = (ops, count, strs = new Uint8Array(0), bins = new Uint8Array(0), epoch = 1) => {
+    const opBytes = new Uint8Array(ops);
+    const out = new Uint8Array(24 + opBytes.byteLength + strs.byteLength + bins.byteLength);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true);
+    dv.setUint32(8, epoch, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, opBytes.byteLength, true);
+    dv.setUint32(20, strs.byteLength, true);
+    out.set(opBytes, 24);
+    out.set(strs, 24 + opBytes.byteLength);
+    out.set(bins, 24 + opBytes.byteLength + strs.byteLength);
+    return out;
+  };
+  const mkAudioFrame = (payloads, epoch = 1) => {
+    const ops = [];
+    const bin = [];
+    for (const p of payloads) {
+      const off = bin.length;
+      for (const b of p) bin.push(b);
+      ops.push(38, 3, 0, 0, off, p.length);
+    }
+    return mkFrame(ops, payloads.length, new Uint8Array(0), new Uint8Array(bin), epoch);
+  };
+  const mkRoot = (attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const listeners = new Map();
+    return {
+      tagName: "DIV",
+      nodeType: 1,
+      childNodes: [],
+      parentNode: null,
+      listeners,
+      getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+      setAttribute: (k, v) => map.set(k, String(v)),
+      removeAttribute: (k) => map.delete(k),
+      addEventListener: (k, fn) => listeners.set(k, fn),
+      removeEventListener: (k) => listeners.delete(k),
+      contains: () => false,
+    };
+  };
+  const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
+  const waitFor = async (pred, tries = 50) => {
+    for (let i = 0; i < tries && !pred(); i++) await tick(5);
+  };
+
+  try {
+    const warns = [];
+    console.warn = (...a) => warns.push(a.join(" "));
+    globalThis.window = {
+      __bwTrace: false,
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+      scrollX: 0,
+      scrollY: 0,
+      scrollTo() {},
+    };
+    let metaMap = new Map();
+    globalThis.document = {
+      activeElement: null,
+      querySelector: (sel) => {
+        const m = /^meta\[name="([^"]+)"\]$/.exec(sel);
+        if (!m || !metaMap.has(m[1])) return null;
+        return { getAttribute: (k) => (k === "content" ? metaMap.get(m[1]) : null) };
+      },
+      createElement: (tag) => mkRoot({ _tag: tag }),
+    };
+
+    // 48a. Sync fast path when window.__bw_caps.audio is already registered.
+    {
+      const seen = [];
+      globalThis.window.__bw_caps = { audio: (d) => seen.push([...d]) };
+      const root = mkRoot({ "data-bw-cap-audio": "/should-not-be-imported.mjs" });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call: (op) => (op === 3 ? mkAudioFrame([[10, 20]]) : new Uint8Array(0)),
+      }, 1, "cap-sync");
+      assert.deepEqual(seen, [[10, 20]], "registered cap must run synchronously");
+      inst.unmount();
+      delete globalThis.window.__bw_caps;
+    }
+
+    // 48b. Lazy-load via data-bw-cap-audio preserves FIFO order across in-flight commands and wires callback.
+    {
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      const seen = [];
+      const hostEvents = [];
+      globalThis.__bwCapTestB = { gate, loads: 0, seen };
+      const modPath = join(tmp, "cap-b.mjs");
+      writeFileSync(modPath, [
+        "globalThis.__bwCapTestB.loads++;",
+        "await globalThis.__bwCapTestB.gate;",
+        "window.__bw_caps = window.__bw_caps || {};",
+        "window.__bw_caps.audio = (d, cb) => { globalThis.__bwCapTestB.seen.push([...d]); if (d[0] === 3) cb('done'); };",
+      ].join("\n"));
+
+      const root = mkRoot({ "data-bw-cap-audio": modPath });
+      // Bind click on root (handle 0) + emit 2 audio commands on mount.
+      const mountOps = [
+        12, 0, 0, 0, 0, 1, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0,
+        38, 3, 0, 0, 0, 1,
+        38, 3, 0, 0, 1, 1,
+      ];
+      const mountFrame = mkFrame(mountOps, 3, new Uint8Array(0), new Uint8Array([1, 2]), 1);
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op, _id, inp) {
+          if (op === 3) return mountFrame;
+          if (op === 2) {
+            if (inp[0] === 1) return mkAudioFrame([[3]], 2);
+            if (inp[0] === 11 && inp[1] === 38) hostEvents.push(new TextDecoder().decode(inp.subarray(10)));
+          }
+          return new Uint8Array(0);
+        },
+      }, 2, "cap-fifo");
+
+      await waitFor(() => globalThis.__bwCapTestB.loads === 1);
+      // Emit a 3rd command while the single import() is still in flight.
+      root.listeners.get("click")({ target: root, button: 0 });
+      assert.deepEqual(seen, [], "commands stay queued until import resolves");
+      assert.equal(globalThis.__bwCapTestB.loads, 1, "single import() while in flight");
+
+      release();
+      await waitFor(() => seen.length === 3);
+      assert.deepEqual(seen, [[1], [2], [3]], "queued commands drain in FIFO order");
+      assert.deepEqual(hostEvents, ["done"], "lazy-loaded audio callback reaches sendHost(38)");
+      inst.unmount();
+      delete globalThis.window.__bw_caps;
+      delete globalThis.__bwCapTestB;
+    }
+
+    // 48c. Lazy-load via <meta name="bw-cap-audio"> when data-bw-cap-audio is absent.
+    {
+      const seen = [];
+      globalThis.__bwCapTestC = { seen };
+      const modPath = join(tmp, "cap-c.mjs");
+      writeFileSync(modPath, "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestC.seen.push([...d]) };\n");
+      metaMap.set("bw-cap-audio", modPath);
+      const root = mkRoot();
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call: (op) => (op === 3 ? mkAudioFrame([[42]]) : new Uint8Array(0)),
+      }, 3, "cap-meta");
+      await waitFor(() => seen.length === 1);
+      assert.deepEqual(seen, [[42]]);
+      inst.unmount();
+      metaMap.clear();
+      delete globalThis.window.__bw_caps;
+      delete globalThis.__bwCapTestC;
+    }
+
+    // 48d. Fallback URL ./blood-audio.min.js loads the sibling bundle and accepts a 0-op BWAU v1 frame.
+    {
+      const emptyBwau = [0x42, 0x57, 0x41, 0x55, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      const root = mkRoot();
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call: (op) => (op === 3 ? mkAudioFrame([emptyBwau]) : new Uint8Array(0)),
+      }, 4, "cap-fallback");
+      await waitFor(() => typeof globalThis.window.__bw_caps?.audio === "function");
+      assert.equal(typeof globalThis.window.__bw_caps?.audio, "function", "fallback ./blood-audio.min.js registers cap");
+      inst.unmount();
+      delete globalThis.window.__bw_caps;
+    }
+
+    // 48e. Reject protocol-relative, cross-origin, scheme, bare, and control-char URLs (fail closed).
+    {
+      const badUrls = [
+        "//evil.example/audio.js",
+        "/\\evil.example/audio.js",
+        "https://evil.example/audio.js",
+        "http://evil.example/audio.js",
+        "data:text/javascript,globalThis.__bwCapPwn=1",
+        "javascript:void 0",
+        "file:///nonexistent.mjs",
+        "bare-module.js",
+        "./bad\nurl.js",
+        " /leading-space.js",
+      ];
+      warns.length = 0;
+      for (const bad of badUrls) {
+        const root = mkRoot({ "data-bw-cap-audio": bad });
+        const inst = mountIsland(root, {
+          wasmBytes: 0,
+          call: (op) => (op === 3 ? mkAudioFrame([[1]]) : new Uint8Array(0)),
+        }, 5, "cap-bad");
+        inst.unmount();
+      }
+      // Also via <meta>.
+      metaMap.set("bw-cap-audio", "https://evil.example/meta.js");
+      {
+        const root = mkRoot();
+        const inst = mountIsland(root, {
+          wasmBytes: 0,
+          call: (op) => (op === 3 ? mkAudioFrame([[1]]) : new Uint8Array(0)),
+        }, 6, "cap-bad-meta");
+        inst.unmount();
+      }
+      metaMap.clear();
+      await tick(20);
+      assert.equal(globalThis.__bwCapPwn, undefined);
+      assert.equal(globalThis.window.__bw_caps?.audio, undefined, "rejected URL must not import or fall back");
+      assert.equal(warns.filter((w) => w.includes("rejected cap URL")).length, badUrls.length + 1);
+    }
+
+    // 48f. Queued commands are dropped on unmount().
+    {
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      const seen = [];
+      globalThis.__bwCapTestF = { gate, loads: 0, seen };
+      const modPath = join(tmp, "cap-f.mjs");
+      writeFileSync(modPath, [
+        "globalThis.__bwCapTestF.loads++;",
+        "await globalThis.__bwCapTestF.gate;",
+        "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestF.seen.push([...d]) };",
+      ].join("\n"));
+      const root = mkRoot({ "data-bw-cap-audio": modPath });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call: (op) => (op === 3 ? mkAudioFrame([[1], [2]]) : new Uint8Array(0)),
+      }, 7, "cap-unmount");
+      await waitFor(() => globalThis.__bwCapTestF.loads === 1);
+      inst.unmount();
+      release();
+      await waitFor(() => typeof globalThis.window.__bw_caps?.audio === "function");
+      await tick(10);
+      assert.deepEqual(seen, [], "unmount must drop queued cap commands");
+      delete globalThis.window.__bw_caps;
+      delete globalThis.__bwCapTestF;
+    }
+
+    // 48g. Queued commands are dropped on HMR swap().
+    {
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      const seen = [];
+      globalThis.__bwCapTestG = { gate, loads: 0, seen };
+      const modPath = join(tmp, "cap-g.mjs");
+      writeFileSync(modPath, [
+        "globalThis.__bwCapTestG.loads++;",
+        "await globalThis.__bwCapTestG.gate;",
+        "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestG.seen.push([...d]) };",
+      ].join("\n"));
+      const root = mkRoot({ "data-bw-cap-audio": modPath });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call: (op) => (op === 3 ? mkAudioFrame([[99]]) : new Uint8Array(0)),
+      }, 8, "cap-swap");
+      await waitFor(() => globalThis.__bwCapTestG.loads === 1);
+
+      const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      const origFetch = globalThis.fetch;
+      const origInst = WebAssembly.instantiate;
+      globalThis.fetch = async () => ({
+        ok: true, status: 200, headers: { get: () => "" },
+        arrayBuffer: async () => EMPTY_WASM.buffer.slice(0),
+      });
+      WebAssembly.instantiate = async () => {
+        const memory = new WebAssembly.Memory({ initial: 2 });
+        let bump = 64;
+        return {
+          exports: {
+            memory,
+            blood_alloc: (n) => { const p = bump; bump += (n + 15) & ~15; return p; },
+            blood_free: () => {},
+            bw_call: (op, _st, _id, _ip, _il, op_, _oc) => {
+              if (op === 8) { new Uint8Array(memory.buffer, op_, 1)[0] = 0; return 1n; }
+              return 0n;
+            },
+          },
+        };
+      };
+      try {
+        await inst.swap("/next.wasm");
+      } finally {
+        globalThis.fetch = origFetch;
+        WebAssembly.instantiate = origInst;
+      }
+      release();
+      await waitFor(() => typeof globalThis.window.__bw_caps?.audio === "function");
+      await tick(10);
+      assert.deepEqual(seen, [], "HMR swap must drop pre-swap queued cap commands");
+      inst.unmount();
+      delete globalThis.window.__bw_caps;
+      delete globalThis.__bwCapTestG;
+    }
+
+    // 48h. Failed import() produces no unhandled rejection and clears the queue for later retry.
+    {
+      warns.length = 0;
+      const missing = join(tmp, "does-not-exist.mjs");
+      const seen = [];
+      globalThis.__bwCapTestH = { seen };
+      const good = join(tmp, "cap-h.mjs");
+      writeFileSync(good, "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestH.seen.push([...d]) };\n");
+
+      const root = mkRoot({ "data-bw-cap-audio": missing });
+      const mountOps = [
+        12, 0, 0, 0, 0, 1, 0, 1, 0, 9, 0, 0, 0, 0, 0, 0, 0,
+        38, 3, 0, 0, 0, 1,
+      ];
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op, _id, inp) {
+          if (op === 3) return mkFrame(mountOps, 2, new Uint8Array(0), new Uint8Array([1]), 1);
+          if (op === 2 && inp[0] === 1) return mkAudioFrame([[2]], 2);
+          return new Uint8Array(0);
+        },
+      }, 9, "cap-fail");
+      await waitFor(() => warns.some((w) => w.includes("failed to load cap audio")));
+      assert.equal(unhandled.length, 0, "failed cap import must not cause unhandledRejection");
+
+      // Subsequent command after fixing the URL succeeds (queue entry was dropped on failure).
+      root.setAttribute("data-bw-cap-audio", good);
+      root.listeners.get("click")({ target: root, button: 0 });
+      await waitFor(() => seen.length === 1);
+      assert.deepEqual(seen, [[2]]);
+      inst.unmount();
+      delete globalThis.window.__bw_caps;
+      delete globalThis.__bwCapTestH;
+    }
+
+    assert.equal(unhandled.length, 0, `unexpected unhandled rejections: ${unhandled.join("; ")}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    console.warn = origWarn;
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    delete globalThis.__bwCapPwn;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+console.log("ok: test-v4.mjs (48/48 groups passed)");

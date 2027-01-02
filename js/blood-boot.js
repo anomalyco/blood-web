@@ -9,12 +9,16 @@ const BW_REPLAY = true;
 
 const rtCache = new Map();
 let nextId = 1;
+const attr = (el, k) => el?.getAttribute?.(k);
+const isHyd = (el) => attr(el, "data-bw-hydrated") === "1";
+const dropRt = (src, p) => { if (rtCache.get(src) === p) rtCache.delete(src); };
+const tagOf = (el) => String(el?.tagName || "").toUpperCase();
 
 function getRuntime(src, noStore) {
   let p = rtCache.get(src);
   if (!p) {
     p = (BW_DEV ? loadWasmInstance(src, { noStore }) : loadWasmInstance(src)).catch((err) => {
-      if (rtCache.get(src) === p) rtCache.delete(src);
+      dropRt(src, p);
       throw err;
     });
     rtCache.set(src, p);
@@ -24,31 +28,31 @@ function getRuntime(src, noStore) {
 
 function getRegistry() {
   if (typeof window === "undefined") return [];
-  return (window.__bwIslands = window.__bwIslands || []);
+  return (window.__bwIslands ||= []);
 }
 
 export async function bootIsland(root) {
-  if (!root || root.getAttribute("data-bw-hydrated") === "1") return null;
+  if (!root || isHyd(root)) return null;
   if (root.__bwBooting) return root.__bwBootP;
-  const name = root.getAttribute("data-bw-island");
-  const src = root.getAttribute("data-bw-src");
+  const name = attr(root, "data-bw-island");
+  const src = attr(root, "data-bw-src");
   if (!src) {
     console.error(`blood-boot: missing data-bw-src on island "${name}"`);
     return null;
   }
   root.__bwBooting = true;
   return (root.__bwBootP = (async () => {
-    const props = hexToBytes(root.getAttribute("data-bw-props") || "");
-    let feat = BW_EXT ? (root.getAttribute("data-bw-feat") || "") : "";
-    if (BW_EXT && BW_REPLAY && !feat.includes("net") && (root.getAttribute("data-bw-key") || "").trim()) {
-      feat = feat ? `${feat},net` : "net";
+    const props = hexToBytes(attr(root, "data-bw-props") || "");
+    let feat = BW_EXT ? (attr(root, "data-bw-feat") || "") : "";
+    if (BW_EXT && BW_REPLAY && !feat.includes("net") && (attr(root, "data-bw-key") || "").trim()) {
+      feat += ",net";
     }
     try {
       const noStore = BW_DEV && root.hasAttribute("data-bw-dev");
       let p = getRuntime(src, noStore);
       let rt = BW_EXT ? (await Promise.all([p, preloadFeatures(feat)]))[0] : await p;
       if (rt.retired) {
-        if (rtCache.get(src) === p) rtCache.delete(src);
+        dropRt(src, p);
         p = getRuntime(src, noStore);
         rt = await p;
       }
@@ -59,7 +63,7 @@ export async function bootIsland(root) {
           ? mountWithSync(root, rt, nextId++, name, props)
           : mountIsland(root, rt, nextId++, name, props);
       } catch (err) {
-        if (rt.retired && rtCache.get(src) === p) rtCache.delete(src);
+        if (rt.retired) dropRt(src, p);
         throw err;
       }
       if (!BW_REPLAY) getRegistry().push(handle);
@@ -85,61 +89,46 @@ function isInside(root, node) {
 
 function captureTarget(root, el) {
   if (!el || !isInside(root, el)) return null;
-  const path = [];
-  let cur = el;
-  while (cur && cur !== root) {
-    const par = cur.parentNode;
-    const kids = par?.childNodes;
-    if (!kids) return { el, path: null, tag: el.tagName || "" };
-    let idx = -1;
-    for (let i = 0; i < kids.length; i++) {
-      if (kids[i] === cur) { idx = i; break; }
-    }
-    if (idx < 0) return { el, path: null, tag: el.tagName || "" };
+  const path = [], tag = el.tagName || "";
+  for (let cur = el; cur && cur !== root; ) {
+    const par = cur.parentNode, kids = par?.childNodes;
+    const idx = kids ? Array.prototype.indexOf.call(kids, cur) : -1;
+    if (idx < 0) return { el, path: null, tag };
     path.push(idx);
     cur = par;
   }
-  path.reverse();
-  return { el, path, tag: el.tagName || "" };
+  return { el, path: path.reverse(), tag };
 }
 
-function resolveTarget(root, snap) {
+function resolveOwned(root, snap) {
   if (!snap) return null;
-  if (snap.el && snap.el.isConnected !== false && isInside(root, snap.el)) return snap.el;
-  if (!snap.path) return null;
-  let cur = root;
-  for (let i = 0; i < snap.path.length; i++) {
-    cur = cur?.childNodes?.[snap.path[i]];
-    if (!cur) return null;
+  const { el, path, tag } = snap;
+  let cur = el && el.isConnected !== false && isInside(root, el) ? el : null;
+  if (!cur) {
+    if (!path) return null;
+    cur = root;
+    for (const i of path) if (!(cur = cur?.childNodes?.[i])) return null;
+    if (tag && cur.tagName !== tag) return null;
   }
-  if (snap.tag && cur.tagName !== snap.tag) return null;
-  return cur;
+  return isOwned(root, cur) ? cur : null;
 }
 
 function isOwned(root, el) {
   if (!isInside(root, el)) return false;
   for (let cur = el; cur && cur !== root; cur = cur.parentNode) {
-    if (cur.getAttribute?.("data-bw-island") != null) return false;
+    if (attr(cur, "data-bw-island") != null) return false;
   }
   return true;
 }
 
-function inputType(el) {
-  return String(el.type || el.getAttribute?.("type") || "text").toLowerCase();
-}
-
-function isCheckType(type) {
-  return type === "checkbox" || type === "radio";
-}
+const inputType = (el) => String(el.type || attr(el, "type") || "text").toLowerCase();
+const isCheckType = (type) => type === "checkbox" || type === "radio";
 
 function sameControl(a, b) {
   if (a === b) return true;
-  const tag = String(a.tagName || "").toUpperCase();
-  if (tag !== String(b.tagName || "").toUpperCase()) return false;
-  if ((a.id || "") !== (b.id || "") || (a.name || "") !== (b.name || "")) return false;
-  if (tag === "INPUT") return inputType(a) === inputType(b);
-  if (tag === "SELECT") return !!a.multiple === !!b.multiple;
-  return true;
+  const tag = tagOf(a);
+  if (tag !== tagOf(b) || (a.id || "") !== (b.id || "") || (a.name || "") !== (b.name || "")) return false;
+  return tag === "INPUT" ? inputType(a) === inputType(b) : tag !== "SELECT" || !a.multiple === !b.multiple;
 }
 
 function isSelectDirty(el, opts) {
@@ -157,7 +146,7 @@ function defaultInputValue(el, t) {
     const tmp = document.createElement("input");
     // Copy constraints/value before setting type so range sanitizes to the real midpoint, not clamped 50.
     for (const a of ["min", "max", "step", "value"]) {
-      if (el.hasAttribute?.(a)) tmp.setAttribute?.(a, el.getAttribute(a));
+      if (el.hasAttribute?.(a)) tmp.setAttribute?.(a, attr(el, a));
     }
     tmp.setAttribute?.("type", t);
     if (typeof tmp.value === "string") return tmp.value;
@@ -173,7 +162,7 @@ function mountWithSync(root, rt, id, name, props) {
   if (root.childNodes?.length) {
     for (const el of root.querySelectorAll?.("input,textarea,select") || []) {
       if (!isOwned(root, el)) continue;
-      const tag = String(el.tagName || "").toUpperCase();
+      const tag = tagOf(el);
       if (tag === "SELECT") {
         const opts = Array.from(el.options || []);
         if (isSelectDirty(el, opts)) {
@@ -204,10 +193,10 @@ function mountWithSync(root, rt, id, name, props) {
   }
   const handle = mountIsland(root, rt, id, name, props);
   getRegistry().push(handle);
-  if (root.getAttribute?.("data-bw-hydrated") !== "1") return handle;
+  if (!isHyd(root)) return handle;
   for (const [snap, k, t, v, sel] of dirty) {
-    const el = resolveTarget(root, snap);
-    if (!el || !isOwned(root, el) || !sameControl(snap.el, el)) continue;
+    const el = resolveOwned(root, snap);
+    if (!el || !sameControl(snap.el, el)) continue;
     if (!k) {
       if (el.value !== v) el.value = v;
     } else if (k === 1) {
@@ -234,8 +223,8 @@ function mountWithSync(root, rt, id, name, props) {
   }
   if (focus) {
     const [snap, s, e, d] = focus;
-    const ft = resolveTarget(root, snap);
-    if (ft && isOwned(root, ft) && sameControl(snap.el, ft)) {
+    const ft = resolveOwned(root, snap);
+    if (ft && sameControl(snap.el, ft)) {
       const rep = ft !== snap.el;
       if (rep) {
         ft.focus?.({ preventScroll: true });
@@ -252,97 +241,64 @@ function mountWithSync(root, rt, id, name, props) {
 }
 
 function isNativeSubmit(form, submitter) {
-  const fa = submitter?.getAttribute?.("formaction");
-  if (fa != null && fa !== "") return true;
-  const act = form.getAttribute?.("action");
-  if (act != null && act !== "") return true;
-  const method = submitter?.getAttribute?.("formmethod") || form.getAttribute?.("method") || "";
-  return String(method).toLowerCase() === "dialog";
+  return !!(attr(submitter, "formaction") || attr(form, "action")) ||
+    String(attr(submitter, "formmethod") || attr(form, "method") || "").toLowerCase() === "dialog";
 }
 
 // 0 = ignore (let browser handle), 1 = capture, 2 = capture + preventDefault (action-less owned form submit).
 function classifyClick(root, ev) {
-  if (!ev || ev.__bwReplayed || ev.defaultPrevented) return 0;
-  if (ev.button != null && ev.button !== 0) return 0;
-  if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return 0;
+  if (!ev || ev.__bwReplayed || ev.defaultPrevented ||
+      (ev.button != null && ev.button !== 0) ||
+      ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return 0;
   const t = ev.target;
   if (!t || !isOwned(root, t)) return 0;
   let submitEl = null;
   for (let cur = t; cur; cur = cur.parentNode) {
-    const tag = cur.tagName ? String(cur.tagName).toUpperCase() : "";
-    if (tag === "A" && (cur.hasAttribute?.("href") || cur.getAttribute?.("href") != null)) return 0;
+    const tag = tagOf(cur);
+    if (tag === "A" && (cur.hasAttribute?.("href") || attr(cur, "href") != null)) return 0;
     if (!submitEl && (tag === "BUTTON" || tag === "INPUT")) {
-      const type = tag === "INPUT" ? inputType(cur) : String(cur.getAttribute?.("type") ?? "").toLowerCase();
+      const isIn = tag === "INPUT";
+      const type = isIn ? inputType(cur) : String(attr(cur, "type") ?? "").toLowerCase();
       // Browser already toggled checkbox/radio natively; mountWithSync syncs it without double-toggling.
-      if (tag === "INPUT" && isCheckType(type)) return 0;
-      if ((tag === "BUTTON" && (type === "" || type === "submit")) ||
-          (tag === "INPUT" && (type === "submit" || type === "image"))) {
-        submitEl = cur;
-      }
+      if (isIn && isCheckType(type)) return 0;
+      if (type === "submit" || (isIn ? type === "image" : !type)) submitEl = cur;
     }
     if (!submitEl && tag === "LABEL" && cur.control && isCheckType(inputType(cur.control))) return 0;
     if (tag === "FORM" && submitEl && (!submitEl.form || submitEl.form === cur)) {
-      // Progressive-enhancement and dialog forms submit natively once; do not replay.
-      if (isNativeSubmit(cur, submitEl)) return 0;
-      // Island-owned form without an action: suppress the premature GET reload until hydrated.
-      return 2;
+      // Progressive-enhancement and dialog forms submit natively once; otherwise suppress premature GET reload.
+      return isNativeSubmit(cur, submitEl) ? 0 : 2;
     }
     if (cur === root) break;
   }
   const own = submitEl?.form;
-  if (own) {
-    if (!isOwned(root, own)) return 0;
-    if (isNativeSubmit(own, submitEl)) return 0;
-    return 2;
-  }
-  return 1;
+  return own ? (isOwned(root, own) && !isNativeSubmit(own, submitEl) ? 2 : 0) : 1;
 }
 
+const REPLAY_CTORS = { click: "MouseEvent", submit: "SubmitEvent", keydown: "KeyboardEvent", focusin: "FocusEvent" };
 function makeReplayEvent(type, init) {
-  let ev;
   const cancelable = type !== "focusin" && type !== "input" && type !== "change";
-  if (type === "click" && typeof MouseEvent === "function") {
-    ev = new MouseEvent("click", {
-      bubbles: true, cancelable: true,
-      button: init.button, clientX: init.clientX, clientY: init.clientY,
-    });
-  } else if (type === "submit" && typeof SubmitEvent === "function") {
-    try {
-      ev = new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter: init?.submitter || null });
-    } catch {
-      ev = new Event("submit", { bubbles: true, cancelable: true });
-      if (init?.submitter) ev.submitter = init.submitter;
+  const opts = { bubbles: true, cancelable, ...init };
+  const E = globalThis[REPLAY_CTORS[type]];
+  let ev;
+  if (typeof E === "function") {
+    try { ev = new E(type, opts); } catch {}
+  }
+  if (!ev) {
+    if (typeof Event === "function") {
+      ev = new Event(type, { bubbles: true, cancelable });
+      if (type === "submit") { if (init?.submitter) ev.submitter = init.submitter; }
+      else if (init) Object.assign(ev, init);
+    } else {
+      ev = { type, ...opts };
     }
-  } else if (type === "keydown" && typeof KeyboardEvent === "function") {
-    ev = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
-  } else if (type === "focusin" && typeof FocusEvent === "function") {
-    ev = new FocusEvent("focusin", { bubbles: true, cancelable: false });
-  } else if (typeof Event === "function") {
-    ev = new Event(type, { bubbles: true, cancelable });
-    if (type === "click") {
-      ev.button = init.button;
-      ev.clientX = init.clientX;
-      ev.clientY = init.clientY;
-    } else if (type === "submit" && init?.submitter) {
-      ev.submitter = init.submitter;
-    } else if (type === "keydown") {
-      Object.assign(ev, init);
-    }
-  } else {
-    ev = { type, bubbles: true, cancelable, ...init };
   }
   ev.__bwReplayed = true;
   return ev;
 }
 
-
 function actionlessForm(root, ev) {
-  if (!ev || ev.__bwReplayed || ev.defaultPrevented) return null;
-  const form = ev.target;
-  if (!form || !isOwned(root, form)) return null;
-  const tag = form.tagName ? String(form.tagName).toUpperCase() : "";
-  if (tag !== "FORM") return null;
-  return isNativeSubmit(form, ev.submitter) ? null : form;
+  const form = ev && !ev.__bwReplayed && !ev.defaultPrevented && ev.target;
+  return form && isOwned(root, form) && tagOf(form) === "FORM" && !isNativeSubmit(form, ev.submitter) ? form : null;
 }
 
 let wakeFns;
@@ -385,61 +341,46 @@ function scheduleBootReplay(root, mode, start) {
   let pendingFocus = null;
   let pendingSubmit = null;
   let pendingKey = null;
-  const isHydrated = () => root.getAttribute?.("data-bw-hydrated") === "1";
+  const isHydrated = () => isHyd(root);
   const keySpecs = isInteract && typeof document !== "undefined" && !isHydrated()
-    ? (root.getAttribute?.("data-bw-key") || "").trim() : "";
+    ? (attr(root, "data-bw-key") || "").trim() : "";
   let removeKey = () => {};
-  const cleanup = () => {
+  const stopWake = () => {
     if (io) { io.disconnect(); io = null; }
-    root.removeEventListener?.("submit", onSubmit);
-    root.removeEventListener?.("focusin", onFocus);
-    root.removeEventListener?.("click", onClick);
     if (isInteract) {
       root.removeEventListener("pointerenter", onPointer);
       root.removeEventListener("input", onPointer);
-      removeKey();
     }
   };
-  const clearPending = () => {
-    pendingClick = null;
-    pendingFocus = null;
-    pendingSubmit = null;
-    pendingKey = null;
+  const reset = () => {
+    delete root.__bwRestoredFocus;
+    pendingClick = pendingFocus = pendingSubmit = pendingKey = null;
+    stopWake();
+    for (const [k, fn] of [["submit", onSubmit], ["focusin", onFocus], ["click", onClick]]) {
+      root.removeEventListener?.(k, fn);
+    }
+    if (isInteract) removeKey();
   };
   const replay = (handle) => {
-    const fc = pendingFocus;
-    const ck = pendingClick;
-    const sb = pendingSubmit;
-    const ky = pendingKey;
+    const fc = pendingFocus, ck = pendingClick, sb = pendingSubmit, ky = pendingKey;
     const rf = root.__bwRestoredFocus;
-    delete root.__bwRestoredFocus;
-    clearPending();
-    cleanup();
-    if (handle === null || handle === false) return;
-    if (root.isConnected === false) return;
+    reset();
+    if (handle === null || handle === false || root.isConnected === false) return;
     if (handle && typeof handle.unmount === "function" && !isHydrated()) return;
     if (fc && typeof document !== "undefined") {
-      const ft = resolveTarget(root, fc);
+      const ft = resolveOwned(root, fc);
       const active = document.activeElement;
-      if (ft && ft !== rf && isOwned(root, ft) && sameControl(fc.el, ft) &&
-          typeof ft.dispatchEvent === "function" &&
+      if (ft && ft !== rf && sameControl(fc.el, ft) &&
           (active === ft || (ft !== fc.el && active === fc.el))) {
-        ft.dispatchEvent(makeReplayEvent("focusin"));
+        ft.dispatchEvent?.(makeReplayEvent("focusin"));
       }
     }
-    if (ck) {
-      const ct = resolveTarget(root, ck.snap);
-      if (ct && isOwned(root, ct) && typeof ct.dispatchEvent === "function") {
-        ct.dispatchEvent(makeReplayEvent("click", ck.init));
-      }
-    }
+    if (ck) resolveOwned(root, ck.snap)?.dispatchEvent?.(makeReplayEvent("click", ck.init));
     if (sb && isHydrated()) {
-      const st = resolveTarget(root, sb.snap);
-      if (st && isOwned(root, st) && typeof st.dispatchEvent === "function") {
-        const submitter = sb.sub ? resolveTarget(root, sb.sub) : null;
-        st.dispatchEvent(makeReplayEvent("submit", {
-          submitter: submitter && isOwned(root, submitter) && submitter.form === st ? submitter : null,
-        }));
+      const st = resolveOwned(root, sb.snap);
+      if (st && typeof st.dispatchEvent === "function") {
+        const sub = resolveOwned(root, sb.sub);
+        st.dispatchEvent(makeReplayEvent("submit", { submitter: sub?.form === st ? sub : null }));
       }
     }
     if (ky && typeof window !== "undefined") window.dispatchEvent?.(makeReplayEvent("keydown", ky));
@@ -447,25 +388,15 @@ function scheduleBootReplay(root, mode, start) {
   const begin = () => {
     if (started) return bootP;
     started = true;
-    if (io) { io.disconnect(); io = null; }
-    if (isInteract) {
-      root.removeEventListener("pointerenter", onPointer);
-      root.removeEventListener("input", onPointer);
-    }
+    stopWake();
     try {
       bootP = start(root);
     } catch (err) {
-      delete root.__bwRestoredFocus;
-      clearPending();
-      cleanup();
+      reset();
       if (isInteract) return null;
       throw err;
     }
-    Promise.resolve(bootP).then(replay, () => {
-      delete root.__bwRestoredFocus;
-      clearPending();
-      cleanup();
-    });
+    Promise.resolve(bootP).then(replay, reset);
     return bootP;
   };
   const onSubmit = (ev) => {
@@ -525,12 +456,7 @@ function scheduleBootReplay(root, mode, start) {
   if (mode === "visible") {
     if (typeof IntersectionObserver === "function") {
       io = new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            begin();
-            return;
-          }
-        }
+        if (entries.some((e) => e.isIntersecting)) begin();
       });
       io.observe(root);
       return null;
@@ -574,7 +500,7 @@ function scheduleBootReplay(root, mode, start) {
 /// Schedules `start(root)` according to `data-bw-boot` (`eager`, `visible`, `idle`, `interact`, `manual`).
 /// Returns a Promise for `eager` (or unsupported-API fallback) starts so `bootAll` can await them in parallel.
 export function scheduleBoot(root, start = bootIsland) {
-  const mode = (root.getAttribute("data-bw-boot") || "eager").toLowerCase();
+  const mode = (attr(root, "data-bw-boot") || "eager").toLowerCase();
   if (mode === "manual") return null;
   if (BW_REPLAY) return scheduleBootReplay(root, mode, start);
   if (mode === "idle") {
@@ -585,13 +511,7 @@ export function scheduleBoot(root, start = bootIsland) {
   if (mode === "visible") {
     if (typeof IntersectionObserver === "function") {
       const io = new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            io.disconnect();
-            start(root);
-            return;
-          }
-        }
+        if (entries.some((e) => e.isIntersecting)) { io.disconnect(); start(root); }
       });
       io.observe(root);
       return null;
@@ -599,26 +519,22 @@ export function scheduleBoot(root, start = bootIsland) {
     return start(root);
   }
   if (mode === "interact") {
+    const evs = ["pointerenter", "focusin", "click"];
     const wake = () => {
-      root.removeEventListener("pointerenter", wake);
-      root.removeEventListener("focusin", wake);
-      root.removeEventListener("click", wake);
+      for (const k of evs) root.removeEventListener(k, wake);
       start(root);
     };
     const opt = { once: true, passive: true };
-    root.addEventListener("pointerenter", wake, opt);
-    root.addEventListener("focusin", wake, opt);
-    root.addEventListener("click", wake, opt);
+    for (const k of evs) root.addEventListener(k, wake, opt);
     return null;
   }
   return start(root);
 }
 
 export async function bootAll(doc = document, start = bootIsland) {
-  const roots = doc.querySelectorAll("[data-bw-island]");
   const eager = [];
-  for (const root of roots) {
-    if (root.getAttribute("data-bw-hydrated") === "1" || root.__bwBooting || root.__bwScheduled) continue;
+  for (const root of doc.querySelectorAll("[data-bw-island]")) {
+    if (isHyd(root) || root.__bwBooting || root.__bwScheduled) continue;
     root.__bwScheduled = true;
     const p = scheduleBoot(root, start);
     if (p) eager.push(p);
