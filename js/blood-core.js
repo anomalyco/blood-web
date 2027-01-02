@@ -37,10 +37,13 @@ const EV_NAMES = BW_EXT ? {
   10: "keydown", 11: "keyup", 12: "input", 13: "change",
   14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick",
   38: "close", 39: "toggle", 40: "scroll", 41: "contextmenu", 42: "load", 43: "error",
-} : {
+} : BW_VDOM ? {
   1: "click", 2: "pointerdown", 3: "pointermove", 4: "pointerup", 5: "pointercancel",
   6: "pointerover", 7: "pointerout",
   10: "keydown", 11: "keyup", 12: "input", 13: "change",
+  14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick",
+} : {
+  1: "click", 10: "keydown", 11: "keyup", 12: "input", 13: "change",
   14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick",
 };
 
@@ -148,7 +151,7 @@ const FORM_VAL_RE = /^(INPUT|TEXTAREA|SELECT|OPTION)$/i;
 const CAP_NAMES = ["", "canvas2d", "gpu", "audio"];
 
 class Reader {
-  constructor(u8, strs = null, bins = null) {
+  constructor(u8, strs, bins) {
     this.u8a = u8;
     this.dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
     this.p = 0;
@@ -166,23 +169,21 @@ class Reader {
     return v >>> 0;
   }
   bytes() {
-    if (this.bins !== null) {
-      const off = this.v32(), n = this.v32();
-      return n === 0 ? EMPTY : this.bins.subarray(off, off + n);
+    if (BW_DEV && this.bins == null) {
+      const n = this.u32(); const s = this.u8a.subarray(this.p, this.p + n); this.p += n; return s;
     }
-    const n = this.u32(); const s = this.u8a.subarray(this.p, this.p + n); this.p += n; return s;
+    const off = this.v32(), n = this.v32();
+    return n === 0 ? EMPTY : this.bins.subarray(off, off + n);
   }
   str() {
-    if (this.strs !== null) {
-      const off = this.v32(), n = this.v32();
-      return n === 0 ? "" : this.strs.slice(off, off + n);
-    }
-    return td.decode(this.bytes());
+    if (BW_DEV && this.strs == null) return td.decode(this.bytes());
+    const off = this.v32(), n = this.v32();
+    return n === 0 ? "" : this.strs.slice(off, off + n);
   }
 }
 
 export async function loadWasmInstance(url, opts = {}) {
-  const init = opts.noStore ? { cache: "no-store" } : undefined;
+  const init = BW_DEV && opts.noStore ? { cache: "no-store" } : undefined;
   const resp = await fetch(url, init);
   if (!resp.ok) throw new Error(`WASM fetch failed: HTTP ${resp.status} (${url})`);
   const ct = resp.headers?.get?.("content-type") || "";
@@ -379,54 +380,50 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
   const reduced = (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) ? 1 : 0;
 
-  function encodeKeyPayload(e) {
+  function writeKeyPayload(w, e) {
     const composing = !!(e.isComposing || e.keyCode === 229);
     const m = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0)
       | (e.metaKey ? 8 : 0) | (composing ? 16 : 0) | (e.repeat ? 32 : 0);
-    return new Writer(32).str(e.key || "").u8(m).done();
+    w.str(e.key || "").u8(m);
   }
 
-  function encodeDomPayload(evCode, e, el) {
-    if ((evCode >= 1 && evCode <= 7) || evCode === 37 || (BW_EXT && (evCode === 8 || evCode === 41))) {
+  function writeDomPayload(w, evCode, e, el) {
+    if ((BW_VDOM ? evCode >= 1 && evCode <= 7 : evCode === 1) || evCode === 37 || (BW_EXT && (evCode === 8 || evCode === 41))) {
       const pt = e.pointerType;
       const pk = pt === "touch" ? 1 : pt === "pen" ? 2 : pt === "mouse" || pt === undefined ? 0 : 3;
-      if (!BW_EXT) return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).u8(pk).done();
+      if (!BW_EXT) { w.u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).u8(pk); return; }
       const cx = e.clientX || 0, cy = e.clientY || 0;
-      const mods = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+      const mods = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0)
+        | (e.target === el ? 16 : 0);
       const rc = el?.getBoundingClientRect?.();
-      return new Writer(36).u8(e.button || 0).f32(cx).f32(cy).u8(pk)
+      w.u8(e.button || 0).f32(cx).f32(cy).u8(pk)
         .u16(e.buttons || 0).u32(e.pointerId | 0).u8(mods)
         .f32(rc ? cx - rc.left : 0).f32(rc ? cy - rc.top : 0)
-        .f32(rc ? rc.width : 0).f32(rc ? rc.height : 0).done();
-    }
-    if (evCode === 10 || evCode === 11) return encodeKeyPayload(e);
-    if (evCode === 12 || evCode === 13) {
+        .f32(rc ? rc.width : 0).f32(rc ? rc.height : 0);
+    } else if (evCode === 10 || evCode === 11) {
+      writeKeyPayload(w, e);
+    } else if (evCode === 12 || evCode === 13) {
       // The edited control, which is not `el` when the handler sits on an ancestor.
       const t = e.target || el;
       const composing = !!(e.isComposing || t._bwComposing);
-      return new Writer(64).str(String(t.value ?? "")).u8(t.checked ? 1 : 0).u8(composing ? 1 : 0).done();
-    }
-    if (evCode === 36) {
+      w.str(String(t.value ?? "")).u8(t.checked ? 1 : 0).u8(composing ? 1 : 0);
+    } else if (evCode === 36) {
       const fd = new FormData(el, e.submitter || undefined);
       const params = new URLSearchParams();
       for (const [k, v] of fd.entries()) {
         if (typeof v === "string") params.append(k, v);
       }
-      return te.encode(params.toString());
-    }
-    if (BW_EXT) {
-      if (evCode === 38) return new Writer(32).str(String(el?.returnValue ?? "")).done();
-      if (evCode === 39) {
-        const open = typeof e.newState === "string" ? e.newState === "open" : !!el?.open;
-        return new Uint8Array([open ? 1 : 0]);
-      }
-      if (evCode === 40) {
-        return new Writer(16)
-          .f32(el?.scrollTop || 0).f32(el?.scrollLeft || 0)
-          .f32(el?.scrollHeight || 0).f32(el?.clientHeight || 0).done();
+      // Rewind over the reserved u32 length slot so `str` writes the raw form bytes with no extra prefix.
+      w.p -= 4;
+      w.str(params.toString());
+    } else if (BW_EXT) {
+      if (evCode === 38) w.str(String(el?.returnValue ?? ""));
+      else if (evCode === 39) w.u8((typeof e.newState === "string" ? e.newState === "open" : !!el?.open) ? 1 : 0);
+      else if (evCode === 40) {
+        w.f32(el?.scrollTop || 0).f32(el?.scrollLeft || 0)
+          .f32(el?.scrollHeight || 0).f32(el?.clientHeight || 0);
       }
     }
-    return EMPTY;
   }
 
   let activeEv = null, activeStopped = false;
@@ -434,8 +431,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
   function dispatchDom(evCode, name, e, el, id) {
     domEvents++;
-    const pl = encodeDomPayload(evCode, e, el);
-    const msg = new Writer(32 + pl.byteLength).u8(1).u32(epoch).u8(evCode).u64(id).bytes(pl).done();
+    const w = new Writer(64).u8(1).u32(epoch).u8(evCode).u64(id).u32(0);
+    writeDomPayload(w, evCode, e, el);
+    w.dv.setUint32(14, w.p - 18, true);
+    const msg = w.done();
     if (BW_EXT) {
       const prevEv = activeEv, prevStop = activeStopped;
       activeEv = e; activeStopped = false;
@@ -453,7 +452,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
   function fireOn(cur, evCode, name, e) {
     // Delegated pointerover/pointerout: ignore internal descendant transitions so they act like pointerenter/pointerleave.
-    if ((evCode === 6 || evCode === 7) && e.relatedTarget && (cur === e.relatedTarget || cur.contains?.(e.relatedTarget))) {
+    if (BW_VDOM && (evCode === 6 || evCode === 7) && e.relatedTarget && (cur === e.relatedTarget || cur.contains?.(e.relatedTarget))) {
       return false;
     }
     let stopped = false;
@@ -626,9 +625,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       if (patch.byteLength) applyPatch(patch, "route");
     },
     sendShortcut(id, e) {
-      const pl = encodeKeyPayload(e);
-      const msg = new Writer(16 + id.length + pl.byteLength).u8(8).str(id).bytes(pl).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, `SHORTCUT:${id}`);
+      const w = new Writer(48 + id.length).u8(8).str(id);
+      const lp = w.p;
+      writeKeyPayload(w.u32(0), e);
+      w.dv.setUint32(lp, w.p - lp - 4, true);
+      const patch = rt.call(ABI.EVENT, islandId, w.done(), `SHORTCUT:${id}`);
       if (patch.byteLength) applyPatch(patch, `shortcut:${id}`);
     },
     sendVisible(on) {
@@ -715,7 +716,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     const byteLen = bytes.byteLength;
     if (byteLen < 24) {
       if (BW_VDOM && pre) for (const fn of pre) fn();
-      return { ok: true, adopted: 0, created: 0, ops: 0 };
+      return BW_DEV ? { ok: true, adopted: 0, created: 0, ops: 0 } : { ok: true };
     }
     const hdv = new DataView(bytes.buffer, bytes.byteOffset, 24);
     const magic = hdv.getUint32(0, true);
@@ -747,14 +748,14 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     let lastTpl = null;
     let frag = null;
     let fragPar = null;
-    const hasSel = globalThis.document?.getSelection?.()?.isCollapsed === false;
+    let hasSel = null;
     let fragParId = -1;
     const flushFrag = () => {
       if (frag && fragPar) fragPar.appendChild(frag);
       frag = null; fragPar = null; fragParId = -1;
     };
     const curGen = gen;
-    const pushCmd = (fn) => { (postCmds || (postCmds = [])).push(fn); };
+    const pushCmd = BW_EXT ? (fn) => { (postCmds || (postCmds = [])).push(fn); } : 0;
 
     for (let i = 0; i < count; i++) {
       const op = r.u8();
@@ -810,7 +811,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           if (el) {
             const old = el.nodeValue;
             if (old !== text) {
-              if (hasSel && old && el.appendData && text.startsWith(old)) el.appendData(text.slice(old.length));
+              if (old && el.appendData && text.startsWith(old) && (hasSel ??= globalThis.document?.getSelection?.()?.isCollapsed === false)) el.appendData(text.slice(old.length));
               else el.nodeValue = text;
             }
           }
@@ -1339,7 +1340,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       }
     }
 
-    if (mismatch) return { ok: false, adopted, created, ops: count, restoreMeta, postCmds };
+    if (mismatch) return BW_DEV ? { ok: false, adopted, created, ops: count, restoreMeta, postCmds } : BW_VDOM ? { ok: false, postCmds } : { ok: false };
     if (BW_EXT) {
       if (r.flips && motion) motion.flipPlay(r.flips);
       if (aims) withMotion(curGen, (m) => m.measure(aims));
@@ -1364,7 +1365,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       const post = rt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:mount");
       if (post.byteLength) applyPatch(post, "post-mount");
     }
-    return { ok: true, adopted, created, ops: count, restoreMeta };
+    return BW_DEV ? { ok: true, adopted, created, ops: count, restoreMeta } : { ok: true };
   }
 
   // Open + adopt SSR HTML (falling back to clean remount on mismatch).
