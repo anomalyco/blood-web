@@ -129,7 +129,7 @@ ul, ol { margin: 0; padding: 0; }
 }
 .side, .side[hidden] {
   display: block; position: sticky; top: var(--top); align-self: start;
-  height: calc(100dvh - var(--top)); overflow-y: auto; overscroll-behavior: contain;
+  max-height: calc(100dvh - var(--top)); overflow-y: auto;
   margin-left: -0.75rem; padding: 2rem 0.5rem 3rem 0.75rem; scrollbar-width: thin; scrollbar-color: transparent transparent; font-size: 0.875rem;
 }
 .side:hover, .side:focus-within, .toc:hover, .toc:focus-within { scrollbar-color: color-mix(in oklch, var(--ink) 18%, transparent) transparent; }
@@ -270,7 +270,7 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0; }
   .find kbd, .top-links a, .sections { display: none; }
   .side-sections { display: flex; flex-wrap: wrap; gap: 0.25rem; margin: 0 0 1.25rem; padding-bottom: 0.875rem; border-bottom: 1px solid var(--line); font-size: 0.875rem; }
   .shell { display: block; padding: 0 1rem; }
-  .side { position: fixed; inset: var(--top) 0 0; align-self: stretch; z-index: 15; height: auto; margin: 0; padding: 1.25rem 1.75rem 3rem; background: var(--bg); font-size: 1rem; }
+  .side { position: fixed; inset: var(--top) 0 0; align-self: stretch; z-index: 15; height: auto; max-height: none; overscroll-behavior: contain; margin: 0; padding: 1.25rem 1.75rem 3rem; background: var(--bg); font-size: 1rem; }
   .side[hidden] { display: none; }
   .side li a { padding-block: 0.5rem; }
   main { padding-top: 1.5rem; }
