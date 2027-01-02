@@ -53,6 +53,8 @@ pub enum TimerKind {
 pub enum Effect<Op> {
     Push { attempt: AttemptId, request: PushRequest<Op> },
     Pull { attempt: AttemptId, request: PullRequest },
+    /// Arm the timer for `kind`, replacing a pending one. Exception: leave a pending
+    /// `FallbackPoll` running, or repeated live reconnect failures keep postponing it.
     ScheduleRetry { kind: TimerKind, delay_ms: u64 },
     OpenLive { attempt: AttemptId },
     CloseLive,
