@@ -9122,11 +9122,11 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.deepEqual(seen, ["reord", "dupsame"]);
     }
 
-    // 45n. blood-boot-slots-pure.min.js stays 17,133 B raw with zero replay/dirty-sync code.
+    // 45n. blood-boot-slots-pure.min.js stays 17,098 B raw with zero replay/dirty-sync code.
     {
       const dir = dirname(fileURLToPath(import.meta.url));
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 17133, `expected slots-pure 17133 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 17098, `expected slots-pure 17098 B raw, got ${pureBuf.byteLength}`);
     }
   } finally {
     globalThis.fetch = origFetch;
@@ -11361,10 +11361,10 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       m.stop();
     }
 
-    // 49g. slots-pure stays exact 17,133 B raw and strips OP_ANIMATE glue.
+    // 49g. slots-pure stays exact 17,098 B raw and strips OP_ANIMATE glue.
     {
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 17133, `expected slots-pure 17133 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 17098, `expected slots-pure 17098 B raw, got ${pureBuf.byteLength}`);
       const pureCode = pureBuf.toString("utf8");
       for (const tok of ["setAnims", "enterDur", "exitBounce"]) {
         assert.equal(pureCode.includes(tok), false, `slots-pure must strip ${tok}`);
@@ -11613,4 +11613,317 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
   }
 }
 
-console.log("ok: test-v4.mjs (49/49 groups passed)");
+// 50. Runtime leaks/races & hot-path reuse: lazy chunk retry, same-patch lazy-net abort/close,
+//     dispatchDom scratch Writer reuse/reentrancy/cap, and per-event getBoundingClientRect reuse.
+{
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { dirname, join } = await import("node:path");
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const te = new TextEncoder();
+
+  function mkFrame(ops, count, strBytes = new Uint8Array(0), binBytes = new Uint8Array(0)) {
+    const out = new Uint8Array(24 + ops.length + strBytes.length + binBytes.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true);
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, strBytes.length, true);
+    out.set(ops, 24);
+    out.set(strBytes, 24 + ops.length);
+    out.set(binBytes, 24 + ops.length + strBytes.length);
+    return out;
+  }
+
+  function mkRoot() {
+    const listeners = new Map();
+    return {
+      tagName: "DIV",
+      nodeType: 1,
+      childNodes: [],
+      parentNode: null,
+      setAttribute() {},
+      removeAttribute() {},
+      addEventListener(name, fn) { listeners.set(name, fn); },
+      removeEventListener(name) { listeners.delete(name); },
+      emit(name, ev) { listeners.get(name)?.(ev); },
+    };
+  }
+
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  async function loadCoreWithHook(hookKey, file = "blood-core.js", ext = "js") {
+    const src = readFileSync(join(dir, file), "utf8")
+      .replaceAll(`import("./blood-motion.${ext}")`, `globalThis.${hookKey}("motion")`)
+      .replaceAll(`import("./blood-net.${ext}")`, `globalThis.${hookKey}("net")`)
+      .replaceAll(`import("./blood-host.${ext}")`, `globalThis.${hookKey}("host")`);
+    const url = `data:text/javascript;base64,${Buffer.from(src, "utf8").toString("base64")}`;
+    return import(url);
+  }
+
+  // 50a. Failed lazy chunk loads reset cached promise & loading flag, drop stale queued callbacks,
+  //      emit zero unhandled rejections, warn in dev only, and succeed on retry.
+  {
+    const hookKey = "__bwTestLazyImport50a";
+    const unhandled = [];
+    const onUnhandled = (e) => unhandled.push(e);
+    const origWarn = console.warn;
+    const warns = [];
+    console.warn = (...args) => warns.push(args);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const calls = { motion: 0, net: 0, host: 0 };
+      const log = [];
+      let fail = true;
+      const fakeMods = {
+        motion: {
+          createMotion: () => ({
+            setNeedFrame(on) { log.push(["motion", on]); },
+            clearAims() {},
+            drop() {},
+            stop() {},
+          }),
+        },
+        net: {
+          createNet: () => ({
+            setTimer(k, ms) { log.push(["net", k, ms]); },
+            cancelTimer(k) { log.push(["cancelTimer", k]); },
+            stopAll() {},
+            stopSubs() {},
+          }),
+        },
+        host: {
+          createHost: () => ({
+            exec(sub) { log.push(["host", sub]); },
+            stop() {},
+            stopSubs() {},
+          }),
+        },
+      };
+      globalThis[hookKey] = (name) => {
+        calls[name]++;
+        return fail ? Promise.reject(new Error(`boom:${name}`)) : Promise.resolve(fakeMods[name]);
+      };
+
+      const core = await loadCoreWithHook(hookKey);
+
+      // preloadFeatures rejects on failure and clears the cached promise so retry works.
+      await assert.rejects(() => core.preloadFeatures("motion,net,host"), /boom:/);
+      assert.deepEqual(calls, { motion: 1, net: 1, host: 1 });
+
+      // Mount an island that binds click on root (handle 0) and triggers all 3 lazy chunks.
+      const sb = te.encode("t1t2");
+      const mountPatch = mkFrame([
+        12, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, // SET_HANDLERS root click id=1
+        17, 1,                                              // NEED_FRAME true (motion)
+        22, 0, 2, 10, 0, 0, 0,                              // setTimer("t1", 10) (net)
+        47, 1, 0, 0,                                        // CMD_HOST sub=1 (host)
+      ], 4, sb);
+      const retryPatch = mkFrame([
+        17, 1,                                              // NEED_FRAME true (motion)
+        22, 2, 2, 20, 0, 0, 0,                              // setTimer("t2", 20) (net)
+        47, 3, 0, 0,                                        // CMD_HOST sub=3 (host)
+      ], 3, sb);
+
+      const root = mkRoot();
+      let nextEv = retryPatch;
+      const inst = core.mountIsland(root, {
+        wasmBytes: 0,
+        call(op) {
+          if (op === 3) return mountPatch;
+          if (op === 2) return nextEv;
+          return new Uint8Array(0);
+        },
+      }, 1, "lazy-retry");
+
+      await flush();
+      assert.deepEqual(calls, { motion: 2, net: 2, host: 2 });
+      assert.equal(log.length, 0, "failed attempt must not invoke callbacks");
+      assert.equal(warns.length, 3, "dev build warns once per failed lazy chunk");
+      assert.equal(unhandled.length, 0, "failed lazy chunk must not cause unhandledRejection");
+
+      // Retry succeeds and must NOT replay the dropped callbacks from the failed attempt (t1 / sub=1).
+      fail = false;
+      root.emit("click", { target: root });
+      await flush();
+      assert.deepEqual(calls, { motion: 3, net: 3, host: 3 });
+      assert.deepEqual(log, [["motion", true], ["net", "t2", 20], ["host", 3]]);
+      assert.equal(unhandled.length, 0);
+      inst.unmount();
+
+      // Prod bundle strips the warning string.
+      const prodCode = readFileSync(join(dir, "blood-boot-prod.min.js"), "utf8");
+      assert.equal(prodCode.includes("failed to load"), false, "prod bundle must strip lazy-load warn");
+    } finally {
+      delete globalThis[hookKey];
+      console.warn = origWarn;
+      process.off("unhandledRejection", onUnhandled);
+    }
+  }
+
+  // 50b. First lazy-net patch preserves same-patch abort/close/cancel ops;
+  //      standalone abort when net is unloaded does not trigger loading blood-net.
+  {
+    const hookKey = "__bwTestLazyImport50b";
+    try {
+      let loads = 0;
+      const events = [];
+      let resolveNet;
+      globalThis[hookKey] = (name) => {
+        assert.equal(name, "net");
+        loads++;
+        return new Promise((r) => { resolveNet = r; });
+      };
+      const core = await loadCoreWithHook(hookKey);
+
+      // Standalone CMD_ABORT (19) must not load blood-net.
+      const abortOnly = mkFrame([19, 9, 0, 0, 0, 0, 0, 0, 0], 1);
+      const i0 = core.mountIsland(mkRoot(), {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? abortOnly : new Uint8Array(0); },
+      }, 1, "net-noop");
+      await flush();
+      assert.equal(loads, 0, "standalone CMD_ABORT must not trigger lazy blood-net load");
+      i0.unmount();
+
+      // Same-patch FETCH+ABORT, openSse+closeSse, setTimer+cancelTimer while net is still unloaded.
+      const sb = te.encode("GET/a" + "s1/e" + "k1");
+      const samePatch = mkFrame([
+        18, 7, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 2, 0, 0, 0, 0, 0, 0, // CMD_FETCH 7 GET /a
+        19, 7, 0, 0, 0, 0, 0, 0, 0,                               // CMD_ABORT 7
+        20, 5, 2, 7, 2, 0, 0,                                     // openSse("s1", "/e", [])
+        21, 5, 2,                                                 // closeSse("s1")
+        22, 9, 2, 50, 0, 0, 0,                                    // setTimer("k1", 50)
+        23, 9, 2,                                                 // cancelTimer("k1")
+      ], 6, sb);
+      const i1 = core.mountIsland(mkRoot(), {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? samePatch : new Uint8Array(0); },
+      }, 2, "net-same-patch");
+      assert.equal(loads, 1);
+      resolveNet({
+        createNet: () => ({
+          runFetch(id) { events.push(["fetch", id]); },
+          abortFetch(id) { events.push(["abort", id]); },
+          openSse(k) { events.push(["openSse", k]); },
+          closeSse(k) { events.push(["closeSse", k]); },
+          setTimer(k) { events.push(["setTimer", k]); },
+          cancelTimer(k) { events.push(["cancelTimer", k]); },
+          stopAll() {},
+          stopSubs() {},
+        }),
+      });
+      await flush();
+      assert.deepEqual(events, [
+        ["fetch", 7n],
+        ["abort", 7n],
+        ["openSse", "s1"],
+        ["closeSse", "s1"],
+        ["setTimer", "k1"],
+        ["cancelTimer", "k1"],
+      ]);
+      i1.unmount();
+    } finally {
+      delete globalThis[hookKey];
+    }
+  }
+
+  // 50c. dispatchDom reuses per-island scratch Writer, stays safe on reentrancy,
+  //      and discards buffers grown past 64 KB.
+  {
+    const root = mkRoot();
+    const bindInput = mkFrame([
+      12, 0, 0, 0, 0, 1, 0, 12, 0, 5, 0, 0, 0, 0, 0, 0, 0, // SET_HANDLERS root input id=5
+    ], 1);
+    const bufs = [];
+    const caps = [];
+    let reenter = false;
+    let outerBefore = null;
+    let outerAfter = null;
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op, _id, inp) {
+        if (op === 3) return bindInput;
+        if (op === 2) {
+          bufs.push(inp.buffer);
+          caps.push(inp.buffer.byteLength);
+          if (reenter) {
+            reenter = false;
+            outerBefore = inp.slice();
+            root.emit("input", { target: Object.assign(root, { value: "inner-value" }) });
+            outerAfter = inp.slice();
+          }
+        }
+        return new Uint8Array(0);
+      },
+    }, 1, "scratch-writer");
+
+    root.value = "a";
+    root.emit("input", { target: root });
+    root.value = "b";
+    root.emit("input", { target: root });
+    assert.equal(bufs[0], bufs[1], "sequential DOM events reuse the same scratch Writer buffer");
+
+    // Reentrant dispatch must allocate a distinct buffer and not clobber the outer slice.
+    reenter = true;
+    root.value = "outer";
+    root.emit("input", { target: root });
+    assert.notEqual(bufs[2], bufs[3], "reentrant dispatchDom allocates a fresh Writer");
+    assert.deepEqual(outerAfter, outerBefore, "reentrant dispatchDom must not clobber outer payload");
+
+    // Huge input (> 64 KB) must not be retained for subsequent small events.
+    root.value = "x".repeat(70_000);
+    root.emit("input", { target: root });
+    assert.ok(caps[4] > 65536, "huge input grows Writer past 64 KB");
+    root.value = "tiny";
+    root.emit("input", { target: root });
+    assert.notEqual(bufs[4], bufs[5], "oversized Writer buffer is discarded");
+    assert.ok(caps[5] <= 65536, `expected fresh small buffer, got ${caps[5]}`);
+    inst.unmount();
+  }
+
+  // 50d. fireOn calls getBoundingClientRect() once per element+event across multiple matching
+  //      pointer bindings, and refreshes on the next event.
+  {
+    const root = mkRoot();
+    let rectCalls = 0;
+    let curLeft = 10;
+    root.getBoundingClientRect = () => {
+      rectCalls++;
+      return { left: curLeft, top: 20, width: 100, height: 50 };
+    };
+    const bindTwo = mkFrame([
+      12, 0, 0, 0, 0, 2, 0,
+      3, 0, 11, 0, 0, 0, 0, 0, 0, 0, // pointermove id=11
+      3, 0, 12, 0, 0, 0, 0, 0, 0, 0, // pointermove id=12
+    ], 1);
+    const localXs = [];
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op, _id, inp) {
+        if (op === 3) return bindTwo;
+        if (op === 2) {
+          // Header: 18 B; payload: button(1) cx(4) cy(4) pk(1) buttons(2) pid(4) mods(1) -> localX at 18+17=35
+          const dv = new DataView(inp.buffer, inp.byteOffset, inp.byteLength);
+          localXs.push(dv.getFloat32(35, true));
+        }
+        return new Uint8Array(0);
+      },
+    }, 1, "rect-memo");
+
+    root.emit("pointermove", { target: root, clientX: 25, clientY: 30, pointerType: "mouse" });
+    assert.equal(rectCalls, 1, "two pointermove bindings on the same element share one getBoundingClientRect()");
+    assert.deepEqual(localXs, [15, 15]);
+
+    curLeft = 40;
+    root.emit("pointermove", { target: root, clientX: 50, clientY: 30, pointerType: "mouse" });
+    assert.equal(rectCalls, 2, "next event reads a fresh getBoundingClientRect()");
+    assert.deepEqual(localXs, [15, 15, 10, 10]);
+    inst.unmount();
+  }
+}
+
+console.log("ok: test-v4.mjs (50/50 groups passed)");

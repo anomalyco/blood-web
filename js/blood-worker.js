@@ -663,7 +663,9 @@ function streamBody(ex, handle, first, env, ctx, bodyText, runtime) {
   let action = first;
   let open = true;
   let wake = null;
+  let timer = null;
   const close = () => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
     if (!open) return;
     open = false;
     closeHandle(ex, handle);
@@ -677,9 +679,16 @@ function streamBody(ex, handle, first, env, ctx, bodyText, runtime) {
     async pull(ctl) {
       try {
         // An empty chunk enqueues nothing, and the stream only pulls again after an enqueue.
-        for (;;) {
-          await new Promise((resolve) => { wake = resolve; setTimeout(resolve, action.delayMs); });
+        for (let spin = 0;; spin++) {
           if (!open) return;
+          // Yield a cancellable task on repeated zero-delay empty chunks so cancel/I/O cannot starve.
+          if (action.delayMs > 0 || spin > 0) {
+            await new Promise((resolve) => {
+              wake = resolve;
+              timer = setTimeout(() => { timer = null; wake = null; resolve(); }, action.delayMs);
+            });
+            if (!open) return;
+          }
           action = await settle(ex, handle, callResume(ex, handle, action.reqId, 200, none), env, ctx, bodyText, runtime);
           if (!open) return;
           if (action.kind !== "STREAM" && action.kind !== "REPLY") {
@@ -702,7 +711,9 @@ function streamBody(ex, handle, first, env, ctx, bodyText, runtime) {
     },
     cancel() {
       close();
-      wake?.();
+      const w = wake;
+      wake = null;
+      w?.();
     },
   }, { highWaterMark: 0 });
 }

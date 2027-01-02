@@ -456,6 +456,100 @@ async function runSuite(modPath) {
       WebAssembly.instantiate = origInst;
     }
   }
+  // 6. v1 STREAM timer lifecycle: cancel() clears pending setTimeout and closes handle;
+  //    delayMs === 0 skips setTimeout; delayMs > 0 delivers delayed chunks cleanly.
+  {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const origInst = WebAssembly.instantiate;
+    try {
+      // 6a. Canceling a delayed STREAM clears its timer and closes the WASM handle.
+      {
+        const scheduled = [];
+        const cleared = [];
+        let closed = 0;
+        let resumes = 0;
+        let nextId = 1000;
+        globalThis.setTimeout = (fn, ms) => {
+          const id = ++nextId;
+          scheduled.push({ id, ms, fn });
+          return id;
+        };
+        globalThis.clearTimeout = (id) => { cleared.push(id); };
+        WebAssembly.instantiate = async () => {
+          const ex = makeStubExports(() => {
+            resumes++;
+            return "STREAM 1 200 60000\n\nfirst";
+          });
+          ex.bw_http_close = () => { closed++; };
+          return { exports: ex };
+        };
+        const worker = createWorker(EMPTY_MOD);
+        const res = await worker.fetch(new Request("https://example.test/sse"), {}, {});
+        const reader = res.body.getReader();
+        const c1 = await reader.read();
+        assert.equal(td.decode(c1.value), "first");
+        const pendingRead = reader.read();
+        await Promise.resolve();
+        assert.equal(scheduled.length, 1, "pull() should schedule one delay timer");
+        assert.equal(scheduled[0].ms, 60000);
+        await reader.cancel();
+        const c2 = await pendingRead;
+        assert.equal(c2.done, true);
+        assert.deepEqual(cleared, [scheduled[0].id], "cancel() must clear the pending setTimeout");
+        assert.equal(closed, 1, "cancel() must close the WASM handle");
+        assert.equal(resumes, 1, "canceled stream must not resume WASM");
+      }
+
+      // 6b. delayMs === 0 resolves without scheduling setTimeout.
+      {
+        let timerCalls = 0;
+        let closed = 0;
+        let step = 0;
+        globalThis.setTimeout = (...args) => { timerCalls++; return origSetTimeout(...args); };
+        globalThis.clearTimeout = origClearTimeout;
+        WebAssembly.instantiate = async () => {
+          const ex = makeStubExports(() => {
+            step++;
+            if (step === 1) return "STREAM 1 200 0\n\na";
+            if (step === 2) return "STREAM 2 200 0\n\nb";
+            return "REPLY 200\n\nc";
+          });
+          ex.bw_http_close = () => { closed++; };
+          return { exports: ex };
+        };
+        const worker = createWorker(EMPTY_MOD);
+        const res = await worker.fetch(new Request("https://example.test/fast"), {}, {});
+        assert.equal(await res.text(), "abc");
+        assert.equal(timerCalls, 0, "delayMs === 0 must not call setTimeout");
+        assert.equal(closed, 1);
+      }
+
+      // 6c. delayMs > 0 firing normally delivers the next chunk and closes on REPLY.
+      {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        let closed = 0;
+        let step = 0;
+        WebAssembly.instantiate = async () => {
+          const ex = makeStubExports(() => {
+            step++;
+            return step === 1 ? "STREAM 1 200 5\n\nhello " : "REPLY 200\n\nworld";
+          });
+          ex.bw_http_close = () => { closed++; };
+          return { exports: ex };
+        };
+        const worker = createWorker(EMPTY_MOD);
+        const res = await worker.fetch(new Request("https://example.test/delayed"), {}, {});
+        assert.equal(await res.text(), "hello world");
+        assert.equal(closed, 1);
+      }
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      WebAssembly.instantiate = origInst;
+    }
+  }
 }
 
 // --- BWW2 v2 test helpers (independent encoder/decoder matching pkg/web/worker_v2_codec.blood) ---
@@ -1987,4 +2081,4 @@ await runSuite("./blood-worker.js");
 await runSuite("./blood-worker.min.js");
 await runV2Suite("./blood-worker.js");
 await runV2Suite("./blood-worker.min.js");
-console.log("ok: test-worker.mjs (15/15 groups passed on .js and .min.js: 5 v1 + 10 v2)");
+console.log("ok: test-worker.mjs (16/16 groups passed on .js and .min.js: 6 v1 + 10 v2)");
