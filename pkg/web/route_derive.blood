@@ -321,22 +321,25 @@ priv fn build_parse_stmt(
     target: std.meta.Def,
     opt_def: std.meta.Def,
     param_tr: std.meta.Def,
+    segs_len_fn: std.meta.Def,
     seg_eq_fn: std.meta.Def,
     seg_raw_fn: std.meta.Def,
     v: std.meta.Variant,
     pv: ParsedVariant,
 ) -> std.meta.Expr {
-    let n_loc = std.meta.local(mut b, "bw_n")
+    let s_len = std.meta.local(mut b, "bw_s")
+    let n_loc = std.meta.fn_call(mut b, segs_len_fn, [std.meta.read_arg(s_len)])
     let len_lit = std.meta.u64_lit(mut b, pv.segs.len())
     let cond = std.meta.bin(mut b, std.meta.BinOp.Eq, n_loc, len_lit)
     for si in 0..pv.segs.len() {
         if pv.segs[si] is .Lit(text) {
+            let s_e = std.meta.local(mut b, "bw_s")
             let path_e = std.meta.param(mut b, 0u32)
             let idx_e = std.meta.u64_lit(mut b, si)
             let lit_e = std.meta.str_lit(mut b, text)
             let eq_e = std.meta.fn_call(
                 mut b, seg_eq_fn,
-                [std.meta.read_arg(path_e), std.meta.read_arg(idx_e), std.meta.read_arg(lit_e)],
+                [std.meta.read_arg(s_e), std.meta.read_arg(path_e), std.meta.read_arg(idx_e), std.meta.read_arg(lit_e)],
             )
             cond = std.meta.bin(mut b, std.meta.BinOp.And, cond, eq_e)
         }
@@ -362,11 +365,12 @@ priv fn build_parse_stmt(
     for k in 0..pv.params.len() {
         let (si, fi) = pv.params[pv.params.len() - 1u64 - k]
         let f = v.fields[fi]
+        let s_e = std.meta.local(mut b, "bw_s")
         let path_e = std.meta.param(mut b, 0u32)
         let idx_e = std.meta.u64_lit(mut b, si)
         let raw_e = std.meta.fn_call(
             mut b, seg_raw_fn,
-            [std.meta.read_arg(path_e), std.meta.read_arg(idx_e)],
+            [std.meta.read_arg(s_e), std.meta.read_arg(path_e), std.meta.read_arg(idx_e)],
         )
         let parsed_e = std.meta.trait_call_typed(
             mut b, param_tr, "parse_param", [f.ty], [std.meta.read_arg(raw_e)],
@@ -457,9 +461,10 @@ priv fn route_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     }
 
     let param_tr = std.meta.declared_use(s, "web.RouteParam")?
-    let seg_count_fn = std.meta.declared_use(s, "web.route_seg_count")?
-    let seg_eq_fn = std.meta.declared_use(s, "web.route_seg_eq")?
-    let seg_raw_fn = std.meta.declared_use(s, "web.route_seg_raw")?
+    let scan_fn = std.meta.declared_use(s, "web.route_scan")?
+    let segs_len_fn = std.meta.declared_use(s, "web.route_segs_len")?
+    let seg_eq_fn = std.meta.declared_use(s, "web.route_segs_eq")?
+    let seg_raw_fn = std.meta.declared_use(s, "web.route_segs_raw")?
     let concat_fn = std.meta.declared_use(s, "std.text.concat")?
     let opt_def = std.meta.declared_use(s, "std.Option")?
 
@@ -480,15 +485,15 @@ priv fn route_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         for i in 0..order.len() {
             let idx = order[i]
             stmts.push(build_parse_stmt(
-                mut b, target, opt_def, param_tr, seg_eq_fn, seg_raw_fn,
+                mut b, target, opt_def, param_tr, segs_len_fn, seg_eq_fn, seg_raw_fn,
                 variants[parsed[idx].variant_idx], parsed[idx],
             ))
         }
         let none_tail = opt_none(mut b, opt_def)
         let checks = std.meta.block_tail(mut b, stmts, none_tail)
         let path_e = std.meta.param(mut b, 0u32)
-        let cnt_e = std.meta.fn_call(mut b, seg_count_fn, [std.meta.read_arg(path_e)])
-        let sp = opt_some_pat(mut b, opt_def, "bw_n")
+        let cnt_e = std.meta.fn_call(mut b, scan_fn, [std.meta.read_arg(path_e)])
+        let sp = opt_some_pat(mut b, opt_def, "bw_s")
         let wp = std.meta.wild_pat(mut b)
         let none_arm = opt_none(mut b, opt_def)
         std.meta.match_expr(mut b, cnt_e, [

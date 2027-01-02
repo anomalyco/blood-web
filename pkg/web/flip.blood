@@ -44,16 +44,19 @@ priv fn push_flip_pre(mut ops: OpBuffer, mut pre: std.bytes.Bytes, parent: u32, 
     pre = std.mem.replace(mut ops.body, move saved)
 }
 
-/// Splices hoisted `OP_FLIP` bytes into `ops.body` at `body_start`.
+/// Splices hoisted `OP_FLIP` bytes into `ops.body` at `body_start` in place,
+/// reusing `ops.body`'s backing capacity across frames.
 priv fn splice_flip_pre(mut ops: OpBuffer, move pre: std.bytes.Bytes, body_start: u64) {
-    if pre.is_empty() { return }
-    let saved = std.mem.replace(mut ops.body, std.bytes.Bytes.new())
-    let sv = saved.view_of()
-    let merged = std.bytes.Bytes.with_capacity(sv.len() + pre.len())
-    if body_start > 0u64 { merged.push_bytes(sv[0u64..body_start]) }
-    merged.push_bytes(pre.view_of())
-    if body_start < sv.len() { merged.push_bytes(sv[body_start..sv.len()]) }
-    ops.body = move merged
+    let plen = pre.len()
+    if plen == 0u64 { return }
+    let old_len = ops.body.len()
+    if body_start >= old_len {
+        ops.body.push_bytes(pre.view_of())
+        return
+    }
+    ops.body.resize(old_len + plen, 0u8)
+    ops.body.copy_within(body_start + plen, body_start, old_len - body_start)
+    ops.body.copy_from_slice(body_start, pre.view_of(), 0u64, plen)
 }
 
 /// Smoothly animates direct element children of the currently open element
