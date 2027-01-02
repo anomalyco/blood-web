@@ -200,3 +200,145 @@ test "Reconciler drops oversized buffers within two commits after clearing a lar
     assert rec.current.nodes.cap() <= SPARE_NODE_CAP
     assert rec.spare.nodes.cap() <= SPARE_NODE_CAP
 }
+
+test "prefixed_id and prefixed_id2 match Id.child bit-for-bit" {
+    let scopes: [Id; 3] = [Id.root(), Id.root().child("panel"), Id.root().child("a").child("b")]
+    let prefixes: [str; 5] = ["local:", "spring:", "follow:", "show:", "pres:"]
+    let keys: [str; 4] = ["", "x", "row-42", "café—1"]
+    for si in 0..scopes.len() {
+        let sc = scopes[si]
+        for pi in 0..prefixes.len() {
+            let p = prefixes[pi]
+            for ki in 0..keys.len() {
+                let k = keys[ki]
+                assert prefixed_id(sc, p, k).raw() == sc.child("${p}${k}").raw()
+                assert prefixed_id2(sc, p, k, "item-9").raw() == sc.child("${p}${k}:item-9").raw()
+                assert prefixed_id2(sc, p, k, "").raw() == sc.child("${p}${k}:").raw()
+            }
+        }
+    }
+}
+
+priv fn build_attr_div(pairs: [(str, str)]) -> Tree {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.el("div") { v =>
+        for i in 0..pairs.len() {
+            let (k, val) = pairs[i]
+            v.attr(k, val)
+        }
+    }
+    let View { core, routed: _ } = v
+    core.tree
+}
+
+test "multi-attr diff handles same-order fast path and reordered/renamed/removed/added fallback" {
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+    Reconciler.commit(mut rec, build_attr_div([("class", "a"), ("role", "row"), ("title", "t1")]), mut ops)
+
+    // Same order, unchanged -> 0 ops.
+    Reconciler.commit(mut rec, build_attr_div([("class", "a"), ("role", "row"), ("title", "t1")]), mut ops)
+    assert ops.count == 0u32
+
+    // Same order, single value changed -> 1 OP_SET_ATTR.
+    Reconciler.commit(mut rec, build_attr_div([("class", "a"), ("role", "row"), ("title", "t2")]), mut ops)
+    assert ops.count == 1u32
+    assert ops.body.byte(0u64) == web.internal.OP_SET_ATTR
+
+    // Reordered with identical values -> 0 ops.
+    Reconciler.commit(mut rec, build_attr_div([("title", "t2"), ("class", "a"), ("role", "row")]), mut ops)
+    assert ops.count == 0u32
+
+    // Renamed attr (same count) -> OP_DEL_ATTR + OP_SET_ATTR (no duplicate emit for unchanged prefix).
+    Reconciler.commit(mut rec, build_attr_div([("title", "t2"), ("class", "a"), ("data-x", "1")]), mut ops)
+    assert ops.count == 2u32
+    assert ops.body.byte(0u64) == web.internal.OP_DEL_ATTR
+
+    // Removed attr -> 1 OP_DEL_ATTR.
+    Reconciler.commit(mut rec, build_attr_div([("title", "t2"), ("class", "a")]), mut ops)
+    assert ops.count == 1u32
+    assert ops.body.byte(0u64) == web.internal.OP_DEL_ATTR
+
+    // Added attr -> 1 OP_SET_ATTR.
+    Reconciler.commit(mut rec, build_attr_div([("title", "t2"), ("class", "a"), ("data-y", "2")]), mut ops)
+    assert ops.count == 1u32
+    assert ops.body.byte(0u64) == web.internal.OP_SET_ATTR
+}
+
+test "MemoStore.put preserves handler_owner on identical handlers and reindexes on change" {
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+    let scope = Id.from_bits(wire_mix(Id.root().raw(), 7u64))
+    let hid_a = wire_mix(wire_mix(scope.child("a").raw(), 0u64), EV_CLICK.to_u64())
+    let hid_b = wire_mix(wire_mix(scope.child("b").raw(), 0u64), EV_CLICK.to_u64())
+    let hid_c = wire_mix(wire_mix(scope.child("c").raw(), 0u64), EV_CLICK.to_u64())
+
+    // Initial render: handlers [a, b].
+    let v1 = view_from_core<u64>(ViewCore.new_render_with(Store.new(), Tree.new(), MemoStore.new(), false))
+    v1.div { v =>
+        v.memo(7u64, 1u64) { v =>
+            v.div { v => v.button("a", "A1", 1u64); v.button("b", "B1", 2u64) }
+        }
+    }
+    let View { core: c1, routed: _ } = v1
+    let ViewCore { tree: t1, memo_subs: s1, .. } = c1
+    Reconciler.commit_with_memos(mut rec, move t1, move s1, mut ops)
+    assert MemoStore.owner_of(rec.memos, hid_a) == 7u64
+    assert MemoStore.owner_of(rec.memos, hid_b) == 7u64
+    assert rec.memos.handler_owner.len() == 2u64
+
+    // Rev bump with identical handlers [a, b] -> still owned by 7 and routes cleanly.
+    let m2 = std.mem.replace(mut rec.memos, MemoStore.new())
+    let v2 = view_from_core<u64>(ViewCore.new_render_with(Store.new(), Reconciler.take_spare(mut rec), move m2, true))
+    v2.div { v =>
+        v.memo(7u64, 2u64) { v =>
+            v.div { v => v.button("a", "A2", 11u64); v.button("b", "B2", 22u64) }
+        }
+    }
+    let View { core: c2, routed: _ } = v2
+    let ViewCore { tree: t2, memos: rm2, memo_subs: s2, .. } = c2
+    rec.memos = move rm2
+    Reconciler.commit_with_memos(mut rec, move t2, move s2, mut ops)
+    assert MemoStore.owner_of(rec.memos, hid_a) == 7u64
+    assert MemoStore.owner_of(rec.memos, hid_b) == 7u64
+    assert rec.memos.handler_owner.len() == 2u64
+
+    let mr1 = std.mem.replace(mut rec.memos, MemoStore.new())
+    let vr1 = view_from_core<u64>(ViewCore.new_route_with(Store.new(), move mr1, .Dom { handler_id: hid_b, ev_code: EV_CLICK }, []))
+    vr1.div { v =>
+        v.memo(7u64, 2u64) { v =>
+            v.div { v => v.button("a", "A2", 11u64); v.button("b", "B2", 22u64) }
+        }
+    }
+    assert vr1.routed == [22u64]
+    let View { core: cr1, routed: _ } = vr1
+    rec.memos = cr1.memos
+
+    // Rev bump replacing b with c -> b unindexed, c indexed and routed.
+    let m3 = std.mem.replace(mut rec.memos, MemoStore.new())
+    let v3 = view_from_core<u64>(ViewCore.new_render_with(Store.new(), Reconciler.take_spare(mut rec), move m3, true))
+    v3.div { v =>
+        v.memo(7u64, 3u64) { v =>
+            v.div { v => v.button("a", "A3", 11u64); v.button("c", "C3", 33u64) }
+        }
+    }
+    let View { core: c3, routed: _ } = v3
+    let ViewCore { tree: t3, memos: rm3, memo_subs: s3, .. } = c3
+    rec.memos = move rm3
+    Reconciler.commit_with_memos(mut rec, move t3, move s3, mut ops)
+    assert MemoStore.owner_of(rec.memos, hid_a) == 7u64
+    assert MemoStore.owner_of(rec.memos, hid_b) == 0u64
+    assert MemoStore.owner_of(rec.memos, hid_c) == 7u64
+    assert rec.memos.handler_owner.len() == 2u64
+
+    let mr2 = std.mem.replace(mut rec.memos, MemoStore.new())
+    let vr2 = view_from_core<u64>(ViewCore.new_route_with(Store.new(), move mr2, .Dom { handler_id: hid_c, ev_code: EV_CLICK }, []))
+    vr2.div { v =>
+        v.memo(7u64, 3u64) { v =>
+            v.div { v => v.button("a", "A3", 11u64); v.button("c", "C3", 33u64) }
+        }
+    }
+    assert vr2.routed == [33u64]
+    let View { core: cr2, routed: _ } = vr2
+    rec.memos = cr2.memos
+}

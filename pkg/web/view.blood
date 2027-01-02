@@ -269,10 +269,23 @@ pub fn View.tap<M>(mut v: View<M>, move t: Tap) {
     }
 }
 
+/// Matches `scope.child("${prefix}${key}")` bit-for-bit without allocating a concatenated string.
+priv fn prefixed_id(scope: Id, prefix: str, key: str) -> Id {
+    let h = wire_hash(wire_hash(wire_mix(scope.raw(), 0x2fu64), prefix), key)
+    Id.from_bits(if h == 0u64 { 1u64 } else { h })
+}
+
+/// Matches `scope.child("${prefix}${a}:${b}")` bit-for-bit without allocating.
+priv fn prefixed_id2(scope: Id, prefix: str, a: str, b: str) -> Id {
+    let h0 = wire_hash(wire_mix(scope.raw(), 0x2fu64), prefix)
+    let h = wire_hash(wire_hash(wire_hash(h0, a), ":"), b)
+    Id.from_bits(if h == 0u64 { 1u64 } else { h })
+}
+
 // ── Local widget state ───────────────────────────────────────────────────────
 
 pub fn View.local<M, T: Wire>(mut v: View<M>, key: str, move initial: T) -> Local<T> {
-    let id = ViewCore.scope_id(v.core).child("local:${key}")
+    let id = prefixed_id(ViewCore.scope_id(v.core), "local:", key)
     let schema = Wire.schema<T>()
     if Store.get_local_bytes(mut v.core.store, id.raw(), schema) is .Some(bytes) {
         if (try { decode_raw<T>(bytes)? }) is .Ok(val) {
@@ -347,7 +360,7 @@ pub fn View.on_hover<M>(mut v: View<M>, move enter: M, move leave: M) {
 pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOptions = MoveOptions {}) -> Num {
     if ViewCore.is_ssr(v.core) { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION; return Num.of(to) }
     if ViewCore.is_route(v.core) { return Num.of(to) }
-    let id = ViewCore.scope_id(v.core).child("spring:${key}").raw()
+    let id = prefixed_id(ViewCore.scope_id(v.core), "spring:", key).raw()
     let delay_s: f32 = if o.delay.ns <= 0i64 { 0.0 } else { (o.delay.ns.to_f64() / 1_000_000_000.0).to_f32() }
     let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
     Store.touch_spring(mut v.core.store, id, to, sp, o.lane, o.from, delay_s: delay_s)
@@ -357,7 +370,7 @@ pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOptions = MoveOp
 pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveOptions {}) -> Num {
     if ViewCore.is_ssr(v.core) { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION; return Num.of(0.0) }
     if ViewCore.is_route(v.core) { return Num.of(0.0) }
-    let id = ViewCore.scope_id(v.core).child("follow:${key}").raw()
+    let id = prefixed_id(ViewCore.scope_id(v.core), "follow:", key).raw()
     Store.touch_spring(mut v.core.store, id, 0.0, o.token.enter, o.lane, o.from, is_follow: true)
     Store.set_follow_token(mut v.core.store, id, o.token)
     v.core.aims.push(AimReq {
@@ -425,15 +438,15 @@ priv fn prop_rest_value(p: Prop) -> f32 {
 
 priv fn animate_flag(mut c: ViewCore, id_raw: u64) -> Local<bool> {
     let id = Id.from_bits(id_raw)
+    // Route mode only needs `id` for `on_local`, which loads the stored value only on match.
+    if ViewCore.is_route(c) { return Local { id, value: false } }
     let schema = Wire.schema<bool>()
     if Store.get_local_bytes(mut c.store, id_raw, schema) is .Some(bytes) {
-        if (try { decode_raw<bool>(bytes)? }) is .Ok(val) {
-            return Local { id, value: val }
+        if !bytes.is_empty() && bytes[0u64] <= 1u8 {
+            return Local { id, value: bytes[0u64] == 1u8 }
         }
     }
-    if !ViewCore.is_route(c) {
-        Store.set_local_bytes(mut c.store, id_raw, schema, encode_raw<bool>(false))
-    }
+    Store.set_local_bytes(mut c.store, id_raw, schema, encode_raw<bool>(false))
     Local { id, value: false }
 }
 
@@ -451,10 +464,10 @@ pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptio
     }
     // Advance the scope ordinal in both Render and Route passes so handler IDs stay aligned.
     let slot = ViewCore.next_handler_id(mut v.core, 0u8)
+    if (o.when is .Always) && ViewCore.is_route(v.core) { return }
     let raw = wire_mix(wire_hash(slot, "anim"), prop_key_tag(prop))
     let sid = if raw == 0u64 { 1u64 } else { raw }
     if o.when is .Always {
-        if ViewCore.is_route(v.core) { return }
         let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
         Store.touch_spring(mut v.core.store, sid, to, sp, o.lane, o.from)
         v.bind(move prop, Num.spring(sid))
@@ -500,7 +513,7 @@ pub fn View.show<M>(
         return
     }
     let target: f32 = if on { 1.0 } else { 0.0 }
-    let sid = ViewCore.scope_id(v.core).child("show:${key}").raw()
+    let sid = prefixed_id(ViewCore.scope_id(v.core), "show:", key).raw()
     let animate_in = v.core.store.hydrated || o.appear
     if !ViewCore.is_route(v.core) {
         let start: f32 = if on && animate_in { 0.0 } else { target }
@@ -529,14 +542,10 @@ pub fn View.presence<M, T: Wire + Storable>(
     o: PresenceOptions = PresenceOptions {},
     body: (move T, move Presence, mut View<M>) -> (),
 ) {
-    if ViewCore.is_ssr(v.core) { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION }
-    let list_id = ViewCore.scope_id(v.core).child("pres:${key}").raw()
-    let schema = Wire.schema<T>()
-    let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
     let is_ssr = ViewCore.is_ssr(v.core)
     let is_route = ViewCore.is_route(v.core)
-    let animate_in = (v.core.store.hydrated || o.appear) && !is_ssr
-    let stagger_s: f32 = if o.stagger.ns <= 0i64 { 0.0 } else { (o.stagger.ns.to_f64() / 1_000_000_000.0).to_f32() }
+    if is_ssr { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION }
+    let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
 
     if is_ssr || is_route {
         if is_route && !v.routed.is_empty() { return }
@@ -554,6 +563,11 @@ pub fn View.presence<M, T: Wire + Storable>(
         }
         return
     }
+
+    let list_id = prefixed_id(ViewCore.scope_id(v.core), "pres:", key).raw()
+    let schema = Wire.schema<T>()
+    let animate_in = v.core.store.hydrated || o.appear
+    let stagger_s: f32 = if o.stagger.ns <= 0i64 { 0.0 } else { (o.stagger.ns.to_f64() / 1_000_000_000.0).to_f32() }
 
     // Reconcile incoming live items with previously tracked (possibly exiting) items.
     let prev_items: Vec<PresenceItem> = []
@@ -640,7 +654,7 @@ pub fn View.presence<M, T: Wire + Storable>(
     let enter_rank: u64 = 0u64
     for i in 0..ordered.len() {
         let it = ordered[i]
-        let sid = ViewCore.scope_id(v.core).child("pres:${key}:${it.key}").raw()
+        let sid = prefixed_id2(ViewCore.scope_id(v.core), "pres:", key, it.key).raw()
         let target: f32 = if it.alive { 1.0 } else { 0.0 }
         let sp = if it.alive { o.token.enter } else { o.token.exit }
         let was_present = Store.spring_value(v.core.store, Num.spring(sid)) is .Some(_)
