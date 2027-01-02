@@ -2,6 +2,7 @@
 namespace web.docs
 
 /// URLs and hooks the build knows and the kit does not.
+@derive(Copy)
 pub struct Chrome {
     /// Drawn at the end of `<body>`, after the content (the search island).
     pub tail: fn(Site, mut web.View<()>) -> ()
