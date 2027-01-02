@@ -101,7 +101,7 @@ Keep the value in `State`, call `step` in `on` and `draw` in `draw`, with the sa
 
 ```blood api=pkg/web/subs.blood#Subs.response,Subs.events,Subs.after,Subs.every,Subs.shortcut,Subs.online,Subs.visible,Subs.scope
 ```
-```blood api=pkg/web/types.blood#ShortcutOptions
+```blood api=pkg/web/events.blood#ShortcutOptions
 ```
 ```blood api=pkg/web/browser_subs.blood#Subs.storage,Subs.clipboard,Subs.media,Subs.intersect,Subs.broadcast
 ```

@@ -307,6 +307,7 @@ pub fn Arena.set_next_node_id<Msg>(mut a: Arena<Msg>, next: u32) {
 
 /// Allocates an event slot and stores `(msg, kind)` without emitting `OP_BIND_EVENT`
 /// (for use with `Binding` and `Template.spawn`).
+@inline(never)
 pub fn Arena.alloc_slot<Msg>(mut a: Arena<Msg>, kind: u8, move msg: Msg) -> u32 {
     let fresh = a.slots.len().to_u32()
     let slot = a.free_slots.pop() ?? fresh
@@ -362,14 +363,12 @@ pub fn Arena.drain_pending<Msg>(mut a: Arena<Msg>) {
 
 /// Clears all DOM IDs, defined-template tracking, event bindings, and pending ops for a fresh mount.
 pub fn Arena.reset<Msg>(mut a: Arena<Msg>) {
-    a.epoch += 1u32
-    a.ops.clear(a.epoch)
+    a.begin()
     a.next_node_id = 1u32
     a.defined_tpls.clear()
     a.slots.clear()
     a.free_slots.clear()
     a.pending_free.clear()
-    a.adopting = false
 }
 
 /// Minimal `std.Storable` host wrapper for VDOM-free freestanding `wasm32` islands and SPAs.
