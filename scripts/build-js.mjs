@@ -70,6 +70,16 @@ async function buildOne(entry, outfile, keepLazy = false, flags = undefined, boo
     throw new Error(`build-js failed for ${entry}`);
   }
   let code = await res.outputs[0].text();
+  if (flags) {
+    // Bun keeps empty `case N:break;` labels for flag-disabled BWOP opcodes because of `default: throw`.
+    // Guard that FULL has zero empty cases, then drop them in slim builds so disabled opcodes throw cleanly.
+    const emptyCaseRe = /(?:case \d+:)+break;/g;
+    if (flags.BW_DEV && flags.BW_VDOM && flags.BW_EXT) {
+      if (emptyCaseRe.test(code)) throw new Error(`${outfile}: unexpected empty switch case in FULL build`);
+    } else {
+      code = code.replace(emptyCaseRe, "");
+    }
+  }
   if (keepLazy && (!code.includes("./blood-motion.min.js") || !code.includes("./blood-net.min.js") || !code.includes("./blood-host.min.js"))) {
     throw new Error(`${outfile}: expected external lazy imports for blood-motion.min.js, blood-net.min.js, and blood-host.min.js`);
   }
@@ -96,9 +106,9 @@ await buildOne("js/blood-motion.js", "js/blood-motion.min.js");
 await buildOne("js/blood-net.js", "js/blood-net.min.js");
 await buildOne("js/blood-host.js", "js/blood-host.min.js");
 await buildOne("js/blood-core.js", "js/blood-core.min.js", true, FULL);
-await buildOne("js/blood-boot.js", "js/blood-boot.min.js", true, FULL, { BW_REPLAY: true });
-await buildOne("js/blood-boot.js", "js/blood-boot-prod.min.js", true, PROD, { BW_REPLAY: true });
-await buildOne("js/blood-boot.js", "js/blood-boot-slots-pure.min.js", false, SLOTS_PURE, { BW_REPLAY: false });
+await buildOne("js/blood-boot.js", "js/blood-boot.min.js", true, FULL, { BW_DEV: true, BW_EXT: true, BW_REPLAY: true });
+await buildOne("js/blood-boot.js", "js/blood-boot-prod.min.js", true, PROD, { BW_DEV: false, BW_EXT: true, BW_REPLAY: true });
+await buildOne("js/blood-boot.js", "js/blood-boot-slots-pure.min.js", false, SLOTS_PURE, { BW_DEV: false, BW_EXT: false, BW_REPLAY: false });
 
 if (all) {
   for (const name of ["worker", "canvas2d", "gpu", "audio", "worklet"]) {

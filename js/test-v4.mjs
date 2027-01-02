@@ -1699,7 +1699,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
   const prodCode = readFileSync(join(dir, "blood-boot-prod.min.js"), "utf8");
   const pureCode = readFileSync(join(dir, "blood-boot-slots-pure.min.js"), "utf8");
 
-  for (const tok of ["integer_overflow", "bw:trace", "hmr-swap"]) {
+  for (const tok of ["integer_overflow", "bw:trace", "hmr-swap", "data-bw-dev", "no-store", "restoreMeta", "case 28:"]) {
     assert.equal(prodCode.includes(tok), false, `prod bundle must strip ${tok}`);
     assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
   }
@@ -1711,6 +1711,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     "blood-motion", "blood-net", "canvas2d", "sendFetch", "createMotion", "createNet",
     "__bwReplayed", "__bwRestoredFocus", "data-bw-key", "defaultValue", "defaultChecked", "defaultSelected",
     "setSelectionRange", "preventScroll", "input,textarea,select",
+    "data-bw-feat", "pointerdown", "pointerover", "relatedTarget", "postCmds", "case 1:",
   ]) {
     assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
   }
@@ -2964,6 +2965,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
     frame.set(sb, 24 + ops.length);
 
     const seen = [];
+    const seenMods = [];
     const root = {
       childNodes: [],
       listeners: new Map(),
@@ -2982,16 +2984,24 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland, preloadFeatures } 
           const plen = dv.getUint32(14, true);
           assert.equal(plen, 33);
           seen.push(inp[18 + 9]);
+          seenMods.push(inp[18 + 16]);
         }
         return new Uint8Array(0);
       },
     }, 1, "ptr");
     const pad = root.childNodes[0];
+    const child = { nodeType: 1, tagName: "SPAN", parentNode: pad, childNodes: [] };
     const fire = root.listeners.get("pointerdown");
     for (const pt of ["mouse", undefined, "touch", "pen", "", "stylus-x"]) {
       fire({ target: pad, button: 0, clientX: 1, clientY: 2, pointerType: pt });
     }
     assert.deepEqual(seen, [0, 0, 1, 2, 3, 3]);
+    assert.deepEqual(seenMods, [16, 16, 16, 16, 16, 16]);
+    seenMods.length = 0;
+    // Direct hit sets is_self (bit 4 = 16) alongside modifier bits; bubbled child clears it.
+    fire({ target: pad, button: 0, clientX: 1, clientY: 2, pointerType: "mouse", shiftKey: true, metaKey: true });
+    fire({ target: child, button: 0, clientX: 1, clientY: 2, pointerType: "mouse", shiftKey: true, metaKey: true });
+    assert.deepEqual(seenMods, [1 | 8 | 16, 1 | 8]);
     inst.unmount();
   } finally {
     if (origDoc === undefined) delete globalThis.document;
@@ -9107,11 +9117,11 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.deepEqual(seen, ["reord", "dupsame"]);
     }
 
-    // 45n. blood-boot-slots-pure.min.js stays 18,531 B raw with zero replay/dirty-sync code.
+    // 45n. blood-boot-slots-pure.min.js stays 17,399 B raw with zero replay/dirty-sync code.
     {
       const dir = dirname(fileURLToPath(import.meta.url));
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 18531, `expected slots-pure 18531 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 17399, `expected slots-pure 17399 B raw, got ${pureBuf.byteLength}`);
     }
   } finally {
     globalThis.fetch = origFetch;

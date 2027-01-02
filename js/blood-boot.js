@@ -1,8 +1,10 @@
 // blood-boot.js — discovers `[data-bw-island]` roots and hydrates zero-import WASM islands.
 import { loadWasmInstance, mountIsland, hexToBytes, preloadFeatures } from "./blood-core.js";
 
-// Compile-time feature flag rewritten by scripts/build-js.mjs (false in blood-boot-slots-pure.min.js,
+// Compile-time feature flags rewritten by scripts/build-js.mjs (all false in blood-boot-slots-pure.min.js,
 // where `data-bw-boot="interact"` still wakes on first pointerenter/focusin/click without replaying it).
+const BW_DEV = true;
+const BW_EXT = true;
 const BW_REPLAY = true;
 
 const rtCache = new Map();
@@ -11,7 +13,7 @@ let nextId = 1;
 function getRuntime(src, noStore) {
   let p = rtCache.get(src);
   if (!p) {
-    p = loadWasmInstance(src, { noStore }).catch((err) => {
+    p = (BW_DEV ? loadWasmInstance(src, { noStore }) : loadWasmInstance(src)).catch((err) => {
       if (rtCache.get(src) === p) rtCache.delete(src);
       throw err;
     });
@@ -37,14 +39,14 @@ export async function bootIsland(root) {
   root.__bwBooting = true;
   return (root.__bwBootP = (async () => {
     const props = hexToBytes(root.getAttribute("data-bw-props") || "");
-    let feat = root.getAttribute("data-bw-feat") || "";
-    if (BW_REPLAY && !feat.includes("net") && (root.getAttribute("data-bw-key") || "").trim()) {
+    let feat = BW_EXT ? (root.getAttribute("data-bw-feat") || "") : "";
+    if (BW_EXT && BW_REPLAY && !feat.includes("net") && (root.getAttribute("data-bw-key") || "").trim()) {
       feat = feat ? `${feat},net` : "net";
     }
     try {
-      const noStore = root.hasAttribute("data-bw-dev");
+      const noStore = BW_DEV && root.hasAttribute("data-bw-dev");
       let p = getRuntime(src, noStore);
-      let [rt] = await Promise.all([p, preloadFeatures(feat)]);
+      let rt = BW_EXT ? (await Promise.all([p, preloadFeatures(feat)]))[0] : await p;
       if (rt.retired) {
         if (rtCache.get(src) === p) rtCache.delete(src);
         p = getRuntime(src, noStore);
