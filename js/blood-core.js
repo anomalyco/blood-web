@@ -60,23 +60,9 @@ let netModP = null;
 let hostMod = null;
 let hostModP = null;
 
-const loadMotionMod = BW_EXT ? () => {
-  if (motionMod) return Promise.resolve(motionMod);
-  if (!motionModP) motionModP = import("./blood-motion.js").then((m) => (motionMod = m));
-  return motionModP;
-} : null;
-
-const loadNetMod = BW_EXT ? () => {
-  if (netMod) return Promise.resolve(netMod);
-  if (!netModP) netModP = import("./blood-net.js").then((m) => (netMod = m));
-  return netModP;
-} : null;
-
-const loadHostMod = BW_EXT ? () => {
-  if (hostMod) return Promise.resolve(hostMod);
-  if (!hostModP) hostModP = import("./blood-host.js").then((m) => (hostMod = m));
-  return hostModP;
-} : null;
+const loadMotionMod = BW_EXT ? () => motionModP || (motionModP = import("./blood-motion.js").then((m) => (motionMod = m))) : null;
+const loadNetMod = BW_EXT ? () => netModP || (netModP = import("./blood-net.js").then((m) => (netMod = m))) : null;
+const loadHostMod = BW_EXT ? () => hostModP || (hostModP = import("./blood-host.js").then((m) => (hostMod = m))) : null;
 
 /** Preloads optional runtime chunks named by a comma-separated `data-bw-feat` attribute. */
 export function preloadFeatures(feat) {
@@ -439,15 +425,15 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       const prevEv = activeEv, prevStop = activeStopped;
       activeEv = e; activeStopped = false;
       try {
-        const patch = rt.call(ABI.EVENT, islandId, msg, `EVENT:${name}`);
-        if (patch.byteLength) applyPatch(patch, `event:${name}`);
+        callEv(msg, `EVENT:${name}`, `event:${name}`);
         return activeStopped;
       } finally {
         activeEv = prevEv; activeStopped = prevStop;
       }
+    } else {
+      const patch = rt.call(ABI.EVENT, islandId, msg, `EVENT:${name}`);
+      if (patch.byteLength) applyPatch(patch, `event:${name}`);
     }
-    const patch = rt.call(ABI.EVENT, islandId, msg, `EVENT:${name}`);
-    if (patch.byteLength) applyPatch(patch, `event:${name}`);
   }
 
   function fireOn(cur, evCode, name, e) {
@@ -577,6 +563,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   }
 
   let mounted = true;
+  const callEv = BW_EXT ? (msg, lbl, rsn) => {
+    const patch = rt.call(ABI.EVENT, islandId, msg, lbl);
+    if (patch.byteLength) applyPatch(patch, rsn);
+  } : null;
   const host = BW_EXT ? {
     root,
     isMounted: () => mounted,
@@ -600,9 +590,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         for (let i = 0; i < n; i++) iw.str(headers[i][0]).str(headers[i][1]);
       }
       const inner = iw.done();
-      const msg = new Writer(16 + inner.byteLength).u8(2).u64(reqId).bytes(inner).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, `FETCH:${reqId}`);
-      if (patch.byteLength) applyPatch(patch, `fetch:${reqId}`);
+      callEv(new Writer(16 + inner.byteLength).u8(2).u64(reqId).bytes(inner).done(), `FETCH:${reqId}`, `fetch:${reqId}`);
     },
     sendSse(key, tag, id, name, data, retry = 0) {
       const iw = new Writer(64).u8(tag);
@@ -610,51 +598,37 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       else if (tag === 2) iw.u32(retry);
       else if (tag === 3) iw.u16(retry);
       const inner = iw.done();
-      const msg = new Writer(16 + key.length + inner.byteLength).u8(4).str(key).bytes(inner).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, `SSE:${key}`);
-      if (patch.byteLength) applyPatch(patch, `sse:${name || tag}`);
+      callEv(new Writer(16 + key.length + inner.byteLength).u8(4).str(key).bytes(inner).done(), `SSE:${key}`, `sse:${name || tag}`);
     },
     sendTimer(key) {
-      const msg = new Writer(16 + key.length).u8(5).str(key).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, `TIMER:${key}`);
-      if (patch.byteLength) applyPatch(patch, `timer:${key}`);
+      callEv(new Writer(16 + key.length).u8(5).str(key).done(), `TIMER:${key}`, `timer:${key}`);
     },
     sendRoute(path) {
-      const msg = new Writer(16 + path.length).u8(6).str(path).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, "ROUTE");
-      if (patch.byteLength) applyPatch(patch, "route");
+      callEv(new Writer(16 + path.length).u8(6).str(path).done(), "ROUTE", "route");
     },
     sendShortcut(id, e) {
       const w = new Writer(48 + id.length).u8(8).str(id);
       const lp = w.p;
       writeKeyPayload(w.u32(0), e);
       w.dv.setUint32(lp, w.p - lp - 4, true);
-      const patch = rt.call(ABI.EVENT, islandId, w.done(), `SHORTCUT:${id}`);
-      if (patch.byteLength) applyPatch(patch, `shortcut:${id}`);
+      callEv(w.done(), `SHORTCUT:${id}`, `shortcut:${id}`);
     },
     sendVisible(on) {
-      const patch = rt.call(ABI.EVENT, islandId, new Uint8Array([9, on ? 1 : 0]), "VISIBLE");
-      if (patch.byteLength) applyPatch(patch, "visible");
+      callEv(new Uint8Array([9, on ? 1 : 0]), "VISIBLE", "visible");
     },
     sendOnline(on) {
-      const patch = rt.call(ABI.EVENT, islandId, new Uint8Array([10, on ? 1 : 0]), "ONLINE");
-      if (patch.byteLength) applyPatch(patch, "online");
+      callEv(new Uint8Array([10, on ? 1 : 0]), "ONLINE", "online");
     },
     sendHost(kind, key, payload = EMPTY, ev = null) {
       const msg = new Writer(16 + key.length * 3 + payload.byteLength).u8(11).u8(kind).str(key).bytes(payload).done();
       if (ev) {
         const prevEv = activeEv, prevStop = activeStopped;
         activeEv = ev; activeStopped = false;
-        try {
-          const patch = rt.call(ABI.EVENT, islandId, msg, `HOST:${kind}`);
-          if (patch.byteLength) applyPatch(patch, `host:${kind}`);
-        } finally {
-          activeEv = prevEv; activeStopped = prevStop;
-        }
+        try { callEv(msg, `HOST:${kind}`, `host:${kind}`); }
+        finally { activeEv = prevEv; activeStopped = prevStop; }
         return;
       }
-      const patch = rt.call(ABI.EVENT, islandId, msg, `HOST:${kind}`);
-      if (patch.byteLength) applyPatch(patch, `host:${kind}`);
+      callEv(msg, `HOST:${kind}`, `host:${kind}`);
     },
   } : null;
 
@@ -712,6 +686,42 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     }
   } : null;
 
+  const capQ = BW_EXT ? new Map() : null;
+  const runCap = BW_EXT ? (name, curGen, run) => {
+    if (!name || typeof window === "undefined") return;
+    let q = capQ.get(name);
+    if (q) { q.push([curGen, run]); return; }
+    const fn = window.__bw_caps?.[name];
+    if (fn) { run(fn); return; }
+    const raw = root.getAttribute?.("data-bw-cap-" + name)
+      || globalThis.document?.querySelector?.(`meta[name="bw-cap-${name}"]`)?.getAttribute?.("content");
+    let url = `./blood-${name}.min.js`;
+    if (raw) {
+      if (LOAD_CTRL_RE.test(raw) || !/^(\/(?![/\\])|\.\/)/.test(raw)) {
+        if (BW_DEV) console.warn(`blood-web: rejected cap URL for ${name}`);
+        return;
+      }
+      url = raw;
+    }
+    q = [[curGen, run]];
+    capQ.set(name, q);
+    import(url).then(() => {
+      if (capQ.get(name) !== q) return;
+      const loaded = typeof window !== "undefined" && window.__bw_caps?.[name];
+      try {
+        if (loaded) for (let i = 0; i < q.length; i++) {
+          const [g, f] = q[i];
+          if (g === gen && mounted) try { f(loaded); } catch (e) { if (BW_DEV) console.warn(`blood-web: cap ${name} failed`, e); }
+        }
+      } finally {
+        if (capQ.get(name) === q) capQ.delete(name);
+      }
+    }, (err) => {
+      if (capQ.get(name) === q) capQ.delete(name);
+      if (BW_DEV) console.warn(`blood-web: failed to load cap ${name}`, err);
+    });
+  } : null;
+
   function applyPatch(bytes, reason, quiet = false, pre = null) {
     const byteLen = bytes.byteLength;
     if (byteLen < 24) {
@@ -756,6 +766,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     };
     const curGen = gen;
     const pushCmd = BW_EXT ? (fn) => { (postCmds || (postCmds = [])).push(fn); } : 0;
+    const pushNet = BW_EXT ? (fn, cond = 1) => { if (cond || net || netLoading || pre) pushCmd(() => withNet(curGen, fn)); } : 0;
 
     for (let i = 0; i < count; i++) {
       const op = r.u8();
@@ -770,13 +781,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           trackNode(h, el);
           if (keyId !== 0n) setKey(el, keyId);
           created++;
-          break;
         } break;
         case 2: if (BW_VDOM) { // CREATE_TEXT
           const h = r.u32(), text = r.str();
           trackNode(h, document.createTextNode(text));
           created++;
-          break;
         } break;
         case 3: if (BW_VDOM) { // CREATE_HTML
           const h = r.u32(), html = r.str();
@@ -784,7 +793,6 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           span.innerHTML = html;
           trackNode(h, span);
           created++;
-          break;
         } break;
         case 4: { // APPEND
           const p = nodes[r.u32()], c = nodes[r.u32()];
@@ -871,7 +879,6 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             }
             if (el) { el.__bk = undefined; el.__bf = 0; el.__bs = undefined; el.__bl = bl; }
           }
-          break;
         } break;
         case 13: if (BW_VDOM) { // ADOPT_EL
           const h = r.u32(), p = nodes[r.u32()], ci = r.u32(), tag = r.str(), keyId = r.u64();
@@ -883,7 +890,6 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           } else {
             mismatch = true;
           }
-          break;
         } break;
         case 14: if (BW_VDOM) { // ADOPT_TEXT
           const h = r.u32(), p = nodes[r.u32()], ci = r.u32(), text = r.str();
@@ -899,7 +905,6 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           } else {
             mismatch = true;
           }
-          break;
         } break;
         case 15: { // SET_STYLE
           const el = nodes[r.u32()], prop = r.str(), val = r.str();
@@ -936,20 +941,20 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           const reqId = r.u64(), method = r.str(), url = r.str(), ct = r.str(), body = r.bytes().slice();
           const nh = r.u16(), hdrs = [];
           for (let j = 0; j < nh; j++) hdrs.push([r.str(), r.str()]);
-          pushCmd(() => withNet(curGen, (n) => n.runFetch(reqId, method, url, ct, body, hdrs)));
+          pushNet((n) => n.runFetch(reqId, method, url, ct, body, hdrs));
         } break;
-        case 19: if (BW_EXT) { const reqId = r.u64(); if (net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.abortFetch(reqId))); } break;
+        case 19: if (BW_EXT) { const reqId = r.u64(); pushNet((n) => n.abortFetch(reqId), 0); } break;
         case 20: if (BW_EXT) {
           const key = r.str(), url = r.str(), n = r.u16(), events = [];
           for (let j = 0; j < n; j++) events.push(r.str());
-          pushCmd(() => withNet(curGen, (nm) => nm.openSse(key, url, events, curGen)));
+          pushNet((nm) => nm.openSse(key, url, events, curGen));
         } break;
-        case 21: if (BW_EXT) { const key = r.str(); if (net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.closeSse(key))); } break;
-        case 22: if (BW_EXT) { const key = r.str(), ms = r.u32(); pushCmd(() => withNet(curGen, (n) => n.setTimer(key, ms, curGen))); } break;
-        case 23: if (BW_EXT) { const key = r.str(); if (net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.cancelTimer(key))); } break;
+        case 21: if (BW_EXT) { const key = r.str(); pushNet((n) => n.closeSse(key), 0); } break;
+        case 22: if (BW_EXT) { const key = r.str(), ms = r.u32(); pushNet((n) => n.setTimer(key, ms, curGen)); } break;
+        case 23: if (BW_EXT) { const key = r.str(); pushNet((n) => n.cancelTimer(key), 0); } break;
         case 24: if (BW_EXT) { const keyId = r.u64(); pushCmd(() => keys.get(keyId)?.focus?.()); } break;
-        case 25: if (BW_EXT) { const url = r.str(), rep = r.u8() === 1; pushCmd(() => withNet(curGen, (n) => n.navigate(url, rep))); } break;
-        case 26: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.setRouteSub(on))); } break;
+        case 25: if (BW_EXT) { const url = r.str(), rep = r.u8() === 1; pushNet((n) => n.navigate(url, rep)); } break;
+        case 26: if (BW_EXT) { const on = r.u8() === 1; pushNet((n) => n.setRouteSub(on), on); } break;
         case 40: if (BW_EXT) { // CMD_LOAD
           const url = r.str();
           if (isSafeLoadUrl(url)) {
@@ -960,9 +965,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 41: if (BW_EXT) { // CMD_RELOAD
           pushCmd(() => { if (typeof location !== "undefined" && typeof location.reload === "function") location.reload(); });
         } break;
-        case 42: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.setVisibleSub(on))); } break;
-        case 43: if (BW_EXT) { const on = r.u8() === 1; if (on || net || netLoading || pre) pushCmd(() => withNet(curGen, (n) => n.setOnlineSub(on))); } break;
-        case 44: if (BW_EXT) { const reqId = r.u64(), ms = r.u32(); pushCmd(() => withNet(curGen, (n) => n.setFetchTimeout(reqId, ms))); } break;
+        case 42: if (BW_EXT) { const on = r.u8() === 1; pushNet((n) => n.setVisibleSub(on), on); } break;
+        case 43: if (BW_EXT) { const on = r.u8() === 1; pushNet((n) => n.setOnlineSub(on), on); } break;
+        case 44: if (BW_EXT) { const reqId = r.u64(), ms = r.u32(); pushNet((n) => n.setFetchTimeout(reqId, ms)); } break;
         case 47: if (BW_EXT) { // CMD_HOST (lazy blood-host.js)
           const sub = r.u8(), data = r.bytes().slice();
           if (sub !== 2 || hostExt || hostLoading || pre) pushCmd(() => withHost(curGen, (hx) => hx.exec(sub, data, curGen)));
@@ -974,14 +979,6 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             if (fl & 2) { activeEv.stopPropagation?.(); activeStopped = true; }
           }
         } break;
-        case 27: { // CLEAR_ROOT
-          nodes = [root];
-          root.__bh = 0;
-          root.__bk = undefined; root.__bf = 0; root.__bs = undefined; root.__bl = undefined;
-          if (BW_VDOM || BW_EXT) keys.clear();
-          root.textContent = "";
-          break;
-        }
         case 28: if (BW_DEV) { // META_RESTORE
           restoreMeta = { status: r.u8(), note: r.str() };
         } break;
@@ -1006,22 +1003,22 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         case 31: if (BW_EXT) { // CMD_SHORTCUTS
           const n = r.u16(), list = [];
           for (let j = 0; j < n; j++) list.push({ id: r.str(), key: r.str(), flags: r.u8() });
-          if (n > 0 || net || netLoading || pre) pushCmd(() => withNet(curGen, (nm) => nm.setShortcuts(list, curGen)));
+          pushNet((nm) => nm.setShortcuts(list, curGen), n);
         } break;
+        case 27: // CLEAR_ROOT
         case 32: { // CLEAR_CHILDREN
-          const el = nodes[r.u32()];
+          const el = op === 27 ? root : nodes[r.u32()];
           if (!el) break;
           if (el === root) {
             nodes = [root];
             root.__bh = 0;
-            root.__bk = undefined; root.__bf = 0; root.__bs = undefined; root.__bl = undefined;
+            root.__bk = root.__bs = root.__bl = undefined; root.__bf = 0;
             if (BW_VDOM || BW_EXT) keys.clear();
-            root.textContent = "";
           } else {
             let ch = el.firstChild;
             while (ch) { dropSubtree(ch); ch = ch.nextSibling; }
-            el.textContent = "";
           }
+          el.textContent = "";
           break;
         }
         case 33: { // DEF_TEMPLATE
@@ -1151,12 +1148,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           }
           break;
         }
-        case 38: if (BW_EXT) { // CMD_CAP (opt-in canvas2d / gpu / audio)
+        case 38: if (BW_EXT) { // CMD_CAP (opt-in canvas2d / gpu / audio; lazy-loaded on first use)
           const kind = r.u8(), sel = r.str(), data = r.bytes().slice();
-          pushCmd(() => {
-            const name = CAP_NAMES[kind];
-            const fn = typeof window !== "undefined" && window.__bw_caps?.[name];
-            if (!fn) return;
+          pushCmd(() => runCap(CAP_NAMES[kind], curGen, (fn) => {
             if (kind === 3) {
               fn(data, (msg) => { if (mounted) host.sendHost(38, "", te.encode(String(msg ?? ""))); });
             } else {
@@ -1165,7 +1159,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
               if (kind === 2) fn(el, data, (lost) => { if (mounted) host.sendHost(39, sel, new Uint8Array([lost ? 1 : 0])); });
               else fn(el, data);
             }
-          });
+          }));
         } break;
         case 39: { // ADOPT_SLOTS (markerless in-place SSR adoption; same wire layout as SPAWN_SLOTS)
           const id = r.u32(), attach = r.u32(), base = r.u32();
@@ -1311,7 +1305,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           // Kept under default so BW_EXT=false drops it completely without a dead `case 49:break;`.
           if (BW_EXT && op === 49) { // CMD_FETCH_CACHE (emitted before CMD_FETCH)
             const reqId = r.u64(), mode = r.u8();
-            pushCmd(() => withNet(curGen, (n) => n.setFetchCache(reqId, mode)));
+            pushNet((n) => n.setFetchCache(reqId, mode));
             break;
           }
           if (BW_EXT && op === 50) { // FLIP (emitted before container attr/child mutations)
@@ -1446,6 +1440,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     motionQ = [];
     netQ = [];
     hostQ = [];
+    capQ.clear();
     motion?.stop();
     hostExt?.stopSubs();
     if (status === 2) net?.stopAll();
@@ -1480,6 +1475,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       motionQ = [];
       netQ = [];
       hostQ = [];
+      capQ.clear();
       motion?.stop();
       net?.stopAll();
       hostExt?.stop();
