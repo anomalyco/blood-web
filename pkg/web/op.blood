@@ -387,6 +387,18 @@ priv fn op_measure_aim(mut b: OpBuffer, a: AimReq) {
     b.count += 1u32
 }
 
+priv fn op_flip(mut b: OpBuffer, parent: u32, duration: f32, bounce: f32, flags: u8, target: [u8]) {
+    b.body.push_byte(web.internal.OP_FLIP)
+    b.body.push_u32_le(parent)
+    b.body.push_u32_le(std.f32.to_bits(duration))
+    b.body.push_u32_le(std.f32.to_bits(bounce))
+    b.body.push_byte(flags)
+    if (flags & 16u8) != 0u8 {
+        b.push_str_bytes(target)
+    }
+    b.count += 1u32
+}
+
 pub fn OpBuffer.need_frame(mut b: OpBuffer, active: bool) {
     b.body.push_byte(web.internal.OP_NEED_FRAME)
     b.body.push_byte(if active { 1u8 } else { 0u8 })

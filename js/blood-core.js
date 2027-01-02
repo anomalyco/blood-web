@@ -1313,6 +1313,19 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             pushCmd(() => withNet(curGen, (n) => n.setFetchCache(reqId, mode)));
             break;
           }
+          if (BW_EXT && op === 50) { // FLIP (emitted before container attr/child mutations)
+            const el = nodes[r.u32()], dur = r.f32(), bounce = r.f32(), fl = r.u8();
+            const sel = (fl & 16) ? r.str() : "";
+            if (!motion && motionMod) motion = motionMod.createMotion(host);
+            if (motion) {
+              const cap = motion.flipCapture(el, dur, bounce, fl, sel);
+              // Stashed on `r` so BW_EXT=false drops it with no dead local in slots-pure.
+              if (cap) (r.flips || (r.flips = [])).push(cap);
+            } else {
+              withMotion(curGen, () => {});
+            }
+            break;
+          }
           throw new Error(`unknown BWOP opcode ${op}`);
       }
     }
@@ -1328,6 +1341,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
     if (mismatch) return { ok: false, adopted, created, ops: count, restoreMeta, postCmds };
     if (BW_EXT) {
+      if (r.flips && motion) motion.flipPlay(r.flips);
       if (aims) withMotion(curGen, (m) => m.measure(aims));
       else if (motion && !quiet && reason !== "layout" && reason !== "frame") motion.clearAims();
       if (needFrame === true) withMotion(curGen, (m) => m.setNeedFrame(true));
