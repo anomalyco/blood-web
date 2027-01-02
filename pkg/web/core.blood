@@ -463,8 +463,8 @@ pub fn ViewCore.register_handler(mut c: ViewCore, ev_code: u8, flags: u8) -> boo
     }
 }
 
-pub fn ViewCore.add_binding(mut c: ViewCore, move prop: Prop, num: Num) {
+pub fn ViewCore.add_binding(mut c: ViewCore, move prop: Prop, num: Num, compositor: bool = false) {
     if c.is_route() || c.is_ssr() || c.open_stack.is_empty() { return }
     let idx_u32 = c.open_stack[c.open_stack.len() - 1u64]
-    Tree.add_binding(mut c.tree, idx_u32, move prop, num)
+    Tree.add_binding(mut c.tree, idx_u32, move prop, num, compositor)
 }

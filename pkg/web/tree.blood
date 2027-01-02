@@ -48,18 +48,20 @@ priv struct HandlerSpec {
 priv struct BindSpec {
     pub prop: Prop
     pub num: Num
+    pub compositor: bool = false
 }
 
-/// Cold side-table entry allocated only for nodes with controlled props or spring bindings.
+/// Cold side-table entry allocated only for nodes with controlled props, spring bindings, or compositor animations.
 priv struct NodeExtra {
     pub str_props: Vec<AttrRec>
     pub bool_props: Vec<BoolPropRec>
     pub bindings: Vec<BindSpec>
+    pub anims: Vec<AnimSpec>
     pub flip: Option<FlipSpec> = .None
 }
 
 pub fn NodeExtra.new() -> NodeExtra {
-    NodeExtra { str_props: [], bool_props: [], bindings: [] }
+    NodeExtra { str_props: [], bool_props: [], bindings: [], anims: [] }
 }
 
 @derive(Copy, Eq, Show)
@@ -365,10 +367,10 @@ pub fn Tree.set_bool_prop(mut t: Tree, idx: u64, name: str, val: bool) {
     t.extras[ei].bool_props.push(BoolPropRec { name: ns, val })
 }
 
-pub fn Tree.add_binding(mut t: Tree, idx_u32: u32, move prop: Prop, num: Num) {
+pub fn Tree.add_binding(mut t: Tree, idx_u32: u32, move prop: Prop, num: Num, compositor: bool = false) {
     let ei = t.ensure_extra(idx_u32.to_u64())
     if t.extras[ei].bindings.is_empty() {
         t.bound_nodes.push(idx_u32)
     }
-    t.extras[ei].bindings.push(BindSpec { prop: move prop, num: num.clone() })
+    t.extras[ei].bindings.push(BindSpec { prop: move prop, num: num.clone(), compositor })
 }

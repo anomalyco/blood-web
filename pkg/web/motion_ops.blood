@@ -164,15 +164,132 @@ priv fn push_transform_term(mut out: std.bytes.Bytes, prop: Prop, val: f32, mut 
     }
 }
 
+priv fn tf_style_mask(bindings: [BindSpec]) -> u8 {
+    let m: u8 = 0u8
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        if b.compositor {
+            match b.prop {
+                .X(_) | .Y(_) => m = m | 2u8,
+                .Scale => m = m | 4u8,
+                .Rotate(_) => m = m | 8u8,
+                _ => (),
+            }
+        } else if is_transform_prop(b.prop) {
+            m = m | 1u8
+        }
+    }
+    m
+}
+
+/// Clears inline `transform` or compositor longhands (`translate`, `scale`, `rotate`)
+/// owned by `old_b` that are no longer owned by `new_b` (for example when a node migrates
+/// between Wasm fallback and compositor, or drops a transform binding).
+@inline(never)
+priv fn clear_dropped_tf_styles(dom_id: u32, old_b: [BindSpec], new_b: [BindSpec], mut ops: OpBuffer) {
+    let dropped = tf_style_mask(old_b) & (255u8 ^ tf_style_mask(new_b))
+    if dropped == 0u8 { return }
+    if (dropped & 1u8) != 0u8 { ops.set_style(dom_id, "transform", "") }
+    if (dropped & 2u8) != 0u8 { ops.set_style(dom_id, "translate", "") }
+    if (dropped & 4u8) != 0u8 { ops.set_style(dom_id, "scale", "") }
+    if (dropped & 8u8) != 0u8 { ops.set_style(dom_id, "rotate", "") }
+}
+
+/// Emits compositor `View.animate` base transform state into individual CSS longhands
+/// (`translate`, `scale`, `rotate`) so `v.bind` keeps owning `transform` and WAAPI
+/// animates `translate` (additive) and `scale`/`rotate` (replace) in canonical order.
+@inline(never)
+priv fn emit_comp_transforms(dom_id: u32, bindings: [BindSpec], store: Store, force_all: bool, mut ops: OpBuffer) {
+    let has_tr = false
+    let tr_dirty = force_all
+    for j in 0..bindings.len() {
+        let b = bindings[j]
+        if !b.compositor { continue }
+        match b.prop {
+            .X(_) | .Y(_) => {
+                has_tr = true
+                if !tr_dirty && Store.num_is_dirty(store, b.num) { tr_dirty = true }
+            },
+            .Scale => {
+                let .Some(val) = eval_num_if_dirty(store, b.num, .Deny, force_all) else { continue }
+                let ds = if val < 1.0 { 1.0 - val } else { val - 1.0 }
+                if ds <= 0.001 {
+                    ops.set_style(dom_id, "scale", "")
+                } else {
+                    set_style_f32(mut ops, dom_id, "scale", "", val, true, "")
+                }
+            },
+            .Rotate(u) => {
+                let .Some(val) = eval_num_if_dirty(store, b.num, .Deny, force_all) else { continue }
+                let ar = if val < 0.0 { 0.0 - val } else { val }
+                if ar <= 0.02 {
+                    ops.set_style(dom_id, "rotate", "")
+                } else {
+                    set_style_f32(mut ops, dom_id, "rotate", "", val, false, u.suffix())
+                }
+            },
+            _ => (),
+        }
+    }
+    if !has_tr || !tr_dirty { return }
+    let any_init = false
+    let xv: f32 = 0.0
+    let xu: Unit = .Px
+    let yv: f32 = 0.0
+    let yu: Unit = .Px
+    for j in 0..bindings.len() {
+        let b = bindings[j]
+        if !b.compositor { continue }
+        match b.prop {
+            .X(u) => if eval_num_for_prop(store, b.num, .Deny) is .Some(v) { xv = v; xu = u; any_init = true },
+            .Y(u) => if eval_num_for_prop(store, b.num, .Deny) is .Some(v) { yv = v; yu = u; any_init = true },
+            _ => (),
+        }
+    }
+    if !any_init { return }
+    let ax = if xv < 0.0 { 0.0 - xv } else { xv }
+    let ay = if yv < 0.0 { 0.0 - yv } else { yv }
+    if ax <= 0.02 && ay <= 0.02 {
+        ops.set_style(dom_id, "translate", "")
+    } else if ay <= 0.02 {
+        set_style_f32(mut ops, dom_id, "translate", "", xv, false, xu.suffix())
+    } else {
+        ops.body.push_byte(web.internal.OP_SET_STYLE)
+        ops.body.push_u32_le(dom_id)
+        ops.push_str("translate")
+        let off = ops.utf16_len
+        let start = ops.strs.len()
+        if ax <= 0.02 {
+            ops.strs.push_str("0px ")
+        } else {
+            push_f32_2(mut ops.strs, xv)
+            ops.strs.push_str(xu.suffix())
+            ops.strs.push_byte(' ')
+        }
+        push_f32_2(mut ops.strs, yv)
+        ops.strs.push_str(yu.suffix())
+        let len = (ops.strs.len() - start).to_u32()
+        ops.utf16_len = off + len
+        ops.push_var(off)
+        ops.push_var(len)
+        ops.count += 1u32
+    }
+}
+
 priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_all: bool, mut ops: OpBuffer) {
     let has_tf_binding = false
+    let has_comp_tf = false
     let tf_dirty = force_all
     for j in 0..bindings.len() {
         let b = bindings[j]
         if is_transform_prop(b.prop) {
-            has_tf_binding = true
-            if !tf_dirty && Store.num_is_dirty(store, b.num) {
-                tf_dirty = true
+            if b.compositor {
+                has_comp_tf = true
+            } else {
+                has_tf_binding = true
+                if !tf_dirty && Store.num_is_dirty(store, b.num) {
+                    tf_dirty = true
+                }
             }
             continue
         }
@@ -180,6 +297,7 @@ priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_al
         let .Some(val) = eval_num_if_dirty(store, b.num, fade, force_all) else { continue }
         emit_scalar_prop(mut ops, n.dom_id, b.prop, val)
     }
+    if has_comp_tf { emit_comp_transforms(n.dom_id, bindings, store, force_all, mut ops) }
     if !has_tf_binding || !tf_dirty { return }
     // Evaluate each transform binding at most once; emit the OP_SET_STYLE header lazily on the
     // first initialized term so uninitialized springs emit nothing and all-identity clears to "".
@@ -189,7 +307,7 @@ priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_al
     let start: u64 = 0u64
     for j in 0..bindings.len() {
         let b = bindings[j]
-        if !is_transform_prop(b.prop) { continue }
+        if b.compositor || !is_transform_prop(b.prop) { continue }
         let .Some(val) = eval_num_for_prop(store, b.num, .Deny) else { continue }
         if !started_tf {
             ops.body.push_byte(web.internal.OP_SET_STYLE)

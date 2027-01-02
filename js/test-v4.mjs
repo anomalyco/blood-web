@@ -10867,4 +10867,750 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
   }
 }
 
-console.log("ok: test-v4.mjs (48/48 groups passed)");
+// 49. OP_ANIMATE (51): compositor-first WAAPI View.animate (0 Wasm rAF, 0 Wasm round-trips on triggers).
+{
+  const { readFileSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const { mountIsland, preloadFeatures } = await import("./blood-core.js");
+  const { createMotion } = await import("./blood-motion.js");
+  const dir = dirname(fileURLToPath(import.meta.url));
+
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origCSS = globalThis.CSS;
+  const origKFE = globalThis.KeyframeEffect;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCaf = globalThis.cancelAnimationFrame;
+
+  let reduced = false;
+  let linearOk = true;
+  let rafCalls = 0;
+
+  function FakeKeyframeEffect() {}
+  FakeKeyframeEffect.prototype.composite = "replace";
+
+  globalThis.KeyframeEffect = FakeKeyframeEffect;
+  globalThis.CSS = {
+    supports: (_p, v) => linearOk && String(v).startsWith("linear("),
+  };
+  globalThis.requestAnimationFrame = () => { rafCalls++; return rafCalls; };
+  globalThis.cancelAnimationFrame = () => {};
+  const winListeners = new Map();
+  const winListenerOpts = [];
+  globalThis.window = {
+    matchMedia: () => ({ matches: reduced }),
+    addEventListener(name, fn, o) {
+      let set = winListeners.get(name);
+      if (!set) { set = new Set(); winListeners.set(name, set); }
+      set.add(fn);
+      winListenerOpts.push([name, o]);
+    },
+    removeEventListener(name, fn) {
+      const set = winListeners.get(name);
+      if (set) { set.delete(fn); if (!set.size) winListeners.delete(name); }
+    },
+    emit(name, ev = {}) {
+      const set = winListeners.get(name);
+      if (!set) return;
+      for (const fn of [...set]) fn(ev);
+    },
+  };
+
+  function mkEl(tag = "div", opts = {}) {
+    const attrs = new Map();
+    const styleMap = new Map();
+    const listeners = new Map();
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentNode: null,
+      childNodes: [],
+      isConnected: opts.connected ?? true,
+      scrollLeft: 0,
+      scrollTop: 0,
+      clientLeft: 0,
+      clientTop: 0,
+      _left: opts.left ?? 0,
+      _top: opts.top ?? 0,
+      _w: opts.w ?? 100,
+      _h: opts.h ?? 40,
+      _anims: [],
+      _listeners: listeners,
+      _listenerOpts: [],
+      get children() { return this.childNodes.filter((c) => c.nodeType === 1); },
+      get firstChild() { return this.childNodes[0] || null; },
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.childNodes.indexOf(this);
+        return i >= 0 ? this.parentNode.childNodes[i + 1] || null : null;
+      },
+      set textContent(v) {
+        if (v === "") {
+          for (const c of this.childNodes) { c.parentNode = null; c.isConnected = false; }
+          this.childNodes = [];
+        }
+      },
+      style: {
+        setProperty(k, v) { if (v === "") styleMap.delete(k); else styleMap.set(k, String(v)); },
+        removeProperty(k) { styleMap.delete(k); },
+        getPropertyValue(k) { return styleMap.get(k) || ""; },
+        getPropertyPriority() { return ""; },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      contains(node) {
+        let cur = node;
+        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+        return false;
+      },
+      addEventListener(name, fn, o) {
+        let set = listeners.get(name);
+        if (!set) { set = new Set(); listeners.set(name, set); }
+        set.add(fn);
+        this._listenerOpts.push([name, o]);
+      },
+      removeEventListener(name, fn) {
+        const set = listeners.get(name);
+        if (set) { set.delete(fn); if (!set.size) listeners.delete(name); }
+      },
+      emit(name, ev = {}) {
+        const set = listeners.get(name);
+        if (!set) return;
+        for (const fn of [...set]) fn({ target: this, ...ev });
+      },
+      appendChild(c) {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        c.isConnected = this.isConnected;
+        this.childNodes.push(c);
+        return c;
+      },
+      insertBefore(c, ref) {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        c.isConnected = this.isConnected;
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        if (idx < 0) this.childNodes.push(c);
+        else this.childNodes.splice(idx, 0, c);
+        return c;
+      },
+      removeChild(c) {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        c.parentNode = null;
+        c.isConnected = false;
+        return c;
+      },
+      animate(keyframes, options) {
+        const anim = {
+          keyframes,
+          options,
+          currentTime: 0,
+          playState: "running",
+          cancelled: false,
+          onfinish: null,
+          oncancel: null,
+          cancel() { this.cancelled = true; this.playState = "idle"; this.oncancel?.(); },
+          finish() { this.playState = "finished"; this.currentTime = this.options?.duration ?? 0; this.onfinish?.(); },
+        };
+        this._anims.push(anim);
+        return anim;
+      },
+      getBoundingClientRect() {
+        return { left: this._left, top: this._top, right: this._left + this._w, bottom: this._top + this._h, width: this._w, height: this._h };
+      },
+    };
+    return el;
+  }
+
+  const te = new TextEncoder();
+  function mkPatch(build) {
+    const ops = [];
+    const strs = [];
+    let strLen = 0;
+    let count = 0;
+    const fbuf = new ArrayBuffer(4);
+    const fdv = new DataView(fbuf);
+    const fu8 = new Uint8Array(fbuf);
+    const pushVar = (n) => {
+      while (n >= 128) { ops.push((n & 127) | 128); n >>>= 7; }
+      ops.push(n);
+    };
+    const o = {
+      u8(v) { ops.push(v & 255); },
+      u16(v) { ops.push(v & 255, (v >>> 8) & 255); },
+      u32(v) { ops.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255); },
+      u64(v) {
+        const b = BigInt(v);
+        o.u32(Number(b & 0xffffffffn));
+        o.u32(Number((b >> 32n) & 0xffffffffn));
+      },
+      f32(v) { fdv.setFloat32(0, v, true); ops.push(fu8[0], fu8[1], fu8[2], fu8[3]); },
+      str(s) {
+        const b = te.encode(s);
+        pushVar(strLen); pushVar(s.length);
+        strs.push(b); strLen += b.length;
+      },
+      inc() { count++; },
+      createEl(h, tag) { o.u8(1); o.u32(h); o.str(tag); o.u64(0); o.inc(); },
+      append(p, c) { o.u8(4); o.u32(p); o.u32(c); o.inc(); },
+      remove(h) { o.u8(6); o.u32(h); o.inc(); },
+      clearRoot() { o.u8(27); o.inc(); },
+      flip(h, dur = 0.3, bounce = 0, flags = 0) { o.u8(50); o.u32(h); o.f32(dur); o.f32(bounce); o.u8(flags); o.inc(); },
+      setAttr(h, k, v) { o.u8(8); o.u32(h); o.str(k); o.str(v); o.inc(); },
+      handlers(h, list) {
+        o.u8(12); o.u32(h); o.u16(list.length);
+        for (const [ev, fl, id] of list) { o.u8(ev); o.u8(fl); o.u64(id); }
+        o.inc();
+      },
+      animate(h, specs) {
+        o.u8(51); o.u32(h); o.u16(specs.length);
+        for (const s of specs) {
+          o.u64(s.sid);
+          o.u8(s.prop); o.u8(s.unit ?? 0); o.u8(s.when ?? 0); o.u8(s.lane ?? 0); o.u8(s.flags ?? 0);
+          o.f32(s.to); o.f32(s.from ?? 0);
+          o.f32(s.enterDur ?? 0.3); o.f32(s.enterBounce ?? 0);
+          o.f32(s.exitDur ?? 0.2); o.f32(s.exitBounce ?? 0);
+        }
+        o.inc();
+      },
+    };
+    build(o);
+    const out = new Uint8Array(24 + ops.length + strLen);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true);
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, strLen, true);
+    out.set(ops, 24);
+    let off = 24 + ops.length;
+    for (const b of strs) { out.set(b, off); off += b.length; }
+    return out;
+  }
+
+  globalThis.document = {
+    createElement: (tag) => mkEl(tag, { connected: false }),
+    createTextNode: (t) => ({ nodeType: 3, nodeValue: t, parentNode: null }),
+    getSelection: () => null,
+  };
+
+  try {
+    await preloadFeatures("motion");
+
+    // 49a. OP_ANIMATE parse/apply, bit-4 skip with sibling on_hover coexistence (__bl and __bk),
+    //      no stopPropagation to ancestor, count==0 clear, OP_REMOVE drop(), and OP_CLEAR_ROOT drop().
+    {
+      const root = mkEl("div", { connected: true });
+      const seen = [];
+      let nextPatch = new Uint8Array(0);
+      const mountPatch = mkPatch((o) => {
+        o.createEl(1, "div"); // parent with user pointerenter (id=100)
+        o.handlers(1, [[6, 0, 100]]);
+        o.append(0, 1);
+        o.createEl(2, "button"); // __bl: sibling on_hover (id=10, flags=0) + motion (id=11, flags=4) + click (id=12)
+        o.handlers(2, [[6, 0, 10], [6, 4, 11], [7, 4, 13], [1, 0, 12]]);
+        o.animate(2, [{ sid: 1n, prop: 2, unit: 8, when: 1, lane: 0, flags: 0, to: 1.1 }]);
+        o.append(1, 2);
+        o.createEl(3, "span"); // __bk: single bit-4 handler (id=20, flags=4)
+        o.handlers(3, [[6, 4, 20]]);
+        o.animate(3, [{ sid: 2n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 8 }]);
+        o.append(1, 3);
+      });
+      const inst = mountIsland(root, {
+        call(op, _id, inp) {
+          if (op === 1) return new Uint8Array([1]);
+          if (op === 3) return mountPatch;
+          if (op === 2 && inp[0] === 1) {
+            const dv = new DataView(inp.buffer, inp.byteOffset, inp.byteLength);
+            seen.push(Number(dv.getBigUint64(6, true)));
+            const p = nextPatch;
+            nextPatch = new Uint8Array(0);
+            return p;
+          }
+          return new Uint8Array(0);
+        },
+      }, 1, "anim-test");
+
+      const parent = root.children[0];
+      const btn = parent.children[0];
+      const span = parent.children[1];
+
+      // Passive listeners installed on btn and span.
+      assert.ok(btn._listeners.has("pointerenter") && btn._listeners.has("pointerleave"));
+      assert.ok(btn._listenerOpts.every(([, o]) => o?.passive === true), "trigger listeners must be passive");
+
+      // Delegated pointerover on btn: sibling on_hover (10) and ancestor (100) fire; bit-4 (11) is skipped!
+      root.emit("pointerover", { target: btn, relatedTarget: null });
+      assert.deepEqual(seen, [10, 100], "bit-4 handler skipped, sibling and ancestor still route to Wasm");
+
+      // Delegated pointerover on span (__bk path): bit-4 (20) skipped, ancestor (100) still fires!
+      seen.length = 0;
+      root.emit("pointerover", { target: span, relatedTarget: null });
+      assert.deepEqual(seen, [100], "__bk bit-4 skipped without stopping propagation");
+
+      // Trigger hover directly: WAAPI runs, 0 Wasm calls, 0 rAF!
+      seen.length = 0;
+      btn.emit("pointerenter");
+      assert.equal(seen.length, 0);
+      assert.equal(rafCalls, 0);
+      assert.equal(btn._anims.length, 1);
+      assert.equal(btn._anims[0].options.fill, "forwards");
+      assert.equal(btn._anims[0].options.composite, undefined, "Scale uses replace on individual scale property");
+      assert.equal(btn._anims[0].keyframes.length, 2, "2-keyframe linear() when supported");
+      assert.ok(btn._anims[0].options.easing.startsWith("linear("));
+      assert.deepEqual(btn._anims[0].keyframes[0], { scale: "1" });
+      assert.deepEqual(btn._anims[0].keyframes[1], { scale: "1.1" });
+
+      // count == 0 clears btn's controller, cancels active fill:forwards anim, removes listeners,
+      // and lets bit-4 fall back to Wasm!
+      nextPatch = mkPatch((o) => { o.animate(2, []); });
+      root.emit("click", { target: btn });
+      assert.equal(btn._anims[0].cancelled, true, "count==0 cancels active animation");
+      assert.equal(btn._listeners.size, 0, "count==0 removes all listeners");
+      seen.length = 0;
+      root.emit("pointerover", { target: btn, relatedTarget: null });
+      assert.deepEqual(seen, [10, 11, 100], "after count==0, bit-4 handler routes to Wasm");
+
+      // OP_REMOVE drops span's controller and cancels its active animation.
+      span.emit("pointerenter");
+      assert.equal(span._anims.length, 1);
+      nextPatch = mkPatch((o) => { o.remove(3); });
+      root.emit("click", { target: btn });
+      assert.equal(span._anims[0].cancelled, true, "OP_REMOVE cancels detached element animation");
+      assert.equal(span._listeners.size, 0, "OP_REMOVE removes detached element listeners");
+
+      // Re-attach anim on btn, then OP_CLEAR_ROOT cleans it up.
+      nextPatch = mkPatch((o) => { o.animate(2, [{ sid: 9n, prop: 1, unit: 0, when: 2, to: 5 }]); });
+      root.emit("click", { target: btn });
+      btn.emit("pointerdown");
+      const pressAnim = btn._anims[btn._anims.length - 1];
+      assert.equal(pressAnim.cancelled, false);
+      nextPatch = mkPatch((o) => { o.clearRoot(); });
+      root.emit("click", { target: btn });
+      assert.equal(pressAnim.cancelled, true, "OP_CLEAR_ROOT cancels active animations");
+      assert.equal(btn._listeners.size, 0);
+      assert.equal(winListeners.size, 0, "OP_CLEAR_ROOT removes active window press-release listeners");
+
+      inst.unmount();
+    }
+
+    // 49b. Capability gate: missing KeyframeEffect.prototype.composite falls through to Wasm.
+    {
+      globalThis.KeyframeEffect = undefined;
+      const m = createMotion({ sendFrame: () => { throw new Error("no sendFrame"); } });
+      const el = mkEl("div");
+      m.setAnims([[el, [{ sid: 1n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 10, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }]]]);
+      assert.equal(m.handles(el, 6), false, "no controller installed without KeyframeEffect.prototype.composite");
+      assert.equal(el._listeners.size, 0);
+      globalThis.KeyframeEffect = FakeKeyframeEffect;
+
+      const noAnimEl = mkEl("div");
+      noAnimEl.animate = undefined;
+      m.setAnims([[noAnimEl, [{ sid: 1n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 10, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }]]]);
+      assert.equal(m.handles(noAnimEl, 6), false, "no controller installed without el.animate");
+      m.stop();
+    }
+
+    // 49c. Additive X + Y + Scale (base != 1) + Rotate + Opacity (replace), plus 33-keyframe fallback.
+    {
+      linearOk = false;
+      let frameCalls = 0;
+      const m = createMotion({ sendFrame: () => { frameCalls++; return false; } });
+      const el = mkEl("div");
+      m.setAnims([[el, [
+        { sid: 1n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 12, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 2n, prop: 1, unit: 2, when: 1, lane: 0, flags: 0, to: -1.5, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 3n, prop: 2, unit: 8, when: 1, lane: 0, flags: 1, to: 1.2, from: 0.8, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 4n, prop: 3, unit: 5, when: 1, lane: 0, flags: 0, to: 15, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 5n, prop: 4, unit: 8, when: 1, lane: 0, flags: 0, to: 0.6, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      el.emit("pointerenter");
+      assert.equal(el._anims.length, 5);
+      assert.equal(frameCalls, 0);
+      assert.equal(el._anims[0].keyframes.length, 33, "33-keyframe fallback when linear() unsupported");
+      assert.equal(el._anims[0].options.easing, "linear");
+      assert.equal(el._anims[0].options.composite, "add");
+      assert.deepEqual(el._anims[0].keyframes[32], { translate: "12px 0px" });
+      assert.equal(el._anims[1].options.composite, "add");
+      assert.deepEqual(el._anims[1].keyframes[32], { translate: "0px -1.5rem" });
+      assert.equal(el._anims[2].options.composite, undefined, "Scale uses replace, not add");
+      assert.deepEqual(el._anims[2].keyframes[0], { scale: "0.8" });
+      assert.deepEqual(el._anims[2].keyframes[32], { scale: "1.2" });
+      assert.equal(el._anims[3].options.composite, undefined, "Rotate uses replace, not add");
+      assert.deepEqual(el._anims[3].keyframes[32], { rotate: "15deg" });
+      assert.equal(el._anims[4].options.composite, undefined, "Opacity uses replace, not add");
+      assert.deepEqual(el._anims[4].keyframes[0], { opacity: 1 });
+      assert.deepEqual(el._anims[4].keyframes[32], { opacity: 0.6 });
+
+      // Exit cancels on finish (revealing base).
+      el._anims[0].finish();
+      el.emit("pointerleave");
+      const exitX = el._anims[5];
+      assert.deepEqual(exitX.keyframes[32], { translate: "0px 0px" });
+      assert.equal(exitX.cancelled, false);
+      exitX.finish();
+      assert.equal(exitX.cancelled, true, "exit animation cancels on finish to reveal base");
+      m.stop();
+      linearOk = true;
+    }
+
+    // 49d. Reduced-motion Lane matrix (checked live on every trigger).
+    {
+      const m = createMotion({ sendFrame: () => false });
+      const el = mkEl("div");
+      m.setAnims([[el, [
+        { sid: 1n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 20, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }, // Geometry X -> snap
+        { sid: 2n, prop: 4, unit: 8, when: 1, lane: 0, flags: 0, to: 0.5, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }, // Geometry Opacity -> snap
+        { sid: 3n, prop: 1, unit: 0, when: 1, lane: 1, flags: 0, to: 20, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }, // Fade Y -> snap
+        { sid: 4n, prop: 4, unit: 8, when: 3, lane: 1, flags: 0, to: 0.5, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }, // Fade Opacity -> animate
+        { sid: 5n, prop: 2, unit: 8, when: 2, lane: 2, flags: 0, to: 1.2, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }, // Essential Scale -> animate
+      ]]]);
+      reduced = true;
+      el.emit("pointerenter");
+      assert.equal(el._anims[0].options.duration, 0, "Geometry X snaps");
+      assert.equal(el._anims[0].options.fill, "forwards");
+      assert.equal(el._anims[1].options.duration, 0, "Geometry Opacity snaps");
+      assert.equal(el._anims[2].options.duration, 0, "Fade Y snaps");
+      el.emit("pointerleave");
+      assert.equal(el._anims[0].cancelled, true, "snapped Geometry cancels on exit");
+      assert.equal(el._anims[1].cancelled, true);
+      assert.equal(el._anims[2].cancelled, true);
+      assert.equal(el._anims.length, 3, "no exit animation created when snapped");
+
+      el.emit("focusin");
+      assert.ok(el._anims[3].options.duration > 0, "Fade Opacity still animates under reduced motion");
+      el.emit("pointerdown");
+      assert.ok(el._anims[4].options.duration > 0, "Essential Scale still animates under reduced motion");
+
+      // Flipping reduced motion back to false takes effect live.
+      reduced = false;
+      el.emit("pointerenter");
+      assert.ok(el._anims[5].options.duration > 0, "live toggle back to non-reduced animates Geometry");
+      m.stop();
+    }
+
+    // 49e. Interruption/retarget + Always (with from, without from, and to update on existing sid).
+    {
+      linearOk = false;
+      const m = createMotion({ sendFrame: () => false });
+      const el = mkEl("div");
+      const parseTx = (kf) => parseFloat(kf.translate);
+
+      // Always with from=0 -> to=100 (base=100, so delta -100 -> 0, fill: "none").
+      m.setAnims([[el, [
+        { sid: 10n, prop: 0, unit: 0, when: 0, lane: 0, flags: 1, to: 100, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 11n, prop: 1, unit: 0, when: 0, lane: 0, flags: 0, to: 50, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.equal(el._anims.length, 1, "Always without from does not animate on mount");
+      const a0 = el._anims[0];
+      assert.equal(a0.options.fill, "none");
+      assert.equal(parseTx(a0.keyframes[0]), -100);
+      assert.equal(parseTx(a0.keyframes[32]), 0);
+
+      // Re-emit unchanged -> does not replay.
+      m.setAnims([[el, [
+        { sid: 10n, prop: 0, unit: 0, when: 0, lane: 0, flags: 1, to: 100, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 11n, prop: 1, unit: 0, when: 0, lane: 0, flags: 0, to: 50, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.equal(el._anims.length, 1);
+
+      // Interrupt mid-flight at 100ms and retarget to=200 (and update sid 11 from 50 -> 80).
+      a0.currentTime = 100;
+      m.setAnims([[el, [
+        { sid: 10n, prop: 0, unit: 0, when: 0, lane: 0, flags: 1, to: 200, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 11n, prop: 1, unit: 0, when: 0, lane: 0, flags: 0, to: 80, from: 0, enterDur: 0.4, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.equal(a0.cancelled, true, "previous Always anim canceled on retarget");
+      const a1 = el._anims[1];
+      const startDelta = parseTx(a1.keyframes[0]);
+      // At t=0.1s of a 0.4s critically damped spring from 0->100, cur is strictly between 0 and 100,
+      // so delta relative to new base 200 is strictly between -200 and -100!
+      assert.ok(startDelta > -200 && startDelta < -100, `expected mid-flight delta in (-200,-100), got ${startDelta}`);
+      assert.equal(parseTx(a1.keyframes[32]), 0);
+      assert.equal(a1.options.fill, "none");
+      // sid 11 animated from 50 -> 80 (delta -30 -> 0).
+      assert.deepEqual(el._anims[2].keyframes[0], { translate: "0px -30px" });
+      assert.deepEqual(el._anims[2].keyframes[32], { translate: "0px 0px" });
+      m.stop();
+      linearOk = true;
+    }
+
+    // 49f. FLIP + animate coexistence on the same element: flipPlay uses composite: "add".
+    {
+      const m = createMotion({ sendFrame: () => false });
+      const list = mkEl("ul");
+      const a = mkEl("li", { top: 0 });
+      const b = mkEl("li", { top: 40 });
+      list.appendChild(a);
+      list.appendChild(b);
+      m.setAnims([[a, [{ sid: 1n, prop: 0, unit: 0, when: 1, lane: 0, flags: 0, to: 6, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 }]]]);
+      const cap = m.flipCapture(list, 0.3, 0, 0);
+      assert.ok(cap);
+      a._top = 40;
+      b._top = 0;
+      m.flipPlay([cap]);
+      assert.equal(a._anims.length, 1);
+      assert.equal(a._anims[0].options.composite, "add", "FLIP uses composite:add when element has animate controller");
+      assert.equal(b._anims.length, 1);
+      assert.equal(b._anims[0].options.composite, undefined, "FLIP omits composite when element has no animate controller");
+      m.stop();
+    }
+
+    // 49g. slots-pure stays exact 17,133 B raw and strips OP_ANIMATE glue.
+    {
+      const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
+      assert.equal(pureBuf.byteLength, 17133, `expected slots-pure 17133 B raw, got ${pureBuf.byteLength}`);
+      const pureCode = pureBuf.toString("utf8");
+      for (const tok of ["setAnims", "enterDur", "exitBounce"]) {
+        assert.equal(pureCode.includes(tok), false, `slots-pure must strip ${tok}`);
+      }
+    }
+
+    // 49h. Order-independent X + Scale via individual CSS properties (translate/scale),
+    //      Scale with base === 0 (0 -> 1 and 1 -> 0), % unit translate, and non-finite guard.
+    {
+      const m = createMotion({ sendFrame: () => false });
+      const el = mkEl("div");
+      m.setAnims([[el, [
+        { sid: 1n, prop: 2, unit: 8, when: 1, lane: 0, flags: 0, to: 2, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 2n, prop: 0, unit: 0, when: 2, lane: 0, flags: 0, to: 10, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      el.emit("pointerenter"); // Scale starts first
+      el.emit("pointerdown");  // X starts after Scale
+      el.emit("pointerup");
+      el.emit("pointerdown");  // X restarts after Scale
+      const scaleAnim = el._anims[0];
+      const xAnim = el._anims[el._anims.length - 1];
+      assert.deepEqual(scaleAnim.keyframes[1], { scale: "2" });
+      assert.equal(scaleAnim.options.composite, undefined);
+      assert.deepEqual(xAnim.keyframes[xAnim.keyframes.length - 1], { translate: "10px 0px" });
+      assert.equal(xAnim.options.composite, "add");
+      assert.ok(el._anims.every((a) => a.keyframes.every((kf) => !("transform" in kf))), "never animates shorthand transform");
+
+      // Scale base === 0: Always 0 -> 1, then 1 -> 0, plus Hover 0 -> 1 and % translate.
+      const sEl = mkEl("div");
+      m.setAnims([[sEl, [
+        { sid: 10n, prop: 2, unit: 8, when: 0, lane: 0, flags: 1, to: 1, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 11n, prop: 0, unit: 4, when: 1, lane: 0, flags: 0, to: 10, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.deepEqual(sEl._anims[0].keyframes, [{ scale: "0" }, { scale: "1" }]);
+      assert.equal(sEl._anims[0].options.fill, "none");
+      assert.equal(sEl._anims[0].options.composite, undefined);
+      sEl._anims[0].finish();
+      m.setAnims([[sEl, [
+        { sid: 10n, prop: 2, unit: 8, when: 0, lane: 0, flags: 1, to: 0, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+        { sid: 11n, prop: 0, unit: 4, when: 1, lane: 0, flags: 0, to: 10, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.deepEqual(sEl._anims[1].keyframes, [{ scale: "1" }, { scale: "0" }]);
+      assert.equal(sEl._anims[1].options.fill, "none");
+      sEl.emit("pointerenter");
+      assert.deepEqual(sEl._anims[2].keyframes, [{ translate: "0% 0px" }, { translate: "10% 0px" }]);
+
+      const hEl = mkEl("div");
+      m.setAnims([[hEl, [
+        { sid: 12n, prop: 2, unit: 8, when: 1, lane: 0, flags: 1, to: 1, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      hEl.emit("pointerenter");
+      assert.deepEqual(hEl._anims[0].keyframes, [{ scale: "0" }, { scale: "1" }]);
+      hEl._anims[0].finish();
+      hEl.emit("pointerleave");
+      assert.deepEqual(hEl._anims[1].keyframes, [{ scale: "1" }, { scale: "0" }]);
+
+      // Defensive non-finite guard in makeKeyframe.
+      const nfEl = mkEl("div");
+      m.setAnims([[nfEl, [
+        { sid: 13n, prop: 2, unit: 8, when: 0, lane: 0, flags: 1, to: NaN, from: 0, enterDur: 0.3, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      for (const a of nfEl._anims) {
+        for (const kf of a.keyframes) {
+          assert.ok(Number.isFinite(Number(kf.scale)), `expected finite scale, got ${kf.scale}`);
+        }
+      }
+      m.stop();
+    }
+
+    // 49i. When.Press outside-release on window (pointerup + pointercancel) and zero-leak cleanup.
+    {
+      winListeners.clear();
+      winListenerOpts.length = 0;
+      const m = createMotion({ sendFrame: () => false });
+      const el = mkEl("button");
+      m.setAnims([[el, [
+        { sid: 1n, prop: 2, unit: 8, when: 2, lane: 0, flags: 0, to: 0.9, from: 0, enterDur: 0.2, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      assert.equal(winListeners.size, 0, "no window listeners before pointerdown");
+
+      // Outside pointerup releases press and detaches window listeners.
+      el.emit("pointerdown");
+      assert.ok(winListeners.has("pointerup") && winListeners.has("pointercancel"));
+      assert.ok(winListenerOpts.every(([, o]) => o?.passive === true), "window release listeners must be passive");
+      assert.equal(el._anims.length, 1);
+      el._anims[0].finish();
+      globalThis.window.emit("pointerup");
+      assert.equal(el._anims.length, 2, "outside pointerup triggers exit animation");
+      assert.deepEqual(el._anims[1].keyframes[1], { scale: "1" });
+      assert.equal(winListeners.size, 0, "window listeners removed on outside pointerup");
+
+      // Outside pointercancel releases press and detaches window listeners.
+      el.emit("pointerdown");
+      assert.equal(winListeners.size, 2);
+      globalThis.window.emit("pointercancel");
+      assert.equal(winListeners.size, 0, "window listeners removed on outside pointercancel");
+
+      // Inside pointerup detaches window listeners without double-firing.
+      el.emit("pointerdown");
+      const beforeUp = el._anims.length;
+      el._anims[beforeUp - 1].finish();
+      el.emit("pointerup");
+      assert.equal(winListeners.size, 0, "window listeners removed on inside pointerup");
+      assert.equal(el._anims.length, beforeUp + 1);
+      globalThis.window.emit("pointerup");
+      assert.equal(el._anims.length, beforeUp + 1, "no duplicate exit after inside release");
+
+      // drop() and stop() while pressed detach window listeners.
+      el.emit("pointerdown");
+      assert.equal(winListeners.size, 2);
+      m.drop(el);
+      assert.equal(winListeners.size, 0, "drop() removes window listeners");
+
+      m.setAnims([[el, [
+        { sid: 1n, prop: 2, unit: 8, when: 2, lane: 0, flags: 0, to: 0.9, from: 0, enterDur: 0.2, enterBounce: 0, exitDur: 0.2, exitBounce: 0 },
+      ]]]);
+      el.emit("pointerdown");
+      assert.equal(winListeners.size, 2);
+      m.stop();
+      assert.equal(winListeners.size, 0, "stop() removes window listeners");
+    }
+
+    // 49j. Same-batch OP_ANIMATE then count === 0 before motion loads must NOT discard the clear.
+    {
+      const fresh = await import(`./blood-core.js?fresh-anim-49=${Date.now()}`);
+      const root = mkEl("div", { connected: true });
+      const mountPatch = mkPatch((o) => {
+        o.createEl(1, "button");
+        o.append(0, 1);
+        o.animate(1, [{ sid: 1n, prop: 0, unit: 0, when: 1, to: 10 }]);
+        o.animate(1, []);
+        o.createEl(2, "span");
+        o.append(0, 2);
+        o.animate(2, [{ sid: 2n, prop: 0, unit: 0, when: 1, to: 10 }]);
+      });
+      const inst = fresh.mountIsland(root, {
+        call(op) {
+          if (op === 1) return new Uint8Array([1]);
+          if (op === 3) return mountPatch;
+          return new Uint8Array(0);
+        },
+      }, 1, "anim-fresh");
+      const cleared = root.children[0];
+      const kept = root.children[1];
+      assert.equal(kept._listeners.size, 0, "motion not loaded synchronously in fresh module");
+      await fresh.preloadFeatures("motion");
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.ok(kept._listeners.has("pointerenter"), "sibling received controller once motion loaded");
+      assert.equal(cleared._listeners.size, 0, "same-batch count==0 cleared controller before motion loaded");
+      inst.unmount();
+    }
+
+    // 49k. Same-batch OP_FLIP + first OP_ANIMATE applies setAnims before flipPlay (composite: "add").
+    {
+      const root = mkEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const mountPatch = mkPatch((o) => {
+        o.createEl(1, "ul");
+        o.append(0, 1);
+        o.createEl(2, "li");
+        o.handlers(2, [[1, 0, 1]]);
+        o.append(1, 2);
+        o.createEl(3, "li");
+        o.append(1, 3);
+      });
+      const inst = mountIsland(root, {
+        call(op) {
+          if (op === 1) return new Uint8Array([1]);
+          if (op === 3) return mountPatch;
+          if (op === 2) { const p = nextPatch; nextPatch = new Uint8Array(0); return p; }
+          return new Uint8Array(0);
+        },
+      }, 1, "anim-flip-order");
+      const list = root.children[0];
+      const a = list.children[0];
+      const b = list.children[1];
+      a._top = 0;
+      b._top = 40;
+      // Simulate layout move triggered by a DOM mutation after OP_FLIP capture in the same batch.
+      const origSetAttr = a.setAttribute.bind(a);
+      a.setAttribute = (k, v) => { origSetAttr(k, v); if (k === "data-moved") { a._top = 40; b._top = 0; } };
+      nextPatch = mkPatch((o) => {
+        o.flip(1, 0.3, 0, 0);
+        o.setAttr(2, "data-moved", "1");
+        o.animate(2, [{ sid: 1n, prop: 0, unit: 0, when: 1, to: 6 }]);
+      });
+      root.emit("click", { target: a });
+      assert.equal(a._anims.length, 1);
+      assert.equal(a._anims[0].options.composite, "add", "first-time OP_ANIMATE in same batch gives FLIP composite:add");
+      assert.equal(b._anims.length, 1);
+      assert.equal(b._anims[0].options.composite, undefined);
+      inst.unmount();
+    }
+
+    // 49l. Same-batch OP_ANIMATE + OP_REMOVE (and OP_CLEAR_ROOT) does not install controller/listeners.
+    {
+      const root = mkEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const mountPatch = mkPatch((o) => {
+        o.createEl(1, "button");
+        o.handlers(1, [[1, 0, 1]]);
+        o.append(0, 1);
+        o.createEl(2, "span");
+        o.append(0, 2);
+        o.createEl(3, "span");
+        o.append(0, 3);
+      });
+      const inst = mountIsland(root, {
+        call(op) {
+          if (op === 1) return new Uint8Array([1]);
+          if (op === 3) return mountPatch;
+          if (op === 2) { const p = nextPatch; nextPatch = new Uint8Array(0); return p; }
+          return new Uint8Array(0);
+        },
+      }, 1, "anim-detached");
+      const btn = root.children[0];
+      const s2 = root.children[1];
+      const s3 = root.children[2];
+      nextPatch = mkPatch((o) => {
+        o.animate(2, [{ sid: 1n, prop: 0, unit: 0, when: 1, to: 12 }]);
+        o.remove(2);
+      });
+      root.emit("click", { target: btn });
+      assert.equal(s2._listeners.size, 0, "removed element must not get animate listeners");
+      assert.equal(s2._anims.length, 0);
+
+      nextPatch = mkPatch((o) => {
+        o.animate(3, [{ sid: 2n, prop: 0, unit: 0, when: 1, to: 12 }]);
+        o.clearRoot();
+      });
+      root.emit("click", { target: btn });
+      assert.equal(s3._listeners.size, 0, "cleared-root element must not get animate listeners");
+      assert.equal(s3._anims.length, 0);
+      inst.unmount();
+    }
+
+    assert.equal(rafCalls, 0, "zero rAF calls across all compositor View.animate tests");
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    globalThis.CSS = origCSS;
+    globalThis.KeyframeEffect = origKFE;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCaf;
+  }
+}
+
+console.log("ok: test-v4.mjs (49/49 groups passed)");

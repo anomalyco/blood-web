@@ -362,6 +362,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       const k = el.__bkey;
       if (k !== undefined && keys.get(k) === el) keys.delete(k);
     }
+    if (BW_EXT && motion) motion.drop(el);
   }
 
   const reduced = (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) ? 1 : 0;
@@ -444,6 +445,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     let stopped = false;
     if (cur.__bk === evCode) {
       const flags = cur.__bf;
+      if (BW_EXT && (flags & 4) && motion?.handles(cur, evCode)) return false;
       if (flags & 1) e.preventDefault?.();
       if (flags & 2) { e.stopPropagation?.(); stopped = true; }
       if (BW_EXT) {
@@ -457,6 +459,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
         for (let i = 0; i < bl.length; i += 3) {
           if (bl[i] === evCode) {
             const flags = bl[i + 1];
+            if (BW_EXT && (flags & 4) && motion?.handles(cur, evCode)) continue;
             if (flags & 1) e.preventDefault?.();
             if (flags & 2) { e.stopPropagation?.(); stopped = true; }
             if (BW_EXT) {
@@ -1014,6 +1017,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             root.__bh = 0;
             root.__bk = root.__bs = root.__bl = undefined; root.__bf = 0;
             if (BW_VDOM || BW_EXT) keys.clear();
+            if (BW_EXT) {
+              r.anims = null;
+              if (motion) motion.drop();
+            }
           } else {
             let ch = el.firstChild;
             while (ch) { dropSubtree(ch); ch = ch.nextSibling; }
@@ -1321,6 +1328,19 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             }
             break;
           }
+          if (BW_EXT && op === 51) { // ANIMATE (compositor WAAPI View.animate)
+            const id = r.u32(), el = nodes[id], n = r.u16();
+            const specs = n ? new Array(n) : [];
+            for (let j = 0; j < n; j++) {
+              specs[j] = {
+                sid: r.u64(), prop: r.u8(), unit: r.u8(), when: r.u8(), lane: r.u8(), flags: r.u8(),
+                to: r.f32(), from: r.f32(),
+                enterDur: r.f32(), enterBounce: r.f32(), exitDur: r.f32(), exitBounce: r.f32(),
+              };
+            }
+            if (el && (n || motion || motionLoading || r.anims)) (r.anims || (r.anims = [])).push([id, el, specs]);
+            break;
+          }
           throw new Error(`unknown BWOP opcode ${op}`);
       }
     }
@@ -1336,6 +1356,16 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
     if (mismatch) return BW_DEV ? { ok: false, adopted, created, ops: count, restoreMeta, postCmds } : BW_VDOM ? { ok: false, postCmds } : { ok: false };
     if (BW_EXT) {
+      if (r.anims) {
+        const a = r.anims;
+        withMotion(curGen, (m) => {
+          const live = [];
+          for (let i = 0; i < a.length; i++) {
+            if (nodes[a[i][0]] === a[i][1]) live.push([a[i][1], a[i][2]]);
+          }
+          if (live.length) m.setAnims(live);
+        });
+      }
       if (r.flips && motion) motion.flipPlay(r.flips);
       if (aims) withMotion(curGen, (m) => m.measure(aims));
       else if (motion && !quiet && reason !== "layout" && reason !== "frame") motion.clearAims();

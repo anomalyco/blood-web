@@ -115,7 +115,12 @@ priv fn tpl_scan_node(t: Tree, ni: u64, nest: TplNest, mut scan: TplScan) -> boo
             true
         },
         .Elem => {
-            if n.extra_idx != NO_NODE { return false }
+            if n.extra_idx != NO_NODE {
+                let ex = t.extras[n.extra_idx.to_u64()]
+                if !ex.str_props.is_empty() || !ex.bool_props.is_empty() || (ex.flip is .Some(_)) {
+                    return false
+                }
+            }
             if !nest.is_root && n.key_id != 0u64 { return false }
             if tpl_is_tricky_span(t, n.text) { return false }
             let is_a = Tree.span_eq_str(t, n.text, "a")
@@ -263,7 +268,13 @@ priv fn tpl_lookup_or_define(mut cache: TplCache, t: Tree, ni: u64, mut ops: OpB
     .Some(TplHit { id, node_count: scan.count })
 }
 
-priv fn tpl_bind_dfs(mut t: Tree, ni: u64, mut cur_did: u32, mut ops: OpBuffer) {
+priv fn tpl_bind_dfs(
+    mut t: Tree,
+    ni: u64,
+    mut cur_did: u32,
+    emit_fn: Option<fn(u32, [AnimSpec], mut OpBuffer) -> ()>,
+    mut ops: OpBuffer,
+) {
     let did = cur_did
     cur_did += 1u32
     t.nodes[ni].dom_id = did
@@ -282,11 +293,17 @@ priv fn tpl_bind_dfs(mut t: Tree, ni: u64, mut cur_did: u32, mut ops: OpBuffer) 
         let hl = n.handler_len.to_u64()
         op_set_handlers(mut ops, did, t.handlers.view_of()[ho..(ho + hl)])
     }
+    if n.extra_idx != NO_NODE {
+        if emit_fn is .Some(f) {
+            let anims = t.extras[n.extra_idx.to_u64()].anims
+            if !anims.is_empty() { f(did, anims.view_of(), mut ops) }
+        }
+    }
     let ch = n.first_child
     while ch != NO_NODE {
         let ci = ch.to_u64()
         let next = t.nodes[ci].next_sib
-        tpl_bind_dfs(mut t, ci, mut cur_did, mut ops)
+        tpl_bind_dfs(mut t, ci, mut cur_did, emit_fn, mut ops)
         ch = next
     }
 }
