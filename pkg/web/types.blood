@@ -162,6 +162,7 @@ pub struct MountOptions {
     pub src: view str = ""
     pub build_id: view str = "1"
     pub client_only: bool = false
+    pub motion: bool = false
 }
 
 @derive(Copy, Eq, Show)

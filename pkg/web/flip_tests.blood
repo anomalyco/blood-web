@@ -151,6 +151,29 @@ test "SSR View.mount with View.flip emits data-bw-feat=motion and no stray attri
     assert html.contains("<ul><li>A</li><li>B</li></ul>")
 }
 
+priv fn flip_plain_draw(_s: FlipTestState, mut v: View<FlipTestMsg>) {
+    v.div { v => v.text("plain") }
+}
+
+test "SSR MountOptions.motion emits data-bw-feat=motion without View.flip" {
+    let def = render_html { v =>
+        v.mount(App.new("plain", flip_plain_draw, flip_test_on), src: "/assets/plain.wasm")
+    }
+    assert !def.contains("data-bw-feat")
+
+    let hinted = render_html { v =>
+        v.mount(App.new("plain", flip_plain_draw, flip_test_on), src: "/assets/plain.wasm", motion: true)
+    }
+    assert hinted.contains("data-bw-feat=\"motion\"")
+    assert hinted.contains("<div>plain</div>")
+
+    let co = render_html { v =>
+        v.mount(App.new("plain", flip_plain_draw, flip_test_on), src: "/assets/plain.wasm", client_only: true, motion: true)
+    }
+    assert co.contains("data-bw-feat=\"motion\"")
+    assert !co.contains("<div>plain</div>")
+}
+
 test "View.flip emits OP_FLIP before container attr and child mutations on diff" {
     let tok = motion.Token {
         enter: motion.Spring { duration: 0.42, bounce: 0.25 },

@@ -1,4 +1,9 @@
 // blood-motion.js — pre-paint layout measurement (`v.follow`), resize re-measure, and `rAF` spring stepping.
+const ZERO_KF = { translate: "0px 0px" };
+function supportsLinear() {
+  return typeof CSS !== "undefined" && !!CSS.supports?.("animation-timing-function", "linear(0, 0.5, 1)");
+}
+
 export function createMotion(host) {
   let rafId = 0;
   let resizeRafId = 0;
@@ -132,10 +137,27 @@ export function createMotion(host) {
     }
   }
 
+  const hasLinear = supportsLinear();
+  const easingCache = new Map();
   const flipState = new Map();
   const enterAnims = new Map();
+  const ownedBy = new Map();
   const exitGhosts = new Set();
   const pinnedParents = new Map();
+
+  function trackOwned(owner, t) {
+    let set = ownedBy.get(owner);
+    if (!set) { set = new Set(); ownedBy.set(owner, set); }
+    set.add(t);
+  }
+
+  function untrackOwned(owner, t) {
+    if (flipState.get(t)?.owner === owner || enterAnims.get(t)?.owner === owner) return;
+    const set = ownedBy.get(owner);
+    if (!set) return;
+    set.delete(t);
+    if (!set.size) ownedBy.delete(owner);
+  }
 
   function isReduced() {
     return typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
@@ -154,8 +176,8 @@ export function createMotion(host) {
     return b >= 0 ? 1 - b : 1 / (1 + b);
   }
 
-  // Exact closed-form spring step toward target 0 (matches pkg/motion/spring.blood).
-  function stepSpring(x, v, dur, bounce, dt) {
+  // Exact closed-form spring step toward target 0 without rest snap (matches pkg/motion/spring.blood).
+  function evalSpring(x, v, dur, bounce, dt) {
     if (!Number.isFinite(dur) || !Number.isFinite(x) || !Number.isFinite(v) || (x === 0 && v === 0)) {
       return [0, 0];
     }
@@ -195,8 +217,25 @@ export function createMotion(host) {
       nv = dx1 * slow + dx2 * fast;
     }
     if (!Number.isFinite(nx) || !Number.isFinite(nv)) return [0, 0];
-    if (Math.abs(nx) < 0.25 && Math.abs(nv) < 0.25 * w) return [0, 0];
     return [nx, nv];
+  }
+
+  function stepSpring(x, v, dur, bounce, dt) {
+    const res = evalSpring(x, v, dur, bounce, dt);
+    if (dt <= 0 || (res[0] === 0 && res[1] === 0)) return res;
+    const w = omega(dur);
+    if (Math.abs(res[0]) < 0.25 && Math.abs(res[1]) < 0.25 * w) return [0, 0];
+    return res;
+  }
+
+  function buildLinearEasing(q0, qv0, dur, bounce, totalS) {
+    let s = "linear(0";
+    for (let i = 1; i < 20; i++) {
+      const e = 1 - evalSpring(q0, qv0, dur, bounce, (i / 20) * totalS)[0] / q0;
+      if (!Number.isFinite(e) || Math.abs(e) > 50) return null;
+      s += `, ${+e.toFixed(4)}`;
+    }
+    return s + ", 1)";
   }
 
   function sampleFlip(x0, y0, vx0, vy0, dur, bounce, cache) {
@@ -206,6 +245,51 @@ export function createMotion(host) {
     const d = clampDur(dur);
     const z = zeta(bounce);
     const maxS = Math.min(3.0, Math.max(0.12, d * (z < 0.5 ? 6 : 3)));
+    if (hasLinear) {
+      const collinear =
+        (vx0 === 0 && vy0 === 0) ||
+        (x0 === 0 && vx0 === 0) ||
+        (y0 === 0 && vy0 === 0) ||
+        Math.abs(x0 * vy0 - y0 * vx0) <= 1e-3 * Math.hypot(x0, y0) * Math.hypot(vx0, vy0);
+      if (collinear) {
+        const useX = Math.abs(x0) >= Math.abs(y0);
+        const q0 = useX ? x0 : y0;
+        const qv0 = useX ? vx0 : vy0;
+        if (Math.abs(q0) >= 0.25) {
+          let found = null;
+          for (let k = 1; k <= 48; k++) {
+            const t = (k / 48) * maxS;
+            const [sq, svq] = stepSpring(q0, qv0, dur, bounce, t);
+            if (sq === 0 && svq === 0) { found = t; break; }
+          }
+          const totalS = Math.max(0.032, found ?? maxS);
+          const duration = Math.round(totalS * 1000);
+          let easing;
+          if (qv0 === 0) {
+            const ek = `${dur},${bounce},${duration}`;
+            easing = easingCache.get(ek);
+            if (easing === undefined) {
+              easing = buildLinearEasing(1, 0, dur, bounce, totalS);
+              if (easing !== null) {
+                if (easingCache.size >= 64) easingCache.clear();
+                easingCache.set(ek, easing);
+              }
+            }
+          } else {
+            easing = buildLinearEasing(q0, qv0, dur, bounce, totalS);
+          }
+          if (easing !== null) {
+            const res = {
+              keyframes: [{ translate: `${x0.toFixed(2)}px ${y0.toFixed(2)}px` }, ZERO_KF],
+              duration,
+              easing,
+            };
+            cache.set(key, res);
+            return res;
+          }
+        }
+      }
+    }
     let found = null;
     for (let k = 1; k <= 48; k++) {
       const t = (k / 48) * maxS;
@@ -218,12 +302,12 @@ export function createMotion(host) {
     keyframes[0] = { translate: `${x0.toFixed(2)}px ${y0.toFixed(2)}px` };
     for (let i = 1; i < 32; i++) {
       const t = (i / 32) * totalS;
-      const [sx] = stepSpring(x0, vx0, dur, bounce, t);
-      const [sy] = stepSpring(y0, vy0, dur, bounce, t);
+      const [sx] = evalSpring(x0, vx0, dur, bounce, t);
+      const [sy] = evalSpring(y0, vy0, dur, bounce, t);
       keyframes[i] = { translate: `${sx.toFixed(2)}px ${sy.toFixed(2)}px` };
     }
-    keyframes[32] = { translate: "0px 0px" };
-    const res = { keyframes, duration: Math.round(totalS * 1000) };
+    keyframes[32] = ZERO_KF;
+    const res = { keyframes, duration: Math.round(totalS * 1000), easing: "linear" };
     cache.set(key, res);
     return res;
   }
@@ -238,7 +322,20 @@ export function createMotion(host) {
     if (!sel) return [ch];
     try {
       const list = ch.querySelectorAll ? Array.from(ch.querySelectorAll(sel)) : [];
-      return list.length > 1 ? list.filter((el) => !list.some((o) => o !== el && o.contains?.(el))) : list;
+      if (list.length <= 1) return list;
+      const set = new Set(list);
+      const out = [];
+      for (let i = 0; i < list.length; i++) {
+        const el = list[i];
+        let p = el.parentNode;
+        let nested = false;
+        while (p && p !== ch) {
+          if (set.has(p)) { nested = true; break; }
+          p = p.parentNode;
+        }
+        if (!nested) out.push(el);
+      }
+      return out;
     } catch { return []; }
   }
 
@@ -246,6 +343,7 @@ export function createMotion(host) {
     const st = flipState.get(t);
     if (!st) return;
     flipState.delete(t);
+    untrackOwned(st.owner, t);
     st.anim?.cancel?.();
   }
 
@@ -260,6 +358,7 @@ export function createMotion(host) {
     const rec = enterAnims.get(t);
     if (!rec) return;
     enterAnims.delete(t);
+    untrackOwned(rec.owner, t);
     rec.anim.cancel?.();
   }
 
@@ -269,11 +368,28 @@ export function createMotion(host) {
   }
 
   function collectOwned(out, owner, keep) {
-    for (const [t, st] of flipState) {
-      if (st.owner === owner && (!keep || !keep.includes(t))) out.push(t);
+    const set = ownedBy.get(owner);
+    if (!set) return;
+    const isArr = Array.isArray(keep);
+    for (const t of set) {
+      if (!keep || (isArr ? !keep.includes(t) : t !== keep)) out.push(t);
     }
-    for (const [t, rec] of enterAnims) {
-      if (rec.owner === owner && (!keep || !keep.includes(t))) out.push(t);
+  }
+
+  function queueUpdate(updates, t, owner, dx, dy, dur, bounce, axis) {
+    const prev = flipState.get(t);
+    const running = !!(prev && (!prev.anim || prev.anim.playState === "running" || prev.anim.playState === undefined));
+    if (running && Math.abs(axis === 1 ? 0 : dx) < 0.25 && Math.abs(axis === 2 ? 0 : dy) < 0.25 && prev.axis === axis && prev.dur === dur && prev.bounce === bounce) {
+      return;
+    }
+    let cx = 0, cvx = 0, cy = 0, cvy = 0;
+    if (running) [cx, cvx, cy, cvy] = currentPose(prev);
+    const nx = axis === 1 ? 0 : cx - dx;
+    const ny = axis === 2 ? 0 : cy - dy;
+    const vx = axis === 1 ? 0 : cvx;
+    const vy = axis === 2 ? 0 : cvy;
+    if (prev || Math.abs(nx) >= 0.25 || Math.abs(ny) >= 0.25) {
+      updates.push({ t, owner, nx, ny, vx, vy, dur, bounce, axis });
     }
   }
 
@@ -396,22 +512,14 @@ export function createMotion(host) {
         }
         const dx = (r.left - ox) - x0;
         const dy = (r.top - oy) - y0;
-        const ts = targetsOf(ch, sel);
-        collectOwned(cleanup, ch, ts);
-        for (let i = 0; i < ts.length; i++) {
-          const t = ts[i];
-          const prev = flipState.get(t);
-          const running = !!(prev && (!prev.anim || prev.anim.playState === "running" || prev.anim.playState === undefined));
-          if (running && Math.abs(axis === 1 ? 0 : dx) < 0.25 && Math.abs(axis === 2 ? 0 : dy) < 0.25 && prev.axis === axis && prev.dur === dur && prev.bounce === bounce) {
-            continue;
-          }
-          const [cx, cvx, cy, cvy] = running ? currentPose(prev) : [0, 0, 0, 0];
-          const nx = axis === 1 ? 0 : cx - dx;
-          const ny = axis === 2 ? 0 : cy - dy;
-          const vx = axis === 1 ? 0 : cvx;
-          const vy = axis === 2 ? 0 : cvy;
-          if (prev || Math.abs(nx) >= 0.25 || Math.abs(ny) >= 0.25) {
-            updates.push({ t, owner: ch, nx, ny, vx, vy, dur, bounce, axis });
+        if (!sel) {
+          collectOwned(cleanup, ch, ch);
+          queueUpdate(updates, ch, ch, dx, dy, dur, bounce, axis);
+        } else {
+          const ts = targetsOf(ch, sel);
+          collectOwned(cleanup, ch, ts);
+          for (let i = 0; i < ts.length; i++) {
+            queueUpdate(updates, ts[i], ch, dx, dy, dur, bounce, axis);
           }
         }
       }
@@ -429,8 +537,12 @@ export function createMotion(host) {
               const r = ch.getBoundingClientRect();
               if (r.width === 0 && r.height === 0) continue;
             }
-            const ts = targetsOf(ch, sel);
-            for (let j = 0; j < ts.length; j++) enters.push([ts[j], ch]);
+            if (!sel) {
+              enters.push([ch, ch]);
+            } else {
+              const ts = targetsOf(ch, sel);
+              for (let j = 0; j < ts.length; j++) enters.push([ts[j], ch]);
+            }
           }
         }
       }
@@ -449,12 +561,18 @@ export function createMotion(host) {
       const w = omega(dur);
       if (Math.abs(nx) < 0.25 && Math.abs(ny) < 0.25 && Math.abs(vx) < 0.25 * w && Math.abs(vy) < 0.25 * w) continue;
       if (typeof t.animate !== "function") continue;
-      const { keyframes, duration } = sampleFlip(nx, ny, vx, vy, dur, bounce, cache);
-      const anim = t.animate(keyframes, { duration, easing: "linear" });
+      const { keyframes, duration, easing } = sampleFlip(nx, ny, vx, vy, dur, bounce, cache);
+      const anim = t.animate(keyframes, { duration, easing });
       if (anim) {
         const rec = { anim, x0: nx, y0: ny, vx0: vx, vy0: vy, dur, bounce, axis, owner };
         flipState.set(t, rec);
-        const done = () => { if (flipState.get(t) === rec) flipState.delete(t); };
+        trackOwned(owner, t);
+        const done = () => {
+          if (flipState.get(t) === rec) {
+            flipState.delete(t);
+            untrackOwned(owner, t);
+          }
+        };
         anim.onfinish = done;
         anim.oncancel = done;
       }
@@ -465,7 +583,13 @@ export function createMotion(host) {
       if (anim) {
         const rec = { anim, owner };
         enterAnims.set(t, rec);
-        const done = () => { if (enterAnims.get(t) === rec) enterAnims.delete(t); };
+        trackOwned(owner, t);
+        const done = () => {
+          if (enterAnims.get(t) === rec) {
+            enterAnims.delete(t);
+            untrackOwned(owner, t);
+          }
+        };
         anim.onfinish = done;
         anim.oncancel = done;
       }
@@ -531,6 +655,7 @@ export function createMotion(host) {
     clearAims();
     for (const t of [...flipState.keys()]) clearFlip(t);
     for (const t of [...enterAnims.keys()]) cancelEnter(t);
+    ownedBy.clear();
     for (const rec of [...exitGhosts]) removeGhost(rec);
   }
 

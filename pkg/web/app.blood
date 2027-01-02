@@ -168,6 +168,7 @@ pub fn View.mount<M, S, C, P: Wire + Default + Storable>(
         }
         let fm = inner.core.feat_mask
         if app.tick_fn is .Some(_) { fm = fm | FEAT_MOTION }
+        if o.motion { fm = fm | FEAT_MOTION }
         if app.listen_fn is .Some(lf) {
             let sub = subs_collect<C>(true)
             lf(state, mut sub)
