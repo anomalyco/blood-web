@@ -30,7 +30,7 @@ Easy to get wrong:
 ```
 ```blood sample=samples/ui/state.blood#test
 ```
-```blood api=pkg/web/test_app.blood#TestApp.new,TestApp.state,TestApp.send,TestApp.click,TestApp.input,TestApp.toggle,TestApp.submit,TestApp.tick,TestApp.pending_fetches,TestApp.reply_json,TestApp.render_html
+```blood api=pkg/web/test_app.blood#TestApp.new,TestApp.state,TestApp.send,TestApp.click,TestApp.double_click,TestApp.input,TestApp.change,TestApp.toggle,TestApp.key_down,TestApp.key_up,KeyOptions,TestApp.focus,TestApp.blur,TestApp.hover,TestApp.unhover,TestApp.submit,TestApp.tick,TestApp.pending_fetches,TestApp.reply_json,TestApp.render_html
 ```
 
 ### A component inside another
@@ -130,6 +130,8 @@ Keep the value in `State`, call `step` in `on` and `draw` in `draw`, with the sa
 ```blood sample=samples/server/notes.blood#post
 ```
 ```blood api=pkg/web/http/lib.blood#page,see_other,check_csrf
+```
+```blood api=pkg/web/http/runtime.blood#RuntimeCache.new,RuntimeCache.serve,RuntimeCache.serve_prefix
 ```
 ```blood api=pkg/web/http/rpc.blood#serve,serve_empty,RpcOptions
 ```

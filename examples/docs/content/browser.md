@@ -22,6 +22,8 @@ Everything here is a method on the view, a [command](/state/#commands) or a [sub
 
 Each value moves on a spring. If the target changes halfway, the spring continues from where it is. `when` can be `.Hover`, `.Press` or `.Focus`, and none of them needs a message. For people who ask their system for less motion, values jump straight to the end.
 
+`.X`, `.Y`, `.Scale`, `.Rotate` and `.Opacity` use the Web Animations API and can run on the browser's compositor, with no WebAssembly animation frames and no WebAssembly round-trips on `.Hover`, `.Press` or `.Focus`. Other properties, duplicate animations on the same property and older browsers without additive `KeyframeEffect` support fall back to WebAssembly springs automatically.
+
 ### Showing and hiding
 
 ```blood sample=samples/ui/browser.blood#show
