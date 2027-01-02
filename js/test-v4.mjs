@@ -9126,4 +9126,225 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
   }
 }
 
-console.log("ok: test-v4.mjs (45/45 groups passed)");
+// ── 46. Capture-phase LOAD/ERROR (42/43) and OP_CMD_FETCH_CACHE (49) ──
+{
+  const { readFileSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const te = new TextEncoder();
+
+  function mkBwop(ops, count, strBuf = new Uint8Array(0)) {
+    const out = new Uint8Array(24 + ops.length + strBuf.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true); // FLAG_UTF16_OFFSETS
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, strBuf.length, true);
+    out.set(ops, 24);
+    out.set(strBuf, 24 + ops.length);
+    return out;
+  }
+
+  function mkNode(tag) {
+    return {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      childNodes: [],
+      parentNode: null,
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; },
+      setAttribute() {},
+      removeAttribute() {},
+    };
+  }
+
+  // 46a. Capture-phase load (42) and error (43): owned target only, empty payload, no bubble/leak.
+  const origDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  try {
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: { createElement: (t) => mkNode(t), getSelection: () => null },
+    });
+    const sb = te.encode("divimg"); // "div" @ (0,3), "img" @ (3,3)
+    const ops = [
+      1, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 1 "div"
+      12, 1, 0, 0, 0, 2, 0,
+        42, 0, 10, 0, 0, 0, 0, 0, 0, 0, // ancestor load
+        43, 0, 11, 0, 0, 0, 0, 0, 0, 0, // ancestor error
+      1, 2, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 2 "img" (with handlers)
+      12, 2, 0, 0, 0, 2, 0,
+        42, 0, 20, 0, 0, 0, 0, 0, 0, 0, // img load
+        43, 0, 21, 0, 0, 0, 0, 0, 0, 0, // img error
+      1, 3, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, // CREATE_EL 3 "img" (no handlers)
+      4, 0, 0, 0, 0, 1, 0, 0, 0, // APPEND 0 1
+      4, 1, 0, 0, 0, 2, 0, 0, 0, // APPEND 1 2
+      4, 1, 0, 0, 0, 3, 0, 0, 0, // APPEND 1 3
+    ];
+    const frame = mkBwop(ops, 8, sb);
+    const evs = [];
+    const rootListeners = new Map();
+    const root = {
+      ...mkNode("div"),
+      addEventListener(k, fn, cap) { rootListeners.set(k, { fn, cap: !!cap }); },
+      removeEventListener(k, _fn, cap) {
+        assert.equal(!!cap, rootListeners.get(k).cap);
+        rootListeners.delete(k);
+      },
+    };
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op, _id, inp) {
+        if (op === 3) return frame;
+        if (op === 2) evs.push(inp.slice());
+        return new Uint8Array(0);
+      },
+    }, 1, "le");
+
+    assert.equal(rootListeners.get("load").cap, true);
+    assert.equal(rootListeners.get("error").cap, true);
+
+    const div = root.childNodes[0];
+    const img = div.childNodes[0];
+    const plainImg = div.childNodes[1];
+    // Owned child without handler must NOT trigger ancestor div's load/error.
+    rootListeners.get("load").fn({ target: plainImg });
+    rootListeners.get("error").fn({ target: plainImg });
+    // Unowned child must NOT trigger ancestor.
+    rootListeners.get("load").fn({ target: { parentNode: div } });
+    // Nested island node sharing handle index __bh=2 must NOT trigger outer island's handler.
+    const nestedImg = { ...mkNode("img"), parentNode: div, __bh: 2, __bk: 42, __bf: 0, __bs: 99n };
+    rootListeners.get("load").fn({ target: nestedImg });
+    rootListeners.get("error").fn({ target: nestedImg });
+    assert.equal(evs.length, 0);
+
+    // Owned <img> fires strictly its own handler with an empty payload (18-byte IN_DOM frame).
+    rootListeners.get("load").fn({ target: img });
+    rootListeners.get("error").fn({ target: img });
+    assert.equal(evs.length, 2);
+    for (const [idx, code, hid] of [[0, 42, 20n], [1, 43, 21n]]) {
+      const m = evs[idx];
+      const dv = new DataView(m.buffer, m.byteOffset, m.byteLength);
+      assert.equal(m.byteLength, 18);
+      assert.equal(m[0], 1); // IN_DOM
+      assert.equal(m[5], code);
+      assert.equal(dv.getBigUint64(6, true), hid);
+      assert.equal(dv.getUint32(14, true), 0); // empty payload
+    }
+
+    inst.unmount();
+    assert.equal(rootListeners.size, 0);
+  } finally {
+    if (origDoc) Object.defineProperty(globalThis, "document", origDoc);
+    else delete globalThis.document;
+  }
+
+  // 46b. slots-pure bundle strips load/error event names, setFetchCache, and opcode 49.
+  {
+    const dir = dirname(fileURLToPath(import.meta.url));
+    const pureCode = readFileSync(join(dir, "blood-boot-slots-pure.min.js"), "utf8");
+    for (const tok of ['42:"load"', '43:"error"', "setFetchCache", "case 49"]) {
+      assert.equal(pureCode.includes(tok), false, `slots-pure bundle must strip ${tok}`);
+    }
+  }
+
+  // 46c. blood-net: cache modes, only-if-cached -> same-origin, unknown fallback, no leak.
+  const origFetch = globalThis.fetch;
+  try {
+    const seen = [];
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url, cache: init.cache, mode: init.mode });
+      return { status: 200, headers: { forEach() {} }, arrayBuffer: async () => new ArrayBuffer(0) };
+    };
+    const net = createNet({ sendFetch() {}, isMounted: () => true, isCurrentGen: () => true }, () => {});
+
+    await net.runFetch(1n, "GET", "/def", "", new Uint8Array(0), []);
+    const cases = [
+      [2n, 0, "no-store", undefined],
+      [3n, 1, "default", undefined],
+      [4n, 2, "reload", undefined],
+      [5n, 3, "no-cache", undefined],
+      [6n, 4, "force-cache", undefined],
+      [7n, 5, "only-if-cached", "same-origin"],
+      [8n, 99, "no-store", undefined],
+    ];
+    for (const [id, code] of cases) {
+      net.setFetchCache(id, code);
+      await net.runFetch(id, "GET", `/m${code}`, "", new Uint8Array(0), []);
+    }
+    assert.deepEqual(seen[0], { url: "/def", cache: "no-store", mode: undefined });
+    cases.forEach(([, code, cache, mode], i) => {
+      assert.deepEqual(seen[i + 1], { url: `/m${code}`, cache, mode });
+    });
+
+    // Consumed on runFetch (reusing id falls back to no-store).
+    await net.runFetch(6n, "GET", "/reuse", "", new Uint8Array(0), []);
+    assert.deepEqual(seen.at(-1), { url: "/reuse", cache: "no-store", mode: undefined });
+
+    // abortFetch clears pending cache mode without leaking.
+    net.setFetchCache(10n, 4);
+    net.abortFetch(10n);
+    await net.runFetch(10n, "GET", "/after-abort", "", new Uint8Array(0), []);
+    assert.deepEqual(seen.at(-1), { url: "/after-abort", cache: "no-store", mode: undefined });
+
+    // stopAll clears pending cache mode without leaking.
+    net.setFetchCache(11n, 5);
+    net.stopAll();
+    await net.runFetch(11n, "GET", "/after-stop", "", new Uint8Array(0), []);
+    assert.deepEqual(seen.at(-1), { url: "/after-stop", cache: "no-store", mode: undefined });
+
+    // 46d. blood-core OP_CMD_FETCH_CACHE (49) before OP_CMD_FETCH (18): pre-loaded and lazy blood-net.
+    function mkFetchFrame(reqIdByte, mode, url) {
+      const sb = te.encode("GET" + url);
+      const ops = [
+        49, reqIdByte, 0, 0, 0, 0, 0, 0, 0, mode, // OP_CMD_FETCH_CACHE
+        18, reqIdByte, 0, 0, 0, 0, 0, 0, 0,       // OP_CMD_FETCH reqId
+          0, 3,                                   // method "GET"
+          3, url.length,                          // url
+          0, 0,                                   // content-type ""
+          0, 0,                                   // body (empty bin)
+          0, 0,                                   // 0 headers
+      ];
+      return mkBwop(ops, 2, sb);
+    }
+
+    const mkRoot = () => ({
+      ...mkNode("div"),
+      addEventListener() {},
+      removeEventListener() {},
+    });
+
+    // Pre-loaded blood-net.
+    await preloadFeatures("net");
+    seen.length = 0;
+    const preInst = mountIsland(mkRoot(), {
+      wasmBytes: 0,
+      call(op) { return op === 3 ? mkFetchFrame(21, 4, "/pre") : new Uint8Array(0); },
+    }, 1, "fc-pre");
+    assert.deepEqual(seen, [{ url: "/pre", cache: "force-cache", mode: undefined }]);
+    preInst.unmount();
+
+    // Lazily-loaded blood-net (fresh blood-core module instance where netMod is null).
+    const { mountIsland: lazyMount } = await import("./blood-core.js?fetch-cache-lazy=1");
+    seen.length = 0;
+    let resolveLazy;
+    const lazyDone = new Promise((r) => { resolveLazy = r; });
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url, cache: init.cache, mode: init.mode });
+      resolveLazy();
+      return { status: 200, headers: { forEach() {} }, arrayBuffer: async () => new ArrayBuffer(0) };
+    };
+    const lazyInst = lazyMount(mkRoot(), {
+      wasmBytes: 0,
+      call(op) { return op === 3 ? mkFetchFrame(22, 5, "/lazy") : new Uint8Array(0); },
+    }, 1, "fc-lazy");
+    await lazyDone;
+    assert.deepEqual(seen, [{ url: "/lazy", cache: "only-if-cached", mode: "same-origin" }]);
+    lazyInst.unmount();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
+
+console.log("ok: test-v4.mjs (46/46 groups passed)");

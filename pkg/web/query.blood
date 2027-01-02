@@ -39,10 +39,11 @@ priv struct SavedRequest {
     pub body: Vec<u8>
     pub headers: Vec<(str, str)>
     pub timeout_ms: u32
+    pub cache: CacheMode = .NoStore
 }
 
 priv fn saved_from_request(move req: Request) -> SavedRequest {
-    let Request { method, url, body, headers, timeout_ms } = req
+    let Request { method, url, body, headers, timeout_ms, cache } = req
     let (ct, bytes) = encode_request_body(move body)
     SavedRequest {
         method: method.as_str(),
@@ -51,18 +52,19 @@ priv fn saved_from_request(move req: Request) -> SavedRequest {
         body: move bytes,
         headers: move headers,
         timeout_ms,
+        cache,
     }
 }
 
 /// Request identity compares method, URL, and encoded body (including content type),
-/// intentionally ignoring `headers` and `timeout_ms` so a rotated auth token or adjusted
-/// timeout does not reset cached data.
+/// intentionally ignoring `headers`, `timeout_ms`, and `cache` so a rotated auth token or
+/// adjusted timeout/cache mode does not reset cached data.
 priv fn saved_same_identity(a: SavedRequest, b: SavedRequest) -> bool {
     a.method == b.method && a.url == b.url && a.content_type == b.content_type && a.body == b.body
 }
 
 priv fn saved_fire<M>(r: SavedRequest, mut c: Cmds<M>) -> RequestId {
-    cmds_fetch_raw(mut c, r.method.clone(), r.url.clone(), r.content_type.clone(), r.body.clone(), r.headers.clone(), r.timeout_ms)
+    cmds_fetch_raw(mut c, r.method.clone(), r.url.clone(), r.content_type.clone(), r.body.clone(), r.headers.clone(), r.timeout_ms, r.cache)
 }
 
 @derive(Eq, Show, Wire)

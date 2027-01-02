@@ -30,7 +30,7 @@ priv fn parse_method(m: str) -> Method {
 }
 
 priv fn host_cmd_to_request(move hc: HostCmd) -> (RequestId, Request) {
-    let HostCmd { method, url, content_type, body, headers, timeout_ms, id, .. } = hc
+    let HostCmd { method, url, content_type, body, headers, timeout_ms, cache, id, .. } = hc
     let parsed_body: Body = if body.is_empty() && content_type.is_empty() {
         .None
     } else if content_type == "application/json" {
@@ -48,6 +48,7 @@ priv fn host_cmd_to_request(move hc: HostCmd) -> (RequestId, Request) {
         body: move parsed_body,
         headers: move headers,
         timeout_ms,
+        cache,
     })
 }
 

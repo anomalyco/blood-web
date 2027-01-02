@@ -83,6 +83,7 @@ priv struct HostCmd {
     pub body: Vec<u8>
     pub headers: Vec<(str, str)> = []
     pub timeout_ms: u32 = 0u32
+    pub cache: CacheMode = .NoStore
     pub id: u64
     pub flag: bool
 }
