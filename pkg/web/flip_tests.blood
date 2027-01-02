@@ -465,3 +465,33 @@ test "container without View.flip emits zero OP_FLIP" {
     Reconciler.commit(mut rec, build_flip_tree("x", ["b", "a"], false, FlipOptions {}), mut o1)
     assert scan_flip_ops(o1, 1u32).flips.is_empty()
 }
+
+test "splice_flip_pre inserts at start, middle, and end in place while reusing capacity" {
+    let ops = OpBuffer.new()
+    ops.body.reserve(64u64)
+    let cap0 = ops.body.cap()
+    ops.body.push_bytes([10u8, 20u8, 30u8, 40u8])
+
+    // Empty prefix is a no-op.
+    splice_flip_pre(mut ops, std.bytes.Bytes.new(), 0u64)
+    assert ops.body.view_of() == [10u8, 20u8, 30u8, 40u8]
+
+    // Insert at start (overlapping shift).
+    let p0 = std.bytes.Bytes.new()
+    p0.push_bytes([1u8, 2u8])
+    splice_flip_pre(mut ops, move p0, 0u64)
+    assert ops.body.view_of() == [1u8, 2u8, 10u8, 20u8, 30u8, 40u8]
+
+    // Insert in middle.
+    let p1 = std.bytes.Bytes.new()
+    p1.push_bytes([99u8])
+    splice_flip_pre(mut ops, move p1, 4u64)
+    assert ops.body.view_of() == [1u8, 2u8, 10u8, 20u8, 99u8, 30u8, 40u8]
+
+    // Insert at end.
+    let p2 = std.bytes.Bytes.new()
+    p2.push_bytes([7u8, 8u8])
+    splice_flip_pre(mut ops, move p2, 7u64)
+    assert ops.body.view_of() == [1u8, 2u8, 10u8, 20u8, 99u8, 30u8, 40u8, 7u8, 8u8]
+    assert ops.body.cap() == cap0
+}

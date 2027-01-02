@@ -215,12 +215,23 @@ priv const HOST_CMD_LOAD: u8 = 6u8
 priv const HOST_CMD_RELOAD: u8 = 7u8
 priv const HOST_CMD_EVENT_CTRL: u8 = 9u8
 
+/// Returns true for non-empty same-origin (root-relative, relative, query, or fragment)
+/// URLs without ASCII control bytes, rejecting `//`, `/\`, leading `\`, and any scheme.
+priv fn is_safe_nav_url(raw: str) -> bool {
+    if !is_safe_load_url(raw) { return false }
+    let s = raw.trim()
+    !starts_with_ci(s, "https:") && !starts_with_ci(s, "http:")
+}
+
 /// Pushes (or, with `replace: true`, replaces) a same-origin history entry without a full reload.
-/// Both modes echo `IN_ROUTE` back into `Subs.route` (including `replace: true`), so guard URL
-/// canonicalization against no-op replaces to avoid loops.
+/// Accepts non-empty root-relative, relative, `?query`, and `#hash` URLs without ASCII control
+/// bytes; external/unsafe schemes (including `http:`, `https:`, `javascript:`, `data:`), `//`,
+/// `/\`, and leading `\` are ignored. Both modes echo `IN_ROUTE` back into `Subs.route`
+/// (including `replace: true`), so guard URL canonicalization against no-op replaces to avoid loops.
 pub fn Cmds.navigate<M>(mut c: Cmds<M>, url: str, o: NavigateOptions = NavigateOptions {}) {
+    if !is_safe_nav_url(url) { return }
     c.host.push(HostCmd {
-        kind: 4u8, key: "", method: "", url: url.clone(), content_type: "", body: [], id: 0u64, flag: o.replace,
+        kind: 4u8, key: "", method: "", url: url.trim().clone(), content_type: "", body: [], id: 0u64, flag: o.replace,
     })
 }
 

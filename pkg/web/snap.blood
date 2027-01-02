@@ -230,6 +230,7 @@ priv fn read_store_snap(mut src: WireIn) -> Store fails { WireError } {
         let bytes = src.bytes()?
         s.locals.push(LocalSlot { id, schema, bytes, seen: true })
     }
+    Store.rebuild_local_idx(mut s)
     let nr = src.u64()?
     s.next_req = if nr == 0u64 { 1u64 } else { nr }
     let nf = src.u32()?.to_u64()

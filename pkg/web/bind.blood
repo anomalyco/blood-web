@@ -261,9 +261,30 @@ priv fn cell_table_new() -> CellTable {
     }
 }
 
+priv fn unit_sig(u: Unit) -> u64 {
+    match u {
+        .Px => 1u64,
+        .Em => 2u64,
+        .Rem => 3u64,
+        .Ch => 4u64,
+        .Pct => 5u64,
+        .Deg => 6u64,
+        .Vw => 7u64,
+        .Vh => 8u64,
+        .Raw => 9u64,
+    }
+}
+
+priv fn prop_unit_sig(p: Prop) -> u64 {
+    match p {
+        .X(u) | .Y(u) | .Rotate(u) | .Width(u) | .Height(u) | .Style(_, u) => unit_sig(u),
+        .Scale | .Opacity | .Blur | .Collapse => 0u64,
+    }
+}
+
 priv fn target_sig(t: CellTarget) -> u64 {
     match t {
-        .Prop(p) => wire_mix(1u64, prop_key_tag(p)),
+        .Prop(p) => wire_mix(wire_mix(1u64, prop_key_tag(p)), prop_unit_sig(p)),
         .Path => 2u64,
         .Text => 3u64,
         .Attr(name) => wire_hash(4u64, name),
@@ -283,11 +304,8 @@ priv fn lane_sig(l: Lane) -> u64 {
 /// Returns `true` when the binding signature changed and cached values were re-queued.
 @inline(never)
 priv fn cell_table_rebuild(mut t: CellTable, tree: Tree) -> bool {
-    t.head.clear()
-    t.bindings.clear()
-    t.tf_head.clear()
-    t.tf_links.clear()
     let sig: u64 = FNV_OFFSET
+    let live: u64 = 0u64
     let n = t.pending.len()
     let i = n
     while i > 0u64 {
@@ -297,10 +315,28 @@ priv fn cell_table_rebuild(mut t: CellTable, tree: Tree) -> bool {
         if ni >= tree.nodes.len() { continue }
         let dom_id = tree.nodes[ni].dom_id
         if dom_id == 0u32 { continue }
+        live += 1u64
         sig = wire_mix(sig, p.cell_id)
         sig = wire_mix(sig, dom_id.to_u64())
         sig = wire_mix(sig, target_sig(p.target))
         sig = wire_mix(sig, lane_sig(p.lane))
+    }
+    if sig == t.last_bind_sig && live == t.bindings.len() {
+        t.pending.clear()
+        return false
+    }
+    t.head.clear()
+    t.bindings.clear()
+    t.tf_head.clear()
+    t.tf_links.clear()
+    i = n
+    while i > 0u64 {
+        i -= 1u64
+        let p = t.pending[i]
+        let ni = p.node_idx.to_u64()
+        if ni >= tree.nodes.len() { continue }
+        let dom_id = tree.nodes[ni].dom_id
+        if dom_id == 0u32 { continue }
         let prev = match t.head.lookup(p.cell_id) {
             .Some(h) => h.to_u32(),
             .None => NO_BIND,
@@ -330,7 +366,6 @@ priv fn cell_table_rebuild(mut t: CellTable, tree: Tree) -> bool {
         }
     }
     t.pending.clear()
-    if sig == t.last_bind_sig { return false }
     t.last_bind_sig = sig
     if t.bindings.is_empty() { return false }
     // Re-queue cached values for currently bound cells so newly mounted or

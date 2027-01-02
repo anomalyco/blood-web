@@ -91,6 +91,7 @@ priv struct HostCmd {
 /// Persistent per-island state owned by the runtime (no `fn` pointers, `std.Storable`).
 priv struct Store {
     pub locals: Vec<LocalSlot>
+    pub local_idx: web.internal.U64Map
     pub next_req: u64
     pub in_flight: Vec<u64>
     pub springs: Vec<SpringSlot>
@@ -122,6 +123,7 @@ pub fn Store.push_fault(mut s: Store, what: str, part: str) {
 pub fn Store.new() -> Store {
     Store {
         locals: [],
+        local_idx: web.internal.U64Map.new(),
         next_req: 1u64,
         in_flight: [],
         springs: [],
@@ -140,6 +142,13 @@ pub fn Store.new() -> Store {
         reduced_motion: false,
         reset_notes: [],
         faults: [],
+    }
+}
+
+pub fn Store.rebuild_local_idx(mut s: Store) {
+    s.local_idx.clear()
+    for i in 0..s.locals.len() {
+        let _ = s.local_idx.put(s.locals[i].id, i)
     }
 }
 
@@ -203,7 +212,11 @@ pub fn Store.begin_render(mut s: Store) {
 
 /// Compacts unseen slots in place without reallocating when all slots remain live.
 pub fn Store.sweep(mut s: Store) {
+    let prev_locals = s.locals.len()
     s.locals.retain({ item => item.seen })
+    if s.locals.len() != prev_locals {
+        s.rebuild_local_idx()
+    }
     s.presences.retain({ item => item.seen })
 
     let any_dead = for i in 0..s.springs.len() {
@@ -216,28 +229,24 @@ pub fn Store.sweep(mut s: Store) {
 }
 
 pub fn Store.get_local_bytes(mut s: Store, id: u64, schema: u64) -> Option<Vec<u8>> {
-    for i in 0..s.locals.len() {
-        if s.locals[i].id == id {
-            s.locals[i].seen = true
-            if s.locals[i].schema == schema {
-                return .Some(s.locals[i].bytes.clone())
-            }
-            return .None
-        }
+    let .Some(i) = s.local_idx.lookup(id) else { return .None }
+    s.locals[i].seen = true
+    if s.locals[i].schema == schema {
+        return .Some(s.locals[i].bytes.clone())
     }
     .None
 }
 
 pub fn Store.set_local_bytes(mut s: Store, id: u64, schema: u64, move bytes: Vec<u8>) {
-    for i in 0..s.locals.len() {
-        if s.locals[i].id == id {
-            s.locals[i].schema = schema
-            s.locals[i].bytes = move bytes
-            s.locals[i].seen = true
-            return
-        }
+    if s.local_idx.lookup(id) is .Some(i) {
+        s.locals[i].schema = schema
+        s.locals[i].bytes = move bytes
+        s.locals[i].seen = true
+        return
     }
+    let idx = s.locals.len()
     s.locals.push(LocalSlot { id, schema, bytes: move bytes, seen: true })
+    let _ = s.local_idx.put(id, idx)
 }
 
 pub fn Store.track_fetch(mut s: Store, id: u64) {
