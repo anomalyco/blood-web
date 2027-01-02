@@ -192,14 +192,14 @@ pub fn View.memo<M>(mut v: View<M>, key: u64, rev: u64, body: (mut View<M>) -> (
 /// Stack-local opt-in hooks for `OP_CLONE_SEQ` template cloning and `View.memo`
 /// subtree caching. Never stored inside `Reconciler`, keeping it `std.Storable`.
 priv struct DiffHooks {
-    pub try_tpl: fn(mut TplCache, mut Tree, u64, mut u32, Option<fn(u32, [AnimSpec], mut OpBuffer) -> ()>, mut OpBuffer) -> Option<u32>
+    pub try_tpl: fn(mut TplCache, mut Tree, u64, mut u32, Option<fn(Tree, u32, u32, mut OpBuffer) -> ()>, mut OpBuffer) -> Option<u32>
     pub memo_create: fn(mut Tree, u64, bool, mut DiffContext, mut OpBuffer) -> u32
     pub memo_patch: fn(Tree, u64, mut Tree, u64, u32, mut DiffContext, mut OpBuffer) -> ()
     pub memo_adopt: fn(mut Tree, u64, u32, u32, HtmlPlace, mut DiffContext, mut OpBuffer) -> ()
     pub memo_free_sub: fn(Tree, u64, mut MemoStore) -> ()
     pub memo_free_sibs: fn(Tree, u32, mut MemoStore) -> ()
-    pub emit_anims: Option<fn(u32, [AnimSpec], mut OpBuffer) -> ()>
-    pub clear_tf: Option<fn(u32, [BindSpec], [BindSpec], mut OpBuffer) -> ()>
+    pub emit_anims: Option<fn(Tree, u32, u32, mut OpBuffer) -> ()>
+    pub diff_motion: Option<fn(Tree, u32, Tree, u32, u32, mut OpBuffer) -> bool>
 }
 
 priv fn try_tpl_clone(
@@ -207,7 +207,7 @@ priv fn try_tpl_clone(
     mut tree: Tree,
     idx: u64,
     mut next_id: u32,
-    emit_fn: Option<fn(u32, [AnimSpec], mut OpBuffer) -> ()>,
+    emit_fn: Option<fn(Tree, u32, u32, mut OpBuffer) -> ()>,
     mut ops: OpBuffer,
 ) -> Option<u32> {
     if tpl_lookup_or_define(mut tpls, tree, idx, mut ops) is .Some(hit) {
@@ -342,7 +342,7 @@ priv fn full_diff_hooks(with_motion: bool) -> DiffHooks {
         memo_adopt,
         memo_free_sub: memo_free_subtree,
         memo_free_sibs: memo_free_siblings,
-        emit_anims: if with_motion { .Some(emit_anims) } else { .None },
-        clear_tf: if with_motion { .Some(clear_dropped_tf_styles) } else { .None },
+        emit_anims: if with_motion { .Some(emit_extra_anims) } else { .None },
+        diff_motion: if with_motion { .Some(diff_motion_extras) } else { .None },
     }
 }

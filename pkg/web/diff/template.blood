@@ -272,7 +272,7 @@ priv fn tpl_bind_dfs(
     mut t: Tree,
     ni: u64,
     mut cur_did: u32,
-    emit_fn: Option<fn(u32, [AnimSpec], mut OpBuffer) -> ()>,
+    emit_fn: Option<fn(Tree, u32, u32, mut OpBuffer) -> ()>,
     mut ops: OpBuffer,
 ) {
     let did = cur_did
@@ -294,10 +294,7 @@ priv fn tpl_bind_dfs(
         op_set_handlers(mut ops, did, t.handlers.view_of()[ho..(ho + hl)])
     }
     if n.extra_idx != NO_NODE {
-        if emit_fn is .Some(f) {
-            let anims = t.extras[n.extra_idx.to_u64()].anims
-            if !anims.is_empty() { f(did, anims.view_of(), mut ops) }
-        }
+        if emit_fn is .Some(f) { f(t, n.extra_idx, did, mut ops) }
     }
     let ch = n.first_child
     while ch != NO_NODE {

@@ -169,9 +169,7 @@ priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
                     let p = tree.extras[ei].bool_props[i]
                     emit_set_prop_bool(tree, h, p.name, p.val, mut ops)
                 }
-                if !tree.extras[ei].anims.is_empty() {
-                    ctx_emit_anims(h, tree.extras[ei].anims.view_of(), ctx, mut ops)
-                }
+                ctx_emit_anims(tree, n.extra_idx, h, ctx, mut ops)
             }
         },
         .Memo => (),
@@ -234,8 +232,7 @@ priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, pl
                 emit_handlers(tree, h, n.handler_off, n.handler_len, mut ops)
             }
             if n.extra_idx != NO_NODE {
-                let anims = tree.extras[n.extra_idx.to_u64()].anims
-                if !anims.is_empty() { ctx_emit_anims(h, anims.view_of(), ctx, mut ops) }
+                ctx_emit_anims(tree, n.extra_idx, h, ctx, mut ops)
             }
             if n.first_child == NO_NODE { return }
             // A nested island hydrates and owns its content, which keeps `dom_id == 0` here.

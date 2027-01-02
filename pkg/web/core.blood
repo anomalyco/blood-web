@@ -52,6 +52,9 @@ priv struct ViewCore {
     /// Wraps `View.html` in the `<span>` that `OP_CREATE_HTML` creates (island SSR only,
     /// where `HtmlPlace` allows it).
     pub html_span: bool
+    /// Set by `View.animate(.Opacity, ..)` so `View.bind(.Opacity, ..)` skips scanning
+    /// `NodeExtra.anims` when no compositor opacity animation was registered in this draw.
+    pub has_opacity_anim: bool = false
 }
 
 pub fn ViewCore.new_render_with(move store: Store, move tree: Tree, move memos: MemoStore, memo_enabled: bool) -> ViewCore {
