@@ -110,6 +110,7 @@ priv fn draw_table(
 pub fn draw_code(tabs: [Listing], mut v: web.View<()>) {
     if tabs.len() == 1 {
         v.cls("div", "code") { v =>
+            if !tabs[0].lang.is_empty() { v.attr("data-lang", tabs[0].lang) }
             draw_code_head(tabs[0], mut v)
             draw_pre(tabs[0], mut v)
         }
@@ -135,6 +136,7 @@ pub fn draw_code(tabs: [Listing], mut v: web.View<()>) {
                 v.attr("id", "${group}-${panel}")
                 v.attr("data-bw-panel-group", group)
                 v.attr("data-bw-panel-id", panel)
+                if !tabs[i].lang.is_empty() { v.attr("data-lang", tabs[i].lang) }
                 draw_copy(tabs[i].text, mut v)
                 draw_pre(tabs[i], mut v)
             }

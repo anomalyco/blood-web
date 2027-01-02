@@ -68,4 +68,20 @@ test "tabbed fences join, plain fences do not" {
 
 test "tables keep code cells whole" {
     assert shapes("| a | b |\n|---|--:|\n| `x` | 1 |\n| y | 2 |\n")? == "table(2x2)"
+    let css = stylesheet()
+    assert css.contains("overflow-wrap: break-word;")
+    assert !css.contains("overflow-wrap: anywhere;")
+    assert css.contains(".table td code, .table th code { overflow-wrap: normal; word-break: normal; }")
+}
+
+test "draw_code emits data-lang when non-empty" {
+    let p = parse("t", "---\ntitle: T\ndescription: D\n---\n```sh\nls\n```\n\n```\nplain\n```\n\n```blood tab=A\nx\n```\n\n```sh tab=B\ny\n```\n")?
+    let html = web.render_html { v =>
+        for b in p.blocks {
+            if b is .Code(tabs) { draw_code(tabs, mut v) }
+        }
+    }
+    assert html.contains("class=\"code\" data-lang=\"sh\"")
+    assert html.contains("class=\"code\">")
+    assert html.contains("data-lang=\"blood\"")
 }
