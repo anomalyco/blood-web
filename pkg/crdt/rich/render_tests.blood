@@ -1,0 +1,139 @@
+/// Checks `RichDoc.spans` and `RichDoc.blocks` against a per-character reference that scans
+/// every mark and block op, over random concurrent edits with tombstones and merged replicas.
+namespace crdt.rich
+
+priv fn next_rand(mut seed: u64, bound: u64) -> u64 {
+    seed = (seed * 1103515245 + 12345) & 0x7fff_ffff
+    (seed >> 8) % bound
+}
+
+priv fn split_chars(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    while i < bs.len() {
+        let j: u64 = crdt.utf8_advance_chars(bs, i, 1)
+        out.push(std.text.from_utf8_slice(bs[i..j]) ?? "")
+        i = j
+    }
+    out
+}
+
+/// Indices of `d.marks` in ascending `OpId` order.
+priv fn reference_mark_order(d: RichDoc) -> Vec<u64> {
+    let order: Vec<u64> = Vec.new<u64>()
+    for i: u64 in 0..d.marks.len() {
+        let at: u64 = order.len()
+        while at > 0 && cmp_op_id(d.doc, d.marks[order[at - 1]].id, d.marks[i].id) is .Greater { at -= 1 }
+        order.insert(at, i) ?? ()
+    }
+    order
+}
+
+priv fn reference_spans(d: RichDoc, text: [str], order: [u64], start: u32, end: u32) -> Vec<StyledSpan> {
+    let out: Vec<StyledSpan> = Vec.new<StyledSpan>()
+    for c: u32 in start..end {
+        let st: Style = Style.plain()
+        for k: u64 in 0..order.len() {
+            let m: Mark = d.marks[order[k]].clone()
+            let .Some(s) = d.anchor_to_pos(m.start) else { continue }
+            let .Some(e) = d.anchor_to_pos(m.end) else { continue }
+            if s <= c && c < e { apply_mark_to_style(mut st, m) }
+        }
+        let ch: str = text[c.to_u64()].clone()
+        let n: u64 = out.len()
+        if n > 0 && out[n - 1].style == st {
+            let last: StyledSpan = out[n - 1].clone()
+            out.set(n - 1, StyledSpan { start: last.start, end: c + 1, text: "${last.text}${ch}", style: move st }) ?? ()
+            continue
+        }
+        out.push(StyledSpan { start: c, end: c + 1, text: move ch, style: move st })
+    }
+    out
+}
+
+priv fn reference_block(d: RichDoc, text: [str], order: [u64], start: u32, end: u32) -> Block {
+    let anchor: crdt.Anchor = if start == 0 { crdt.Anchor.start() } else { d.pos_to_anchor(start, .After) }
+    let kind: BlockKind = .Paragraph
+    let best: Option<OpId> = .None
+    for i: u64 in 0..d.blocks.len() {
+        let bo: BlockOp = d.blocks[i]
+        if bo.anchor != anchor { continue }
+        if best is .Some(b) {
+            if !(cmp_op_id(d.doc, bo.id, b) is .Greater) { continue }
+        }
+        best = .Some(bo.id)
+        kind = bo.kind
+    }
+    Block { start, end, anchor, kind, spans: reference_spans(d, text, order, start, end) }
+}
+
+priv fn assert_matches_reference(d: RichDoc) {
+    let text: Vec<str> = split_chars(d.to_string())
+    let order: Vec<u64> = reference_mark_order(d)
+    let n: u32 = text.len().to_u32()
+    assert(d.spans() == reference_spans(d, text.view_of(), order.view_of(), 0, n))
+    let want: Vec<Block> = Vec.new<Block>()
+    let start: u32 = 0
+    for c: u32 in 0..n {
+        if text[c.to_u64()] == "\n" {
+            want.push(reference_block(d, text.view_of(), order.view_of(), start, c))
+            start = c + 1
+        }
+    }
+    want.push(reference_block(d, text.view_of(), order.view_of(), start, n))
+    assert(d.blocks() == want)
+}
+
+priv fn random_edit(mut d: RichDoc, agent: u32, mut seed: u64) {
+    let len: u32 = d.len_chars()
+    let pos: u32 = next_rand(mut seed, len.to_u64() + 1).to_u32()
+    let words: [str; 5] = ["ab", "\n", "é🦀", "x\ny", "\n\n"]
+    let op: u64 = next_rand(mut seed, 8)
+    if op < 3 || len < 4 {
+        assert(d.insert(agent, pos, words[next_rand(mut seed, 5)]).is_ok())
+        return
+    }
+    let start: u32 = crdt.min_u32(pos, len - 1)
+    let end: u32 = crdt.min_u32(start + 1 + next_rand(mut seed, 9).to_u32(), len)
+    if op == 3 {
+        assert(d.delete(agent, start, crdt.min_u32(end - start, 3)).is_ok())
+    } else if op == 4 {
+        let kinds: [BlockKind; 3] = [.BulletItem, .Quote, .Heading(2)]
+        assert(d.set_block(agent, pos, kinds[next_rand(mut seed, 3)]).is_ok())
+    } else if op == 5 {
+        let key: str = "c${next_rand(mut seed, 3)}"
+        assert(d.mark_keyed(agent, start, end, .Comment, key, .Str("note"), .Both).is_ok())
+    } else {
+        let kinds: [MarkKind; 3] = [.Bold, .Italic, .Code]
+        let kind: MarkKind = kinds[next_rand(mut seed, 3)]
+        let expands: [Expand; 4] = [.Neither, .Before, .After, .Both]
+        let expand: Expand = expands[next_rand(mut seed, 4)]
+        let value: MarkValue = if next_rand(mut seed, 3) == 0 { .Clear } else { .Bool(true) }
+        assert(d.mark(agent, start, end, kind, move value, expand).is_ok())
+    }
+}
+
+test "spans and blocks match a per-character reference after random concurrent edits" {
+    let seed: u64 = 216
+    for _round: u64 in 0..12 {
+        let a: RichDoc = RichDoc.new()
+        let aa: u32 = a.get_or_create_agent("alice")
+        let b: RichDoc = RichDoc.new()
+        let bb: u32 = b.get_or_create_agent("bob")
+        for _sync: u64 in 0..4 {
+            for _i: u64 in 0..12 {
+                random_edit(mut a, aa, mut seed)
+                random_edit(mut b, bb, mut seed)
+            }
+            assert_matches_reference(a)
+            let ea: Vec<u8> = a.encode()
+            let eb: Vec<u8> = b.encode()
+            assert(a.merge_bytes(eb.view_of()).is_ok())
+            assert(b.merge_bytes(ea.view_of()).is_ok())
+            assert_matches_reference(a)
+            assert_matches_reference(b)
+            assert(a.spans() == b.spans())
+        }
+    }
+}
