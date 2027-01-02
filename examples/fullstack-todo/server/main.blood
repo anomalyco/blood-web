@@ -87,13 +87,35 @@ priv fn handle_sync_pull(req: http.Request) -> http.Response needs { sql.Db, std
     web.http.sync_json_response(200u16, resp)
 }
 
+priv fn append_nojs(base: str) -> str {
+    let hash_at = for i in 0..base.len() {
+        if base.byte(i) == '#' { break i }
+    } else { base.len() }
+    let head = base[0u64..hash_at]
+    let frag = base[hash_at..base.len()]
+    let q_at = for i in 0..head.len() {
+        if head.byte(i) == '?' { break i }
+    } else { head.len() }
+    if q_at == head.len() {
+        return "${head}?nojs=1${frag}"
+    }
+    let qs = head[(q_at + 1u64)..head.len()].clone()
+    for part in qs.split("&") {
+        if part.starts_with("nojs=") || part == "nojs" {
+            return base.clone()
+        }
+    }
+    let sep = if qs.is_empty() || qs.ends_with("&") { "" } else { "&" }
+    "${head}${sep}nojs=1${frag}"
+}
+
 priv fn next_target(req: http.Request) -> str {
     let q = std.text.from_utf8_lossy(req.query())
     let pairs = http.Form.parse(q)
     let raw = http.Form.get_cloned(pairs, "next") ?? "/"
     let base = web.local_path(raw, "/")
     let nojs = (http.Form.get_cloned(pairs, "nojs") ?? "") == "1"
-    if nojs && !base.contains("nojs=1") { "${base}?nojs=1" } else { base }
+    if nojs { append_nojs(base) } else { base }
 }
 
 priv fn serve_named_asset(req: http.Request, name: str) -> http.Response needs { std.sys.Fs, AppConfig } {
@@ -272,4 +294,18 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict } {
         }
         0u8
     }
+}
+
+test "append_nojs joins with & when query exists and skips existing nojs param" {
+    assert append_nojs("/") == "/?nojs=1"
+    assert append_nojs("/active") == "/active?nojs=1"
+    assert append_nojs("/active?src=ui") == "/active?src=ui&nojs=1"
+    assert append_nojs("/active?") == "/active?nojs=1"
+    assert append_nojs("/active?src=ui&") == "/active?src=ui&nojs=1"
+    assert append_nojs("/active?nojs=1") == "/active?nojs=1"
+    assert append_nojs("/active?nojs=0") == "/active?nojs=0"
+    assert append_nojs("/active?src=ui&nojs=1") == "/active?src=ui&nojs=1"
+    assert append_nojs("/active?xnojs=1") == "/active?xnojs=1&nojs=1"
+    assert append_nojs("/active?src=ui#top") == "/active?src=ui&nojs=1#top"
+    assert append_nojs("/active#top") == "/active?nojs=1#top"
 }

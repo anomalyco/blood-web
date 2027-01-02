@@ -28,17 +28,9 @@ priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-priv fn ascii_lower(s: str) -> str {
-    let buf = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        buf.push_byte(web.to_lower_ascii(s.byte(i)))
-    }
-    std.text.from_utf8_lossy(buf.view_of())
-}
-
 priv fn is_event_handler_attr(name: str) -> bool {
     if name.len() < 5u64 || !web.starts_with_ci(name, "on") { return false }
-    let lc = ascii_lower(name)
+    let lc = std.text.ascii_lower_str(name)
     match lc {
         "onabort" | "onafterprint" | "onanimationcancel" | "onanimationend"
         | "onanimationiteration" | "onanimationstart" | "onauxclick" | "onbeforeinput"
@@ -72,7 +64,7 @@ priv fn is_event_handler_attr(name: str) -> bool {
 }
 
 priv fn push_event_handler_warning(route: str, tag: str, aname: str, mut warnings: Vec<str>) {
-    let tag_lc = ascii_lower(tag)
+    let tag_lc = std.text.ascii_lower_str(tag)
     warnings.push("${route}: inline event handler \"${aname}\" on <${tag_lc}> (blocked by strict CSP)")
 }
 
@@ -84,7 +76,7 @@ priv fn find_byte(s: str, from: u64, to: u64, needle: u8) -> u64 {
 }
 
 priv fn is_executable_script_type(raw_type: str) -> bool {
-    let t = ascii_lower(raw_type.trim())
+    let t = std.text.ascii_lower_str(raw_type.trim())
     match t {
         "" | "module" | "importmap" | "speculationrules" => return true,
         _ => {},

@@ -376,11 +376,41 @@ priv fn test_app_fire_dom<S: Storable, M: Storable>(
     fired
 }
 
+/// Modifier and state flags for `TestApp.key_down` and `TestApp.key_up`.
+@derive(Copy, Eq, Show)
+pub struct KeyOptions {
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
+    pub composing: bool = false
+    pub repeat: bool = false
+}
+
+priv fn encode_key_event(key: str, o: KeyOptions) -> Vec<u8> {
+    encode_raw(KeyEvent {
+        key: key.clone(),
+        shift: o.shift,
+        ctrl: o.ctrl,
+        alt: o.alt,
+        meta: o.meta,
+        composing: o.composing,
+        repeat: o.repeat,
+    })
+}
+
 /// Clicks the element at the `/`-separated key `path` (e.g. `"clear"`, `"filter/clear"`),
 /// routing a real `EV_CLICK` through `draw`. Returns `false` when no click handler matches.
 pub fn TestApp.click<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
     let pl = encode_raw(PointerEvent {})
     test_app_fire_dom(mut t, path, EV_CLICK, pl.view_of())
+}
+
+/// Double-clicks the element at the `/`-separated key `path` (matching `View.on_double_click`
+/// and `DOUBLE_CLICK`). Returns `false` when no double-click handler matches.
+pub fn TestApp.double_click<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(PointerEvent {})
+    test_app_fire_dom(mut t, path, EV_DBL_CLICK, pl.view_of())
 }
 
 /// Sends an `EV_INPUT` with `value` to the control at the `/`-separated key `path`
@@ -390,11 +420,70 @@ pub fn TestApp.input<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str, 
     test_app_fire_dom(mut t, path, EV_INPUT, pl.view_of())
 }
 
+/// Sends an `EV_CHANGE` with `value` to the control at the `/`-separated key `path`
+/// (matching `View.on_change` and `<select>`). Returns `false` when no change handler matches.
+pub fn TestApp.change<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str, value: str) -> bool {
+    let pl = encode_raw(InputEvent { value: value.clone() })
+    test_app_fire_dom(mut t, path, EV_CHANGE, pl.view_of())
+}
+
 /// Sends an `EV_CHANGE` with `checked` to the checkbox at the `/`-separated key `path`
 /// (matching `View.checkbox`). Returns `false` when no change handler matches.
 pub fn TestApp.toggle<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str, checked: bool) -> bool {
     let pl = encode_raw(InputEvent { checked })
     test_app_fire_dom(mut t, path, EV_CHANGE, pl.view_of())
+}
+
+/// Sends an `EV_KEY_DOWN` with `key` and optional modifiers to the element at the `/`-separated
+/// key `path` (matching `KEY_DOWN`). Returns `false` when no keydown handler matches.
+pub fn TestApp.key_down<S: Storable, M: Storable>(
+    mut t: TestApp<S, M>,
+    path: str,
+    key: str,
+    o: KeyOptions = KeyOptions {},
+) -> bool {
+    let pl = encode_key_event(key, o)
+    test_app_fire_dom(mut t, path, EV_KEY_DOWN, pl.view_of())
+}
+
+/// Sends an `EV_KEY_UP` with `key` and optional modifiers to the element at the `/`-separated
+/// key `path` (matching `KEY_UP`). Returns `false` when no keyup handler matches.
+pub fn TestApp.key_up<S: Storable, M: Storable>(
+    mut t: TestApp<S, M>,
+    path: str,
+    key: str,
+    o: KeyOptions = KeyOptions {},
+) -> bool {
+    let pl = encode_key_event(key, o)
+    test_app_fire_dom(mut t, path, EV_KEY_UP, pl.view_of())
+}
+
+/// Sends an `EV_FOCUS_IN` to the element at the `/`-separated key `path` (matching `FOCUS_IN`).
+/// Returns `false` when no focus-in handler matches.
+pub fn TestApp.focus<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(FocusEvent {})
+    test_app_fire_dom(mut t, path, EV_FOCUS_IN, pl.view_of())
+}
+
+/// Sends an `EV_FOCUS_OUT` to the element at the `/`-separated key `path` (matching `FOCUS_OUT`).
+/// Returns `false` when no focus-out handler matches.
+pub fn TestApp.blur<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(FocusEvent {})
+    test_app_fire_dom(mut t, path, EV_FOCUS_OUT, pl.view_of())
+}
+
+/// Sends an `EV_POINTER_ENTER` to the element at the `/`-separated key `path` (matching
+/// `View.on_hover` and `POINTER_ENTER`). Returns `false` when no pointer-enter handler matches.
+pub fn TestApp.hover<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(PointerEvent {})
+    test_app_fire_dom(mut t, path, EV_POINTER_ENTER, pl.view_of())
+}
+
+/// Sends an `EV_POINTER_LEAVE` to the element at the `/`-separated key `path` (matching
+/// `View.on_hover` and `POINTER_LEAVE`). Returns `false` when no pointer-leave handler matches.
+pub fn TestApp.unhover<S: Storable, M: Storable>(mut t: TestApp<S, M>, path: str) -> bool {
+    let pl = encode_raw(PointerEvent {})
+    test_app_fire_dom(mut t, path, EV_POINTER_LEAVE, pl.view_of())
 }
 
 /// Submits the form at the `/`-separated key `path` with `fields` (preserving order and
