@@ -29,7 +29,9 @@ blood run site.main
 
 It also writes `robots.txt` and `_headers`, removes files from earlier builds and returns a table with the size of every page. Once `origin` is set, you get a `sitemap.xml` as well.
 
-`Site.add_css_bundle` minifies joined stylesheets before hashing them (`Site.minify_css` defaults to `true`; set it to `false` to keep the input as is). For CSS you build in memory and pass to `add_asset_bytes`, call `web.build.minify_css` first.
+`Site.add_css_bundle` joins stylesheets and minifies them before hashing (`Site.minify_css` defaults to `true`; set it to `false` to keep the input as is). For CSS you build in memory, `Site.add_css_bytes` applies the same minification and hashing, while `add_asset` and `add_asset_bytes` keep bytes verbatim.
+
+Set `site.precompress = true` (default `false`) to write `.gz` (gzip level 9) and `.br` (Brotli quality 6) sidecars next to emitted compressible files (`.html`, `.css`, `.js`, `.mjs`, `.wasm`, `.json`, `.svg`, `.xml`, `.txt`) larger than 256 bytes, keeping only copies that are strictly smaller. When `prune` is on, the sidecars are tracked in `.bw-manifest` so stale ones are removed on later builds.
 
 ### Load an island's code early
 
@@ -65,6 +67,8 @@ Those two files are all you copy to the server. The framework's own scripts are 
 ```
 
 `precompress_file` writes a Brotli and a gzip copy next to the file. With `false` as its last argument, `serve_file_request` sends the smallest one the browser accepts; content-hashed files (from `content_hash`) and fonts are cached as immutable for a year, while other files send `max-age=0, must-revalidate`. The tutorial passes `true`, which always sends the current file.
+
+For the framework's embedded scripts, build a `web.http.RuntimeCache` once at startup with `RuntimeCache.new()` and share it across handlers. It is immutable and lock-free, pre-compresses each embedded bundle over 256 bytes with Brotli and gzip once, and serves them with `cache.serve(req, name)` or `cache.serve_prefix(req)` (default prefix `"/assets/"`). Responses match `serve_runtime` and `serve_runtime_prefix` without re-compressing on every request.
 
 ### HTTPS
 
