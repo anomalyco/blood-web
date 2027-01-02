@@ -167,8 +167,9 @@ export function createNet(host, emitTrace) {
   function setFetchTimeout(reqId, ms) {
     const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
     const entry = fetches.get(id);
-    if (!entry || !(ms > 0)) return;
+    if (!entry) return;
     clearFetchEntry(entry);
+    if (!(ms > 0)) return;
     entry.timer = setTimeout(() => {
       entry.timer = null;
       entry.timedOut = true;
@@ -272,13 +273,24 @@ export function createNet(host, emitTrace) {
   }
 
   function openSse(key, url, events, gen) {
+    if (!host.isCurrentGen(gen)) return;
     closeSse(key);
     const names = [...new Set(Array.isArray(events) && events.length > 0 ? events : ["message"])];
     const entry = { es: null, timer: null, closed: false };
     let retries = 0;
     const connect = () => {
-      if (entry.closed || !host.isCurrentGen(gen)) return;
-      const es = new EventSource(url);
+      if (entry.closed || !host.isCurrentGen(gen)) {
+        if (streams.get(key) === entry) streams.delete(key);
+        return;
+      }
+      let es;
+      try {
+        es = new EventSource(url);
+      } catch {
+        entry.closed = true;
+        if (streams.get(key) === entry) streams.delete(key);
+        return;
+      }
       entry.es = es;
       es.addEventListener("open", () => {
         if (entry.closed || !host.isCurrentGen(gen)) return;
@@ -338,9 +350,16 @@ export function createNet(host, emitTrace) {
   }
 
   function navigate(url, replace) {
-    const parsed = new URL(url, location.origin);
-    if (replace) history.replaceState(null, "", url);
-    else history.pushState(null, "", url);
+    let parsed;
+    try {
+      parsed = new URL(url, location.origin);
+      if (parsed.origin === "null" || parsed.origin !== location.origin ||
+          (parsed.protocol !== "http:" && parsed.protocol !== "https:")) return;
+      if (replace) history.replaceState(null, "", url);
+      else history.pushState(null, "", url);
+    } catch {
+      return;
+    }
     host.sendRoute(parsed.pathname + parsed.search);
   }
 

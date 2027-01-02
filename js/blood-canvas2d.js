@@ -144,6 +144,7 @@ export function applyCanvas2d(canvas, bytes) {
         const x = u(), y = u(), w = u(), h = u(), off = u(), len = u();
         if (w === 0 || h === 0) break;
         const n = w * h * 4;
+        if (!Number.isSafeInteger(n) || off > data.length || n > data.length - off) break;
         const px = new Uint8ClampedArray(n);
         px.set(data.subarray(off, off + Math.min(len, n)));
         let img;

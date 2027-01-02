@@ -9122,11 +9122,11 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       assert.deepEqual(seen, ["reord", "dupsame"]);
     }
 
-    // 45n. blood-boot-slots-pure.min.js stays 17,098 B raw with zero replay/dirty-sync code.
+    // 45n. blood-boot-slots-pure.min.js stays 16,460 B raw with zero replay/dirty-sync code.
     {
       const dir = dirname(fileURLToPath(import.meta.url));
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 17098, `expected slots-pure 17098 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 16460, `expected slots-pure 16460 B raw, got ${pureBuf.byteLength}`);
     }
   } finally {
     globalThis.fetch = origFetch;
@@ -10518,10 +10518,11 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
 // ── 48. blood-core: OP_CMD_CAP (38) lazy-load on first use ──
 {
   const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
+  const { basename, join } = await import("node:path");
 
-  const tmp = mkdtempSync(join(tmpdir(), "bw-cap-test-"));
+  // Keep temp modules under js/ so cap URLs start with "./" on Windows as well as POSIX.
+  const tmp = mkdtempSync(join(import.meta.dir, ".tmp-bw-cap-"));
+  const capUrl = (name) => `./${basename(tmp)}/${name}`;
   const origWin = globalThis.window;
   const origDoc = globalThis.document;
   const origWarn = console.warn;
@@ -10629,7 +10630,7 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
         "window.__bw_caps.audio = (d, cb) => { globalThis.__bwCapTestB.seen.push([...d]); if (d[0] === 3) cb('done'); };",
       ].join("\n"));
 
-      const root = mkRoot({ "data-bw-cap-audio": modPath });
+      const root = mkRoot({ "data-bw-cap-audio": capUrl("cap-b.mjs") });
       // Bind click on root (handle 0) + emit 2 audio commands on mount.
       const mountOps = [
         12, 0, 0, 0, 0, 1, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0,
@@ -10670,7 +10671,7 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       globalThis.__bwCapTestC = { seen };
       const modPath = join(tmp, "cap-c.mjs");
       writeFileSync(modPath, "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestC.seen.push([...d]) };\n");
-      metaMap.set("bw-cap-audio", modPath);
+      metaMap.set("bw-cap-audio", capUrl("cap-c.mjs"));
       const root = mkRoot();
       const inst = mountIsland(root, {
         wasmBytes: 0,
@@ -10750,7 +10751,7 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
         "await globalThis.__bwCapTestF.gate;",
         "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestF.seen.push([...d]) };",
       ].join("\n"));
-      const root = mkRoot({ "data-bw-cap-audio": modPath });
+      const root = mkRoot({ "data-bw-cap-audio": capUrl("cap-f.mjs") });
       const inst = mountIsland(root, {
         wasmBytes: 0,
         call: (op) => (op === 3 ? mkAudioFrame([[1], [2]]) : new Uint8Array(0)),
@@ -10777,7 +10778,7 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
         "await globalThis.__bwCapTestG.gate;",
         "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestG.seen.push([...d]) };",
       ].join("\n"));
-      const root = mkRoot({ "data-bw-cap-audio": modPath });
+      const root = mkRoot({ "data-bw-cap-audio": capUrl("cap-g.mjs") });
       const inst = mountIsland(root, {
         wasmBytes: 0,
         call: (op) => (op === 3 ? mkAudioFrame([[99]]) : new Uint8Array(0)),
@@ -10824,11 +10825,11 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
     // 48h. Failed import() produces no unhandled rejection and clears the queue for later retry.
     {
       warns.length = 0;
-      const missing = join(tmp, "does-not-exist.mjs");
+      const missing = capUrl("does-not-exist.mjs");
       const seen = [];
       globalThis.__bwCapTestH = { seen };
-      const good = join(tmp, "cap-h.mjs");
-      writeFileSync(good, "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestH.seen.push([...d]) };\n");
+      writeFileSync(join(tmp, "cap-h.mjs"), "window.__bw_caps = { audio: (d) => globalThis.__bwCapTestH.seen.push([...d]) };\n");
+      const good = capUrl("cap-h.mjs");
 
       const root = mkRoot({ "data-bw-cap-audio": missing });
       const mountOps = [
@@ -11361,10 +11362,10 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       m.stop();
     }
 
-    // 49g. slots-pure stays exact 17,098 B raw and strips OP_ANIMATE glue.
+    // 49g. slots-pure stays exact 16,460 B raw and strips OP_ANIMATE glue.
     {
       const pureBuf = readFileSync(join(dir, "blood-boot-slots-pure.min.js"));
-      assert.equal(pureBuf.byteLength, 17098, `expected slots-pure 17098 B raw, got ${pureBuf.byteLength}`);
+      assert.equal(pureBuf.byteLength, 16460, `expected slots-pure 16460 B raw, got ${pureBuf.byteLength}`);
       const pureCode = pureBuf.toString("utf8");
       for (const tok of ["setAnims", "enterDur", "exitBounce"]) {
         assert.equal(pureCode.includes(tok), false, `slots-pure must strip ${tok}`);
@@ -11926,4 +11927,266 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
   }
 }
 
-console.log("ok: test-v4.mjs (50/50 groups passed)");
+// 51. Regression tests: tap missing clipboard, net timeout/SSE/navigate, motion drop/measureNow, boot detached, core setKey, prod label stripping.
+{
+  const { readFileSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const dir = dirname(fileURLToPath(import.meta.url));
+
+  // 51a. Prod and slots-pure strip ABI object, debug labels/reasons, and unused Reader/Writer helpers.
+  {
+    const prodCode = readFileSync(join(dir, "blood-boot-prod.min.js"), "utf8");
+    const pureCode = readFileSync(join(dir, "blood-boot-slots-pure.min.js"), "utf8");
+    for (const tok of ["SNAPSHOT", "RESTORE", "ALLOC", "FREE", "COMMIT:", "EVENT:", "FETCH:", "SSE:", "TIMER:", "SHORTCUT:", "HOST:", "LAYOUT", "FRAME", "op_"]) {
+      assert.equal(prodCode.includes(tok), false, `boot-prod must strip ${tok}`);
+      assert.equal(pureCode.includes(tok), false, `slots-pure must strip ${tok}`);
+    }
+    for (const tok of ["setUint16", "getBigUint64", "getFloat32"]) {
+      assert.equal(pureCode.includes(tok), false, `slots-pure must strip ${tok}`);
+    }
+  }
+
+  // 51b. blood-tap.js copy does not throw synchronously when navigator.clipboard or writeText is missing.
+  {
+    const origDoc = globalThis.document, origWin = globalThis.window;
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const listeners = new Map();
+    const doc = {
+      querySelectorAll: () => [],
+      addEventListener: (k, fn) => listeners.set(k, fn),
+    };
+    const win = { addEventListener() {}, location: { search: "" } };
+    globalThis.document = doc;
+    globalThis.window = win;
+    try {
+      await import(`./blood-tap.js?g51=${Date.now()}`);
+      const btn = {
+        textContent: "Copy",
+        firstElementChild: null,
+        getAttribute: (k) => (k === "data-bw-tap" ? "copy" : k === "data-bw-copy" ? "hi" : null),
+        setAttribute() {},
+        removeAttribute() {},
+        closest: () => btn,
+      };
+      Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
+      assert.doesNotThrow(() => listeners.get("click")({ defaultPrevented: false, target: btn }));
+      Object.defineProperty(globalThis, "navigator", { value: { clipboard: {} }, configurable: true });
+      assert.doesNotThrow(() => listeners.get("click")({ defaultPrevented: false, target: btn }));
+    } finally {
+      globalThis.document = origDoc;
+      globalThis.window = origWin;
+      if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+    }
+  }
+
+  // 51c. blood-net.js: setFetchTimeout(id, 0) clears existing timer; openSse guards sync throw & stale gen; navigate rejects cross-origin/javascript:/malformed.
+  {
+    const origFetch = globalThis.fetch, origES = globalThis.EventSource;
+    const origLoc = globalThis.location, origHist = globalThis.history;
+    const origST = globalThis.setTimeout, origCT = globalThis.clearTimeout;
+    const activeTimers = new Map();
+    let tid = 1;
+    globalThis.setTimeout = (fn, ms) => { const id = tid++; activeTimers.set(id, { fn, ms }); return id; };
+    globalThis.clearTimeout = (id) => { activeTimers.delete(id); };
+    let resolveFetch;
+    globalThis.fetch = (_u, init) => new Promise((res, rej) => {
+      resolveFetch = res;
+      init.signal.addEventListener("abort", () => rej(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    });
+    let esCalls = 0;
+    globalThis.EventSource = function () { esCalls++; throw new Error("bad sse url"); };
+    const pushed = [];
+    globalThis.location = { origin: "https://example.test", pathname: "/", search: "" };
+    globalThis.history = {
+      pushState: (_s, _t, u) => { if (u === "/throw") throw new Error("SecurityError"); pushed.push(["push", u]); },
+      replaceState: (_s, _t, u) => pushed.push(["replace", u]),
+    };
+    try {
+      const routes = [];
+      const fetches = [];
+      const net = createNet({
+        root: { contains: () => true },
+        isCurrentGen: (g) => g === 2,
+        sendFetch: (...a) => fetches.push(a),
+        sendSse() {},
+        sendRoute: (p) => routes.push(p),
+      }, () => {});
+
+      const fp = net.runFetch(9n, "GET", "/slow", "", new Uint8Array(0), [], 500);
+      assert.equal(activeTimers.size, 1, "initial timeout scheduled");
+      net.setFetchTimeout(9n, 0);
+      assert.equal(activeTimers.size, 0, "setFetchTimeout(0) must clear existing timer");
+      resolveFetch({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(0) });
+      await fp;
+      assert.equal(fetches.length, 1);
+      assert.equal(fetches[0][1], 1, "fetch completes cleanly after clearing timeout");
+
+      // Stale gen does not construct EventSource; sync throw does not escape.
+      assert.doesNotThrow(() => net.openSse("stale", "/e", [], 1));
+      assert.equal(esCalls, 0);
+      assert.doesNotThrow(() => net.openSse("bad", "http://[bad", [], 2));
+      assert.equal(esCalls, 1);
+      // Re-opening same key after failure works and stopAll does not throw.
+      let closed = 0;
+      globalThis.EventSource = function () { this.addEventListener = () => {}; this.close = () => { closed++; }; };
+      net.openSse("bad", "/ok", [], 2);
+      net.closeSse("bad");
+      assert.equal(closed, 1);
+
+      // navigate: blocks cross-origin, javascript:, malformed, and throwing pushState.
+      for (const bad of ["https://evil.test/x", "//evil.test/x", "javascript:alert(1)", "data:text/html,hi", "http://[bad", "/throw"]) {
+        assert.doesNotThrow(() => net.navigate(bad, false));
+      }
+      assert.deepEqual(pushed, []);
+      assert.deepEqual(routes, []);
+      net.navigate("/ok?a=1#frag", false);
+      assert.deepEqual(pushed, [["push", "/ok?a=1#frag"]]);
+      assert.deepEqual(routes, ["/ok?a=1"]);
+      // Opaque origin ("null") must also reject javascript:.
+      globalThis.location = { origin: "null", pathname: "/", search: "" };
+      assert.doesNotThrow(() => net.navigate("javascript:alert(1)", false));
+      assert.equal(routes.length, 1);
+      net.stopAll();
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.EventSource = origES;
+      globalThis.location = origLoc;
+      globalThis.history = origHist;
+      globalThis.setTimeout = origST;
+      globalThis.clearTimeout = origCT;
+    }
+  }
+
+  // 51d. blood-motion.js: drop(el) cancels FLIP/enter/ownedBy animations; drop() clears all; measureNow caches rects.
+  {
+    const { createMotion } = await import("./blood-motion.js");
+    const mkAnimEl = (y) => {
+      const el = {
+        nodeType: 1, tagName: "DIV", isConnected: true, parentNode: null, _y: y, _anims: [],
+        getBoundingClientRect() { return { left: 0, top: this._y, right: 100, bottom: this._y + 20, width: 100, height: 20 }; },
+        animate() {
+          const a = { currentTime: 0, canceled: false, cancel() { this.canceled = true; } };
+          this._anims.push(a);
+          return a;
+        },
+      };
+      return el;
+    };
+    const a = mkAnimEl(0), b = mkAnimEl(20), c = mkAnimEl(40);
+    const list = {
+      nodeType: 1, tagName: "DIV", isConnected: true, children: [a, b],
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 }),
+    };
+    a.parentNode = list; b.parentNode = list; c.parentNode = list;
+    let rectReads = 0;
+    const target = { getBoundingClientRect() { rectReads++; return { left: 10, top: 20, right: 60, bottom: 40, width: 50, height: 20 }; } };
+    const layouts = [];
+    const m = createMotion({
+      nodeByKey: (k) => (k === 1n ? target : null),
+      sendLayout: (buf) => layouts.push(new Uint8Array(buf)),
+      sendFrame: () => false,
+    });
+    // Two aims referencing the same element in one measure() call read getBoundingClientRect once.
+    m.measure([
+      { springId: 1n, targetKey: 1n, containerKey: 0n, edge: 0 },
+      { springId: 2n, targetKey: 1n, containerKey: 0n, edge: 6 },
+    ]);
+    assert.equal(rectReads, 1, "measureNow must cache getBoundingClientRect per element");
+    assert.equal(layouts.length, 1);
+    assert.equal(new DataView(layouts[0].buffer).getUint32(0, true), 2);
+
+    const cap = m.flipCapture(list, 0.3, 0, 8);
+    a._y = 20; b._y = 0;
+    list.children = [b, a, c];
+    m.flipPlay([cap]);
+    assert.equal(a._anims.length, 1);
+    assert.equal(b._anims.length, 1);
+    assert.equal(c._anims.length, 1);
+    // setAnims with empty specs on a live element must NOT cancel its FLIP animation.
+    m.setAnims([[a, []]]);
+    assert.equal(a._anims[0].canceled, false, "setAnims([]) must preserve live FLIP");
+    m.drop(a);
+    assert.equal(a._anims[0].canceled, true, "drop(el) must cancel FLIP");
+    assert.equal(b._anims[0].canceled, false);
+    m.drop();
+    assert.equal(b._anims[0].canceled, true, "drop() must cancel remaining FLIP");
+    assert.equal(c._anims[0].canceled, true, "drop() must cancel enter animations");
+    m.stop();
+  }
+
+  // 51e. blood-boot.js: bootIsland skips fetch/compile when root.isConnected === false.
+  {
+    const { bootIsland } = await import("./blood-boot.js");
+    const origFetch = globalThis.fetch;
+    let fetches = 0;
+    globalThis.fetch = () => { fetches++; throw new Error("should not fetch detached island"); };
+    try {
+      const root = {
+        isConnected: false,
+        getAttribute: (k) => (k === "data-bw-island" ? "x" : k === "data-bw-src" ? "/detached-51e.wasm" : null),
+        hasAttribute: () => false,
+      };
+      const res = await bootIsland(root);
+      assert.equal(res, null);
+      assert.equal(fetches, 0, "detached island must not trigger Wasm fetch");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  // 51f. blood-core.js: re-keying a node deletes its old key mapping only if it still points to that node.
+  {
+    const mkFrame = (ops, count, strs = "") => {
+      const sb = new TextEncoder().encode(strs);
+      const out = new Uint8Array(24 + ops.length + sb.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, 0x504f5742, true);
+      dv.setUint16(4, 4, true);
+      dv.setUint16(6, 1, true);
+      dv.setUint32(8, 1, true);
+      dv.setUint32(12, count, true);
+      dv.setUint32(16, ops.length, true);
+      dv.setUint32(20, sb.length, true);
+      out.set(ops, 24);
+      out.set(sb, 24 + ops.length);
+      return out;
+    };
+    const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+    const u64 = (v) => [...u32(v), 0, 0, 0, 0];
+    let focused = 0;
+    const child = { nodeType: 1, tagName: "INPUT", childNodes: [], focus() { focused++; } };
+    const root = {
+      nodeType: 1, tagName: "DIV", childNodes: [child],
+      setAttribute() {}, removeAttribute() {},
+      addEventListener() {}, removeEventListener() {},
+    };
+    child.parentNode = root;
+    // Adopt child with key 10, then re-adopt same child with key 20, then focus(10) -> must be a no-op, focus(20) -> focuses.
+    const adopt = mkFrame([
+      13, ...u32(1), ...u32(0), ...u32(0), 0, 5, ...u64(10),
+      13, ...u32(1), ...u32(0), ...u32(0), 0, 5, ...u64(20),
+      24, ...u64(10),
+    ], 3, "input");
+    const inst = mountIsland(root, {
+      wasmBytes: 0,
+      call(op) { return op === 6 ? adopt : new Uint8Array(0); },
+    }, 1, "rekey");
+    assert.equal(focused, 0, "old key 10 must be deleted when node is re-keyed to 20");
+    inst.unmount();
+
+    const adopt2 = mkFrame([
+      13, ...u32(1), ...u32(0), ...u32(0), 0, 5, ...u64(10),
+      13, ...u32(1), ...u32(0), ...u32(0), 0, 5, ...u64(20),
+      24, ...u64(20),
+    ], 3, "input");
+    const inst2 = mountIsland(root, {
+      wasmBytes: 0,
+      call(op) { return op === 6 ? adopt2 : new Uint8Array(0); },
+    }, 2, "rekey2");
+    assert.equal(focused, 1, "new key 20 must resolve to the re-keyed node");
+    inst2.unmount();
+  }
+}
+
+console.log("ok: test-v4.mjs (51/51 groups passed)");

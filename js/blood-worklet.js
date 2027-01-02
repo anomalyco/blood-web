@@ -65,6 +65,7 @@ class BloodWasmSeqProcessor extends AudioWorkletProcessor {
         }
       }
     } catch (err) {
+      this.closeWasm();
       this.stopped = true;
       this.port.postMessage({
         type: "error",
@@ -140,7 +141,7 @@ class BloodWasmSeqProcessor extends AudioWorkletProcessor {
   }
 
   closeWasm() {
-    if (!this.packed || this.closed) return;
+    if (!this.packed || this.closed || this.handle === undefined) return;
     this.closed = true;
     try {
       if (typeof this.wasm.blood_seq_close === "function") this.wasm.blood_seq_close(this.handle);
@@ -246,6 +247,7 @@ class BloodWasmSeqProcessor extends AudioWorkletProcessor {
       this.releasing = false;
       this.stopped = true;
       if (this.packed) this.closeWasm();
+      else W.blood_seq_stop?.();
       this.port.postMessage({ type: "released" });
       return false;
     }
