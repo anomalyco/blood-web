@@ -450,6 +450,58 @@ test "validate_out_dir and validate_site_out reject any .git path segment" {
     }
 }
 
+test "validate_out_dir rejects ancestors of project root on POSIX and Windows flavors" {
+    assert is_same_or_ancestor_in(.Posix, "/repo/app", "/repo/app")
+    assert is_same_or_ancestor_in(.Posix, "/repo", "/repo/app")
+    assert is_same_or_ancestor_in(.Posix, "/", "/repo/app")
+    assert !is_same_or_ancestor_in(.Posix, "/repo/app/target", "/repo/app")
+    assert !is_same_or_ancestor_in(.Posix, "/repo/app-out", "/repo/app")
+    assert !is_same_or_ancestor_in(.Posix, "/repo2", "/repo/app")
+
+    assert is_same_or_ancestor_in(.Windows, "C:\\repo\\app", "C:\\repo\\app")
+    assert is_same_or_ancestor_in(.Windows, "C:\\repo", "C:\\repo\\app")
+    assert is_same_or_ancestor_in(.Windows, "C:\\", "C:\\repo\\app")
+    assert !is_same_or_ancestor_in(.Windows, "C:\\repo\\app\\target", "C:\\repo\\app")
+    assert !is_same_or_ancestor_in(.Windows, "C:\\repo\\app-out", "C:\\repo\\app")
+    assert !is_same_or_ancestor_in(.Windows, "D:\\repo", "C:\\repo\\app")
+
+    provide { std.sys.SystemFs } {
+        let base = temp_dir("out-ancestor")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+
+        let parent = "${base}/parent"
+        let root = "${parent}/app"
+        let sibling = "${parent}/app-out"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(sibling)?
+
+        let bad_parent: Result<str, Error> = try { validate_out_dir(root, parent, "..")? }
+        assert bad_parent is .Err(_)
+        let bad_grand: Result<str, Error> = try { validate_out_dir(root, base, "../..")? }
+        assert bad_grand is .Err(_)
+        let bad_rel: Result<str, Error> = try {
+            validate_out_dir(root, resolve_under(root, ".."), "..")?
+        }
+        assert bad_rel is .Err(_)
+        if std.path.host_flavor() is .Posix {
+            let bad_fs_root: Result<str, Error> = try { validate_out_dir(root, "/", "/")? }
+            assert bad_fs_root is .Err(_)
+            std.sys.Fs.symlink(parent, "${root}/link-parent")?
+            let bad_link: Result<str, Error> = try {
+                validate_out_dir(root, "${root}/link-parent", "link-parent")?
+            }
+            assert bad_link is .Err(_)
+        }
+
+        let ok_sibling: Result<str, Error> = try { validate_out_dir(root, sibling, "../app-out")? }
+        assert ok_sibling is .Ok(_)
+        let ok_child: Result<str, Error> = try {
+            validate_out_dir(root, "${root}/target", "target")?
+        }
+        assert ok_child is .Ok(_)
+    }
+}
+
 test "stages standalone package.blood lifting toolchain and grants without mutating source" {
     provide { std.sys.SystemFs } {
         let root = temp_dir("stage-standalone")?

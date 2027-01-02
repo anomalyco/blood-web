@@ -1,6 +1,6 @@
 /// Pure-Blood static-site dev server for `blood-web dev`: optional `blood pkg lock`, initial
 /// `--dev` island + site build, loopback HTTP server with strict path safety and SSE live reload,
-/// and 500 ms mtime/size/inode snapshot polling over `.blood`, `.css`, and `.md` sources.
+/// and 500 ms mtime/size/inode snapshot polling over source assets and `public/` files.
 namespace web.cli
 
 pub const STATIC_DEV_TOPIC: str = "__bw_static_dev"
@@ -174,10 +174,71 @@ priv fn make_static_response(status: u16, ct: str, move data: Vec<u8>, is_head: 
         .with_header("Cache-Control", "no-store")
 }
 
+priv const MAX_STATIC_MANIFEST_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+priv fn normalize_static_base_path(raw: str) -> str {
+    let t = raw.trim()
+    let end = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+    let trimmed = t[0u64..end]
+    if trimmed.byte(0u64) == '/' { trimmed.clone() } else { "/${trimmed}" }
+}
+
+/// Strips `base_path` from `url_path` on an exact `/` segment boundary (e.g. `"/news"` matches
+/// `"/news"` and `"/news/a"`, not `"/newsletter"`). Returns `.None` when `base_path` is non-empty
+/// and `url_path` lies outside it.
+pub fn strip_static_base_path(url_path: str, base_path: str) -> Option<str> {
+    let base = normalize_static_base_path(base_path)
+    if base.is_empty() { return .Some(url_path.clone()) }
+    if url_path == base { return .Some("/") }
+    if url_path.len() > base.len()
+        && url_path.starts_with(base)
+        && url_path.byte(base.len()) == '/'
+    {
+        return .Some(url_path[base.len()..url_path.len()].clone())
+    }
+    .None
+}
+
+/// Reads and normalizes `base_path` from `<resolved_root>/build-manifest.json` when present,
+/// contained inside `resolved_root`, and within `MAX_STATIC_MANIFEST_BYTES`.
+priv fn read_manifest_base_path(resolved_root: str) -> str needs { std.sys.Fs } {
+    let .Found(path) = resolve_contained_file(resolved_root, "build-manifest.json") else {
+        return ""
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if !(st.kind is .File) || st.len > MAX_STATIC_MANIFEST_BYTES { return "" }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return "",
+    }
+    let doc = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return "",
+    }
+    match doc.get_view("base_path") {
+        .Some(.Str { value }) => normalize_static_base_path(value),
+        _ => "",
+    }
+}
+
 priv fn make_text_response(status: u16, msg: str, is_head: bool) -> http.Response {
     let data = Vec.with_capacity<u8>(msg.len())
     data.push_str(msg)
     make_static_response(status, "text/plain; charset=utf-8", move data, is_head)
+}
+
+priv fn make_not_found_response(resolved_root: str, is_head: bool) -> http.Response needs { std.sys.Fs } {
+    if resolve_contained_file(resolved_root, "404.html") is .Found(nf_path) {
+        let nf_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(nf_path)? }
+        if nf_res is .Ok(data) {
+            return make_static_response(404u16, "text/html; charset=utf-8", move data, is_head)
+        }
+    }
+    make_text_response(404u16, "404 Not Found\n", is_head)
 }
 
 /// Serves one HTTP request against `site_out_dir` with strict path validation, symlink containment,
@@ -204,7 +265,7 @@ pub fn serve_static_request(
     let url_path = std.text.from_utf8_slice(req.path()) catch {
         std.Malformed { .. } => return make_text_response(400u16, "400 Bad Request\n", is_head),
     }
-    let .Some(candidates) = static_path_candidates(url_path) else {
+    let .Some(raw_candidates) = static_path_candidates(url_path) else {
         return make_text_response(400u16, "400 Bad Request\n", is_head)
     }
 
@@ -214,6 +275,19 @@ pub fn serve_static_request(
     let canonical_root = clean_norm(std.path.host_flavor(), resolved_root)
     if !expected_site_out.is_empty() && canonical_root != expected_site_out {
         return make_text_response(403u16, "403 Forbidden\n", is_head)
+    }
+
+    let base_path = read_manifest_base_path(resolved_root)
+    let candidates = if base_path.is_empty() {
+        raw_candidates
+    } else {
+        let .Some(stripped) = strip_static_base_path(url_path, base_path) else {
+            return make_not_found_response(resolved_root, is_head)
+        }
+        let .Some(mapped) = static_path_candidates(stripped) else {
+            return make_text_response(400u16, "400 Bad Request\n", is_head)
+        }
+        mapped
     }
 
     for i in 0u64..candidates.len() {
@@ -235,13 +309,7 @@ pub fn serve_static_request(
         }
     }
 
-    if resolve_contained_file(resolved_root, "404.html") is .Found(nf_path) {
-        let nf_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(nf_path)? }
-        if nf_res is .Ok(data) {
-            return make_static_response(404u16, "text/html; charset=utf-8", move data, is_head)
-        }
-    }
-    make_text_response(404u16, "404 Not Found\n", is_head)
+    make_not_found_response(resolved_root, is_head)
 }
 
 priv fn make_static_build_args(cfg: StaticDevConfig) -> BuildArgs {
@@ -517,7 +585,7 @@ priv fn static_watch_loop(
 
 /// Runs `blood-web dev` in static-site mode: locks `.Git` deps if `package.lock` is missing,
 /// performs the initial `--dev` build, serves `cfg.abs_site_out` on `127.0.0.1:<cfg.port>`, and
-/// watches `.blood`/`.css`/`.md` files for rebuild + SSE live reload.
+/// watches source assets and `public/` files for rebuild + SSE live reload.
 pub fn run_static_dev(config: StaticDevConfig)
     needs {
         std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
@@ -571,7 +639,8 @@ pub fn run_static_dev(config: StaticDevConfig)
                         drain_ms: 250u64,
                     })?
                     defer handle.release()
-                    std.sys.Stdio.eprintln("[blood-web] serving ${site_out_disp} on http://127.0.0.1:${srv.port()} (watching .blood, .css, .md)")
+                    let bp = read_manifest_base_path(StaticDevContext.expected_site_out())
+                    std.sys.Stdio.eprintln("[blood-web] serving ${site_out_disp} on http://127.0.0.1:${srv.port()}${bp} (watching sources and public/)")
                     provide {
                         http.Ticker.None,
                         http.WorkerLane.None,

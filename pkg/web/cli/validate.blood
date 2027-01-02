@@ -272,8 +272,12 @@ priv fn has_git_segment(path: str) -> bool {
     false
 }
 
-/// Validates `--out` so build artifacts cannot be written directly into the project root or any
-/// `.git` directory (including an enclosing repository's `.git`).
+priv fn is_same_or_ancestor_in(flavor: std.path.PathFlavor, target: str, root: str) -> bool {
+    target == root || std.path.is_under_in(flavor, root, target)
+}
+
+/// Validates `--out` so build artifacts cannot be written directly into the project root, an
+/// ancestor of it, or any `.git` directory (including an enclosing repository's `.git`).
 pub fn validate_out_dir(abs_root: str, out_dir: str, out_disp: str) -> str
     needs { std.sys.Fs }
     fails { Error }
@@ -281,9 +285,9 @@ pub fn validate_out_dir(abs_root: str, out_dir: str, out_disp: str) -> str
     let flavor = std.path.host_flavor()
     let root = resolve_path_for_check(abs_root)
     let target = resolve_path_for_check(out_dir)
-    if target == root {
+    if is_same_or_ancestor_in(flavor, target, root) {
         fail Error {
-            message: "refusing --out '${out_disp}': resolves to project root '${target}'",
+            message: "refusing --out '${out_disp}': resolves to '${target}', which is the project root or an ancestor of it",
         }
     }
     let git_dir = resolve_path_for_check(join_path(root, ".git"))

@@ -188,9 +188,15 @@ pub struct Site {
     /// appends a warning to `Report.warnings` for any emitted `.wasm` file whose raw byte length
     /// exceeds `max_wasm_bytes`.
     pub max_wasm_bytes: u64
-    /// When `true` (default), `Site.add_css_bundle` minifies the concatenated UTF-8 stylesheet
-    /// with `minify_css` before content-hashing.
+    /// When `true` (default), `Site.add_css_bytes` and `Site.add_css_bundle` minify valid UTF-8
+    /// stylesheets with `minify_css` before content-hashing. `Site.add_asset` and
+    /// `Site.add_asset_bytes` always keep bytes verbatim.
     pub minify_css: bool = true
+    /// When `true` (default `false`), writes strictly-smaller `<path>.gz` (gzip level 9) and
+    /// `<path>.br` (Brotli quality 6) sidecars alongside emitted compressible files
+    /// (`.html`, `.css`, `.js`, `.mjs`, `.wasm`, `.json`, `.svg`, `.xml`, `.txt`) larger than
+    /// 256 bytes, and records them in `.bw-manifest` when `prune` is enabled.
+    pub precompress: bool = false
     priv assets: Vec<AssetEntry>
     priv pages: Vec<PageEntry>
     priv raws: Vec<RawEntry>
@@ -226,6 +232,7 @@ pub fn Site.new(out_dir: str) -> Site {
         check_html_ignore: [],
         max_wasm_bytes: 0u64,
         minify_css: true,
+        precompress: false,
         assets: [],
         pages: [],
         raws: [],
@@ -283,6 +290,19 @@ pub fn Site.add_asset(mut s: Site, logical: str, src_path: str) -> str needs { s
     s.add_asset_bytes(logical, move bytes)
 }
 
+/// Registers an in-memory CSS stylesheet with a BLAKE3 content hash (`assets/<stem>.<hash><ext>`),
+/// minifying valid UTF-8 input with `minify_css` when `s.minify_css` is `true`, and returns its
+/// public URL (including `base_path`). Invalid UTF-8 bytes are registered verbatim.
+pub fn Site.add_css_bytes(mut s: Site, logical: str, move bytes: Vec<u8>) -> str {
+    if s.minify_css {
+        let text_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(bytes)? }
+        if text_res is .Ok(text) {
+            return s.add_asset_bytes(logical, std.bytes.of_str(minify_css(text)))
+        }
+    }
+    s.add_asset_bytes(logical, move bytes)
+}
+
 /// Reads each CSS file in order, joins them with `"\n"`, minifies valid UTF-8 output with
 /// `minify_css` when `s.minify_css` is `true`, hashes the bundle with BLAKE3, and returns the
 /// single public URL.
@@ -293,13 +313,7 @@ pub fn Site.add_css_bundle(mut s: Site, logical: str, src_paths: [str]) -> str n
         let bytes = std.sys.Fs.read(src_paths[i])?
         buf.push_bytes(bytes)
     }
-    if s.minify_css {
-        let text_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of())? }
-        if text_res is .Ok(text) {
-            return s.add_asset_bytes(logical, std.bytes.of_str(minify_css(text)))
-        }
-    }
-    s.add_asset_bytes(logical, std.bytes.Bytes.into_vec(move buf))
+    s.add_css_bytes(logical, std.bytes.Bytes.into_vec(move buf))
 }
 
 /// Registers an in-memory `.wasm` bundle for island `name` (the `data-bw-island` name passed to
@@ -473,6 +487,7 @@ pub fn Site.add_raw_file(mut s: Site, out_rel: str, src_path: str) -> () needs {
 pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
     let flavor = std.path.host_flavor()
     let out_dir = validate_site(s, flavor)?
+    validate_public_overlap_fs(flavor, out_dir, s.public_dir)?
 
     // Keep assets appended during a build (auto-discovered `islands_dir` bundles and emitted
     // runtime chunks) local to this call so repeated `Site.build()` calls stay idempotent.
