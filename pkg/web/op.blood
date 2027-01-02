@@ -398,6 +398,30 @@ priv fn op_flip(mut b: OpBuffer, parent: u32, duration: f32, bounce: f32, flags:
     b.count += 1u32
 }
 
+@inline(never)
+priv fn op_animate(mut b: OpBuffer, dom_id: u32, specs: [AnimSpec]) {
+    let n = if specs.len() > 65535u64 { 65535u64 } else { specs.len() }
+    b.body.push_byte(web.internal.OP_ANIMATE)
+    b.body.push_u32_le(dom_id)
+    b.body.push_u16_le(n.to_u16())
+    for i in 0..n {
+        let s = specs[i]
+        b.body.push_u64_le(s.sid)
+        b.body.push_byte(s.prop)
+        b.body.push_byte(s.unit)
+        b.body.push_byte(s.when)
+        b.body.push_byte(s.lane)
+        b.body.push_byte(s.flags)
+        b.body.push_u32_le(std.f32.to_bits(s.to))
+        b.body.push_u32_le(std.f32.to_bits(s.from))
+        b.body.push_u32_le(std.f32.to_bits(s.enter_dur))
+        b.body.push_u32_le(std.f32.to_bits(s.enter_bounce))
+        b.body.push_u32_le(std.f32.to_bits(s.exit_dur))
+        b.body.push_u32_le(std.f32.to_bits(s.exit_bounce))
+    }
+    b.count += 1u32
+}
+
 pub fn OpBuffer.need_frame(mut b: OpBuffer, active: bool) {
     b.body.push_byte(web.internal.OP_NEED_FRAME)
     b.body.push_byte(if active { 1u8 } else { 0u8 })

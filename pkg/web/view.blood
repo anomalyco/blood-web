@@ -373,6 +373,7 @@ pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveO
 }
 
 pub fn View.bind<M>(mut v: View<M>, move prop: Prop, n: Num) {
+    if prop is .Opacity { demote_opacity_anim(mut v.core) }
     ViewCore.add_binding(mut v.core, move prop, n)
 }
 
@@ -447,6 +448,9 @@ priv fn animate_flag(mut c: ViewCore, id_raw: u64) -> Local<bool> {
 /// internal descendant transitions), `When.Press` (`pointerdown`/`pointerup`/`pointercancel`),
 /// and `When.Focus` (`focusin`/`focusout`). Triggered variants settle back to `o.from`
 /// (or the property's identity: `1.0` for `Scale`/`Opacity`/`Collapse`, `0.0` otherwise).
+/// Eligible `X`/`Y`/`Scale`/`Rotate`/`Opacity` calls run on the compositor via WAAPI
+/// (`OP_ANIMATE`), emitting base state in individual CSS transform longhands; combining
+/// multiple `.Opacity` animations or `v.bind(.Opacity, ..)` on one element keeps `.Opacity` on Wasm.
 pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptions = AnimateOptions {}) {
     if ViewCore.is_ssr(v.core) {
         v.core.feat_mask = v.core.feat_mask | FEAT_MOTION
@@ -457,30 +461,45 @@ pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptio
     if (o.when is .Always) && ViewCore.is_route(v.core) { return }
     let raw = wire_mix(wire_hash(slot, "anim"), prop_key_tag(prop))
     let sid = if raw == 0u64 { 1u64 } else { raw }
+    let comp = anim_compositor_codes(v.core, prop, to, o)
     if o.when is .Always {
         let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
-        Store.touch_spring(mut v.core.store, sid, to, sp, o.lane, o.from)
-        v.bind(move prop, Num.spring(sid))
+        if comp is .Some((pc, uc)) {
+            touch_spring_stationary(mut v.core.store, sid, to, sp, o.lane)
+            push_anim_spec(mut v.core, sid, pc, uc, to, o, 0u16, 0u8)
+            ViewCore.add_binding(mut v.core, move prop, Num.spring(sid), true)
+        } else {
+            Store.touch_spring(mut v.core.store, sid, to, sp, o.lane, o.from)
+            v.bind(move prop, Num.spring(sid))
+        }
         return
     }
     let loc = animate_flag(mut v.core, sid)
+    let hf: u8 = if comp is .Some(_) { MOTION_HANDLER } else { 0u8 }
+    let h_start: u16 = if hf != 0u8 { open_handler_len(v.core) } else { 0u16 }
     if o.when is .Hover {
-        v.on_local(POINTER_ENTER, loc) { a, _e => a = true }
-        v.on_local(POINTER_LEAVE, loc) { a, _e => a = false }
+        on_anim_flag(mut v.core, POINTER_ENTER, hf, loc, true)
+        on_anim_flag(mut v.core, POINTER_LEAVE, hf, loc, false)
     } else if o.when is .Press {
-        v.on_local(POINTER_DOWN, loc) { a, _e => a = true }
-        v.on_local(POINTER_UP, loc) { a, _e => a = false }
-        v.on_local(POINTER_CANCEL, loc) { a, _e => a = false }
+        on_anim_flag(mut v.core, POINTER_DOWN, hf, loc, true)
+        on_anim_flag(mut v.core, POINTER_UP, hf, loc, false)
+        on_anim_flag(mut v.core, POINTER_CANCEL, hf, loc, false)
     } else {
-        v.on_local(FOCUS_IN, loc) { a, _e => a = true }
-        v.on_local(FOCUS_OUT, loc) { a, _e => a = false }
+        on_anim_flag(mut v.core, FOCUS_IN, hf, loc, true)
+        on_anim_flag(mut v.core, FOCUS_OUT, hf, loc, false)
     }
     if ViewCore.is_route(v.core) { return }
     let rest = o.from ?? prop_rest_value(prop)
     let target = if loc.value { to } else { rest }
     let sp = if loc.value { o.token.enter } else { o.token.exit }
     Store.touch_spring(mut v.core.store, sid, target, sp, o.lane, .Some(rest))
-    v.bind(move prop, Num.spring(sid))
+    if comp is .Some((pc, uc)) {
+        let h_len: u8 = (open_handler_len(v.core) - h_start).to_u8()
+        push_anim_spec(mut v.core, sid, pc, uc, to, o, h_start, h_len)
+        ViewCore.add_binding(mut v.core, move prop, Num.spring(sid), true)
+    } else {
+        v.bind(move prop, Num.spring(sid))
+    }
 }
 
 /// Mounts `body` inside a keyed wrapper while `on` is true or its exit spring is still settling.

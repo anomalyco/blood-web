@@ -562,7 +562,7 @@ export function createMotion(host) {
       if (Math.abs(nx) < 0.25 && Math.abs(ny) < 0.25 && Math.abs(vx) < 0.25 * w && Math.abs(vy) < 0.25 * w) continue;
       if (typeof t.animate !== "function") continue;
       const { keyframes, duration, easing } = sampleFlip(nx, ny, vx, vy, dur, bounce, cache);
-      const anim = t.animate(keyframes, { duration, easing });
+      const anim = t.animate(keyframes, animCtrls.has(t) ? { duration, easing, composite: "add" } : { duration, easing });
       if (anim) {
         const rec = { anim, x0: nx, y0: ny, vx0: vx, vy0: vy, dur, bounce, axis, owner };
         flipState.set(t, rec);
@@ -650,14 +650,319 @@ export function createMotion(host) {
     }
   }
 
+  // ── Compositor-first View.animate (OP_ANIMATE = 51) ────────────────────────
+  const UNITS = ["px", "em", "rem", "ch", "%", "deg", "vw", "vh", ""];
+  const SCALAR_EPS = 0.002;
+  const animCtrls = new Map();
+
+  function supportsComposite() {
+    return typeof KeyframeEffect !== "undefined" && !!KeyframeEffect?.prototype && "composite" in KeyframeEffect.prototype;
+  }
+
+  function sampleScalar(q0, v0, dur, bounce) {
+    const d = clampDur(dur);
+    const z = zeta(bounce);
+    const w = omega(dur);
+    const maxS = Math.min(3.0, Math.max(0.12, d * (z < 0.5 ? 6 : 3)));
+    let found = null;
+    for (let k = 1; k <= 48; k++) {
+      const t = (k / 48) * maxS;
+      const [sq, sv] = evalSpring(q0, v0, dur, bounce, t);
+      if (Math.abs(sq) < SCALAR_EPS && Math.abs(sv) < SCALAR_EPS * w) { found = t; break; }
+    }
+    const totalS = Math.max(0.032, found ?? maxS);
+    const duration = Math.round(totalS * 1000);
+    if (supportsLinear() && Math.abs(q0) >= SCALAR_EPS) {
+      let easing;
+      if (v0 === 0) {
+        const ek = `${dur},${bounce},${duration}`;
+        easing = easingCache.get(ek);
+        if (easing === undefined) {
+          easing = buildLinearEasing(1, 0, dur, bounce, totalS);
+          if (easing !== null) {
+            if (easingCache.size >= 64) easingCache.clear();
+            easingCache.set(ek, easing);
+          }
+        }
+      } else {
+        easing = buildLinearEasing(q0, v0, dur, bounce, totalS);
+      }
+      if (easing !== null) return { values: [q0, 0], duration, easing };
+    }
+    const values = new Array(33);
+    values[0] = q0;
+    for (let i = 1; i < 32; i++) {
+      values[i] = evalSpring(q0, v0, dur, bounce, (i / 32) * totalS)[0];
+    }
+    values[32] = 0;
+    return { values, duration, easing: "linear" };
+  }
+
+  function restOf(spec) {
+    if (spec.flags & 1) return spec.from;
+    return spec.prop === 2 || spec.prop === 4 ? 1 : 0;
+  }
+
+  function shouldSnap(spec) {
+    if (!isReduced()) return false;
+    if (spec.lane === 2) return false; // Essential
+    if (spec.lane === 1) return spec.prop !== 4; // Fade: opacity only
+    return true; // Geometry
+  }
+
+  function makeKeyframe(spec, val, base) {
+    const u = UNITS[spec.unit] ?? "";
+    const v = Number.isFinite(val) ? val : (Number.isFinite(base) ? base : (spec.prop === 2 || spec.prop === 4 ? 1 : 0));
+    const b = Number.isFinite(base) ? base : 0;
+    switch (spec.prop) {
+      case 0: { const d = v - b; return { translate: `${+(Number.isFinite(d) ? d : 0).toFixed(3)}${u} 0px` }; }
+      case 1: { const d = v - b; return { translate: `0px ${+(Number.isFinite(d) ? d : 0).toFixed(3)}${u}` }; }
+      case 2: return { scale: `${+v.toFixed(4)}` };
+      case 3: return { rotate: `${+v.toFixed(3)}${u}` };
+      default: return { opacity: +Math.max(0, Math.min(1, v)).toFixed(4) };
+    }
+  }
+
+  function slotPose(slot) {
+    const a = slot.anim;
+    if (!a || a.playState === "finished" || a.playState === "idle") return [slot.target, 0];
+    const elapsed = Math.max(0, (Number(a.currentTime) || 0) / 1000);
+    const [q, v] = evalSpring(slot.q0, slot.v0, slot.dur, slot.bounce, elapsed);
+    return [slot.target + q, v];
+  }
+
+  function cancelSlot(slot) {
+    const a = slot.anim;
+    if (!a) return;
+    slot.anim = null;
+    a.onfinish = null;
+    a.oncancel = null;
+    a.cancel?.();
+  }
+
+  function driveSlot(el, slot, cur, curV, target, base, dur, bounce, mode) {
+    cancelSlot(slot);
+    slot.target = target;
+    slot.base = base;
+    slot.dur = dur;
+    slot.bounce = bounce;
+    const isAdd = slot.spec.prop === 0 || slot.spec.prop === 1;
+    const hold = () => {
+      slot.q0 = 0;
+      slot.v0 = 0;
+      if (mode === "enter" && target !== base) {
+        const kf = makeKeyframe(slot.spec, target, base);
+        const opts = isAdd ? { duration: 0, fill: "forwards", composite: "add" } : { duration: 0, fill: "forwards" };
+        slot.anim = el.animate([kf, kf], opts) || null;
+      }
+    };
+    if (shouldSnap(slot.spec)) { hold(); return; }
+    const q0 = cur - target;
+    const v0 = curV;
+    const w = omega(dur);
+    if (Math.abs(q0) < SCALAR_EPS && Math.abs(v0) < SCALAR_EPS * w) { hold(); return; }
+    const { values, duration, easing } = sampleScalar(q0, v0, dur, bounce);
+    const keyframes = new Array(values.length);
+    for (let i = 0; i < values.length; i++) keyframes[i] = makeKeyframe(slot.spec, target + values[i], base);
+    const fill = mode === "always" ? "none" : "forwards";
+    const opts = isAdd ? { duration, easing, fill, composite: "add" } : { duration, easing, fill };
+    const anim = el.animate(keyframes, opts);
+    slot.q0 = q0;
+    slot.v0 = v0;
+    slot.anim = anim || null;
+    if (!anim) return;
+    anim.onfinish = () => {
+      if (slot.anim !== anim) return;
+      slot.q0 = 0;
+      slot.v0 = 0;
+      if (mode === "exit") {
+        slot.anim = null;
+        anim.oncancel = null;
+        anim.cancel?.();
+      } else if (mode === "always") {
+        slot.anim = null;
+      }
+    };
+    anim.oncancel = () => {
+      if (slot.anim !== anim) return;
+      slot.anim = null;
+      slot.q0 = 0;
+      slot.v0 = 0;
+    };
+  }
+
+  function triggerWhen(el, ctrl, when, on) {
+    const bit = 1 << (when - 1);
+    if (on) ctrl.active |= bit;
+    else ctrl.active &= ~bit;
+    for (const slot of ctrl.slots.values()) {
+      const s = slot.spec;
+      if (s.when !== when) continue;
+      const base = restOf(s);
+      const [cur, curV] = slotPose(slot);
+      if (on) driveSlot(el, slot, cur, curV, s.to, base, s.enterDur, s.enterBounce, "enter");
+      else driveSlot(el, slot, cur, curV, base, base, s.exitDur, s.exitBounce, "exit");
+    }
+  }
+
+  const TRIGGER_EVENTS = [
+    [1, [["pointerenter", true], ["pointerleave", false]]],
+    [2, [["pointerdown", true], ["pointerup", false], ["pointercancel", false]]],
+    [3, [["focusin", true], ["focusout", false]]],
+  ];
+
+  function clearWinRelease(ctrl) {
+    const fn = ctrl.releaseWin;
+    if (!fn) return;
+    ctrl.releaseWin = null;
+    if (typeof window !== "undefined") {
+      window.removeEventListener?.("pointerup", fn, { capture: true });
+      window.removeEventListener?.("pointercancel", fn, { capture: true });
+    }
+  }
+
+  function syncListeners(el, ctrl, nextMask) {
+    if (ctrl.mask === nextMask) return;
+    for (const [when, evs] of TRIGGER_EVENTS) {
+      const bit = 1 << (when - 1);
+      const had = (ctrl.mask & bit) !== 0;
+      const want = (nextMask & bit) !== 0;
+      if (had === want) continue;
+      if (want) {
+        const list = [];
+        for (const [name, on] of evs) {
+          const fn = when === 2
+            ? (on
+              ? () => {
+                  if (!ctrl.releaseWin && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+                    const up = () => {
+                      clearWinRelease(ctrl);
+                      if (ctrl.active & 2) triggerWhen(el, ctrl, 2, false);
+                    };
+                    ctrl.releaseWin = up;
+                    window.addEventListener("pointerup", up, { passive: true, capture: true });
+                    window.addEventListener("pointercancel", up, { passive: true, capture: true });
+                  }
+                  triggerWhen(el, ctrl, 2, true);
+                }
+              : () => {
+                  clearWinRelease(ctrl);
+                  if (ctrl.active & 2) triggerWhen(el, ctrl, 2, false);
+                })
+            : () => triggerWhen(el, ctrl, when, on);
+          el.addEventListener?.(name, fn, { passive: true });
+          list.push([name, fn]);
+        }
+        ctrl.listeners.set(when, list);
+      } else {
+        if (when === 2) clearWinRelease(ctrl);
+        const list = ctrl.listeners.get(when);
+        if (list) {
+          for (const [name, fn] of list) el.removeEventListener?.(name, fn);
+          ctrl.listeners.delete(when);
+        }
+        ctrl.active &= ~bit;
+        ctrl.owned &= ~bit;
+      }
+    }
+    ctrl.mask = nextMask;
+  }
+
+  function drop(el) {
+    if (!el) {
+      for (const k of [...animCtrls.keys()]) drop(k);
+      return;
+    }
+    const ctrl = animCtrls.get(el);
+    if (!ctrl) return;
+    animCtrls.delete(el);
+    syncListeners(el, ctrl, 0);
+    for (const slot of ctrl.slots.values()) cancelSlot(slot);
+    ctrl.slots.clear();
+  }
+
+  function setAnims(entries) {
+    const compOk = supportsComposite();
+    for (let i = 0; i < entries.length; i++) {
+      const [el, specs] = entries[i];
+      if (!el) continue;
+      if (!specs.length || !compOk || typeof el.animate !== "function") {
+        drop(el);
+        continue;
+      }
+      let ctrl = animCtrls.get(el);
+      if (!ctrl) {
+        ctrl = { slots: new Map(), listeners: new Map(), mask: 0, active: 0, owned: 0, releaseWin: null };
+        animCtrls.set(el, ctrl);
+      }
+      const nextSlots = new Map();
+      let nextMask = 0;
+      for (let j = 0; j < specs.length; j++) {
+        const s = specs[j];
+        if (s.when >= 1 && s.when <= 3) nextMask |= 1 << (s.when - 1);
+        const prev = ctrl.slots.get(s.sid);
+        if (prev) {
+          ctrl.slots.delete(s.sid);
+          const [cur, curV] = slotPose(prev);
+          const prevSpec = prev.spec;
+          prev.spec = s;
+          nextSlots.set(s.sid, prev);
+          const whenChanged = prevSpec.when !== s.when;
+          if (s.when === 0) {
+            if (whenChanged || prevSpec.to !== s.to || prev.target !== s.to || prev.base !== s.to) {
+              const dur = s.to === 0 ? s.exitDur : s.enterDur;
+              const bounce = s.to === 0 ? s.exitBounce : s.enterBounce;
+              driveSlot(el, prev, cur, curV, s.to, s.to, dur, bounce, "always");
+            }
+          } else {
+            const base = restOf(s);
+            const isOn = (ctrl.active & (1 << (s.when - 1))) !== 0;
+            if (isOn && (whenChanged || prevSpec.to !== s.to || prev.base !== base)) {
+              driveSlot(el, prev, cur, curV, s.to, base, s.enterDur, s.enterBounce, "enter");
+            } else if (!isOn && (whenChanged || prev.base !== base)) {
+              driveSlot(el, prev, cur, curV, base, base, s.exitDur, s.exitBounce, "exit");
+            }
+          }
+        } else {
+          const base = s.when === 0 ? s.to : restOf(s);
+          const slot = { spec: s, target: base, base, q0: 0, v0: 0, dur: 0, bounce: 0, anim: null };
+          nextSlots.set(s.sid, slot);
+          if (s.when === 0 && (s.flags & 1)) {
+            const dur = s.to === 0 ? s.exitDur : s.enterDur;
+            const bounce = s.to === 0 ? s.exitBounce : s.enterBounce;
+            driveSlot(el, slot, s.from, 0, s.to, s.to, dur, bounce, "always");
+          } else if (s.when >= 1 && (ctrl.active & (1 << (s.when - 1))) !== 0) {
+            driveSlot(el, slot, base, 0, s.to, base, s.enterDur, s.enterBounce, "enter");
+          }
+        }
+      }
+      for (const old of ctrl.slots.values()) cancelSlot(old);
+      ctrl.slots = nextSlots;
+      syncListeners(el, ctrl, nextMask);
+    }
+  }
+
+  function handles(el, evCode) {
+    const c = animCtrls.get(el);
+    if (!c) return false;
+    const bit = (evCode === 6 || evCode === 7) ? 1
+      : (evCode === 2 || evCode === 4 || evCode === 5) ? 2
+      : (evCode === 14 || evCode === 15) ? 4 : 0;
+    if ((c.mask & bit) === 0) return false;
+    if (evCode === 6 || evCode === 2 || evCode === 14) { c.owned |= bit; return true; }
+    // Let an exit event fall through to Wasm if its matching enter fired before motion loaded.
+    return (c.owned & bit) !== 0;
+  }
+
   function stop() {
     setNeedFrame(false);
     clearAims();
+    drop();
     for (const t of [...flipState.keys()]) clearFlip(t);
     for (const t of [...enterAnims.keys()]) cancelEnter(t);
     ownedBy.clear();
     for (const rec of [...exitGhosts]) removeGhost(rec);
   }
 
-  return { measure, clearAims, setNeedFrame, flipCapture, flipPlay, stop };
+  return { measure, clearAims, setNeedFrame, flipCapture, flipPlay, setAnims, handles, drop, stop };
 }

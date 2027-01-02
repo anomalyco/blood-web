@@ -377,7 +377,7 @@ priv fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
                     val: src.bool()?,
                 })
             }
-            extras.push(NodeExtra { str_props, bool_props, bindings: [] })
+            extras.push(NodeExtra { str_props, bool_props, bindings: [], anims: [] })
         }
         let nn = src.u32()?.to_u64()
         let nodes = Vec.with_capacity<Node>(nn)
