@@ -288,12 +288,14 @@ priv fn write_site_into(
     let (user_js_total, wasm_total) = collect_tracked_user_files(s, mut tracked)
 
     // 2. Resolve per-page runtime needs and emit only the required bundles.
+    let needs_theme = false
     let needs_tap = false
     let has_island = false
     let page_boot_files: Vec<str> = Vec.with_capacity(s.pages.len())
     let page_preloads: Vec<str> = Vec.with_capacity(s.pages.len())
     for i in 0..s.pages.len() {
         let p = s.pages[i]
+        if !p.theme_attrs.is_empty() { needs_theme = true }
         if p.has_tap { needs_tap = true }
         if p.island_count > 0u64 {
             has_island = true
@@ -320,7 +322,7 @@ priv fn write_site_into(
         }
     }
 
-    let rt = emit_runtimes(mut s, needs_tap, page_boot_files, mut warnings)?
+    let rt = emit_runtimes(mut s, needs_theme, needs_tap, page_boot_files, mut warnings)?
 
     // 3. Write content-hashed assets (including hashed runtime and lazy chunks).
     for i in 0..s.assets.len() {
@@ -336,6 +338,7 @@ priv fn write_site_into(
     let built_pages: Vec<(str, str)> = if s.check_html { Vec.with_capacity(s.pages.len()) } else { [] }
     for i in 0..s.pages.len() {
         let p = s.pages[i]
+        let include_theme = !p.theme_attrs.is_empty() && rt.theme_emitted
         let include_tap = p.has_tap && rt.tap_emitted
         let boot_key = page_boot_files[i]
         let eb_opt: Option<EmittedBoot> = if !boot_key.is_empty() { rt.boots.get_cloned_str(boot_key) } else { .None }
@@ -343,7 +346,12 @@ priv fn write_site_into(
             .Some(eb) => eb.url.clone(),
             .None => "",
         }
-        let scripts = PageScripts { include_tap, boot_src: page_boot }
+        let scripts = PageScripts {
+            include_tap,
+            boot_src: page_boot,
+            theme_src: if include_theme { rt.theme_url.clone() } else { "" },
+            theme_attrs: if include_theme { p.theme_attrs.clone() } else { [] },
+        }
         let src_html = if i < page_htmls.len() {
             match page_htmls[i] {
                 .Some(rewritten) => rewritten,
@@ -360,6 +368,7 @@ priv fn write_site_into(
         let _ = emitted.insert(p.out_rel.clone())
 
         let p_rt = ByteSize {}
+        if include_theme { p_rt.add(rt.theme_size) }
         if include_tap { p_rt.add(rt.tap_size) }
         let p_lazy = match eb_opt {
             .Some(eb) => {
@@ -405,9 +414,16 @@ priv fn write_site_into(
         let _ = emitted.insert(r.out_rel.clone())
     }
 
-    let runtime_emitted = rt.tap_emitted || rt.boot_emitted
-    let runtime_url = if rt.boot_emitted { rt.primary_boot_url.clone() } else { rt.tap_url.clone() }
+    let runtime_emitted = rt.theme_emitted || rt.tap_emitted || rt.boot_emitted
+    let runtime_url = if rt.boot_emitted {
+        rt.primary_boot_url.clone()
+    } else if rt.tap_emitted {
+        rt.tap_url.clone()
+    } else {
+        rt.theme_url.clone()
+    }
     let runtime_js_total = ByteSize {}
+    runtime_js_total.add(rt.theme_size)
     runtime_js_total.add(rt.tap_size)
     runtime_js_total.add(rt.boot_total)
 
@@ -434,7 +450,7 @@ priv fn write_site_into(
             if emit_csp {
                 let site_tier: Tier = if has_island {
                     .Island
-                } else if needs_tap {
+                } else if needs_tap || needs_theme {
                     .Tap
                 } else {
                     .Static
@@ -464,7 +480,7 @@ priv fn write_site_into(
     let external_manifest = ""
     if s.emit_manifest {
         let man = render_manifest(
-            s, reports, runtime_url, rt.tap_url, rt.primary_boot_url,
+            s, reports, runtime_url, rt.theme_url, rt.tap_url, rt.primary_boot_url,
             runtime_js_total, rt.lazy_total, user_js_total, wasm_total,
         )
         if s.manifest_path.is_empty() {
@@ -516,6 +532,9 @@ priv fn write_site_into(
         runtime_emitted,
         runtime_url,
         runtime_bytes: runtime_js_total.raw,
+        theme_emitted: rt.theme_emitted,
+        theme_url: rt.theme_url,
+        theme_bytes: rt.theme_size.raw,
         tap_emitted: rt.tap_emitted,
         tap_url: rt.tap_url,
         tap_bytes: rt.tap_size.raw,

@@ -2,6 +2,7 @@
 // Usage: bun scripts/build-js.mjs [--all]
 //
 // Produces:
+//   js/blood-theme.min.js   Classic blocking pre-paint theme/doc-attr bootstrap (0 WASM)
 //   js/blood-tap.min.js     Tier 1 declarative runtime (0 WASM)
 //   js/blood-motion.min.js  Lazy motion chunk
 //   js/blood-net.min.js     Lazy net/SSE/timer/route/shortcut chunk
@@ -51,7 +52,7 @@ function flagsPlugin(coreFlags, bootFlags) {
   };
 }
 
-async function buildOne(entry, outfile, keepLazy = false, flags = undefined, bootFlags = undefined) {
+async function buildOne(entry, outfile, keepLazy = false, flags = undefined, bootFlags = undefined, format = "esm") {
   const plugins = [];
   if (flags || bootFlags) plugins.push(flagsPlugin(flags, bootFlags));
   if (keepLazy || flags?.BW_EXT === false) plugins.push(lazyPlugin);
@@ -60,7 +61,7 @@ async function buildOne(entry, outfile, keepLazy = false, flags = undefined, boo
   const res = await Bun.build({
     entrypoints: [entry],
     target: "browser",
-    format: "esm",
+    format,
     minify: true,
     define,
     plugins,
@@ -89,6 +90,9 @@ async function buildOne(entry, outfile, keepLazy = false, flags = undefined, boo
   if (bootFlags?.BW_REPLAY === false && (code.includes("__bwReplayed") || code.includes("data-bw-key"))) {
     throw new Error(`${outfile}: unexpected interact replay helper retained`);
   }
+  if (format === "iife" && /\b(?:export|import)\b/.test(code)) {
+    throw new Error(`${outfile}: classic IIFE bundle must not contain export/import`);
+  }
   if (!code.endsWith("\n")) code += "\n";
   writeFileSync(outfile, code, "utf8");
   const buf = Buffer.from(code, "utf8");
@@ -101,6 +105,7 @@ const FULL = { BW_DEV: true, BW_VDOM: true, BW_EXT: true };
 const PROD = { BW_DEV: false, BW_VDOM: true, BW_EXT: true };
 const SLOTS_PURE = { BW_DEV: false, BW_VDOM: false, BW_EXT: false };
 
+await buildOne("js/blood-theme.js", "js/blood-theme.min.js", false, undefined, undefined, "iife");
 await buildOne("js/blood-tap.js", "js/blood-tap.min.js");
 await buildOne("js/blood-motion.js", "js/blood-motion.min.js");
 await buildOne("js/blood-net.js", "js/blood-net.min.js");
@@ -133,6 +138,7 @@ function bloodRawString(text) {
 function writeRuntimeAssets() {
   const read = (slug) => readFileSync(`js/blood-${slug}.min.js`, "utf8");
   const leaves = [
+    ["THEME", "theme"],
     ["TAP", "tap"],
     ["MOTION", "motion"],
     ["NET", "net"],

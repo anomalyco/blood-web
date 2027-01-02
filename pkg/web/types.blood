@@ -243,6 +243,9 @@ pub struct Head {
     pub hold: Option<PaintHold> = .None
     pub noindex: bool = false
     pub include_tap: bool = false
+    /// Remembered `data-*` attribute names (e.g. `["data-theme"]`) restored on `<html>` before
+    /// first paint by the external blocking `blood-theme` script (CSP-safe under `script-src 'self'`).
+    pub theme: Vec<str> = []
     pub body_style: view str = ""
     pub more: Vec<Head.Tag> = []
 }

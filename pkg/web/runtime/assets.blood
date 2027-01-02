@@ -2,6 +2,13 @@
 /// Embedded minified `blood-web` JS runtime bundles and 12-char SHA-256 content hashes.
 namespace web.runtime
 
+pub const THEME_NAME: str = "blood-theme.min.js"
+pub const THEME_HASH: str = "aa3aec74c785"
+pub const THEME_HASHED_NAME: str = "blood-theme.aa3aec74c785.js"
+pub const THEME_LEN: u64 = 353u64
+pub const THEME_JS: str = r#"(()=>{(()=>{let o=document,c=o.currentScript?.getAttribute("data-bw-theme");if(c)try{let r=o.documentElement;for(let a of c.split(",")){let e=a.trim();if(/^data-[a-z0-9-]+$/i.test(e)){let t=localStorage.getItem("bw:"+e);if(t!=null){if(r.setAttribute(e,t),e.toLowerCase()=="data-theme"&&(t=="dark"||t=="light"))r.style.colorScheme=t}}}}catch{}})();})();
+"#
+
 pub const TAP_NAME: str = "blood-tap.min.js"
 pub const TAP_HASH: str = "e35cb4241b3c"
 pub const TAP_HASHED_NAME: str = "blood-tap.e35cb4241b3c.js"

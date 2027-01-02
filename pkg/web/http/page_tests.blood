@@ -429,3 +429,67 @@ test "serve_assets rejects traversal, encoded escapes, hidden files, and DOS dev
         assert is_safe_asset_rel_path("sub/ok.txt")
     }
 }
+
+test "auto_page injects blood-theme early in head, promotes Static to Tap CSP, deduplicates, and omits when unused" {
+    let theme_url = web.runtime.theme_url()
+
+    // Unused -> omitted and Static CSP.
+    let plain = auto_page(web.Head { title: "Plain", styles: ["/assets/app.css"] }) { v =>
+        v.p { v => v.text("Plain") }
+    }
+    assert (plain.header("Content-Security-Policy") ?? "") == csp_for(.Static)
+    assert !resp_text(plain).contains("blood-theme")
+
+    // Head.theme on otherwise Static page -> promotes to Tap CSP, classic blocking script before stylesheet, no blood-tap.
+    let themed = auto_page(web.Head {
+        title: "Themed",
+        styles: ["/assets/app.css"],
+        theme: ["data-theme", "class", "data-theme"],
+    }) { v =>
+        v.p { v => v.text("Themed") }
+    }
+    let csp = themed.header("Content-Security-Policy") ?? ""
+    assert csp == csp_for(.Tap)
+    assert csp.contains("script-src 'self'")
+    assert !csp.contains("wasm-unsafe-eval")
+    let html = resp_text(themed)
+    let tag = "<script src=\"${theme_url}\" data-bw-theme=\"data-theme\" blocking=\"render\"></script>"
+    let tag_at = html.find(tag) ?? html.len()
+    let vp_at = html.find("name=\"viewport\"") ?? html.len()
+    let css_at = html.find("<link rel=\"stylesheet\"") ?? html.len()
+    let head_end = html.find("</head>") ?? html.len()
+    assert tag_at < html.len()
+    assert vp_at < tag_at
+    assert tag_at < css_at
+    assert tag_at < head_end
+    assert !html.contains("blood-tap")
+    assert count_substr(html, "<script") == 1u64
+
+    // Remembered doc-attr + island stays Island tier and injects theme early + tap & boot before </head>.
+    let both = auto_page(web.Head { title: "App", styles: ["/assets/app.css"] }) { v =>
+        v.tap_button(.DocAttr { name: "data-theme", value: "dark", remember: true }) { v => v.text("Dark") }
+        v.div { v =>
+            v.attr("data-bw-island", "counter")
+            v.attr("data-bw-src", "/assets/counter.wasm")
+        }
+    }
+    assert (both.header("Content-Security-Policy") ?? "") == csp_for(.Island)
+    let bhtml = resp_text(both)
+    assert bhtml.contains(tag)
+    assert bhtml.contains(web.runtime.tap_url())
+    assert bhtml.contains(web.runtime.boot_url())
+    assert (bhtml.find(tag) ?? bhtml.len()) < (bhtml.find("<link rel=\"stylesheet\"") ?? bhtml.len())
+
+    // Manual blood-theme script in head.more suppresses duplicate injection.
+    let manual = auto_page(web.Head {
+        title: "Manual",
+        theme: ["data-theme"],
+        more: [web.Head.Tag.script("/assets/blood-theme.min.js", false)],
+    }) { v =>
+        v.p { v => v.text("Manual") }
+    }
+    let mhtml = resp_text(manual)
+    assert mhtml.contains("/assets/blood-theme.min.js")
+    assert !mhtml.contains(theme_url)
+    assert count_substr(mhtml, "<script") == 1u64
+}

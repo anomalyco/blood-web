@@ -77,7 +77,8 @@ pub struct Social {
 ///
 /// Note: because this emits an inline `<script>`, strict CSP (`script-src 'self'`, including
 /// `web.http.csp_for` and `web.build.Site.emit_csp`) blocks it; `Head.validate` emits a warning
-/// when active (`timeout_ms > 0`). Prefer `Head.color_scheme` or an external script.
+/// when active (`timeout_ms > 0`). Prefer `Head.color_scheme`, `Head.theme` (for CSP-safe
+/// zero-FOUC restoration of remembered `data-*` attributes), or an external script.
 @derive(Eq, Show)
 pub struct PaintHold {
     /// Single CSS class token added to `document.documentElement`.
@@ -120,6 +121,123 @@ priv fn is_safe_tag_name(name: str) -> bool {
         if !ok { return false }
     }
     true
+}
+
+/// Returns `true` when `name` matches `/^data-[a-z0-9-]+$/i` (ASCII only), matching
+/// `js/blood-tap.js` and `js/blood-theme.js`.
+pub fn is_valid_theme_attr(name: str) -> bool {
+    if name.len() < 6u64 || !starts_with_ci(name, "data-") { return false }
+    for i in 5u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Appends `name` to `out` if it passes `is_valid_theme_attr` and is not already present,
+/// preserving ASCII case and first-seen order to match `localStorage["bw:" + name]` in `blood-tap.js`.
+priv fn push_theme_attr(mut out: Vec<str>, name: str) {
+    if !is_valid_theme_attr(name) { return }
+    for i in 0..out.len() {
+        if out[i] == name { return }
+    }
+    out.push(name.clone())
+}
+
+/// Appends `<script src="..." data-bw-theme="..." blocking="render"></script>` (classic
+/// synchronous script; no `type="module"`, `defer`, or `async`) when `attrs` contains at least
+/// one valid `data-*` attribute name.
+pub fn push_theme_script(mut out: std.bytes.Bytes, src: str, attrs: [str]) {
+    let first = true
+    for i in 0..attrs.len() {
+        let name = attrs[i]
+        if !is_valid_theme_attr(name) { continue }
+        if first {
+            out.push_str("<script src=\"")
+            push_escaped(mut out, src)
+            out.push_str("\" data-bw-theme=\"")
+            first = false
+        } else {
+            out.push_byte(',')
+        }
+        out.push_str(name)
+    }
+    if !first {
+        out.push_str("\" blocking=\"render\"></script>")
+    }
+}
+
+priv fn head_scan_tag_at(html: str, limit: u64, at: u64, want: str) -> bool {
+    let end = at + want.len()
+    if end >= limit { return false }
+    for k in 0..want.len() {
+        if to_lower_ascii(html.byte(at + k)) != want.byte(k) { return false }
+    }
+    let b = html.byte(end)
+    b == '>' || b == '/' || b <= 32u8
+}
+
+priv fn head_scan_tag_end(html: str, limit: u64, at: u64) -> u64 {
+    let i = at + 1u64
+    if i >= limit { return limit }
+    let first = to_lower_ascii(html.byte(i))
+    let is_tag = first >= 'a' && first <= 'z'
+    if !is_tag && first != '/' && first != '!' && first != '?' { return i }
+    let after_eq = false
+    while i < limit {
+        let b = html.byte(i)
+        if b == '>' { return i + 1u64 }
+        if after_eq && (b == '"' || b == '\'') {
+            i += 1u64
+            while i < limit && html.byte(i) != b { i += 1u64 }
+            after_eq = false
+        } else if b > 32u8 {
+            after_eq = b == '='
+        }
+        i += 1u64
+    }
+    limit
+}
+
+/// Returns the byte offset inside `html[0..head_end]` for an early blocking `<script>` in
+/// `<head>`: right after `<head>` and any immediately following `<meta>`/`<base>` tags
+/// (keeping CSP, `charset`, `viewport`, `base`, and `color-scheme` first), strictly before
+/// `<title>`, `<link rel="stylesheet">`, `<style>`, other scripts, and `head_end`.
+pub fn theme_head_insert_at(html: str, head_end: u64) -> u64 {
+    let limit = if head_end < html.len() { head_end } else { html.len() }
+    let i: u64 = 0u64
+    while i < limit {
+        if html.byte(i) != '<' {
+            i += 1u64
+        } else if i + 3u64 < limit && html.byte(i + 1u64) == '!' && html.byte(i + 2u64) == '-' && html.byte(i + 3u64) == '-' {
+            let end = html.find_from("-->", i + 2u64) ?? limit
+            i = if end + 3u64 <= limit { end + 3u64 } else { limit }
+        } else if head_scan_tag_at(html, limit, i, "<head") {
+            let pos = head_scan_tag_end(html, limit, i)
+            let j = pos
+            while j < limit {
+                while j < limit && html.byte(j) <= 32u8 { j += 1u64 }
+                if j + 3u64 < limit && html.byte(j) == '<' && html.byte(j + 1u64) == '!' && html.byte(j + 2u64) == '-' && html.byte(j + 3u64) == '-' {
+                    let end = html.find_from("-->", j + 2u64) ?? limit
+                    j = if end + 3u64 <= limit { end + 3u64 } else { limit }
+                } else if j < limit && (head_scan_tag_at(html, limit, j, "<meta") || head_scan_tag_at(html, limit, j, "<base")) {
+                    let next = head_scan_tag_end(html, limit, j)
+                    pos = next
+                    j = next
+                } else {
+                    break
+                }
+            }
+            return pos
+        } else {
+            i = head_scan_tag_end(html, limit, i)
+        }
+    }
+    limit
 }
 
 priv fn is_valid_class_token(s: str) -> bool {
