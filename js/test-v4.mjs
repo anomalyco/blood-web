@@ -10254,6 +10254,239 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
       m.stop();
       assert.equal(rafCalls, 0);
     }
+
+    // 47k. 2-keyframe WAAPI + CSS linear(...) easing when CSS.supports accepts linear(), plus fallbacks.
+    {
+      const origCSS = globalThis.CSS;
+      const parseLinear = (easing) => {
+        assert.ok(easing.startsWith("linear(0, ") && easing.endsWith(", 1)"), `unexpected easing: ${easing}`);
+        return easing.slice("linear(".length, -1).split(",").map((s) => Number(s.trim()));
+      };
+      const underdampedPos = (x0, v0, dur, bounce, t) => {
+        const w = 6.2831855 / dur;
+        const z = 1 - bounce;
+        const sigma = z * w;
+        const wd = w * Math.sqrt(1 - z * z);
+        const b = (v0 + sigma * x0) / wd;
+        return Math.exp(-sigma * t) * (x0 * Math.cos(wd * t) + b * Math.sin(wd * t));
+      };
+      try {
+        globalThis.CSS = {
+          supports: (p, v) => p === "animation-timing-function" && v.startsWith("linear("),
+        };
+        const m = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+        const box = mkFlipEl("div", { w: 400, h: 400 });
+        const el1 = mkFlipEl("div", { left: 0, top: 0, w: 40, h: 40 });
+        const el2 = mkFlipEl("div", { left: 0, top: 0, w: 40, h: 40 });
+        box.appendChild(el1);
+        box.appendChild(el2);
+
+        // Zero-velocity 1D and 2D moves (dur = 0.48 -> maxS = 1.44, step = 30ms exact integer).
+        let cap = m.flipCapture(box, 0.48, 0, 4);
+        el1._top = 80;
+        el2._left = 60; el2._top = 80;
+        m.flipPlay([cap]);
+        const a1 = activeFlip(el1);
+        const a2 = activeFlip(el2);
+        assert.deepEqual(a1.keyframes, [{ translate: "0.00px -80.00px" }, { translate: "0px 0px" }]);
+        assert.deepEqual(a2.keyframes, [{ translate: "-60.00px -80.00px" }, { translate: "0px 0px" }]);
+        assert.equal(a1.keyframes[1], a2.keyframes[1], "shared ZERO_KF sentinel");
+        const stops1 = parseLinear(a1.options.easing);
+        assert.equal(stops1.length, 21);
+        const totalS1 = a1.options.duration / 1000;
+        for (let i = 1; i < 20; i++) {
+          const want = 1 - critPos(1, 0, 0.48, (i / 20) * totalS1);
+          assert.ok(Math.abs(stops1[i] - want) <= 1e-4, `stop ${i}: got ${stops1[i]}, want ${want}`);
+        }
+        assert.equal(a1.options.easing, a2.options.easing, "1D and 2D with same dominant axis share cached easing");
+        m.stop();
+
+        // Overshoot (> 1) for bounce: 0.4 (dur = 0.48 -> z = 0.6, maxS = 1.44, step = 30ms exact).
+        cap = m.flipCapture(box, 0.48, 0.4, 4);
+        el1._top = 0;
+        m.flipPlay([cap]);
+        const ab = activeFlip(el1);
+        assert.equal(ab.keyframes.length, 2);
+        const stopsB = parseLinear(ab.options.easing);
+        assert.equal(stopsB.length, 21);
+        assert.ok(stopsB.some((v) => v > 1), `expected overshoot > 1 in ${ab.options.easing}`);
+        const totalSB = ab.options.duration / 1000;
+        for (let i = 1; i < 20; i++) {
+          const want = 1 - underdampedPos(1, 0, 0.48, 0.4, (i / 20) * totalSB);
+          assert.ok(Math.abs(stopsB[i] - want) <= 1e-4, `bounce stop ${i}: got ${stopsB[i]}, want ${want}`);
+        }
+        m.stop();
+
+        // Reversal (< 0) for 1D velocity pointing away from target (opposite direction of return).
+        el1._left = 0; el1._top = 0;
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._top = 100; // y0 = -100, moving toward 0 (vy > 0)
+        m.flipPlay([cap]);
+        activeFlip(el1).currentTime = 40;
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._top = 10; // dy = -90 -> ny = cy + 90 > 0 while vy > 0 (moves further away first)
+        m.flipPlay([cap]);
+        const ar = activeFlip(el1);
+        assert.equal(ar.keyframes.length, 2);
+        const stopsR = parseLinear(ar.options.easing);
+        assert.equal(stopsR.length, 21);
+        assert.ok(stopsR.some((v) => v < 0), `expected reversal < 0 in ${ar.options.easing}`);
+        m.stop();
+
+        // Same-row cells share exact keyframes array & easing; different-amplitude rows with same duration share easing.
+        const tb = mkFlipEl("tbody", { w: 400, h: 400 });
+        const mkRow = (top) => {
+          const tr = mkFlipEl("tr", { left: 0, top, w: 400, h: 40 });
+          const c1 = mkFlipEl("td", { cls: "cell", w: 100, h: 40 });
+          const c2 = mkFlipEl("td", { cls: "cell", w: 100, h: 40 });
+          tr.appendChild(c1); tr.appendChild(c2);
+          tb.appendChild(tr);
+          return { tr, c1, c2 };
+        };
+        const rA = mkRow(0);
+        const rB = mkRow(200);
+        cap = m.flipCapture(tb, 0.48, 0, 1 | 4 | 16, ".cell");
+        rA.tr._top = 100; // dy = 100
+        rB.tr._top = 302; // dy = 102 (different amplitude, same settle duration)
+        m.flipPlay([cap]);
+        const aA1 = activeFlip(rA.c1), aA2 = activeFlip(rA.c2), aB1 = activeFlip(rB.c1);
+        assert.equal(aA1.keyframes, aA2.keyframes, "same-row cells share exact keyframes array");
+        assert.equal(aA1.options.easing, aA2.options.easing, "same-row cells share exact easing string");
+        assert.notEqual(aA1.keyframes, aB1.keyframes, "different-amplitude rows have distinct keyframes");
+        assert.equal(aA1.options.duration, aB1.options.duration);
+        assert.equal(aA1.options.easing, aB1.options.easing, "different-amplitude rows share cached easing");
+        m.stop();
+
+        // Non-collinear 2D (x0 = 100, y0 = 0, vx0 = 0, vy0 != 0) falls back to 33 keyframes + "linear".
+        el1._left = 0; el1._top = 0;
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._top = 100;
+        m.flipPlay([cap]);
+        activeFlip(el1).currentTime = 40;
+        const cy40 = critPos(-100, 0, 0.3, 0.04);
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._left = -100; // nx = +100
+        el1._top = 100 + cy40; // ny = 0, vy > 0
+        m.flipPlay([cap]);
+        const anc = activeFlip(el1);
+        assert.equal(anc.keyframes.length, 33);
+        assert.equal(anc.options.easing, "linear");
+        m.stop();
+
+        // Near-zero q0 with non-zero velocity (x0 = 0.1, vx0 != 0) falls back to 33 keyframes + "linear".
+        el1._left = 0; el1._top = 0;
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._left = 100;
+        m.flipPlay([cap]);
+        activeFlip(el1).currentTime = 40;
+        const cx40 = critPos(-100, 0, 0.3, 0.04);
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._left = 100 + cx40 - 0.1; // nx = 0.1, vx > 0
+        m.flipPlay([cap]);
+        const anz = activeFlip(el1);
+        assert.equal(anz.keyframes.length, 33);
+        assert.equal(anz.options.easing, "linear");
+        m.stop();
+
+        // Extreme velocity on tiny q0 = 0.25 (|e| > 50) falls back to 33 keyframes + "linear".
+        el1._left = 0; el1._top = 0;
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._left = 5000;
+        m.flipPlay([cap]);
+        activeFlip(el1).currentTime = 40;
+        const cxBig = critPos(-5000, 0, 0.3, 0.04);
+        cap = m.flipCapture(box, 0.3, 0, 4);
+        el1._left = 5000 + cxBig - 0.25; // nx = 0.25, huge vx
+        m.flipPlay([cap]);
+        const aex = activeFlip(el1);
+        assert.equal(aex.keyframes.length, 33);
+        assert.equal(aex.options.easing, "linear");
+        m.stop();
+
+        // CSS.supports returning false uses 33 keyframes + "linear".
+        globalThis.CSS = { supports: () => false };
+        const mNo = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+        el1._left = 0; el1._top = 0;
+        cap = mNo.flipCapture(box, 0.3, 0, 4);
+        el1._top = 80;
+        mNo.flipPlay([cap]);
+        assert.equal(activeFlip(el1).keyframes.length, 33);
+        assert.equal(activeFlip(el1).options.easing, "linear");
+        mNo.stop();
+      } finally {
+        if (origCSS === undefined) delete globalThis.CSS;
+        else globalThis.CSS = origCSS;
+      }
+    }
+
+    // 47l. ownedBy index leaves zero stale entries after onfinish, oncancel, selector change, and stop().
+    {
+      const OrigMap = globalThis.Map;
+      const maps = [];
+      globalThis.Map = class extends OrigMap { constructor(...a) { super(...a); maps.push(this); } };
+      let m;
+      try {
+        m = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+      } finally {
+        globalThis.Map = OrigMap;
+      }
+      const tb = mkFlipEl("tbody", { isList: true, stepX: 0, stepY: 40 });
+      const mkRow = () => {
+        const tr = mkFlipEl("tr");
+        const c = mkFlipEl("td", { cls: "c" });
+        const r = mkFlipEl("td", { cls: "r" });
+        tr.appendChild(c); tr.appendChild(r);
+        return { tr, c, r };
+      };
+      const r1 = mkRow(), r2 = mkRow();
+      tb.appendChild(r1.tr); tb.appendChild(r2.tr);
+
+      // onfinish & oncancel clear ownedBy completely.
+      let cap = m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, ".c");
+      tb.insertBefore(r2.tr, r1.tr);
+      const r3 = mkRow();
+      tb.appendChild(r3.tr);
+      m.flipPlay([cap]);
+      const ownedBy = maps.find((mp) => [...mp.values()].some((v) => v instanceof Set));
+      assert.ok(ownedBy, "located ownedBy Map");
+      assert.equal(ownedBy.size, 3);
+      activeFlip(r1.c).finish();
+      activeFlip(r2.c).cancel();
+      assert.equal(ownedBy.size, 1, "only r3 enter anim remains");
+      opacityAnims(r3.c)[0].finish();
+      assert.equal(ownedBy.size, 0, "zero stale entries after onfinish/oncancel");
+
+      // Selector change replaces old target with new target (no stale old target in Set).
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 16, ".c");
+      tb.insertBefore(r1.tr, r2.tr);
+      m.flipPlay([cap]);
+      assert.deepEqual([...ownedBy.get(r1.tr)], [r1.c]);
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 16, ".r");
+      tb.insertBefore(r2.tr, r1.tr);
+      m.flipPlay([cap]);
+      assert.deepEqual([...ownedBy.get(r1.tr)], [r1.r]);
+      assert.deepEqual([...ownedBy.get(r2.tr)], [r2.r]);
+
+      // Target with BOTH active enter and flip stays tracked until both complete.
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, ".r");
+      const r4 = mkRow();
+      tb.appendChild(r4.tr);
+      m.flipPlay([cap]);
+      const r4Enter = opacityAnims(r4.r)[0];
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 16, ".r");
+      tb.insertBefore(r4.tr, r2.tr);
+      m.flipPlay([cap]);
+      const r4Flip = activeFlip(r4.r);
+      r4Flip.finish();
+      assert.equal(ownedBy.get(r4.tr)?.has(r4.r), true, "still tracked while enter anim is active");
+      r4Enter.finish();
+      assert.equal(ownedBy.has(r4.tr), false, "removed once both flip and enter finish");
+
+      // stop() clears all remaining ownedBy entries.
+      assert.ok(ownedBy.size > 0);
+      m.stop();
+      assert.equal(ownedBy.size, 0, "zero stale entries after stop()");
+    }
   } finally {
     rwLog = null;
     globalThis.document = origDoc;
