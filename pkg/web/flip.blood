@@ -10,6 +10,7 @@ pub struct FlipOptions {
     pub axis: FlipAxis = .Both
     pub lane: Lane = .Geometry
     pub fade_enter: bool = true
+    pub fade_exit: bool = false
     pub target: view str = ""
 }
 
@@ -21,16 +22,38 @@ priv struct FlipSpec {
     pub target: StrSpan
 }
 
-priv fn flip_flags(axis: FlipAxis, lane: Lane, fade_enter: bool, has_target: bool) -> u8 {
-    let f: u8 = match axis {
+priv fn flip_flags(o: FlipOptions) -> u8 {
+    let f: u8 = match o.axis {
         .Both => 0u8,
         .Y => 1u8,
         .X => 2u8,
     }
-    if lane is .Geometry { f = f | 4u8 }
-    if fade_enter { f = f | 8u8 }
-    if has_target { f = f | 16u8 }
+    if o.lane is .Geometry { f = f | 4u8 }
+    if o.fade_enter { f = f | 8u8 }
+    if !o.target.is_empty() { f = f | 16u8 }
+    if o.fade_exit { f = f | 32u8 }
     f
+}
+
+/// Encodes `OP_FLIP` into `pre` while sharing `ops`'s string arena and opcode
+/// count, so `commit_inner` can hoist every `OP_FLIP` (including inside
+/// `View.memo` subtrees) ahead of the frame's first DOM mutation.
+priv fn push_flip_pre(mut ops: OpBuffer, mut pre: std.bytes.Bytes, parent: u32, fs: FlipSpec, target: [u8]) {
+    let saved = std.mem.replace(mut ops.body, std.mem.replace(mut pre, std.bytes.Bytes.new()))
+    op_flip(mut ops, parent, fs.duration, fs.bounce, fs.flags, target)
+    pre = std.mem.replace(mut ops.body, move saved)
+}
+
+/// Splices hoisted `OP_FLIP` bytes into `ops.body` at `body_start`.
+priv fn splice_flip_pre(mut ops: OpBuffer, move pre: std.bytes.Bytes, body_start: u64) {
+    if pre.is_empty() { return }
+    let saved = std.mem.replace(mut ops.body, std.bytes.Bytes.new())
+    let sv = saved.view_of()
+    let merged = std.bytes.Bytes.with_capacity(sv.len() + pre.len())
+    if body_start > 0u64 { merged.push_bytes(sv[0u64..body_start]) }
+    merged.push_bytes(pre.view_of())
+    if body_start < sv.len() { merged.push_bytes(sv[body_start..sv.len()]) }
+    ops.body = move merged
 }
 
 /// Smoothly animates direct element children of the currently open element
@@ -39,10 +62,12 @@ priv fn flip_flags(axis: FlipAxis, lane: Lane, fade_enter: bool, has_target: boo
 ///
 /// When `fade_enter` is `true` (default), newly inserted children fade in
 /// (`opacity: 0 -> 1`, 180ms `ease-out`) whenever the container already has
-/// visible children (empty-to-populated transitions do not fade). When `target`
-/// is a non-empty CSS selector, each child's layout delta is applied to its
-/// outermost matching descendants instead of the child itself (keeping e.g.
-/// `<tr>` borders pinned).
+/// visible children (empty-to-populated transitions do not fade). When
+/// `fade_exit` is `true` (default `false`), removed children are pinned in
+/// place as `inert` clones and fade out (`opacity: 1 -> 0`, 180ms `ease-out`).
+/// When `target` is a non-empty CSS selector, each child's layout delta is
+/// applied to its outermost matching descendants instead of the child itself
+/// (keeping e.g. `<tr>` borders pinned).
 ///
 /// During SSR, sets `data-bw-feat="motion"` so the lazy motion chunk
 /// preloads before hydration. No-op during event routing or with no open element.
@@ -59,7 +84,7 @@ pub fn View.flip<M>(mut v: View<M>, o: FlipOptions = FlipOptions {}) {
     v.core.tree.extras[ei].flip = .Some(FlipSpec {
         duration: o.token.enter.duration,
         bounce: o.token.enter.bounce,
-        flags: flip_flags(o.axis, o.lane, o.fade_enter, target.len > 0u32),
+        flags: flip_flags(o),
         target,
     })
 }
