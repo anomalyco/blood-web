@@ -191,6 +191,9 @@ pub fn Room.seeded<S, Op, Event>(
     }
 }
 
+/// Arms the timer for `kind`, restarting any pending one. A pending `FallbackPoll` is kept instead:
+/// every failed live reconnect asks for it again, and restarting it would postpone the poll for as
+/// long as reconnects fail faster than `fallback_poll_ms`.
 priv fn set_timer_slot(mut timers: Vec<TimerSlot>, mut next_seq: u64, kind: sync.TimerKind, delay_ms: u64) {
     let tag = timer_kind_tag(kind)
     let seq = next_seq
@@ -198,6 +201,7 @@ priv fn set_timer_slot(mut timers: Vec<TimerSlot>, mut next_seq: u64, kind: sync
     if next_seq == 0u64 { next_seq = 1u64 }
     for i in 0..timers.len() {
         if timers[i].kind == tag {
+            if kind is .FallbackPoll { return }
             timers[i] = TimerSlot { kind: tag, delay_ms, seq }
             return
         }

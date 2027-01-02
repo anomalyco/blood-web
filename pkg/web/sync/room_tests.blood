@@ -174,3 +174,42 @@ test "web.sync.Room set_headers refreshes bearer token after 401 and preserves o
     let r2 = find_fetch(t, p2) ?? fail NotFound {}
     assert r2.headers == [("Authorization", "Bearer tok-fresh")]
 }
+
+priv fn timer_seq(room: Room<Counter, CounterOp>, kind: sync.TimerKind) -> Option<u64> {
+    if room.timer_msg(kind) is .Some(.Timer { seq, .. }) { .Some(seq) } else { .None }
+}
+
+test "web.sync.Room keeps the pending fallback poll countdown while live reconnects fail" {
+    let app = web.App.from("sync-poll", h_init, h_draw, h_on)
+        .on_mount(h_mount)
+        .listen(h_listen)
+    let t = web.TestApp.new(app, (0u64, 0u64), web.Env { seed: (0x5u64, 0x6u64) })?
+    let snap: sync.PullResponse<Counter, CounterOp> = .{
+        seq: 1u64,
+        through: 0u64,
+        body: .Snapshot { state: Counter { n: 1i64 } },
+        gen: 1u64,
+    }
+    let p1 = t.state().room.pull_request() ?? fail NotFound {}
+    t.reply_json(p1, 200u16, snap)
+    assert t.state().room.pull_request() is .None
+
+    // Each failed attempt re-arms the reconnect timer but leaves the poll timer from mount alone.
+    let poll = timer_seq(t.state().room, .FallbackPoll) ?? fail NotFound {}
+    let last_reconnect = 0u64
+    for _ in 0..4 {
+        let closed = t.state().room.live_msg(.Retrying(1u32)) ?? fail NotFound {}
+        t.send(.Sync(closed))
+        assert timer_seq(t.state().room, .FallbackPoll) == .Some(poll)
+        let reconnect = timer_seq(t.state().room, .LiveReconnect) ?? fail NotFound {}
+        assert reconnect != last_reconnect
+        last_reconnect = reconnect
+        t.send(.Sync(.Timer { kind: .LiveReconnect, seq: reconnect }))
+    }
+
+    // The original timer still fires: it pulls and arms the next poll.
+    t.send(.Sync(.Timer { kind: .FallbackPoll, seq: poll }))
+    assert t.state().room.pull_request() is .Some(_)
+    let next = timer_seq(t.state().room, .FallbackPoll) ?? fail NotFound {}
+    assert next != poll
+}
