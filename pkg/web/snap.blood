@@ -409,3 +409,132 @@ priv fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
     }
     r.ok()
 }
+
+// ── HMR snapshot / restore (only referenced by `Mounts.mount`) ───────────────
+
+priv struct RestoreFrame {
+    pub fallback_props: Vec<u8>
+    pub live_ids: Vec<u64>
+    pub has_snap: bool
+    pub old_ver: u32
+    pub old_schema: u64
+    pub old_state_bytes: Vec<u8>
+    pub store: Store
+    pub rec: Reconciler
+    pub env: Option<Env>
+}
+
+priv fn parse_restore_frame(input: [u8], want_env: bool) -> RestoreFrame {
+    let r = WireIn.new(input)
+    let _name = r.str() ?? ""
+    let reduced = (r.u8() ?? 0u8) == 1u8
+    let fallback_props = r.bytes() ?? []
+    let snap = r.bytes() ?? []
+    let live_ids: Vec<u64> = []
+    if r.remaining() >= 4u64 {
+        let nl = (r.u32() ?? 0u32).to_u64()
+        for _i in 0..nl {
+            if r.remaining() < 8u64 { break }
+            live_ids.push(r.u64() ?? 0u64)
+        }
+    }
+    let env: Option<Env> = if want_env { .Some(decode_env(mut r, reduced)) } else { .None }
+    let sr = WireIn.new(snap)
+    let magic = sr.u32() ?? 0u32
+    let sver = sr.u32() ?? 0u32
+    let store = Store.new()
+    let rec = Reconciler.new()
+    rec.force_clear = true
+    let has_snap = magic == SNAP_MAGIC && sver == SNAP_VERSION
+    let old_ver: u32 = 0u32
+    let old_schema: u64 = 0u64
+    let old_state_bytes: Vec<u8> = []
+    if has_snap {
+        let _old_name = sr.str() ?? ""
+        old_ver = sr.u32() ?? 0u32
+        old_schema = sr.u64() ?? 0u64
+        old_state_bytes = sr.bytes() ?? []
+        let rs_res: Result<Store, WireError> = try { read_store_snap(mut sr)? }
+        if move rs_res is .Ok(rs) { store = move rs }
+        if read_tree_snap(mut sr) is .Some((prev_tree, next_id)) {
+            rec.current = move prev_tree
+            rec.next_dom_id = next_id
+            rec.mounted = true
+            rec.force_clear = false
+        }
+    }
+    store.reduced_motion = reduced
+    RestoreFrame {
+        fallback_props: move fallback_props,
+        live_ids: move live_ids,
+        has_snap,
+        old_ver,
+        old_schema,
+        old_state_bytes: move old_state_bytes,
+        store: move store,
+        rec: move rec,
+        env: move env,
+    }
+}
+
+priv fn take_missing_in_flight(mut store: Store, live_ids: [u64]) -> Vec<u64> {
+    if store.in_flight.is_empty() { return [] }
+    let prev = std.mem.replace(mut store.in_flight, [])
+    let missing: Vec<u64> = []
+    for i in 0..prev.len() {
+        let id = prev[i]
+        let alive = for j in 0..live_ids.len() {
+            if live_ids[j] == id { break true }
+        } else { false }
+        if alive {
+            store.in_flight.push(id)
+        } else {
+            missing.push(id)
+        }
+    }
+    missing
+}
+
+priv fn finish_restore_entry(
+    mut b: Mounts,
+    name: str,
+    state_box: u64,
+    move store: Store,
+    move rec: Reconciler,
+    move pending: Vec<HostCmd>,
+    has_tick: bool,
+    status: u8,
+    note: str,
+) {
+    b.table.islands.push(MountEntry {
+        id: b.arg,
+        part_name: name.clone(),
+        state_box,
+        store: move store,
+        rec: move rec,
+        ops: OpBuffer.new(),
+        pending_cmds: move pending,
+        dirty: true,
+        has_tick,
+        tick_active: has_tick,
+        restore_status: .Some((status, note.clone())),
+        pending_mount: .None,
+    })
+    let out = WireOut.new()
+    out.u8(status)
+    out.str(note)
+    b.table.last_out = out.into_vec()
+}
+
+priv fn encode_snapshot(entry: MountEntry, name: str, version: u32, schema: u64, sbytes: [u8]) -> Vec<u8> {
+    let out = WireOut.with_capacity(1024u64)
+    out.u32(SNAP_MAGIC)
+    out.u32(SNAP_VERSION)
+    out.str(name)
+    out.u32(version)
+    out.u64(schema)
+    out.bytes(sbytes)
+    write_store_snap(entry.store, mut out)
+    write_tree_snap(entry.rec.current, entry.rec.next_dom_id, mut out)
+    out.into_vec()
+}

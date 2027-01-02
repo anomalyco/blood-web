@@ -465,6 +465,8 @@ test "stages standalone package.blood lifting toolchain and grants without mutat
         let .Some(pkg) = find_package(ws, "app") else { assert false; return }
         let prep = prepare_island_entry(root, ws, pkg, .App, EntryGenOptions {})?
         assert prep.staged
+        let gen_entry = std.sys.Fs.read_text("${prep.build_dir}/_entries/app/entry.blood")?
+        assert gen_entry.contains("web.host.dispatch_prod(app.app()")
 
         // Original hardlink target must be completely untouched.
         assert std.sys.Fs.read_text(src_pkg_path)? == orig
