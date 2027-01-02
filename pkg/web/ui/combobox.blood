@@ -338,9 +338,9 @@ pub fn Combobox.step<M>(
                 return .None
             }
             if k.key == "Enter" && cb.open {
+                c.prevent_default()
                 let .Some(idx) = cb.active else { return .None }
                 if pos_in(vis, idx).is_none() || items[idx].disabled { return .None }
-                c.prevent_default()
                 let val = items[idx].value.clone()
                 return select_value(mut cb, items, val, options.close_on_select)
             }

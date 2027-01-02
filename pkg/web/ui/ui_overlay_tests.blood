@@ -405,6 +405,17 @@ test "Combobox filtering, keyboard nav skipping disabled, select, close, and SSR
     // Empty state.
     let _ = cb.step(.Query("zzz"), items, mut c)
     assert cb.active == .None
+    // Enter while open with no active, filtered-out, or disabled option still prevents form submit.
+    let before_enter = c.host_count()
+    assert cb.step(.Key { event: web.KeyEvent { key: "Enter" }, list: list_id }, items, mut c) == .None
+    assert cb.open && c.host_count() == before_enter + 1u64
+    cb.active = .Some(1u64) // filtered out by "zzz"
+    assert cb.step(.Key { event: web.KeyEvent { key: "Enter" }, list: list_id }, items, mut c) == .None
+    assert cb.open && c.host_count() == before_enter + 2u64
+    cb.active = .Some(0u64) // disabled item, visible under .External
+    assert cb.step(.Key { event: web.KeyEvent { key: "Enter" }, list: list_id }, items, mut c, Combobox.Options { filter: .External }) == .None
+    assert cb.open && c.host_count() == before_enter + 3u64
+    cb.active = .None
     let empty_html = web.render_view<Combobox.Event>() { v =>
         cb.draw(mut v, "fruit", items, Combobox.Options { empty_text: "Nothing found" }) { move ev => ev }
     }
@@ -421,6 +432,9 @@ test "Combobox filtering, keyboard nav skipping disabled, select, close, and SSR
 
     assert cb.step(.Key { event: web.KeyEvent { key: "Escape" }, list: list_id }, items, mut c) == .Some(.Closed)
     assert !cb.open
+    let before_closed_enter = c.host_count()
+    assert cb.step(.Key { event: web.KeyEvent { key: "Enter" }, list: list_id }, items, mut c) == .None
+    assert c.host_count() == before_closed_enter
     assert cb.step(.Close, items, mut c) == .None
 
     // Empty-string item value is distinct from unselected (.None).
