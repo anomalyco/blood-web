@@ -122,6 +122,13 @@ priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
         .RawHtml => ops.create_html_b(h, tree.strs.view_of()[tlo..thi]),
         .Elem => {
             let ns = emit_el_in_ns(mut ops, h, ctx.ns, tree, n.text, n.key_id)
+            if n.extra_idx != NO_NODE {
+                if tree.extras[n.extra_idx.to_u64()].flip is .Some(fs) {
+                    // Detached, 0-child warm-up so client-only islands lazy-load motion on mount.
+                    let flo = fs.target.off.to_u64()
+                    op_flip(mut ops, h, fs.duration, fs.bounce, fs.flags, tree.strs.view_of()[flo..(flo + fs.target.len.to_u64())])
+                }
+            }
             let ao = n.attr_off.to_u64()
             let al = n.attr_len.to_u64()
             for i in 0..al {
@@ -283,6 +290,12 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
         },
         .RawHtml | .Memo => (),
         .Elem => {
+            if nn.extra_idx != NO_NODE && on.child_count > 0u32 && nn.child_count > 0u32 {
+                if new_t.extras[nn.extra_idx.to_u64()].flip is .Some(fs) {
+                    let flo = fs.target.off.to_u64()
+                    op_flip(mut ops, h, fs.duration, fs.bounce, fs.flags, new_t.strs.view_of()[flo..(flo + fs.target.len.to_u64())])
+                }
+            }
             let oao = on.attr_off.to_u64()
             let oal = on.attr_len.to_u64()
             let nao = nn.attr_off.to_u64()

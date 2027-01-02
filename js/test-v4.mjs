@@ -9347,4 +9347,687 @@ for (const file of ["./blood-gpu.js", "./blood-gpu.min.js"]) {
   }
 }
 
-console.log("ok: test-v4.mjs (46/46 groups passed)");
+// 47. OP_FLIP (50): synchronous pre-paint, interruptible FLIP layout animation.
+{
+  const { createMotion } = await import("./blood-motion.js");
+  const te = new TextEncoder();
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCaf = globalThis.cancelAnimationFrame;
+
+  let nextRaf = 1;
+  const rafs = new Map();
+  let reducedMotion = false;
+  let rwLog = null;
+
+  globalThis.requestAnimationFrame = (fn) => { const id = nextRaf++; rafs.set(id, fn); return id; };
+  globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };
+  globalThis.window = {
+    ...(origWin || {}),
+    matchMedia: (q) => ({ matches: q === "(prefers-reduced-motion: reduce)" && reducedMotion }),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+  };
+
+  function parseTranslate(val) {
+    if (!val) return [0, 0];
+    const parts = val.trim().split(/\s+/);
+    return [parseFloat(parts[0]) || 0, parseFloat(parts[1]) || 0];
+  }
+
+  function mkFlipEl(tag, opts = {}) {
+    const styleMap = new Map();
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      parentNode: null,
+      childNodes: [],
+      isConnected: opts.connected ?? true,
+      scrollLeft: 0,
+      scrollTop: 0,
+      _left: opts.left ?? 0,
+      _top: opts.top ?? 0,
+      _w: opts.w ?? 100,
+      _h: opts.h ?? 40,
+      _stepX: opts.stepX ?? 0,
+      _stepY: opts.stepY ?? 40,
+      _label: opts.label ?? tag,
+      listeners,
+      get children() { return this.childNodes.filter((c) => c.nodeType === 1); },
+      style: {
+        getPropertyValue(k) { return styleMap.get(k) || ""; },
+        setProperty(k, v) {
+          if (rwLog && k === "translate") rwLog.push(`W:${el._label}`);
+          styleMap.set(k, String(v));
+        },
+        removeProperty(k) {
+          if (rwLog && k === "translate") rwLog.push(`W:${el._label}`);
+          styleMap.delete(k);
+        },
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === "style") styleMap.clear();
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); if (k === "style") styleMap.clear(); },
+      hasAttribute(k) { return attrs.has(k); },
+      addEventListener(k, fn) { listeners.set(k, fn); },
+      removeEventListener(k) { listeners.delete(k); },
+      appendChild(c) {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        c.isConnected = this.isConnected;
+        this.childNodes.push(c);
+        return c;
+      },
+      insertBefore(c, ref) {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        c.isConnected = this.isConnected;
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        if (idx < 0) this.childNodes.push(c);
+        else this.childNodes.splice(idx, 0, c);
+        return c;
+      },
+      removeChild(c) {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        c.parentNode = null;
+        c.isConnected = false;
+        return c;
+      },
+      _anims: [],
+      animate(keyframes, options) {
+        const anim = {
+          keyframes,
+          options,
+          cancelled: false,
+          cancelCount: 0,
+          onfinish: null,
+          oncancel: null,
+          cancel() { this.cancelled = true; this.cancelCount++; this.oncancel?.(); },
+          finish() { this.onfinish?.(); },
+        };
+        this._anims.push(anim);
+        return anim;
+      },
+      querySelectorAll(sel) {
+        if (!/^\.?[a-zA-Z0-9_-]+$/.test(sel)) throw new SyntaxError(`Invalid selector: ${sel}`);
+        const isCls = sel.startsWith(".");
+        const want = isCls ? sel.slice(1) : sel.toUpperCase();
+        const out = [];
+        const visit = (node) => {
+          for (const c of node.childNodes) {
+            if (c.nodeType !== 1) continue;
+            const hit = isCls
+              ? (c.getAttribute("class") || "").split(/\s+/).includes(want)
+              : c.tagName === want;
+            if (hit) out.push(c);
+            visit(c);
+          }
+        };
+        visit(this);
+        return out;
+      },
+      getBoundingClientRect() {
+        if (rwLog) rwLog.push(`R:${this._label}`);
+        if (this._w === 0 && this._h === 0) return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        const [tx, ty] = parseTranslate(styleMap.get("translate"));
+        let lx = this._left, ly = this._top;
+        if (this.parentNode && this.parentNode._isList) {
+          const p = this.parentNode;
+          const idx = p.children.indexOf(this);
+          lx = p._left - (p.scrollLeft || 0) + idx * p._stepX;
+          ly = p._top - (p.scrollTop || 0) + idx * p._stepY;
+        }
+        return { left: lx + tx, top: ly + ty, right: lx + tx + this._w, bottom: ly + ty + this._h, width: this._w, height: this._h };
+      },
+    };
+    if (opts.cls) attrs.set("class", opts.cls);
+    if (opts.isList) el._isList = true;
+    return el;
+  }
+
+  function encFlipPatch(build) {
+    const ops = [];
+    const strs = [];
+    let strLen = 0;
+    let count = 0;
+    const fbuf = new ArrayBuffer(4);
+    const fdv = new DataView(fbuf);
+    const fu8 = new Uint8Array(fbuf);
+    const pushVar = (n) => {
+      while (n >= 128) { ops.push((n & 127) | 128); n >>>= 7; }
+      ops.push(n);
+    };
+    const o = {
+      u8(v) { ops.push(v & 255); },
+      u16(v) { ops.push(v & 255, (v >>> 8) & 255); },
+      u32(v) { ops.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255); },
+      u64(v) { o.u32(v); o.u32(0); },
+      f32(v) { fdv.setFloat32(0, v, true); ops.push(fu8[0], fu8[1], fu8[2], fu8[3]); },
+      str(s) {
+        const b = te.encode(s);
+        pushVar(strLen); pushVar(s.length);
+        strs.push(b); strLen += b.length;
+      },
+      inc() { count++; },
+      flip(parent, dur, bounce, flags, sel = "") {
+        const fl = sel ? (flags | 16) : flags;
+        o.u8(50); o.u32(parent); o.f32(dur); o.f32(bounce); o.u8(fl);
+        if (fl & 16) o.str(sel);
+        o.inc();
+      },
+    };
+    build(o);
+    const out = new Uint8Array(24 + ops.length + strLen);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 4, true);
+    dv.setUint16(6, 1, true);
+    dv.setUint32(8, 1, true);
+    dv.setUint32(12, count, true);
+    dv.setUint32(16, ops.length, true);
+    dv.setUint32(20, strLen, true);
+    out.set(ops, 24);
+    let off = 24 + ops.length;
+    for (const b of strs) { out.set(b, off); off += b.length; }
+    return out;
+  }
+
+  function stepAllRaf(ts) {
+    const batch = [...rafs.entries()];
+    for (const [id] of batch) rafs.delete(id);
+    for (const [, fn] of batch) fn(ts);
+  }
+
+  globalThis.document = {
+    createElement: (tag) => mkFlipEl(tag, { connected: false, isList: tag === "ul" || tag === "tbody" }),
+    createTextNode: (t) => ({ nodeType: 3, nodeValue: t, parentNode: null }),
+    getSelection: () => null,
+  };
+
+  try {
+    await preloadFeatures("motion");
+
+    // 47a. Synchronous pre-paint invert via OP_FLIP (50) + OP_INSERT_BEFORE, then settle to 0 rAFs.
+    {
+      const root = mkFlipEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const pMount = encFlipPatch((o) => {
+        o.u8(1); o.u32(1); o.str("ul"); o.u64(0); o.inc();
+        // Detached 0-child warm-up OP_FLIP must not animate or schedule rAF.
+        o.flip(1, 0.3, 0, 4);
+        o.u8(1); o.u32(2); o.str("li"); o.u64(1); o.inc();
+        o.u8(1); o.u32(3); o.str("li"); o.u64(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(3); o.inc();
+        o.u8(4); o.u32(0); o.u32(1); o.inc();
+        o.u8(12); o.u32(1); o.u16(1); o.u8(1); o.u8(0); o.u64(10); o.inc();
+      });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op) {
+          if (op === 3) return pMount;
+          if (op === 2) return nextPatch;
+          return new Uint8Array(0);
+        },
+      }, 1, "flip-a");
+      const ul = root.children[0];
+      const [a, b] = ul.children;
+      a.isConnected = true; b.isConnected = true;
+      assert.equal(rafs.size, 0, "detached mount warm-up schedules 0 rAFs");
+      assert.equal(a.style.getPropertyValue("translate"), "");
+
+      // Move b (y=40) before a (y=0) -> b is now y=0 (invert +40), a is now y=40 (invert -40).
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.u8(5); o.u32(1); o.u32(3); o.u32(2); o.inc();
+      });
+      root.listeners.get("click")({ target: ul });
+      // Synchronously before any rAF:
+      assert.equal(a.style.getPropertyValue("translate"), "0.00px -40.00px");
+      assert.equal(b.style.getPropertyValue("translate"), "0.00px 40.00px");
+      assert.equal(rafs.size, 1);
+
+      // Step rAF: moves smoothly toward 0, settles cleanly, removes translate, 0 rAFs at rest.
+      let ts = 16;
+      stepAllRaf(ts);
+      const [, ay1] = parseTranslate(a.style.getPropertyValue("translate"));
+      assert.ok(ay1 > -40 && ay1 < 0, `expected a moving toward 0, got ${ay1}`);
+      let steps = 1;
+      while (rafs.size > 0 && steps < 120) {
+        ts += 16;
+        stepAllRaf(ts);
+        steps++;
+      }
+      assert.equal(rafs.size, 0, "0 rAFs scheduled at rest");
+      assert.equal(a.style.getPropertyValue("translate"), "");
+      assert.equal(b.style.getPropertyValue("translate"), "");
+
+      // 47b. Mid-flight interruption & reversal: zero visual jump + velocity carry-over.
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.u8(5); o.u32(1); o.u32(2); o.u32(3); o.inc(); // a back to 0, b to 40
+      });
+      root.listeners.get("click")({ target: ul });
+      // a moved 40 -> 0, inverted to +40, moving upward (negative vy).
+      ts += 16; stepAllRaf(ts);
+      ts += 16; stepAllRaf(ts);
+      const aVisBefore = a.getBoundingClientRect().top;
+      const [, aTyBefore] = parseTranslate(a.style.getPropertyValue("translate"));
+      assert.ok(aTyBefore > 0 && aTyBefore < 40);
+
+      // Reverse back: b before a (a goes 0 -> 40) while a is mid-flight with negative vy.
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.u8(5); o.u32(1); o.u32(3); o.u32(2); o.inc();
+      });
+      root.listeners.get("click")({ target: ul });
+      const aVisAfter = a.getBoundingClientRect().top;
+      assert.ok(Math.abs(aVisAfter - aVisBefore) < 0.02, `visual jump: ${aVisBefore} -> ${aVisAfter}`);
+      // Because a had upward (negative) velocity, one small tick (4ms) initially keeps moving up (smaller top).
+      ts += 4; stepAllRaf(ts);
+      const aVisNext = a.getBoundingClientRect().top;
+      assert.ok(aVisNext < aVisAfter, `expected velocity carry-over (upward): ${aVisAfter} -> ${aVisNext}`);
+
+      // 47c. Mid-flight style attribute overwrite wiping translate (had === false): zero visual jump.
+      const aVisPreWipe = a.getBoundingClientRect().top;
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.u8(8); o.u32(2); o.str("style"); o.str("color:red"); o.inc(); // wipes translate
+        o.u8(5); o.u32(1); o.u32(2); o.u32(3); o.inc();
+      });
+      root.listeners.get("click")({ target: ul });
+      const aVisPostWipe = a.getBoundingClientRect().top;
+      assert.ok(Math.abs(aVisPostWipe - aVisPreWipe) < 0.02, `style-wipe jump: ${aVisPreWipe} -> ${aVisPostWipe}`);
+
+      // 47d. setNeedFrame(false) does NOT cancel active FLIP; unmount() clears translate and cancels rAF.
+      nextPatch = encFlipPatch((o) => {
+        o.u8(17); o.u8(0); o.inc(); // NEED_FRAME(false)
+      });
+      root.listeners.get("click")({ target: ul });
+      assert.equal(rafs.size, 1, "NEED_FRAME(false) must not cancel active FLIP rAF");
+      inst.unmount();
+      assert.equal(rafs.size, 0, "unmount cancels FLIP rAF");
+      assert.equal(a.style.getPropertyValue("translate"), "");
+      assert.equal(b.style.getPropertyValue("translate"), "");
+    }
+
+    // 47e. Axis locking (Y=1, X=2), reduced motion, insert/remove/hidden/scrollTop, and damping regimes.
+    {
+      const m = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+      const list = mkFlipEl("ul", { isList: true, stepX: 50, stepY: 40 });
+      const c1 = mkFlipEl("li");
+      const c2 = mkFlipEl("li");
+      list.appendChild(c1);
+      list.appendChild(c2);
+
+      // Axis Y (1): locks X to 0.
+      let cap = m.flipCapture(list, 0.3, 0, 1 | 4);
+      list.insertBefore(c2, c1);
+      m.flipPlay([cap]);
+      assert.equal(c1.style.getPropertyValue("translate"), "0.00px -40.00px");
+      assert.equal(c2.style.getPropertyValue("translate"), "0.00px 40.00px");
+      m.stop();
+
+      // Axis X (2): locks Y to 0.
+      cap = m.flipCapture(list, 0.3, 0, 2 | 4);
+      list.insertBefore(c1, c2);
+      m.flipPlay([cap]);
+      assert.equal(c1.style.getPropertyValue("translate"), "50.00px 0.00px");
+      assert.equal(c2.style.getPropertyValue("translate"), "-50.00px 0.00px");
+
+      // prefers-reduced-motion: reduce cancels active FLIP and skips when flags & 4 (.Geometry).
+      reducedMotion = true;
+      assert.equal(m.flipCapture(list, 0.3, 0, 4), null);
+      assert.equal(c1.style.getPropertyValue("translate"), "");
+      assert.equal(c2.style.getPropertyValue("translate"), "");
+      assert.equal(rafs.size, 0);
+
+      // Still animates under reduced motion when !(flags & 4) (.Essential).
+      cap = m.flipCapture(list, 0.3, 0, 0);
+      list.insertBefore(c2, c1);
+      m.flipPlay([cap]);
+      assert.equal(c1.style.getPropertyValue("translate"), "-50.00px -40.00px");
+      reducedMotion = false;
+      m.stop();
+
+      // Newly inserted child, removed child, hidden (0x0) child, and scrollTop offset.
+      list._stepX = 0;
+      list.scrollTop = 100;
+      const hidden = mkFlipEl("li", { w: 0, h: 0 });
+      list.appendChild(hidden);
+      cap = m.flipCapture(list, 0.3, 0, 4);
+      list.scrollTop = 160; // scroll change alone must not produce a fake delta
+      const fresh = mkFlipEl("li");
+      list.insertBefore(fresh, c2); // [fresh, c2, c1, hidden]
+      list.removeChild(c1);         // [fresh, c2, hidden]
+      m.flipPlay([cap]);
+      assert.equal(fresh.style.getPropertyValue("translate"), "", "new child not inverted");
+      assert.equal(hidden.style.getPropertyValue("translate"), "", "hidden 0x0 child skipped");
+      assert.equal(c1.style.getPropertyValue("translate"), "", "removed child cleared");
+      assert.equal(c2.style.getPropertyValue("translate"), "0.00px -40.00px", "scrollTop-invariant delta");
+      // Hiding an in-flight child clears its translate on next FLIP.
+      cap = m.flipCapture(list, 0.3, 0, 4);
+      c2._w = 0; c2._h = 0;
+      m.flipPlay([cap]);
+      assert.equal(c2.style.getPropertyValue("translate"), "");
+      m.stop();
+
+      // Underdamped (0.4), critically damped (0), and overdamped (-0.4) stay finite and settle.
+      for (const bounce of [0.4, 0, -0.4]) {
+        const l = mkFlipEl("ul", { isList: true, stepX: 0, stepY: 100 });
+        const x = mkFlipEl("li");
+        const y = mkFlipEl("li");
+        l.appendChild(x); l.appendChild(y);
+        const cp = m.flipCapture(l, 0.25, bounce, 4);
+        l.insertBefore(y, x);
+        m.flipPlay([cp]);
+        let t = 0;
+        let sawOvershoot = false;
+        let n = 0;
+        while (rafs.size > 0 && n < 200) {
+          t += 16;
+          stepAllRaf(t);
+          const tv = x.style.getPropertyValue("translate");
+          if (tv) {
+            const [tx, ty] = parseTranslate(tv);
+            assert.ok(Number.isFinite(tx) && Number.isFinite(ty), `non-finite for bounce=${bounce}`);
+            if (ty > 0.25) sawOvershoot = true;
+          }
+          n++;
+        }
+        assert.equal(rafs.size, 0, `bounce=${bounce} must settle`);
+        assert.equal(x.style.getPropertyValue("translate"), "");
+        if (bounce === 0.4) assert.equal(sawOvershoot, true, "underdamped spring should overshoot");
+        else assert.equal(sawOvershoot, false, `bounce=${bounce} should not overshoot`);
+      }
+      m.stop();
+    }
+
+    // 47f. Multiple OP_FLIP containers in one patch batch all post-mutation reads before writes.
+    {
+      const root = mkFlipEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const pMount = encFlipPatch((o) => {
+        o.u8(1); o.u32(1); o.str("ul"); o.u64(0); o.inc();
+        o.u8(1); o.u32(2); o.str("li"); o.u64(1); o.inc();
+        o.u8(1); o.u32(3); o.str("li"); o.u64(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(3); o.inc();
+        o.u8(4); o.u32(0); o.u32(1); o.inc();
+        o.u8(1); o.u32(4); o.str("ul"); o.u64(0); o.inc();
+        o.u8(1); o.u32(5); o.str("li"); o.u64(3); o.inc();
+        o.u8(1); o.u32(6); o.str("li"); o.u64(4); o.inc();
+        o.u8(4); o.u32(4); o.u32(5); o.inc();
+        o.u8(4); o.u32(4); o.u32(6); o.inc();
+        o.u8(4); o.u32(0); o.u32(4); o.inc();
+        o.u8(12); o.u32(1); o.u16(1); o.u8(1); o.u8(0); o.u64(11); o.inc();
+      });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? pMount : op === 2 ? nextPatch : new Uint8Array(0); },
+      }, 2, "flip-batch");
+      const [u1, u2] = root.children;
+      u1._label = "u1"; u2._label = "u2";
+      u1.children.forEach((c, i) => { c.isConnected = true; c._label = `u1c${i}`; });
+      u2.children.forEach((c, i) => { c.isConnected = true; c._label = `u2c${i}`; });
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.u8(5); o.u32(1); o.u32(3); o.u32(2); o.inc();
+        o.flip(4, 0.3, 0, 4);
+        o.u8(5); o.u32(4); o.u32(6); o.u32(5); o.inc();
+      });
+      rwLog = [];
+      root.listeners.get("click")({ target: u1 });
+      const log = rwLog;
+      rwLog = null;
+      const firstWrite = log.findIndex((e) => e.startsWith("W:"));
+      assert.ok(firstWrite > 0, `expected writes in log: ${log.join(",")}`);
+      assert.equal(log.slice(firstWrite).some((e) => e.startsWith("R:")), false, `read after write: ${log.join(",")}`);
+      inst.unmount();
+    }
+
+    // 47g. OP_FLIP when motion is not yet preloaded does not throw and triggers lazy load.
+    {
+      const { mountIsland: lazyMount } = await import("./blood-core.js?flip-lazy=1");
+      const root = mkFlipEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const pMount = encFlipPatch((o) => {
+        o.u8(1); o.u32(1); o.str("ul"); o.u64(0); o.inc();
+        o.flip(1, 0.3, 0, 4); // triggers lazy load of blood-motion.js without throwing
+        o.u8(1); o.u32(2); o.str("li"); o.u64(1); o.inc();
+        o.u8(1); o.u32(3); o.str("li"); o.u64(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(3); o.inc();
+        o.u8(4); o.u32(0); o.u32(1); o.inc();
+        o.u8(12); o.u32(1); o.u16(1); o.u8(1); o.u8(0); o.u64(12); o.inc();
+      });
+      const inst = lazyMount(root, {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? pMount : op === 2 ? nextPatch : new Uint8Array(0); },
+      }, 3, "flip-lazy");
+      const ul = root.children[0];
+      const [a, b] = ul.children;
+      a.isConnected = true; b.isConnected = true;
+      // Wait for the lazy import triggered by OP_FLIP to resolve (without calling preloadFeatures).
+      await new Promise((r) => setTimeout(r, 20));
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 4);
+        o.u8(5); o.u32(1); o.u32(3); o.u32(2); o.inc();
+      });
+      root.listeners.get("click")({ target: ul });
+      assert.equal(a.style.getPropertyValue("translate"), "0.00px -40.00px");
+      inst.unmount();
+    }
+
+    // 47h. fade_enter (flags & 8): WAAPI opacity fade on newly inserted rows only, cleanup & cancellation.
+    {
+      const m = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+      const list = mkFlipEl("ul", { isList: true, stepX: 0, stepY: 40 });
+      const a = mkFlipEl("li");
+      const b = mkFlipEl("li");
+      list.appendChild(a);
+      list.appendChild(b);
+
+      // Reorder existing + insert fresh + insert hidden (0x0) with fade_enter (8) set.
+      let cap = m.flipCapture(list, 0.3, 0, 4 | 8);
+      const fresh = mkFlipEl("li");
+      const freshDone = mkFlipEl("li");
+      const hidden = mkFlipEl("li", { w: 0, h: 0 });
+      list.insertBefore(b, a);
+      list.insertBefore(fresh, b);
+      list.appendChild(freshDone);
+      list.appendChild(hidden);
+      m.flipPlay([cap]);
+
+      assert.equal(a._anims.length, 0, "reordered row must not fade in");
+      assert.equal(b._anims.length, 0, "reordered row must not fade in");
+      assert.equal(hidden._anims.length, 0, "hidden 0x0 entering row must not fade in");
+      assert.equal(fresh._anims.length, 1, "newly inserted row fades in");
+      assert.deepEqual(fresh._anims[0].keyframes, [{ opacity: 0 }, { opacity: 1 }]);
+      assert.deepEqual(fresh._anims[0].options, { duration: 180, easing: "ease-out" });
+      assert.equal(freshDone._anims.length, 1);
+
+      // Finishing cleans up tracking so stop() does not cancel an already-finished animation.
+      freshDone._anims[0].finish();
+      m.stop();
+      assert.equal(fresh._anims[0].cancelled, true, "stop() cancels running enter animation");
+      assert.equal(freshDone._anims[0].cancelCount, 0, "finished enter animation already cleaned up");
+
+      // Removing an entering row on the next FLIP cancels its running enter animation.
+      cap = m.flipCapture(list, 0.3, 0, 4 | 8);
+      const transient = mkFlipEl("li");
+      list.appendChild(transient);
+      m.flipPlay([cap]);
+      assert.equal(transient._anims.length, 1);
+      cap = m.flipCapture(list, 0.3, 0, 4 | 8);
+      list.removeChild(transient);
+      m.flipPlay([cap]);
+      assert.equal(transient._anims[0].cancelled, true, "removing row cancels its enter animation");
+
+      // Skipped when fade_enter is false (bit 8 unset).
+      cap = m.flipCapture(list, 0.3, 0, 4);
+      const noFade = mkFlipEl("li");
+      list.appendChild(noFade);
+      m.flipPlay([cap]);
+      assert.equal(noFade._anims.length, 0, "fade_enter: false skips animate");
+
+      // Skipped under prefers-reduced-motion: reduce (and cancels running enter animation).
+      cap = m.flipCapture(list, 0.3, 0, 4 | 8);
+      const inFlight = mkFlipEl("li");
+      list.appendChild(inFlight);
+      m.flipPlay([cap]);
+      assert.equal(inFlight._anims.length, 1);
+      reducedMotion = true;
+      assert.equal(m.flipCapture(list, 0.3, 0, 4 | 8), null);
+      assert.equal(inFlight._anims[0].cancelled, true, "reduced motion cancels running enter animation");
+      reducedMotion = false;
+      m.stop();
+    }
+
+    // 47i. target selector (flags & 16): wire decode, multi-descendant <tr>, mid-flight interrupt, 0-match & invalid.
+    {
+      // End-to-end via OP_FLIP (50) with selector string on a <tbody>.
+      const root = mkFlipEl("div", { connected: true });
+      let nextPatch = new Uint8Array(0);
+      const pMount = encFlipPatch((o) => {
+        o.u8(1); o.u32(1); o.str("tbody"); o.u64(0); o.inc();
+        o.flip(1, 0.3, 0, 1 | 4 | 8, ".cell-inner"); // detached warm-up with selector
+        o.u8(1); o.u32(2); o.str("tr"); o.u64(1); o.inc();
+        o.u8(1); o.u32(3); o.str("tr"); o.u64(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(2); o.inc();
+        o.u8(4); o.u32(1); o.u32(3); o.inc();
+        o.u8(4); o.u32(0); o.u32(1); o.inc();
+        o.u8(12); o.u32(1); o.u16(1); o.u8(1); o.u8(0); o.u64(13); o.inc();
+      });
+      const inst = mountIsland(root, {
+        wasmBytes: 0,
+        call(op) { return op === 3 ? pMount : op === 2 ? nextPatch : new Uint8Array(0); },
+      }, 4, "flip-target");
+      const tbody = root.children[0];
+      const [tr1, tr2] = tbody.children;
+      const populateRow = (tr) => {
+        tr.isConnected = true;
+        const rank = mkFlipEl("td", { cls: "rank" });
+        const tdA = mkFlipEl("td");
+        const cA = mkFlipEl("span", { cls: "cell-inner" });
+        tdA.appendChild(cA);
+        const tdB = mkFlipEl("td");
+        const cB = mkFlipEl("span", { cls: "cell-inner" });
+        tdB.appendChild(cB);
+        tr.appendChild(rank); tr.appendChild(tdA); tr.appendChild(tdB);
+        return { rank, cA, cB };
+      };
+      const r1 = populateRow(tr1);
+      const r2 = populateRow(tr2);
+
+      // Move tr2 (y=40) before tr1 (y=0) via OP_FLIP with target ".cell-inner".
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 1 | 4 | 8, ".cell-inner");
+        o.u8(5); o.u32(1); o.u32(3); o.u32(2); o.inc();
+      });
+      root.listeners.get("click")({ target: tbody });
+      assert.equal(tr1.style.getPropertyValue("translate"), "", "<tr> itself stays untranslated");
+      assert.equal(tr2.style.getPropertyValue("translate"), "", "<tr> itself stays untranslated");
+      assert.equal(r1.rank.style.getPropertyValue("translate"), "", "unmatched cell stays pinned");
+      assert.equal(r1.cA.style.getPropertyValue("translate"), "0.00px -40.00px");
+      assert.equal(r1.cB.style.getPropertyValue("translate"), "0.00px -40.00px");
+      assert.equal(r2.cA.style.getPropertyValue("translate"), "0.00px 40.00px");
+      assert.equal(r2.cB.style.getPropertyValue("translate"), "0.00px 40.00px");
+
+      // Mid-flight interruption & reversal (including wiping inline style on r1.cB): zero visual jump + velocity carry-over.
+      let ts = 16; stepAllRaf(ts);
+      ts += 16; stepAllRaf(ts);
+      const [, r1TyBefore] = parseTranslate(r1.cA.style.getPropertyValue("translate"));
+      assert.ok(r1TyBefore > -40 && r1TyBefore < 0, `expected r1.cA moving down toward 0, got ${r1TyBefore}`);
+      const r1VisBefore = tr1.getBoundingClientRect().top + r1TyBefore;
+      r1.cB.setAttribute("style", "color:red"); // wipes inline translate on descendant mid-flight
+
+      nextPatch = encFlipPatch((o) => {
+        o.flip(1, 0.3, 0, 1 | 4 | 8, ".cell-inner");
+        o.u8(5); o.u32(1); o.u32(2); o.u32(3); o.inc(); // tr1 back to 0, tr2 to 40
+      });
+      root.listeners.get("click")({ target: tbody });
+      assert.equal(tr1.style.getPropertyValue("translate"), "");
+      const [, r1ATyAfter] = parseTranslate(r1.cA.style.getPropertyValue("translate"));
+      const [, r1BTyAfter] = parseTranslate(r1.cB.style.getPropertyValue("translate"));
+      const r1AVisAfter = tr1.getBoundingClientRect().top + r1ATyAfter;
+      const r1BVisAfter = tr1.getBoundingClientRect().top + r1BTyAfter;
+      assert.ok(Math.abs(r1AVisAfter - r1VisBefore) < 0.02, `target jump: ${r1VisBefore} -> ${r1AVisAfter}`);
+      assert.ok(Math.abs(r1BVisAfter - r1VisBefore) < 0.02, `target style-wipe jump: ${r1VisBefore} -> ${r1BVisAfter}`);
+      // r1.cA had downward (positive) velocity, so a 4ms tick keeps moving down initially.
+      ts += 4; stepAllRaf(ts);
+      const [, r1ATyNext] = parseTranslate(r1.cA.style.getPropertyValue("translate"));
+      assert.ok(r1ATyNext > r1ATyAfter, `expected velocity carry-over (downward): ${r1ATyAfter} -> ${r1ATyNext}`);
+      inst.unmount();
+      assert.equal(r1.cA.style.getPropertyValue("translate"), "");
+      assert.equal(r1.cB.style.getPropertyValue("translate"), "");
+
+      // Direct createMotion checks: fade_enter on target descendants, remove/hide/reduced-motion cleanup, 0-match & invalid selector.
+      const m = createMotion({ nodeByKey: () => null, sendLayout() {}, sendFrame: () => false });
+      const tb = mkFlipEl("tbody", { isList: true, stepX: 0, stepY: 40 });
+      const rowA = mkFlipEl("tr"); const pA = populateRow(rowA);
+      const rowB = mkFlipEl("tr"); const pB = populateRow(rowB);
+      tb.appendChild(rowA); tb.appendChild(rowB);
+
+      let cap = m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, ".cell-inner");
+      const rowC = mkFlipEl("tr"); const pC = populateRow(rowC);
+      tb.insertBefore(rowB, rowA);
+      tb.appendChild(rowC);
+      m.flipPlay([cap]);
+      assert.equal(rowC._anims.length, 0, "<tr> itself does not fade when target is set");
+      assert.equal(pC.cA._anims.length, 1, "first matched descendant fades in");
+      assert.equal(pC.cB._anims.length, 1, "second matched descendant fades in");
+
+      // Removing rowA and hiding rowB clears translate on their matched descendants.
+      cap = m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, ".cell-inner");
+      tb.removeChild(rowA);
+      rowB._w = 0; rowB._h = 0;
+      m.flipPlay([cap]);
+      assert.equal(pA.cA.style.getPropertyValue("translate"), "");
+      assert.equal(pA.cB.style.getPropertyValue("translate"), "");
+      assert.equal(pB.cA.style.getPropertyValue("translate"), "");
+      assert.equal(pB.cB.style.getPropertyValue("translate"), "");
+
+      // Reduced motion clears active translate and enter anim on matched descendants.
+      reducedMotion = true;
+      assert.equal(m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, ".cell-inner"), null);
+      assert.equal(pC.cA._anims[0].cancelled, true);
+      assert.equal(pC.cB._anims[0].cancelled, true);
+      reducedMotion = false;
+      m.stop();
+
+      // 0-match selector and invalid CSS selector: no throw, no translate, no rAF.
+      rowB._w = 100; rowB._h = 40;
+      for (const badSel of [".does-not-match", "[invalid"]) {
+        cap = m.flipCapture(tb, 0.3, 0, 4 | 8 | 16, badSel);
+        tb.insertBefore(rowC, rowB);
+        m.flipPlay([cap]);
+        assert.equal(rowB.style.getPropertyValue("translate"), "");
+        assert.equal(rowC.style.getPropertyValue("translate"), "");
+        assert.equal(pB.cA.style.getPropertyValue("translate"), "");
+        assert.equal(pC.cA.style.getPropertyValue("translate"), "");
+        assert.equal(rafs.size, 0, `expected 0 rAFs for selector ${badSel}`);
+        tb.insertBefore(rowB, rowC);
+      }
+      m.stop();
+    }
+  } finally {
+    rwLog = null;
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    if (origRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = origRaf;
+    if (origCaf === undefined) delete globalThis.cancelAnimationFrame;
+    else globalThis.cancelAnimationFrame = origCaf;
+  }
+}
+
+console.log("ok: test-v4.mjs (47/47 groups passed)");

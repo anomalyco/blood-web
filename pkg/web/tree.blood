@@ -55,6 +55,7 @@ priv struct NodeExtra {
     pub str_props: Vec<AttrRec>
     pub bool_props: Vec<BoolPropRec>
     pub bindings: Vec<BindSpec>
+    pub flip: Option<FlipSpec> = .None
 }
 
 pub fn NodeExtra.new() -> NodeExtra {
