@@ -290,9 +290,21 @@ pub fn Doc.merge_bytes_with_patches(mut d: Doc, bytes: [u8]) -> Result<Vec<Merge
     .Ok(move sink.items)
 }
 
+/// Approximate cost of replaying one op run in `build_id_spans`, measured in `IdMap` spans
+/// visited by `IdMap.apply_patches`.
+priv const REBUILD_SPANS_PER_OP: u64 = 1024
+
+/// Returns `true` when patching `span_count` spans `patch_count` times (each patch walks the span
+/// list, which grows as patches land) costs more than replaying all `op_count` op runs.
+@inline
+priv fn rebuild_is_cheaper(patch_count: u64, span_count: u64, op_count: u64) -> bool {
+    patch_count * (span_count + patch_count) > op_count * REBUILD_SPANS_PER_OP
+}
+
 /// Decodes and atomically merges a `BCRD` v1 binary delta/snapshot into `d` and updates `ids`
-/// in lockstep, preserving exact FugueMax tombstone order (rebuilding `ids` only when a
-/// concurrent merge touches a deleted base item or a remote-deleted insert).
+/// in lockstep, preserving exact FugueMax tombstone order. Small merges patch `ids` in place;
+/// `ids` is rebuilt when a concurrent merge touches a deleted base item or a remote-deleted
+/// insert, or when the merge is large enough that a rebuild is cheaper.
 /// On error, neither `d` nor `ids` is modified.
 pub fn Doc.merge_bytes_tracked(mut d: Doc, mut ids: IdMap, bytes: [u8]) -> Result<Vec<MergePatch>, Error> {
     disarm_pend(mut d)
@@ -302,9 +314,15 @@ pub fn Doc.merge_bytes_tracked(mut d: Doc, mut ids: IdMap, bytes: [u8]) -> Resul
     if sink.needs_resync {
         let spans: Vec<IdSpan> = build_id_spans(d.oplog, d.frontier.view_of())?
         ids = IdMap.from_spans(move spans)
-    } else {
-        ids.apply_patches(sink.items.view_of())
+        return .Ok(move sink.items)
     }
+    if rebuild_is_cheaper(sink.items.len(), ids.span_count(), d.oplog.ops.len()) {
+        if build_id_spans(d.oplog, d.frontier.view_of()) is .Ok(spans) {
+            ids = IdMap.from_spans(move spans)
+            return .Ok(move sink.items)
+        }
+    }
+    ids.apply_patches(sink.items.view_of())
     .Ok(move sink.items)
 }
 
