@@ -40,9 +40,32 @@ pub fn PendingRebuild.finish(mut p: PendingRebuild, ok: bool) {
     if ok { p.blood = false }
 }
 
-/// Returns `true` when `name` is a watched source file (`.blood`, `.css`, or `.md`).
+/// Returns `true` when `name` is a watched static-site source or asset file (`.blood`, `.css`,
+/// `.md`, `.html`, `.js`, `.mjs`, `.json`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.woff2`,
+/// `.ico`, `.txt`, `.xml`, or `.toml`), ignoring dot-prefixed hidden files.
 pub fn is_watched_source_file(name: str) -> bool {
-    name.ends_with(".blood") || name.ends_with(".css") || name.ends_with(".md")
+    if name.is_empty() || name.byte(0u64) == '.' { return false }
+    name.ends_with(".blood")
+        || ends_with_ascii_ci(name, ".css")
+        || ends_with_ascii_ci(name, ".md")
+        || ends_with_ascii_ci(name, ".html")
+        || ends_with_ascii_ci(name, ".js")
+        || ends_with_ascii_ci(name, ".mjs")
+        || ends_with_ascii_ci(name, ".json")
+        || ends_with_ascii_ci(name, ".svg")
+        || ends_with_ascii_ci(name, ".png")
+        || ends_with_ascii_ci(name, ".jpg")
+        || ends_with_ascii_ci(name, ".jpeg")
+        || ends_with_ascii_ci(name, ".webp")
+        || ends_with_ascii_ci(name, ".woff2")
+        || ends_with_ascii_ci(name, ".ico")
+        || ends_with_ascii_ci(name, ".txt")
+        || ends_with_ascii_ci(name, ".xml")
+        || ends_with_ascii_ci(name, ".toml")
+}
+
+priv fn is_ignored_public_file(name: str) -> bool {
+    name == ".bw-manifest" || name == ".DS_Store"
 }
 
 priv fn should_skip_watch_dir(flavor: std.path.PathFlavor, full: str, skip_dirs: [str]) -> bool {
@@ -60,6 +83,7 @@ priv fn collect_snapshot(
     flavor: std.path.PathFlavor,
     dir: str,
     skip_dirs: [str],
+    in_public: bool,
     mut out: Vec<FileStamp>,
 ) needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(dir) catch {
@@ -76,7 +100,12 @@ priv fn collect_snapshot(
                 }
             },
             .File => {
-                if is_watched_source_file(e.name) {
+                let keep = if in_public {
+                    !is_ignored_public_file(e.name)
+                } else {
+                    is_watched_source_file(e.name)
+                }
+                if keep {
                     names.push(e.name.clone())
                 }
             },
@@ -100,13 +129,15 @@ priv fn collect_snapshot(
     for i in 0u64..dirs.len() {
         let full = join_path(dir, dirs[i])
         if !should_skip_watch_dir(flavor, full, skip_dirs) {
-            collect_snapshot(flavor, full, skip_dirs, mut out)
+            let child_in_public = in_public || dirs[i] == "public"
+            collect_snapshot(flavor, full, skip_dirs, child_in_public, mut out)
         }
     }
 }
 
-/// Captures a deterministic snapshot of `.blood`, `.css`, and `.md` files under `root`, skipping
-/// `target`, `.git`, `.blood`, `node_modules`, and any directory path in `skip_dirs`.
+/// Captures a deterministic snapshot of watched source/asset files and regular files under any
+/// `public/` directory inside `root`, skipping `target`, `.git`, `.blood`, `node_modules`, and any
+/// directory path in `skip_dirs`.
 pub fn snapshot_sources(root: str, skip_dirs: [str] = []) -> Vec<FileStamp> needs { std.sys.Fs } {
     let flavor = std.path.host_flavor()
     let norm_skip: Vec<str> = Vec.with_capacity<str>(skip_dirs.len())
@@ -116,7 +147,7 @@ pub fn snapshot_sources(root: str, skip_dirs: [str] = []) -> Vec<FileStamp> need
         }
     }
     let out: Vec<FileStamp> = []
-    collect_snapshot(flavor, root, norm_skip.view_of(), mut out)
+    collect_snapshot(flavor, root, norm_skip.view_of(), false, mut out)
     out
 }
 
@@ -146,7 +177,7 @@ priv fn mark_changed_path(mut ch: WatchChange, path: str) {
 }
 
 /// Compares two source snapshots (in any order) and reports whether `.blood` files and/or
-/// non-`.blood` (`.css`/`.md`) files were added, removed, or modified.
+/// non-`.blood` asset files were added, removed, or modified.
 pub fn diff_snapshots(prev: [FileStamp], next: [FileStamp]) -> WatchChange {
     let pi = sorted_stamp_indices(prev)
     let ni = sorted_stamp_indices(next)

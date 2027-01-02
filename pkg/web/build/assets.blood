@@ -497,3 +497,68 @@ priv fn copy_dir_recursive(
     }
     count
 }
+
+priv const PRECOMPRESS_MIN_BYTES: u64 = 256u64
+priv const PRECOMPRESS_GZIP_LEVEL: u8 = 9u8
+priv const PRECOMPRESS_BROTLI_QUALITY: u8 = 6u8
+
+priv fn is_compressible_rel(rel: str) -> bool {
+    let lc = std.text.ascii_lower_str(rel)
+    lc.ends_with(".html")
+        || lc.ends_with(".css")
+        || lc.ends_with(".js")
+        || lc.ends_with(".mjs")
+        || lc.ends_with(".wasm")
+        || lc.ends_with(".json")
+        || lc.ends_with(".svg")
+        || lc.ends_with(".xml")
+        || lc.ends_with(".txt")
+}
+
+/// Writes strictly-smaller `<path>.gz` (gzip level 9) and `<path>.br` (Brotli quality 6) sidecars
+/// for every emitted compressible file larger than 256 bytes, matching `web.http.precompress_file`,
+/// and records each written sidecar in `emitted` so `prune` keeps it and drops stale ones.
+priv fn precompress_emitted(
+    flavor: std.path.PathFlavor,
+    write_dir: str,
+    mut emitted: std.BTreeSet<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rels = emitted.to_vec_cloned()
+    // Case-folded identity set avoids clobbering an explicit sidecar (e.g. `app.js.GZ`)
+    // on case-insensitive filesystems.
+    let lower: std.Set<str> = std.Set.with_capacity(rels.len())
+    for i in 0..rels.len() {
+        let _ = lower.insert(std.text.ascii_lower_str(rels[i]))
+    }
+    for i in 0..rels.len() {
+        let rel = rels[i]
+        if !is_compressible_rel(rel) { continue }
+        let src = join_host_rel(flavor, write_dir, rel)
+        let data = std.sys.Fs.read(src)?
+        if data.len() <= PRECOMPRESS_MIN_BYTES { continue }
+
+        let gz_rel = "${rel}.gz"
+        let gz_lc = std.text.ascii_lower_str(gz_rel)
+        if !lower.contains_str(gz_lc) {
+            let gz = std.compress.gzip.compress_level(data, PRECOMPRESS_GZIP_LEVEL)
+            if gz.len() < data.len() {
+                write_file("${src}.gz", gz)?
+                let _ = lower.insert(move gz_lc)
+                let _ = emitted.insert(move gz_rel)
+            }
+        }
+
+        let br_rel = "${rel}.br"
+        let br_lc = std.text.ascii_lower_str(br_rel)
+        if !lower.contains_str(br_lc) {
+            let br = brotli.compress_with(data, brotli.EncodeOptions { quality: PRECOMPRESS_BROTLI_QUALITY }) catch {
+                brotli.EncodeError.InvalidQuality | brotli.EncodeError.InvalidWindowLog => brotli.compress(data),
+            }
+            if br.len() < data.len() {
+                write_file("${src}.br", br)?
+                let _ = lower.insert(move br_lc)
+                let _ = emitted.insert(move br_rel)
+            }
+        }
+    }
+}

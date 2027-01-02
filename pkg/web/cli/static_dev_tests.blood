@@ -422,7 +422,7 @@ test "snapshot_sources and diff_snapshots detect .blood, .css, .md changes and s
         std.sys.write_text("${root}/app/main.blood", "namespace app\n")?
         std.sys.write_text("${root}/app/style.css", "a{}")?
         std.sys.write_text("${root}/README.md", "# hi\n")?
-        std.sys.write_text("${root}/notes.txt", "ignored")?
+        std.sys.write_text("${root}/notes.log", "ignored")?
         std.sys.write_text("${root}/target/gen.blood", "ignored")?
         std.sys.write_text("${root}/.git/x.blood", "ignored")?
         std.sys.write_text("${root}/.blood/x.blood", "ignored")?
@@ -437,7 +437,7 @@ test "snapshot_sources and diff_snapshots detect .blood, .css, .md changes and s
         // Editing an ignored file produces no change.
         std.sys.write_text("${root}/target/gen.blood", "changed content here")?
         std.sys.write_text("${root}/custom-dist/out.css", "body{color:red}")?
-        std.sys.write_text("${root}/notes.txt", "still ignored")?
+        std.sys.write_text("${root}/notes.log", "still ignored")?
         let s1 = snapshot_sources(root, skip)
         assert !diff_snapshots(s0.view_of(), s1.view_of()).any()
 

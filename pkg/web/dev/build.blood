@@ -267,6 +267,24 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
         std.sys.IoError { .. } => false,
     }
 
+    // Open and attach the recursive file watcher (inotify+epoll on Linux, FSEvents on macOS)
+    // before the initial builds so edits made while compiling are queued instead of lost.
+    let wcfg = watch.Config {
+        ignore: [".git", "target", ".blood", "node_modules"],
+        coalesce_ms: 30u64,
+        gitignore: false,
+    }
+    let watcher_res: Result<watch.Watch, std.sys.IoError> = try { watch.Watch.open(move wcfg)? }
+    let .Ok(watcher) = watcher_res else {
+        std.sys.Stdio.eprintln("[web.dev] failed to open file watcher")
+        return
+    }
+    let watch_dirs = effective_watch_dirs(cfg)
+    for i in 0..watch_dirs.len() {
+        let _ = watcher.attach(watch_dirs[i])
+    }
+    std.sys.Stdio.eprintln("[web.dev] watching ${watch_dirs.len()} directories")
+
     // Initial builds
     let ch = compute_contract_hash(cfg.root_dir)
     if !cfg.skip_initial_build || !(std.sys.Fs.exists(resolve_under(cfg.root_dir, cfg.wasm_out)) ?? false) {
@@ -309,24 +327,6 @@ priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
             Context.set_error(msg)
         },
     }
-
-    // Open pure-Blood recursive file watcher (inotify+epoll on Linux, FSEvents on macOS).
-    let wcfg = watch.Config {
-        ignore: [".git", "target", ".blood", "node_modules"],
-        coalesce_ms: 30u64,
-        gitignore: false,
-    }
-    let watcher_res: Result<watch.Watch, std.sys.IoError> = try { watch.Watch.open(move wcfg)? }
-    let .Ok(watcher) = watcher_res else {
-        std.sys.Stdio.eprintln("[web.dev] failed to open file watcher")
-        match move active_child { .Some(c) => c.abort(), .None => () }
-        return
-    }
-    let watch_dirs = effective_watch_dirs(cfg)
-    for i in 0..watch_dirs.len() {
-        let _ = watcher.attach(watch_dirs[i])
-    }
-    std.sys.Stdio.eprintln("[web.dev] watching ${watch_dirs.len()} directories")
 
     let events: Vec<watch.Event> = []
     loop {

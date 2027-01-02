@@ -107,3 +107,30 @@ test "minify_css preserves hex-escape terminator whitespace and colon-comment ps
     assert minify_css(".\\31\r\n a { color: red; }") == ".\\31  a{color:red}"
     assert minify_css("a:/**/:before { color: red; }") == "a::before{color:red}"
 }
+
+test "Site.add_css_bytes respects Site.minify_css while add_asset_bytes stays verbatim" {
+    provide { std.sys.MemFs } {
+        let src = "/* header */\nbody {\n  margin: 0;\n  color: red;\n}\n"
+
+        let on = Site.new("dist-css-bytes-on")
+        let min_url = on.add_css_bytes("app.css", std.bytes.of_str(src))
+        let raw_url = on.add_asset_bytes("raw.css", std.bytes.of_str(src))
+        let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8, ' ', '{', ' ', '}']
+        let bad_url = on.add_css_bytes("bad.css", bad_utf8.clone())
+        on.add_page("/", web.Head { title: "On" }) { _v => () }
+        let _ = on.build()?
+
+        assert std.sys.Fs.read_text("dist-css-bytes-on${min_url}")? == "body{margin:0;color:red}"
+        assert std.sys.Fs.read_text("dist-css-bytes-on${raw_url}")? == src
+        assert std.sys.Fs.read("dist-css-bytes-on${bad_url}")? == bad_utf8
+
+        let off = Site.new("dist-css-bytes-off")
+        off.minify_css = false
+        let off_url = off.add_css_bytes("app.css", std.bytes.of_str(src))
+        off.add_page("/", web.Head { title: "Off" }) { _v => () }
+        let _ = off.build()?
+
+        assert std.sys.Fs.read_text("dist-css-bytes-off${off_url}")? == src
+        assert off_url != min_url
+    }
+}

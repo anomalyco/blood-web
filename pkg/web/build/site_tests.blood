@@ -344,3 +344,170 @@ test "render_headers and cloudflare_headers emit a single /*.wasm Content-Type r
     assert merged.split("application/wasm").len() == 2u64
     assert merged.contains("/fonts/*\n  Cache-Control: public, max-age=60\n")
 }
+
+test "Site.build rejects bidirectional out_dir and public_dir overlap" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("site/public")?
+        std.sys.write_text("site/public/keep.txt", "keep")?
+
+        let cases: [(str, str); 4] = [
+            ("site/public", "site/public"),
+            ("site/public/", "site/public"),
+            ("site", "site/public"),
+            ("site/public/dist", "site/public"),
+        ]
+        for i in 0..cases.len() {
+            let (out_d, pub_d) = cases[i]
+            let inc = Site.new(out_d)
+            inc.clean = false
+            inc.public_dir = pub_d.clone()
+            assert (try { inc.build()? }).is_err()
+
+            let cln = Site.new(out_d)
+            cln.clean = true
+            cln.public_dir = pub_d.clone()
+            assert (try { cln.build()? }).is_err()
+        }
+        assert std.sys.Fs.read_text("site/public/keep.txt")? == "keep"
+        assert !std.sys.Fs.exists("site/public/dist")?
+
+        // Sibling directories sharing a name prefix do not overlap.
+        let sib = Site.new("site/public-dist")
+        sib.public_dir = "site/public"
+        sib.add_page("/", web.Head { title: "Ok" }) { _v => () }
+        let _ = sib.build()?
+        assert std.sys.Fs.read_text("site/public-dist/keep.txt")? == "keep"
+
+        // Windows flavor also rejects both directions and allows sibling prefixes.
+        let w_bad = Site.new("C:\\app\\public\\dist")
+        w_bad.public_dir = "C:\\app\\public"
+        assert (try { validate_site(w_bad, .Windows)? }).is_err()
+        let w_bad2 = Site.new("C:\\app\\public")
+        w_bad2.public_dir = "C:\\app\\public\\sub"
+        assert (try { validate_site(w_bad2, .Windows)? }).is_err()
+        let w_ok = Site.new("C:\\app\\public-out")
+        w_ok.public_dir = "C:\\app\\public"
+        assert (try { validate_site(w_ok, .Windows)? }).is_ok()
+    }
+}
+
+priv fn repeat_str(chunk: str, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(chunk.len() * count)
+    for _i in 0u64..count {
+        b.push_str(chunk)
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "Site.precompress is opt-in, writes strictly-smaller .gz/.br sidecars, and prunes stale ones" {
+    provide { std.sys.MemFs } {
+        let big_css = repeat_str(".card-item { color: #112233; padding: 8px 16px; margin: 0; }\n", 20u64)
+        let big_txt = repeat_str("blood-web static site precompression payload line\n", 16u64)
+        let tiny_txt = "short text under 256 bytes"
+        let exact_256 = repeat_str("abcd", 64u64)
+        assert exact_256.len() == 256u64
+        let big_png = repeat_str("PNG-REPEAT-DATA-", 40u64)
+
+        // Pseudo-random incompressible payload (> 256 B).
+        let noisy: Vec<u8> = Vec.with_capacity<u8>(320u64)
+        let st: u64 = 0x9e3779b97f4a7c15u64
+        for _i in 0u64..320u64 {
+            st = st ^ (st << 13u64)
+            st = st ^ (st >> 7u64)
+            st = st ^ (st << 17u64)
+            noisy.push((st & 0xffu64).to_u8())
+        }
+        assert std.compress.gzip.compress_level(noisy, 9u8).len() >= noisy.len()
+        assert brotli.compress_with(noisy, brotli.EncodeOptions { quality: 6u8 })?.len() >= noisy.len()
+
+        // 1. Default-off emits zero sidecars.
+        let off = Site.new("dist-off")
+        assert !off.precompress
+        let off_css = off.add_asset_bytes("site.css", std.bytes.of_str(big_css))
+        off.add_page("/", web.Head { title: "Off" }) { v => v.p { v => v.text(big_txt) } }
+        let _ = off.build()?
+        assert !std.sys.Fs.exists("dist-off${off_css}.gz")?
+        assert !std.sys.Fs.exists("dist-off${off_css}.br")?
+        assert !std.sys.Fs.exists("dist-off/index.html.gz")?
+        assert !std.sys.Fs.exists("dist-off/index.html.br")?
+
+        // 2. precompress = true emits strictly-smaller .gz/.br for >256 B compressible files only.
+        std.sys.Fs.make_dir_all("pub")?
+        std.sys.write_text("pub/note.txt", big_txt)?
+        std.sys.write_text("pub/tiny.txt", tiny_txt)?
+        std.sys.write_text("pub/exact.txt", exact_256)?
+        std.sys.write_text("pub/logo.png", big_png)?
+        std.sys.write_text("pub/font.woff2", big_png)?
+        std.sys.write_text("pub/already.gz", big_txt)?
+        std.sys.write_text("pub/keep.js", big_txt)?
+        std.sys.write_text("pub/keep.js.gz", "custom-gz")?
+
+        let s1 = Site.new("dist-on")
+        s1.precompress = true
+        s1.public_dir = "pub"
+        let css1 = s1.add_asset_bytes("site.css", std.bytes.of_str(big_css))
+        let noisy_url = s1.add_asset_bytes("noisy.wasm", noisy.clone())
+        s1.add_page("/", web.Head { title: "On" }) { v => v.p { v => v.text(big_txt) } }
+        s1.add_raw("extra.svg", repeat_str("<rect width='10' height='10'/>", 20u64))
+        let _ = s1.build()?
+
+        let raw_css = std.sys.Fs.read("dist-on${css1}")?
+        let gz_css = std.sys.Fs.read("dist-on${css1}.gz")?
+        let br_css = std.sys.Fs.read("dist-on${css1}.br")?
+        assert gz_css.len() < raw_css.len()
+        assert br_css.len() < raw_css.len()
+        assert gz_css == std.compress.gzip.compress_level(raw_css, 9u8)
+        assert brotli.decompress(br_css, 65536u64)? == raw_css
+
+        assert std.sys.Fs.exists("dist-on/index.html.gz")?
+        assert std.sys.Fs.exists("dist-on/index.html.br")?
+        assert std.sys.Fs.exists("dist-on/note.txt.gz")?
+        assert std.sys.Fs.exists("dist-on/note.txt.br")?
+        assert std.sys.Fs.exists("dist-on/extra.svg.gz")?
+        assert std.sys.Fs.exists("dist-on/extra.svg.br")?
+
+        // Explicit sidecar from public/ is not overwritten; missing .br sibling is still written.
+        assert std.sys.Fs.read_text("dist-on/keep.js.gz")? == "custom-gz"
+        assert std.sys.Fs.exists("dist-on/keep.js.br")?
+
+        // Tiny (<= 256 B), binary/already-compressed, and incompressible files are skipped.
+        assert !std.sys.Fs.exists("dist-on/tiny.txt.gz")?
+        assert !std.sys.Fs.exists("dist-on/tiny.txt.br")?
+        assert !std.sys.Fs.exists("dist-on/exact.txt.gz")?
+        assert !std.sys.Fs.exists("dist-on/exact.txt.br")?
+        assert !std.sys.Fs.exists("dist-on/logo.png.gz")?
+        assert !std.sys.Fs.exists("dist-on/font.woff2.br")?
+        assert !std.sys.Fs.exists("dist-on/already.gz.gz")?
+        assert !std.sys.Fs.exists("dist-on/already.gz.br")?
+        assert !std.sys.Fs.exists("dist-on${noisy_url}.gz")?
+        assert !std.sys.Fs.exists("dist-on${noisy_url}.br")?
+
+        // 3. Incremental rebuild (prune = true) keeps active sidecars and prunes stale/shrunk ones.
+        std.sys.write_text("pub/note.txt", "now tiny")?
+        let s2 = Site.new("dist-on")
+        s2.precompress = true
+        s2.public_dir = "pub"
+        let css2 = s2.add_asset_bytes("site.css", std.bytes.of_str(big_css))
+        assert css2 == css1
+        s2.add_page("/", web.Head { title: "On" }) { v => v.p { v => v.text(big_txt) } }
+        let _ = s2.build()?
+        assert std.sys.Fs.exists("dist-on${css2}.gz")?
+        assert std.sys.Fs.exists("dist-on${css2}.br")?
+        assert !std.sys.Fs.exists("dist-on/note.txt.gz")?
+        assert !std.sys.Fs.exists("dist-on/note.txt.br")?
+        assert !std.sys.Fs.exists("dist-on/extra.svg.gz")?
+        assert !std.sys.Fs.exists("dist-on/extra.svg.br")?
+
+        // 4. Clean rebuild preserves fresh sidecars and removes stale ones.
+        std.sys.write_text("dist-on/orphan.js.gz", "stale")?
+        let s3 = Site.new("dist-on")
+        s3.clean = true
+        s3.precompress = true
+        s3.add_page("/", web.Head { title: "Clean" }) { v => v.p { v => v.text(big_txt) } }
+        let _ = s3.build()?
+        assert std.sys.Fs.exists("dist-on/index.html.gz")?
+        assert std.sys.Fs.exists("dist-on/index.html.br")?
+        assert !std.sys.Fs.exists("dist-on/orphan.js.gz")?
+        assert !std.sys.Fs.exists("dist-on${css1}.gz")?
+    }
+}

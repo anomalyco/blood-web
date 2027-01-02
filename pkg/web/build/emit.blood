@@ -48,6 +48,59 @@ priv fn match_route_island(rules: [RouteIsland], route: str) -> Option<RouteIsla
     best
 }
 
+priv fn resolve_dir_for_overlap(flavor: std.path.PathFlavor, path: str) -> str needs { std.sys.Fs } {
+    let trimmed = std.path.trim_dir_in(flavor, path)
+    let direct: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(trimmed)? }
+    if direct is .Ok(r) {
+        return std.path.normalize_in(flavor, std.path.trim_dir_in(flavor, r))
+    }
+    let base = if std.path.OsPath.from_str(trimmed).is_absolute_in(flavor) {
+        trimmed.clone()
+    } else {
+        let cwd: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(".")? }
+        match cwd {
+            .Ok(c) => std.path.join_in(flavor, c, trimmed),
+            .Err(_) => trimmed.clone(),
+        }
+    }
+    let cur = std.path.normalize_in(flavor, base)
+    let tail: Vec<str> = []
+    loop {
+        let name = std.path.file_name_in(flavor, cur) ?? ""
+        let parent = std.path.parent_in(flavor, cur) ?? ""
+        if name.is_empty() || parent.is_empty() || parent == cur { break }
+        tail.push(name)
+        cur = parent
+        let anc: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(cur)? }
+        if anc is .Ok(r) {
+            cur = r
+            break
+        }
+    }
+    let i = tail.len()
+    while i > 0u64 {
+        i -= 1u64
+        cur = std.path.join_in(flavor, cur, tail[i])
+    }
+    std.path.normalize_in(flavor, std.path.trim_dir_in(flavor, cur))
+}
+
+priv fn validate_public_overlap_fs(
+    flavor: std.path.PathFlavor,
+    out_dir: str,
+    public_dir: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if public_dir.is_empty() { return }
+    let res_out = resolve_dir_for_overlap(flavor, out_dir)
+    let res_pub = resolve_dir_for_overlap(flavor, public_dir)
+    if res_out == res_pub
+        || std.path.is_under_in(flavor, res_pub, res_out)
+        || std.path.is_under_in(flavor, res_out, res_pub)
+    {
+        fail std.sys.io(.Invalid, out_dir)
+    }
+}
+
 priv fn validate_site(s: Site, flavor: std.path.PathFlavor) -> str fails { std.sys.IoError } {
     if s.clean {
         if !is_safe_clean_dir_in(flavor, s.out_dir) {
@@ -57,10 +110,13 @@ priv fn validate_site(s: Site, flavor: std.path.PathFlavor) -> str fails { std.s
         fail std.sys.io(.Invalid, s.out_dir)
     }
     let out_dir = std.path.trim_dir_in(flavor, s.out_dir)
-    if s.clean && !s.public_dir.is_empty() {
+    if !s.public_dir.is_empty() {
         let norm_out = std.path.normalize_in(flavor, out_dir)
         let norm_pub = std.path.normalize_in(flavor, std.path.trim_dir_in(flavor, s.public_dir))
-        if norm_out == norm_pub || std.path.is_under_in(flavor, norm_pub, norm_out) {
+        if norm_out == norm_pub
+            || std.path.is_under_in(flavor, norm_pub, norm_out)
+            || std.path.is_under_in(flavor, norm_out, norm_pub)
+        {
             fail std.sys.io(.Invalid, s.out_dir)
         }
     }
@@ -499,6 +555,11 @@ priv fn write_site_into(
         for i in 0..html_warnings.len() {
             warnings.push(html_warnings[i].clone())
         }
+    }
+
+    // 6c. Opt-in `.gz` and `.br` sidecars for emitted compressible files (> 256 B).
+    if s.precompress {
+        precompress_emitted(flavor, write_dir, mut emitted)?
     }
 
     // 7. Prune stale outputs from the previous build in O(n) and record the new `.bw-manifest`.
