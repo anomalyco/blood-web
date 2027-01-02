@@ -202,7 +202,7 @@ function playSound(id, voiceId, gain, rate, pan, loopOn, delayS) {
   if (!c) return;
   const buf = buffers.get(id);
   if (!buf) return;
-  if (voices.has(voiceId)) stopVoice(voiceId, 0);
+  stopVoice(voiceId, 0);
   const src = c.createBufferSource();
   src.buffer = buf;
   src.loop = !!loopOn;
@@ -328,7 +328,7 @@ function loadWorkletWasm(url) {
   if (workletWasm.has(url)) return workletWasm.get(url);
   const fetchFn = (typeof window !== "undefined" && window.fetch) || (typeof fetch !== "undefined" ? fetch : null);
   if (typeof fetchFn !== "function") return Promise.reject(new Error("fetch unavailable"));
-  const p = Promise.resolve(fetchFn(url))
+  const p = Promise.resolve().then(() => fetchFn(url))
     .then((res) => {
       if (!res || res.ok === false) throw new Error("wasm fetch failed: " + url);
       return res.arrayBuffer();

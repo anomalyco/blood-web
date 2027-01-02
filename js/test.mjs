@@ -1164,3 +1164,106 @@ if (existsSync(dist)) {
   );
   console.log("PASS blood-dev.js rapid CSS swap cleanup");
 }
+
+// blood-canvas2d.js: put_rgba (op 43) rejects overflow / out-of-bounds dimensions before allocating.
+{
+  const mkC2 = (ops, data) => {
+    const buf = new Uint8Array(16 + ops.length + data.length);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, 0x32435742, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint32(8, ops.length, true);
+    dv.setUint32(12, data.length, true);
+    buf.set(ops, 16);
+    buf.set(data, 16 + ops.length);
+    return buf;
+  };
+  const puts = [];
+  const ctx = {
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData: (img, x, y) => puts.push({ w: img.width, h: img.height, x, y, px: [...img.data] }),
+  };
+  const canvas = { getContext: () => ctx };
+  const putOp = (x, y, w, h, off, len) => [
+    43, ...encodeVarint(x), ...encodeVarint(y), ...encodeVarint(w), ...encodeVarint(h),
+    ...encodeVarint(off), ...encodeVarint(len),
+  ];
+  const data = [10, 20, 30, 255];
+  // Huge w*h*4 overflow, off+n > data.length, off > data.length all skipped without throwing/allocating.
+  applyCanvas2d(canvas, mkC2(putOp(0, 0, 0xffffffff, 0xffffffff, 0, 4), data));
+  applyCanvas2d(canvas, mkC2(putOp(0, 0, 2, 1, 0, 8), data));
+  applyCanvas2d(canvas, mkC2(putOp(0, 0, 1, 1, 4, 4), data));
+  assert(puts.length === 0, "out-of-bounds put_rgba must be ignored");
+  // Valid 1x1 pixel succeeds.
+  applyCanvas2d(canvas, mkC2(putOp(3, 4, 1, 1, 0, 4), data));
+  assert(puts.length === 1 && puts[0].x === 3 && puts[0].y === 4 && puts[0].px.join(",") === "10,20,30,255", "valid put_rgba applies");
+  console.log("PASS blood-canvas2d.js put_rgba bounds");
+}
+
+// blood-audio.js: playing a ready sample purges queuedPlays for the same voiceId; worklet fetch sync throw doesn't escape.
+{
+  const origWin = globalThis.window;
+  const started = [];
+  let resolvePending;
+  const pendingBuf = { tag: "pending" };
+  const mkCtx = () => ({
+    currentTime: 0,
+    state: "running",
+    destination: {},
+    createGain: () => ({ gain: { value: 1, setValueAtTime() {} }, connect() {}, disconnect() {} }),
+    createBuffer: (ch, n, sr) => ({ tag: "ready", ch, n, sr, getChannelData: () => new Float32Array(n) }),
+    createBufferSource: () => {
+      const s = { buffer: null, loop: false, playbackRate: { value: 1 }, connect() {}, disconnect() {}, start() { started.push(s.buffer.tag); }, stop() {} };
+      return s;
+    },
+    decodeAudioData: async () => pendingBuf,
+    audioWorklet: { addModule: async () => {} },
+  });
+  globalThis.window = {
+    AudioContext: function () { return mkCtx(); },
+    fetch: (url) => {
+      if (url === "/boom.wasm") throw new Error("sync fetch boom");
+      return new Promise((res) => { resolvePending = res; });
+    },
+  };
+  try {
+    const { applyAudio } = await import(`./blood-audio.js?t=${Date.now()}`);
+    const f32 = (v) => { const b = new ArrayBuffer(4); new DataView(b).setFloat32(0, v, true); return [...new Uint8Array(b)]; };
+    const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+    const mkAu = (ops, data) => {
+      const buf = new Uint8Array(16 + ops.length + data.length);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, 0x55415742, true);
+      dv.setUint16(4, 1, true);
+      dv.setUint32(8, ops.length, true);
+      dv.setUint32(12, data.length, true);
+      buf.set(ops, 16);
+      buf.set(data, 16 + ops.length);
+      return buf;
+    };
+    const te = new TextEncoder();
+    const u = te.encode("/slow.wav");
+    const pcm = new Uint8Array(4); // 1 float32 sample
+    const data = [...u, ...pcm];
+    const ops = [
+      10, 1, 0, u.length, // load_url(id=1, "/slow.wav")
+      5, 1, 7, ...f32(1), ...f32(1), ...f32(0), 0, ...f32(0), // play(id=1, voice=7) -> queued
+      4, 2, ...encodeVarint(48000), 1, 1, u.length, // load_pcm_f32(id=2, sr=48000, ch=1, n=1)
+      5, 2, 7, ...f32(1), ...f32(1), ...f32(0), 0, ...f32(0), // play(id=2, voice=7) -> ready, must purge queued id=1
+    ];
+    applyAudio(mkAu(ops, data));
+    assert(started.join(",") === "ready", `expected only ready started, got ${started}`);
+    resolvePending({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) });
+    await new Promise((r) => setTimeout(r, 0));
+    assert(started.join(",") === "ready", `pending sample must not replace newer ready voice, got ${started}`);
+
+    // worklet_start with synchronously throwing fetch must not escape applyAudio.
+    const w1 = te.encode("/w.js"), w2 = te.encode("/boom.wasm");
+    const wOps = [11, 0, w1.length, w1.length, w2.length, ...u32(0), ...u32(0), ...u32(0), ...f32(1)];
+    applyAudio(mkAu(wOps, [...w1, ...w2]));
+    await new Promise((r) => setTimeout(r, 0));
+    console.log("PASS blood-audio.js queuedPlays purge + worklet sync throw");
+  } finally {
+    globalThis.window = origWin;
+  }
+}

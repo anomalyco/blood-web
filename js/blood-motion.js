@@ -13,10 +13,15 @@ export function createMotion(host) {
   let listeningResize = false;
   let observed = new Set();
   const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => scheduleRemeasure()) : null;
+  const frameBuf = new Uint8Array(4);
+  const frameDv = new DataView(frameBuf.buffer);
+  let layoutBuf = new Uint8Array(0);
+  let layoutDv = null;
+  const setS = (el, p, v) => el?.style?.setProperty?.(p, v);
 
-  function readEdge(el, container, edge) {
-    const r = el.getBoundingClientRect();
-    const c = container ? container.getBoundingClientRect() : { left: 0, top: 0 };
+  function readEdge(el, container, edge, rectOf) {
+    const r = rectOf(el);
+    const c = container ? rectOf(container) : { left: 0, top: 0 };
     const cl = c.left + (container?.clientLeft || 0);
     const ct = c.top + (container?.clientTop || 0);
     switch (edge) {
@@ -34,22 +39,29 @@ export function createMotion(host) {
 
   function measureNow(aims) {
     if (!aims.length) return;
-    const rows = [];
+    const rects = new Map();
+    const rectOf = (el) => {
+      let r = rects.get(el);
+      if (!r) rects.set(el, r = el.getBoundingClientRect());
+      return r;
+    };
+    const need = 4 + aims.length * 12;
+    if (layoutBuf.byteLength < need) {
+      layoutBuf = new Uint8Array(need);
+      layoutDv = new DataView(layoutBuf.buffer);
+    }
+    let n = 0;
     for (const a of aims) {
       const target = host.nodeByKey(a.targetKey);
       if (!target || typeof target.getBoundingClientRect !== "function") continue;
       const container = a.containerKey !== 0n ? host.nodeByKey(a.containerKey) : null;
-      rows.push([a.springId, readEdge(target, container, a.edge)]);
+      const off = 4 + n++ * 12;
+      layoutDv.setBigUint64(off, a.springId, true);
+      layoutDv.setFloat32(off + 8, readEdge(target, container, a.edge, rectOf), true);
     }
-    if (!rows.length) return;
-    const buf = new ArrayBuffer(4 + rows.length * 12);
-    const dv = new DataView(buf);
-    dv.setUint32(0, rows.length, true);
-    for (let i = 0; i < rows.length; i++) {
-      dv.setBigUint64(4 + i * 12, rows[i][0], true);
-      dv.setFloat32(4 + i * 12 + 8, rows[i][1], true);
-    }
-    host.sendLayout(new Uint8Array(buf));
+    if (!n) return;
+    layoutDv.setUint32(0, n, true);
+    host.sendLayout(layoutBuf.subarray(0, 4 + n * 12));
   }
 
   function scheduleRemeasure() {
@@ -115,9 +127,8 @@ export function createMotion(host) {
     if (!active) return;
     const dt = lastTs ? Math.min(0.064, Math.max(0.001, (ts - lastTs) / 1000)) : 0.016;
     lastTs = ts;
-    const buf = new ArrayBuffer(4);
-    new DataView(buf).setFloat32(0, dt, true);
-    const ran = host.sendFrame(new Uint8Array(buf));
+    frameDv.setFloat32(0, dt, true);
+    const ran = host.sendFrame(frameBuf);
     if (!ran) {
       active = false;
       lastTs = 0;
@@ -238,13 +249,37 @@ export function createMotion(host) {
     return s + ", 1)";
   }
 
+  function springMaxS(dur, bounce) {
+    return Math.min(3.0, Math.max(0.12, clampDur(dur) * (zeta(bounce) < 0.5 ? 6 : 3)));
+  }
+
+  function settleS(maxS, done) {
+    for (let k = 1; k <= 48; k++) {
+      const t = (k / 48) * maxS;
+      if (done(t)) return Math.max(0.032, t);
+    }
+    return Math.max(0.032, maxS);
+  }
+
+  function cachedLinear(q0, v0, dur, bounce, totalS, duration) {
+    if (v0 !== 0) return buildLinearEasing(q0, v0, dur, bounce, totalS);
+    const ek = `${dur},${bounce},${duration}`;
+    let easing = easingCache.get(ek);
+    if (easing === undefined) {
+      easing = buildLinearEasing(1, 0, dur, bounce, totalS);
+      if (easing !== null) {
+        if (easingCache.size >= 64) easingCache.clear();
+        easingCache.set(ek, easing);
+      }
+    }
+    return easing;
+  }
+
   function sampleFlip(x0, y0, vx0, vy0, dur, bounce, cache) {
     const key = `${x0.toFixed(2)},${y0.toFixed(2)},${vx0.toFixed(1)},${vy0.toFixed(1)},${dur},${bounce}`;
     const hit = cache.get(key);
     if (hit) return hit;
-    const d = clampDur(dur);
-    const z = zeta(bounce);
-    const maxS = Math.min(3.0, Math.max(0.12, d * (z < 0.5 ? 6 : 3)));
+    const maxS = springMaxS(dur, bounce);
     if (hasLinear) {
       const collinear =
         (vx0 === 0 && vy0 === 0) ||
@@ -256,28 +291,12 @@ export function createMotion(host) {
         const q0 = useX ? x0 : y0;
         const qv0 = useX ? vx0 : vy0;
         if (Math.abs(q0) >= 0.25) {
-          let found = null;
-          for (let k = 1; k <= 48; k++) {
-            const t = (k / 48) * maxS;
+          const totalS = settleS(maxS, (t) => {
             const [sq, svq] = stepSpring(q0, qv0, dur, bounce, t);
-            if (sq === 0 && svq === 0) { found = t; break; }
-          }
-          const totalS = Math.max(0.032, found ?? maxS);
+            return sq === 0 && svq === 0;
+          });
           const duration = Math.round(totalS * 1000);
-          let easing;
-          if (qv0 === 0) {
-            const ek = `${dur},${bounce},${duration}`;
-            easing = easingCache.get(ek);
-            if (easing === undefined) {
-              easing = buildLinearEasing(1, 0, dur, bounce, totalS);
-              if (easing !== null) {
-                if (easingCache.size >= 64) easingCache.clear();
-                easingCache.set(ek, easing);
-              }
-            }
-          } else {
-            easing = buildLinearEasing(q0, qv0, dur, bounce, totalS);
-          }
+          const easing = cachedLinear(q0, qv0, dur, bounce, totalS, duration);
           if (easing !== null) {
             const res = {
               keyframes: [{ translate: `${x0.toFixed(2)}px ${y0.toFixed(2)}px` }, ZERO_KF],
@@ -290,14 +309,11 @@ export function createMotion(host) {
         }
       }
     }
-    let found = null;
-    for (let k = 1; k <= 48; k++) {
-      const t = (k / 48) * maxS;
+    const totalS = settleS(maxS, (t) => {
       const [sx, svx] = stepSpring(x0, vx0, dur, bounce, t);
       const [sy, svy] = stepSpring(y0, vy0, dur, bounce, t);
-      if (sx === 0 && svx === 0 && sy === 0 && svy === 0) { found = t; break; }
-    }
-    const totalS = Math.max(0.032, found ?? maxS);
+      return sx === 0 && svx === 0 && sy === 0 && svy === 0;
+    });
     const keyframes = new Array(33);
     keyframes[0] = { translate: `${x0.toFixed(2)}px ${y0.toFixed(2)}px` };
     for (let i = 1; i < 32; i++) {
@@ -466,7 +482,10 @@ export function createMotion(host) {
       const cellWidths = fadeExit && ch.tagName === "TR" && ch.children
         ? Array.from(ch.children, (td) => td.getBoundingClientRect?.().width ?? td.offsetWidth ?? 0)
         : null;
-      rects.set(ch, [r.left - ox, r.top - oy, r.width, r.height, cellWidths]);
+      const poses = fadeExit && sel && flipState.size
+        ? targetsOf(ch, sel).map((t) => { const p = flipState.get(t); return p ? currentPose(p) : null; })
+        : null;
+      rects.set(ch, [r.left - ox, r.top - oy, r.width, r.height, cellWidths, poses]);
     }
     if (!rects.size) return null;
     return { parent, rects, dur, bounce, axis, fadeEnter, fadeExit, sel };
@@ -493,12 +512,9 @@ export function createMotion(host) {
       const cl = parent.clientLeft || 0;
       const ct = parent.clientTop || 0;
       let needRel = false;
-      for (const [ch, [x0, y0, w0, h0, cellWidths]] of rects) {
+      for (const [ch, [x0, y0, w0, h0, cellWidths, poses]] of rects) {
         if (ch.parentNode !== parent || ch.isConnected === false) {
           if (fadeExit && ch.isConnected === false && typeof ch.cloneNode === "function" && typeof parent.appendChild === "function") {
-            const poses = sel
-              ? targetsOf(ch, sel).map((t) => { const p = flipState.get(t); return p ? currentPose(p) : null; })
-              : null;
             exits.push({ parent, ch, x: x0 - cl, y: y0 - ct, w: w0, h: h0, cellWidths, sel, poses });
             needRel = true;
           }
@@ -552,7 +568,7 @@ export function createMotion(host) {
     for (const t of cleanup) clearNode(t);
     for (const { parent, orig, pri } of pinParents) {
       if (!pinnedParents.has(parent)) {
-        parent.style?.setProperty?.("position", "relative");
+        setS(parent, "position", "relative");
         pinnedParents.set(parent, { count: 0, orig, pri });
       }
     }
@@ -601,33 +617,32 @@ export function createMotion(host) {
       ghost.__bwGhost = true;
       ghost.inert = true;
       ghost.setAttribute?.("aria-hidden", "true");
-      const gs = ghost.style;
       if (!sel) {
-        gs?.setProperty?.("translate", "none");
-        gs?.setProperty?.("transform", "none");
+        setS(ghost, "translate", "none");
+        setS(ghost, "transform", "none");
       }
-      gs?.setProperty?.("position", "absolute");
-      gs?.setProperty?.("left", `${x.toFixed(2)}px`);
-      gs?.setProperty?.("top", `${y.toFixed(2)}px`);
-      gs?.setProperty?.("width", `${w.toFixed(2)}px`);
-      gs?.setProperty?.("height", `${h.toFixed(2)}px`);
-      gs?.setProperty?.("margin", "0");
-      gs?.setProperty?.("box-sizing", "border-box");
-      gs?.setProperty?.("pointer-events", "none");
+      setS(ghost, "position", "absolute");
+      setS(ghost, "left", `${x.toFixed(2)}px`);
+      setS(ghost, "top", `${y.toFixed(2)}px`);
+      setS(ghost, "width", `${w.toFixed(2)}px`);
+      setS(ghost, "height", `${h.toFixed(2)}px`);
+      setS(ghost, "margin", "0");
+      setS(ghost, "box-sizing", "border-box");
+      setS(ghost, "pointer-events", "none");
       if (cellWidths && ghost.children) {
-        gs?.setProperty?.("display", "table");
-        gs?.setProperty?.("table-layout", "fixed");
+        setS(ghost, "display", "table");
+        setS(ghost, "table-layout", "fixed");
         const n = Math.min(cellWidths.length, ghost.children.length);
         for (let k = 0; k < n; k++) {
-          const cs = ghost.children[k].style;
-          cs?.setProperty?.("width", `${cellWidths[k].toFixed(2)}px`);
-          cs?.setProperty?.("box-sizing", "border-box");
+          const c = ghost.children[k];
+          setS(c, "width", `${cellWidths[k].toFixed(2)}px`);
+          setS(c, "box-sizing", "border-box");
         }
       }
       if (sel && poses) {
         const gts = targetsOf(ghost, sel);
         for (let k = 0; k < gts.length; k++) {
-          if (poses[k]) gts[k]?.style?.setProperty?.("translate", `${poses[k][0].toFixed(2)}px ${poses[k][2].toFixed(2)}px`);
+          if (poses[k]) setS(gts[k], "translate", `${poses[k][0].toFixed(2)}px ${poses[k][2].toFixed(2)}px`);
         }
       }
       parent.appendChild(ghost);
@@ -660,33 +675,14 @@ export function createMotion(host) {
   }
 
   function sampleScalar(q0, v0, dur, bounce) {
-    const d = clampDur(dur);
-    const z = zeta(bounce);
     const w = omega(dur);
-    const maxS = Math.min(3.0, Math.max(0.12, d * (z < 0.5 ? 6 : 3)));
-    let found = null;
-    for (let k = 1; k <= 48; k++) {
-      const t = (k / 48) * maxS;
+    const totalS = settleS(springMaxS(dur, bounce), (t) => {
       const [sq, sv] = evalSpring(q0, v0, dur, bounce, t);
-      if (Math.abs(sq) < SCALAR_EPS && Math.abs(sv) < SCALAR_EPS * w) { found = t; break; }
-    }
-    const totalS = Math.max(0.032, found ?? maxS);
+      return Math.abs(sq) < SCALAR_EPS && Math.abs(sv) < SCALAR_EPS * w;
+    });
     const duration = Math.round(totalS * 1000);
     if (supportsLinear() && Math.abs(q0) >= SCALAR_EPS) {
-      let easing;
-      if (v0 === 0) {
-        const ek = `${dur},${bounce},${duration}`;
-        easing = easingCache.get(ek);
-        if (easing === undefined) {
-          easing = buildLinearEasing(1, 0, dur, bounce, totalS);
-          if (easing !== null) {
-            if (easingCache.size >= 64) easingCache.clear();
-            easingCache.set(ek, easing);
-          }
-        }
-      } else {
-        easing = buildLinearEasing(q0, v0, dur, bounce, totalS);
-      }
+      const easing = cachedLinear(q0, v0, dur, bounce, totalS, duration);
       if (easing !== null) return { values: [q0, 0], duration, easing };
     }
     const values = new Array(33);
@@ -868,11 +864,7 @@ export function createMotion(host) {
     ctrl.mask = nextMask;
   }
 
-  function drop(el) {
-    if (!el) {
-      for (const k of [...animCtrls.keys()]) drop(k);
-      return;
-    }
+  function dropAnim(el) {
     const ctrl = animCtrls.get(el);
     if (!ctrl) return;
     animCtrls.delete(el);
@@ -881,13 +873,30 @@ export function createMotion(host) {
     ctrl.slots.clear();
   }
 
+  function drop(el) {
+    if (!el) {
+      for (const k of [...animCtrls.keys()]) dropAnim(k);
+      for (const t of [...flipState.keys()]) clearFlip(t);
+      for (const t of [...enterAnims.keys()]) cancelEnter(t);
+      ownedBy.clear();
+      return;
+    }
+    dropAnim(el);
+    clearNode(el);
+    const owned = ownedBy.get(el);
+    if (owned) {
+      for (const t of [...owned]) clearNode(t);
+      ownedBy.delete(el);
+    }
+  }
+
   function setAnims(entries) {
     const compOk = supportsComposite();
     for (let i = 0; i < entries.length; i++) {
       const [el, specs] = entries[i];
       if (!el) continue;
       if (!specs.length || !compOk || typeof el.animate !== "function") {
-        drop(el);
+        dropAnim(el);
         continue;
       }
       let ctrl = animCtrls.get(el);
@@ -958,9 +967,6 @@ export function createMotion(host) {
     setNeedFrame(false);
     clearAims();
     drop();
-    for (const t of [...flipState.keys()]) clearFlip(t);
-    for (const t of [...enterAnims.keys()]) cancelEnter(t);
-    ownedBy.clear();
     for (const rec of [...exitGhosts]) removeGhost(rec);
   }
 

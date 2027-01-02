@@ -32,7 +32,7 @@ function getRegistry() {
 }
 
 export async function bootIsland(root) {
-  if (!root || isHyd(root)) return null;
+  if (!root || isHyd(root) || root.isConnected === false) return null;
   if (root.__bwBooting) return root.__bwBootP;
   const name = attr(root, "data-bw-island");
   const src = attr(root, "data-bw-src");
@@ -43,17 +43,21 @@ export async function bootIsland(root) {
   root.__bwBooting = true;
   return (root.__bwBootP = (async () => {
     const props = hexToBytes(attr(root, "data-bw-props") || "");
-    let feat = BW_EXT ? (attr(root, "data-bw-feat") || "") : "";
-    if (BW_EXT && BW_REPLAY && !feat.includes("net") && (attr(root, "data-bw-key") || "").trim()) {
-      feat += ",net";
-    }
     try {
-      const noStore = BW_DEV && root.hasAttribute("data-bw-dev");
-      let p = getRuntime(src, noStore);
-      let rt = BW_EXT ? (await Promise.all([p, preloadFeatures(feat)]))[0] : await p;
+      let p = BW_DEV ? getRuntime(src, root.hasAttribute("data-bw-dev")) : getRuntime(src);
+      let rt;
+      if (BW_EXT) {
+        let feat = attr(root, "data-bw-feat") || "";
+        if (BW_REPLAY && !feat.includes("net") && (attr(root, "data-bw-key") || "").trim()) {
+          feat += ",net";
+        }
+        rt = (await Promise.all([p, preloadFeatures(feat)]))[0];
+      } else {
+        rt = await p;
+      }
       if (rt.retired) {
         dropRt(src, p);
-        p = getRuntime(src, noStore);
+        p = BW_DEV ? getRuntime(src, root.hasAttribute("data-bw-dev")) : getRuntime(src);
         rt = await p;
       }
       if (root.isConnected === false) return null;
@@ -278,10 +282,9 @@ const REPLAY_CTORS = { click: "MouseEvent", submit: "SubmitEvent", keydown: "Key
 function makeReplayEvent(type, init) {
   const cancelable = type !== "focusin" && type !== "input" && type !== "change";
   const opts = { bubbles: true, cancelable, ...init };
-  const E = globalThis[REPLAY_CTORS[type]];
   let ev;
-  if (typeof E === "function") {
-    try { ev = new E(type, opts); } catch {}
+  for (const E of [type === "click" && init?.pointerType != null && globalThis.PointerEvent, globalThis[REPLAY_CTORS[type]]]) {
+    if (!ev && typeof E === "function") try { ev = new E(type, opts); } catch {}
   }
   if (!ev) {
     if (typeof Event === "function") {
@@ -431,11 +434,11 @@ function scheduleBootReplay(root, mode, start) {
         if (!(kind === 2 && pendingSubmit)) {
           const snap = captureTarget(root, ev.target);
           if (snap) {
-            pendingClick = {
-              snap,
-              isSubmit: kind === 2,
-              init: { button: ev.button || 0, clientX: ev.clientX || 0, clientY: ev.clientY || 0 },
-            };
+            const init = { button: ev.button || 0, clientX: ev.clientX || 0, clientY: ev.clientY || 0 };
+            if (ev.buttons != null) init.buttons = ev.buttons;
+            if (ev.pointerType != null) init.pointerType = ev.pointerType;
+            if (ev.pointerId != null) init.pointerId = ev.pointerId;
+            pendingClick = { snap, isSubmit: kind === 2, init };
           }
         }
       }
