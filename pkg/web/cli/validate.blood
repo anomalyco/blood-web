@@ -217,7 +217,7 @@ pub fn resolve_blood_bin(blood: str, cwd: str) -> str {
 }
 
 priv fn clean_norm(flavor: std.path.PathFlavor, p: str) -> str {
-    trim_trailing_slashes(std.path.normalize_in(flavor, p))
+    std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, p))
 }
 
 /// Resolves `path` for safety comparisons: expands symlinks on the deepest existing ancestor via

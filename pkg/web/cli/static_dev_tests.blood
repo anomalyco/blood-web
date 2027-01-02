@@ -75,8 +75,8 @@ test "select_dev_mode and resolve_dev_plan cover server, 1-site, multi-site, and
                 let abs_starter = std.sys.Fs.resolve(starter)?
                 assert cfg.site_entry == "tasks.site.main"
                 assert cfg.islands == ["tasks"]
-                assert cfg.abs_out == "${abs_starter}/target"
-                assert cfg.abs_site_out == "${abs_starter}/target/dist"
+                assert cfg.abs_out == join_path(abs_starter, "target")
+                assert cfg.abs_site_out == join_path(join_path(abs_starter, "target"), "dist")
             },
             .Server(_) => assert false,
         }
@@ -331,7 +331,10 @@ test "serve_static_request handles index, clean URLs, HEAD, 405, 404.html, heade
         std.sys.write_text("${dist}/404.html", "<html><body>Custom 404</body></html>")?
         std.sys.write_text("${dist}/assets/app.css", "body{margin:0}")?
         std.sys.write_text("${dist}/.secret", "hidden")?
-        std.sys.Fs.symlink(outside, "${dist}/escape.txt")?
+        let is_posix = std.path.host_flavor() is .Posix
+        if is_posix {
+            std.sys.Fs.symlink(outside, "${dist}/escape.txt")?
+        }
 
         let .Some(r_root) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
         let res_root = serve_static_request(dist, r_root)
@@ -387,10 +390,12 @@ test "serve_static_request handles index, clean URLs, HEAD, 405, 404.html, heade
         // Hidden file and symlink escape are rejected.
         let .Some(r_hid) = parse_test_req("GET /.secret HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
         assert serve_static_request(dist, r_hid).status == 400u16
-        let .Some(r_esc) = parse_test_req("GET /escape.txt HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
-        let res_esc = serve_static_request(dist, r_esc)
-        assert res_esc.status == 403u16
-        assert !body_str(res_esc).contains("top-secret")
+        if is_posix {
+            let .Some(r_esc) = parse_test_req("GET /escape.txt HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+            let res_esc = serve_static_request(dist, r_esc)
+            assert res_esc.status == 403u16
+            assert !body_str(res_esc).contains("top-secret")
+        }
 
         // Traversal via raw wire request (if accepted by parser) is rejected with 400.
         if parse_test_req("GET /../secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n") is .Some(r_trav) {
@@ -471,6 +476,12 @@ test "snapshot_sources and diff_snapshots detect .blood, .css, .md changes and s
         ]
         let d_mt = diff_snapshots(a, b)
         assert d_mt.asset_changed && !d_mt.blood_changed
+
+        // Skip-dir matching normalizes mixed separators and trailing slashes on Windows.
+        let win_skip: [str; 1] = [clean_norm(.Windows, "/tmp/r/custom-dist/")]
+        assert should_skip_watch_dir(.Windows, "/tmp/r\\custom-dist", win_skip)
+        assert !should_skip_watch_dir(.Windows, "/tmp/r\\other", win_skip)
+        assert clean_norm(.Windows, "C:\\a\\b/target/dist/sub/") == "C:\\a\\b\\target\\dist\\sub"
     }
 }
 
@@ -521,35 +532,38 @@ test "revalidate_static_dev_paths and serve_static_request pin canonical paths" 
         assert res2.status == 200u16
         assert body_str(res2).contains("v2")
 
-        // Symlink-swapping site_out is refused by both serve_static_request (403) and revalidation.
-        let other = "${base}/other"
-        std.sys.Fs.make_dir_all(other)?
-        std.sys.write_text("${other}/index.html", "<body>evil</body>")?
-        std.sys.Fs.remove_tree(cfg.abs_site_out)?
-        std.sys.Fs.symlink(other, cfg.abs_site_out)?
+        let is_posix = std.path.host_flavor() is .Posix
+        if is_posix {
+            // Symlink-swapping site_out is refused by both serve_static_request (403) and revalidation.
+            let other = "${base}/other"
+            std.sys.Fs.make_dir_all(other)?
+            std.sys.write_text("${other}/index.html", "<body>evil</body>")?
+            std.sys.Fs.remove_tree(cfg.abs_site_out)?
+            std.sys.Fs.symlink(other, cfg.abs_site_out)?
 
-        let .Some(r3) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
-        let res3 = serve_static_request(cfg.abs_site_out, r3, true, cfg.expected_site_out)
-        assert res3.status == 403u16
-        assert !body_str(res3).contains("evil")
+            let .Some(r3) = parse_test_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false; return }
+            let res3 = serve_static_request(cfg.abs_site_out, r3, true, cfg.expected_site_out)
+            assert res3.status == 403u16
+            assert !body_str(res3).contains("evil")
 
-        let site_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
-            Error { message } => message,
-            _ => ?,
+            let site_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+                Error { message } => message,
+                _ => ?,
+            }
+            assert site_swap_err.contains("--site-out") && site_swap_err.contains("changed")
+
+            // Dangling symlink at site_out is also refused.
+            std.sys.Fs.remove(cfg.abs_site_out)?
+            std.sys.Fs.symlink("${base}/does-not-exist", cfg.abs_site_out)?
+            let dangling_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+                Error { message } => message,
+                _ => ?,
+            }
+            assert dangling_err.contains("--site-out")
+            std.sys.Fs.remove(cfg.abs_site_out)?
         }
-        assert site_swap_err.contains("--site-out") && site_swap_err.contains("changed")
-
-        // Dangling symlink at site_out is also refused.
-        std.sys.Fs.remove(cfg.abs_site_out)?
-        std.sys.Fs.symlink("${base}/does-not-exist", cfg.abs_site_out)?
-        let dangling_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
-            Error { message } => message,
-            _ => ?,
-        }
-        assert dangling_err.contains("--site-out")
 
         // Newly introduced .git marker inside site_out is refused on revalidation.
-        std.sys.Fs.remove(cfg.abs_site_out)?
         std.sys.Fs.make_dir_all("${cfg.abs_site_out}/.git")?
         let marker_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
             Error { message } => message,
@@ -557,30 +571,34 @@ test "revalidate_static_dev_paths and serve_static_request pin canonical paths" 
         }
         assert marker_err.contains("--site-out") && marker_err.contains(".git")
 
-        // Symlink-swapping --out is refused.
-        let other_out = "${base}/other-out"
-        std.sys.Fs.make_dir_all(other_out)?
-        std.sys.Fs.remove_tree(cfg.abs_out)?
-        std.sys.Fs.symlink(other_out, cfg.abs_out)?
-        let out_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
-            Error { message } => message,
-            _ => ?,
-        }
-        assert out_swap_err.contains("--out") && out_swap_err.contains("changed")
-
-        // Moving/symlink-swapping project root is refused.
-        std.sys.Fs.remove(cfg.abs_out)?
         let moved = "${base}/app-moved"
-        std.sys.Fs.rename(cfg.abs_root, moved)?
-        std.sys.Fs.symlink(moved, cfg.abs_root)?
-        let root_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
-            Error { message } => message,
-            _ => ?,
+        if is_posix {
+            // Symlink-swapping --out is refused.
+            let other_out = "${base}/other-out"
+            std.sys.Fs.make_dir_all(other_out)?
+            std.sys.Fs.remove_tree(cfg.abs_out)?
+            std.sys.Fs.symlink(other_out, cfg.abs_out)?
+            let out_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+                Error { message } => message,
+                _ => ?,
+            }
+            assert out_swap_err.contains("--out") && out_swap_err.contains("changed")
+
+            // Moving/symlink-swapping project root is refused.
+            std.sys.Fs.remove(cfg.abs_out)?
+            std.sys.Fs.rename(cfg.abs_root, moved)?
+            std.sys.Fs.symlink(moved, cfg.abs_root)?
+            let root_swap_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
+                Error { message } => message,
+                _ => ?,
+            }
+            assert root_swap_err.contains("project root") && root_swap_err.contains("changed")
+            std.sys.Fs.remove(cfg.abs_root)?
+        } else {
+            std.sys.Fs.rename(cfg.abs_root, moved)?
         }
-        assert root_swap_err.contains("project root") && root_swap_err.contains("changed")
 
         // Deleting/moving project root away without replacement is refused.
-        std.sys.Fs.remove(cfg.abs_root)?
         let root_gone_err = try { let _ = revalidate_static_dev_paths(cfg)?; "" } catch {
             Error { message } => message,
             _ => ?,

@@ -34,11 +34,18 @@ jobs:
           set -euo pipefail
           if [ "$EVENT" = "schedule" ]; then
             seen=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=dev&per_page=50" \
-              --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$SHA\")][0].head_sha // empty" || true)
-            if [ "$seen" = "$SHA" ]; then
+              --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$SHA\")][0] | if . then \"\(.conclusion)\t\(.html_url)\" else empty end" || true)
+            if [ -n "$seen" ]; then
+              IFS=$'\t' read -r conclusion url <<< "$seen"
               echo "run=false" >> "$GITHUB_OUTPUT"
-              echo "dev is still at ${SHA:0:9}, already handled by a prior run." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
+              if [ "$conclusion" = "success" ]; then
+                echo "dev is still at ${SHA:0:9}, already passed in a prior run (${url})." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              msg="dev is still at ${SHA:0:9}; prior run ended with ${conclusion} (${url}). Skipping duplicate run and preserving non-green status."
+              echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::$msg"
+              exit 1
             fi
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"

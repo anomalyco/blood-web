@@ -353,7 +353,7 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
 
     let rep = site.build()?
     std.sys.Stdio.write_out(rep.format_table())?
-    true
+    rep.warnings.is_empty()
 }
 
 pub fn main() -> u8 {

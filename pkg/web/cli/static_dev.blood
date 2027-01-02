@@ -288,16 +288,23 @@ pub fn is_watched_source_file(name: str) -> bool {
     name.ends_with(".blood") || name.ends_with(".css") || name.ends_with(".md")
 }
 
-priv fn should_skip_watch_dir(full: str, skip_dirs: [str]) -> bool {
+priv fn should_skip_watch_dir(flavor: std.path.PathFlavor, full: str, skip_dirs: [str]) -> bool {
+    if skip_dirs.is_empty() { return false }
+    let norm = clean_norm(flavor, full)
     for i in 0u64..skip_dirs.len() {
-        if !skip_dirs[i].is_empty() && full == skip_dirs[i] {
+        if !skip_dirs[i].is_empty() && norm == skip_dirs[i] {
             return true
         }
     }
     false
 }
 
-priv fn collect_snapshot(dir: str, skip_dirs: [str], mut out: Vec<FileStamp>) needs { std.sys.Fs } {
+priv fn collect_snapshot(
+    flavor: std.path.PathFlavor,
+    dir: str,
+    skip_dirs: [str],
+    mut out: Vec<FileStamp>,
+) needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(dir) catch {
         std.sys.IoError { .. } => return,
     }
@@ -335,17 +342,24 @@ priv fn collect_snapshot(dir: str, skip_dirs: [str], mut out: Vec<FileStamp>) ne
     }
     for i in 0u64..dirs.len() {
         let full = join_path(dir, dirs[i])
-        if !should_skip_watch_dir(full, skip_dirs) {
-            collect_snapshot(full, skip_dirs, mut out)
+        if !should_skip_watch_dir(flavor, full, skip_dirs) {
+            collect_snapshot(flavor, full, skip_dirs, mut out)
         }
     }
 }
 
 /// Captures a deterministic snapshot of `.blood`, `.css`, and `.md` files under `root`, skipping
-/// `target`, `.git`, `.blood`, `node_modules`, and any exact directory path in `skip_dirs`.
+/// `target`, `.git`, `.blood`, `node_modules`, and any directory path in `skip_dirs`.
 pub fn snapshot_sources(root: str, skip_dirs: [str] = []) -> Vec<FileStamp> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let norm_skip: Vec<str> = Vec.with_capacity<str>(skip_dirs.len())
+    for i in 0u64..skip_dirs.len() {
+        if !skip_dirs[i].is_empty() {
+            norm_skip.push(clean_norm(flavor, skip_dirs[i]))
+        }
+    }
     let out: Vec<FileStamp> = []
-    collect_snapshot(root, skip_dirs, mut out)
+    collect_snapshot(flavor, root, norm_skip.view_of(), mut out)
     out
 }
 
