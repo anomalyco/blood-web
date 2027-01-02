@@ -34,6 +34,15 @@ This underline slides to the selected tab, wherever the layout puts it.
 ```blood sample=samples/ui/browser.blood#follow
 ```
 
+### Reordering and layout shifts
+
+Call `v.flip` inside a container to animate its direct children when a render reorders, inserts, removes or resizes siblings. It measures before paint and moves each child on an interruptible spring, snapping right away under reduced motion when `lane` is `.Geometry`.
+
+```blood api=pkg/web/flip.blood#FlipAxis,FlipOptions,View.flip
+```
+
+`fade_enter` fades newly added children in once the container already has visible items, and `fade_exit` keeps removed children in place as `inert` clones while they fade out. Set `target` to a CSS selector to move matching descendants instead of the child itself, such as the cells inside a `<tr>`.
+
 ### Every frame
 
 For a meter, a game or a drag, `App.tick` runs on every frame and writes straight to the page. It skips `draw`.
@@ -51,7 +60,7 @@ To do something once on the next frame, ask for a single one:
 ```blood sample=samples/ui/browser.blood#dialog
 ```
 
-These are the browser's own dialogs, so focus, `Esc` and the backdrop already work. `c.show_popover` does the same for an element with the `popover` attribute. For a dialog that comes with a title, a close button and its labels, use [`web.ui.Dialog`](/components/#dialogs).
+These are the browser's own dialogs, so focus, `Esc` and the backdrop already work. `c.show_popover` does the same for an element with the `popover` attribute. To close a custom overlay only when someone clicks the backdrop itself, check `PointerEvent.is_self`, which is `true` when the event started on the element holding the handler rather than a child. For a dialog that comes with a title, a close button and its labels, use [`web.ui.Dialog`](/components/#dialogs).
 
 ## Keyboard shortcuts
 
@@ -65,7 +74,7 @@ These are the browser's own dialogs, so focus, `Esc` and the backdrop already wo
 ```blood sample=samples/ui/browser.blood#observe
 ```
 
-`media` reports the current match right away and again on every change. `intersect` tells you when an element scrolls into view, which is enough for an endless list. `page_restore` fires when the back button brings an old copy of the page back, so you can refresh its data.
+`media` reports the current match right away and again on every change. `intersect` tells you when an element scrolls into view, which is enough for an endless list. `page_restore` fires when the back button brings an old copy of the page back, so you can refresh its data. On an individual element such as an `<img>`, `v.on_load(msg)` and `v.on_error(msg)` send a message when it finishes loading or fails (`<iframe>` supports `v.on_load`, since browsers suppress iframe `error` events).
 
 ## Storage and clipboard
 
@@ -120,3 +129,9 @@ The browser already knows how to write these in the reader's language. Send it a
 ```
 
 `r.values` holds one string per item, in the same order.
+
+## Canvas, WebGL2 and audio
+
+`Cmds.canvas2d`, `Cmds.gpu` and `Cmds.audio` send binary command buffers to optional adapters (`blood-canvas2d.min.js`, `blood-gpu.min.js` and `blood-audio.min.js`). The boot script loads each adapter lazily on first use from `./blood-<name>.min.js` and runs queued commands in order once it arrives.
+
+To point at another path, such as a hashed file, set `data-bw-cap-canvas2d`, `data-bw-cap-gpu` or `data-bw-cap-audio` on the island root, or add `<meta name="bw-cap-audio" content="/assets/…">` (and likewise for `gpu` or `canvas2d`) in `<head>`. Only root-relative (`/…`) and `./…` paths are accepted.

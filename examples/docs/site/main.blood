@@ -275,13 +275,14 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
         css_buf.push_byte('\n')
         css_buf.push_bytes(std.sys.Fs.read(o.extra_css)?)
     }
-    let css = out.add_asset_bytes("docs.css", std.bytes.Bytes.into_vec(move css_buf))
+    let css_min = web.build.minify_css(std.text.from_utf8_lossy(css_buf.view_of()))
+    let css = out.add_asset_bytes("docs.css", std.bytes.of_str(css_min))
     let search = out.add_asset("search.wasm", "target/docs-search.wasm")?
     let app = out.add_asset("counter-app.wasm", "target/demo-app.wasm")?
     let slots = out.add_asset("counter-slots.wasm", "target/demo-slots.wasm")?
     let tasks = out.add_asset("tasks.wasm", "target/demo-tasks.wasm")?
     let kit = out.add_asset("kit.wasm", "target/demo-kit.wasm")?
-    let kit_css = out.add_asset_bytes("ui.css", std.bytes.of_str(web.ui.stylesheet()))
+    let kit_css = out.add_asset_bytes("ui.css", std.bytes.of_str(web.build.minify_css(web.ui.stylesheet())))
 
     check_live_copy()?
     let gs = groups()
@@ -312,7 +313,8 @@ priv fn build(o: Options) -> str needs { std.sys.Fs } fails { std.sys.IoError, B
         let styles: Vec<str> = [css.clone()]
         let motion = motion_css(page)?
         if !motion.is_empty() {
-            styles.push(out.add_asset_bytes("${page.slug}.css", std.bytes.of_str(motion)))
+            let motion_min = web.build.minify_css(motion)
+            styles.push(out.add_asset_bytes("${page.slug}.css", std.bytes.of_str(motion_min)))
         }
         web.docs.with_head(site, page, move styles) { head =>
             out.add_page(page.path(), head) { v => web.docs.draw_page(site, pages, i, chrome, mut v) }
