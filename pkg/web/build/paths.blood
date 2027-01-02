@@ -44,62 +44,15 @@ pub struct CspOptions {
     pub connect_src: Vec<str> = []
 }
 
-priv fn is_valid_csp_source(s: str) -> bool {
-    if s.is_empty() { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b <= 0x20u8 || b >= 0x7fu8 || b == 0x3bu8 || b == 0x2cu8 {
-            return false
-        }
-    }
-    true
-}
-
-priv fn append_csp_sources(mut out: std.bytes.Bytes, extras: [str], skip_data: bool) {
-    let seen: Vec<str> = []
-    for i in 0..extras.len() {
-        let src = extras[i]
-        if !is_valid_csp_source(src) { continue }
-        if src == "'self'" || (skip_data && src == "data:") { continue }
-        let dup = false
-        for j in 0..seen.len() {
-            if seen[j] == src {
-                dup = true
-                break
-            }
-        }
-        if dup { continue }
-        seen.push(src.clone())
-        out.push_byte(' ')
-        out.push_str(src)
-    }
-}
-
 /// Returns the strict `Content-Security-Policy` value for `tier`, matching `web.http.csp_for`
-/// verbatim for default and `inline_style` options. `'wasm-unsafe-eval'` is included only on
-/// `Tier.Island`.
+/// verbatim via `web.runtime.build_csp`. `'wasm-unsafe-eval'` is included only on `Tier.Island`.
 pub fn csp_for_tier(tier: Tier, options: CspOptions = CspOptions {}) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("default-src 'none'; style-src 'self'")
-    match tier {
-        .Static => (),
-        .Tap => out.push_str("; script-src 'self'"),
-        .Island => {
-            if options.inline_style {
-                out.push_str(" 'unsafe-inline'")
-            }
-            out.push_str("; script-src 'self' 'wasm-unsafe-eval'")
-        }
+    let rt_tier: web.runtime.CspTier = match tier {
+        .Static => .Static,
+        .Tap => .Tap,
+        .Island => .Island,
     }
-    out.push_str("; img-src 'self' data:")
-    append_csp_sources(mut out, options.img_src, true)
-    out.push_str("; font-src 'self'")
-    if !(tier is .Static) {
-        out.push_str("; connect-src 'self'")
-        append_csp_sources(mut out, options.connect_src, false)
-    }
-    out.push_str("; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
-    std.text.from_utf8_lossy(out.view_of())
+    web.runtime.build_csp(rt_tier, options.inline_style, options.img_src, options.connect_src)
 }
 
 /// Returns a site-wide `Content-Security-Policy` value matching `web.http.csp_for`:

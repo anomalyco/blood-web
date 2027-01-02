@@ -22,12 +22,18 @@ pub struct AssetSize {
 }
 
 /// Options for `csp_for`.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show, Default)
 pub struct CspOptions {
     /// Allow `'unsafe-inline'` in `style-src` on `Tier.Island` (default `true`).
     /// Set to `false` when islands emit no inline `style=` attributes or `<style>` elements.
     /// Ignored on `Tier.Static` and `Tier.Tap`, which never allow `'unsafe-inline'`.
     pub inline_style: bool = true
+    /// Extra source expressions appended to `img-src 'self' data:` (e.g. `"https://cdn.example.com"`).
+    /// Invalid entries (empty, whitespace, `;`, `,`, ASCII control bytes, or non-ASCII) are dropped.
+    pub img_src: Vec<str> = []
+    /// Extra source expressions appended to `connect-src 'self'` on `Tier.Tap` and `Tier.Island`.
+    /// Ignored on `Tier.Static` (which emits no `connect-src`). Invalid entries are dropped.
+    pub connect_src: Vec<str> = []
 }
 
 /// Security header options for `html_bytes_response`, `html_response`, and `page`.
@@ -50,15 +56,12 @@ pub struct HtmlOptions {
 /// `'wasm-unsafe-eval'` is included only on `Tier.Island`; pass
 /// `CspOptions { inline_style: false }` to omit `'unsafe-inline'` from `style-src`.
 pub fn csp_for(tier: Tier, options: CspOptions = CspOptions {}) -> str {
-    match tier {
-        .Static => "default-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-        .Tap => "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-        .Island => if options.inline_style {
-            "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-        } else {
-            "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-        },
+    let rt_tier: web.runtime.CspTier = match tier {
+        .Static => .Static,
+        .Tap => .Tap,
+        .Island => .Island,
     }
+    web.runtime.build_csp(rt_tier, options.inline_style, options.img_src, options.connect_src)
 }
 
 /// Returns true if an `Accept-Encoding` header value allows `enc` (e.g. `"br"` or `"gzip"`),
