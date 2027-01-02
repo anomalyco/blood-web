@@ -86,8 +86,7 @@ priv fn search(mut s: State) {
 }
 
 pub fn listen(_s: State, mut sub: web.Subs<Msg>) {
-    sub.shortcut("k", .Open, meta: true, ignore_inputs: false)
-    sub.shortcut("k", .Open, ctrl: true, ignore_inputs: false)
+    sub.shortcut("k", .Open, mod: true, ignore_inputs: false)
     sub.responses { _id, move r => .Loaded(move r) }
 }
 

@@ -326,6 +326,10 @@ pub fn Subs.has_timer<M>(sub: Subs<M>, key: str) -> bool {
     sub.timer_ms(key) is .Some(_)
 }
 
+priv const SHORTCUT_CTRL_BIT: u8 = 2u8
+priv const SHORTCUT_META_BIT: u8 = 8u8
+priv const SHORTCUT_NO_MOD_MASK: u8 = 245u8
+
 /// Subscribes to a global `window` keyboard shortcut while declared.
 /// `key` is a DOM `KeyboardEvent.key` (e.g. `"/"`, `"Escape"`, `"k"` — single characters
 /// match case-insensitively). Modifiers and behavior are configured via `ShortcutOptions`.
@@ -338,6 +342,29 @@ pub fn Subs.shortcut<M>(
     o: ShortcutOptions = ShortcutOptions {},
 ) {
     let flags = o.flags()
+    if o.mod {
+        let base = flags & SHORTCUT_NO_MOD_MASK
+        let meta_flags = base | SHORTCUT_META_BIT
+        let ctrl_flags = base | SHORTCUT_CTRL_BIT
+        let meta_id = "${key}:${meta_flags}"
+        let ctrl_id = "${key}:${ctrl_flags}"
+        if sub.core.is_route {
+            if sub.routed.is_empty() {
+                let hit = match sub.core.target {
+                    .Shortcut { id: sid } => sid == meta_id || sid == ctrl_id,
+                    _ => false,
+                }
+                if hit { sub.routed.push(move msg) }
+            }
+            return
+        }
+        sub.core.wants_net = true
+        if !sub.core.is_ssr {
+            sub.core.shortcut_decls.push(ShortcutDecl { id: meta_id, key: key.clone(), flags: meta_flags })
+            sub.core.shortcut_decls.push(ShortcutDecl { id: ctrl_id, key: key.clone(), flags: ctrl_flags })
+        }
+        return
+    }
     let id = "${key}:${flags}"
     if sub.core.is_route {
         if sub.routed.is_empty() {
