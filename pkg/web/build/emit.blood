@@ -442,7 +442,7 @@ priv fn write_site_into(
                 rules.push(HeaderRule {
                     pattern: "/*",
                     name: "Content-Security-Policy",
-                    value: csp_for_tier(site_tier),
+                    value: csp_for_tier(site_tier, s.csp),
                 })
             }
             if emit_prefetch {
