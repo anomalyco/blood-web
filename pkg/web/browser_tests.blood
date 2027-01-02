@@ -257,10 +257,24 @@ test "emit_host_subs diffs add/unchanged/remove and scopes keys cleanly" {
     assert h1.len() == 2u64
     assert h1[0u64].0 == HC_SUB_SET && h1[1u64].0 == HC_SUB_SET
 
-    // Identical second commit emits zero ops.
+    // Identical second commit emits zero ops and keeps the existing Vec (no realloc/clone).
+    st.active_host_subs.reserve(16u64)
+    let cap_before = st.active_host_subs.cap()
     let o2 = OpBuffer.new()
     emit_host_subs(mut st, s1.core.host_decls, mut o2)
     assert o2.is_empty()
+    assert st.active_host_subs.cap() == cap_before
+
+    // Reordered identical set emits zero ops and refreshes the snapshot order.
+    let s2 = subs_collect<BhMsg>(false)
+    s2.scope("child", { move m => m }) { sub =>
+        sub.media("(min-width: 640px)") { on => .Media(on) }
+    }
+    s2.media("(min-width: 640px)") { on => .Media(on) }
+    let o2b = OpBuffer.new()
+    emit_host_subs(mut st, s2.core.host_decls, mut o2b)
+    assert o2b.is_empty()
+    assert st.active_host_subs.len() == 2u64
 
     // Removing the scoped child emits one HC_SUB_DEL.
     let s3 = subs_collect<BhMsg>(false)
@@ -269,6 +283,19 @@ test "emit_host_subs diffs add/unchanged/remove and scopes keys cleanly" {
     emit_host_subs(mut st, s3.core.host_decls, mut o3)
     let h3 = collect_host_ops(o3.encode())
     assert h3.len() == 1u64 && h3[0u64].0 == HC_SUB_DEL
+    assert st.active_host_subs.len() == 1u64
+
+    // Changing a declaration's spec (same kind/key) emits DEL + SET and updates active_host_subs.
+    let changed: Vec<HostSubDecl> = [HostSubDecl {
+        kind: st.active_host_subs[0u64].kind,
+        key: st.active_host_subs[0u64].key.clone(),
+        spec: [9u8, 9u8],
+    }]
+    let o4 = OpBuffer.new()
+    emit_host_subs(mut st, changed, mut o4)
+    let h4 = collect_host_ops(o4.encode())
+    assert h4.len() == 2u64 && h4[0u64].0 == HC_SUB_DEL && h4[1u64].0 == HC_SUB_SET
+    assert st.active_host_subs[0u64].spec == [9u8, 9u8]
 }
 
 test "IN_HOST routes declarative subs and one-shot replies through App.listen" {

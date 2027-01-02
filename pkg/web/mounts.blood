@@ -122,36 +122,41 @@ priv fn begin_commit_core(
     ViewCore.new_render_with(move store, move spare, move memos, memo_ok)
 }
 
+@derive(Copy)
+priv struct CommitFlags {
+    pub adopt: bool
+    pub with_motion: bool
+    pub has_tick: bool = false
+}
+
 priv fn finish_commit_core(
     mut entry: MountEntry,
     move core: ViewCore,
     sc: SubCore,
-    adopt: bool,
-    has_tick: bool,
+    flags: CommitFlags,
     rebuild_tick: Option<fn(mut Store, Tree, mut OpBuffer) -> ()>,
-    with_motion: bool,
 ) -> Vec<u8> {
     let ViewCore { tree, store: next_store, memos: next_memos, memo_subs, aims, .. } = core
     entry.rec.memos = move next_memos
     Store.sweep(mut next_store)
     let ops = std.mem.replace(mut entry.ops, OpBuffer.new())
-    if adopt {
-        Reconciler.adopt_with_memos(mut entry.rec, move tree, move memo_subs, mut ops, with_motion)
+    if flags.adopt {
+        Reconciler.adopt_with_memos(mut entry.rec, move tree, move memo_subs, mut ops, flags.with_motion)
     } else {
-        Reconciler.commit_with_memos(mut entry.rec, move tree, move memo_subs, mut ops, with_motion)
+        Reconciler.commit_with_memos(mut entry.rec, move tree, move memo_subs, mut ops, flags.with_motion)
     }
     if std.mem.replace(mut entry.restore_status, .None) is .Some((st, note)) {
         ops.meta_restore(st, note)
     }
     let cmds = std.mem.replace(mut entry.pending_cmds, [])
-    if with_motion {
+    if flags.with_motion {
         emit_bindings(entry.rec.current, mut next_store, mut ops, true)
     }
     if rebuild_tick is .Some(rf) {
         rf(mut next_store, entry.rec.current, mut ops)
     }
     emit_all_effects(mut next_store, aims, sc, cmds, mut ops)
-    if has_tick {
+    if flags.has_tick {
         entry.has_tick = true
         entry.tick_active = true
         if !Store.any_moving(next_store) { ops.need_frame(true) }
@@ -265,12 +270,12 @@ priv fn push_open_entry(
     mut b: Mounts,
     name: str,
     state_box: u64,
-    reduced: bool,
+    motion: MotionPref,
     has_tick: bool,
     move pending_mount: Option<Env>,
 ) {
     let store = Store.new()
-    store.reduced_motion = reduced
+    store.reduced_motion = motion is .Reduced
     b.table.islands.push(MountEntry {
         id: b.arg,
         part_name: name.clone(),
@@ -348,8 +353,7 @@ priv fn run_commit_with_state<S, M, P>(
     mut entry: MountEntry,
     app: App<S, M, P>,
     state: S,
-    adopt: bool,
-    with_motion: bool,
+    flags: CommitFlags,
 ) -> Vec<u8> {
     let begin_tick: Option<fn(mut Store) -> ()> = match app.tick_hooks {
         .Some(th) => .Some(th.begin),
@@ -359,22 +363,22 @@ priv fn run_commit_with_state<S, M, P>(
         .Some(th) => .Some(th.rebuild),
         .None => .None,
     }
-    let v = view_from_core<M>(begin_commit_core(mut entry, adopt, begin_tick))
+    let v = view_from_core<M>(begin_commit_core(mut entry, flags.adopt, begin_tick))
     let draw_fn = app.draw
     draw_fn(state, mut v)
     let View { core, routed: _ } = v
     let sc = collect_subs(app, state)
-    finish_commit_core(mut entry, move core, sc, adopt, app.tick_fn is .Some(_), rebuild_tick, with_motion)
+    let ff = CommitFlags { adopt: flags.adopt, with_motion: flags.with_motion, has_tick: app.tick_fn is .Some(_) }
+    finish_commit_core(mut entry, move core, sc, ff, rebuild_tick)
 }
 
 priv fn run_commit<S: Storable, M, P>(
     mut entry: MountEntry,
     app: App<S, M, P>,
-    adopt: bool,
-    with_motion: bool,
+    flags: CommitFlags,
 ) -> Vec<u8> {
     let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return [] }
-    let out = run_commit_with_state(mut entry, app, state, adopt, with_motion)
+    let out = run_commit_with_state(mut entry, app, state, flags)
     let _ = std.hot.try_box_put<S>(entry.state_box, move state)
     out
 }
@@ -419,7 +423,7 @@ priv fn run_adopt<S: std.Storable, M: std.Storable, P>(
     app: App<S, M, P>,
     with_motion: bool,
 ) -> Vec<u8> {
-    let out = run_commit(mut entry, app, true, with_motion)
+    let out = run_commit(mut entry, app, CommitFlags { adopt: true, with_motion })
     if flush_pending_mount(mut entry, app) { patch_post_mount(mut out) }
     out
 }
@@ -434,7 +438,7 @@ priv fn run_host_commit<S: std.Storable, M: std.Storable, P>(
         entry.rec.force_clear = true
     }
     let _ = flush_pending_mount(mut entry, app)
-    run_commit(mut entry, app, false, with_motion)
+    run_commit(mut entry, app, CommitFlags { adopt: false, with_motion })
 }
 
 priv fn run_event<S: Storable, M: Storable, P>(
@@ -486,7 +490,7 @@ priv fn run_event<S: Storable, M: Storable, P>(
         return encoded
     }
     entry.dirty = true
-    let out = run_commit_with_state(mut entry, app, state, false, with_motion)
+    let out = run_commit_with_state(mut entry, app, state, CommitFlags { adopt: false, with_motion })
     let _ = std.hot.try_box_put<S>(entry.state_box, move state)
     out
 }
@@ -505,7 +509,8 @@ priv fn mount_common<S: std.Storable, M: std.Storable, P: Wire + Default + std.S
         }
         let .Some(state) = make_initial(app, move props) else { return }
         let sbox = std.hot.box_new(move state)
-        push_open_entry(mut b, app.name, sbox, reduced, app.tick_fn is .Some(_), move pending_mount)
+        let mpref: MotionPref = if reduced { .Reduced } else { .Full }
+        push_open_entry(mut b, app.name, sbox, mpref, app.tick_fn is .Some(_), move pending_mount)
         return
     }
 
@@ -657,9 +662,6 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
 }
 
 priv fn copy_last_out(data: [u8], mut out: [u8]) -> u64 {
-    let n = data.len()
-    if n <= out.len() && n > 0u64 {
-        let _ = std.slice.copy_bytes(mut out[0u64..n], data)
-    }
-    n
+    let _ = copy_seg(mut out, 0u64, data)
+    data.len()
 }

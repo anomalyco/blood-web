@@ -215,19 +215,8 @@ pub fn OpBuffer.set_text_b(mut b: OpBuffer, h: u32, text: [u8]) {
 /// Appends `val` as decimal ASCII without pulling in `std.bytes.Bytes.push_u64`
 /// or `std.text.push_u64` SWAR formatting and digit lookup tables.
 priv fn push_ascii_u64(mut out: std.bytes.Bytes, val: u64) {
-    let digits: [u8; 20] = [0u8; 20]
-    let n: u64 = 0u64
-    let v = val
-    loop {
-        digits[n] = '0' + (v % 10u64).to_u8()
-        n += 1u64
-        v = v / 10u64
-        if v == 0u64 { break }
-    }
-    while n > 0u64 {
-        n -= 1u64
-        out.push_byte(digits[n])
-    }
+    if val >= 10u64 { push_ascii_u64(mut out, val / 10u64) }
+    out.push_byte(48u8 | (val % 10u64).to_u8())
 }
 
 priv fn push_ascii_int(mut b: OpBuffer, neg: bool, val: u64) {
@@ -660,22 +649,26 @@ pub fn OpBuffer.encode(b: OpBuffer) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Copies `src` into `out[off..off + src.len()]` without linking `std.slice.copy_bytes`
+/// (LLVM lowers the loop to `memory.copy` on `wasm32`).
+priv fn copy_seg(mut out: [u8], off: u64, src: [u8]) -> u64 {
+    let n = src.len()
+    if n == 0u64 || off > out.len() || n > out.len() - off { return off }
+    for i in 0..n { out[off + i] = src[i] }
+    off + n
+}
+
 pub fn OpBuffer.write_into(b: OpBuffer, mut out: [u8]) -> u64 {
     let total = b.encoded_len()
     if out.len() < total { return total }
     std.bytes.store_u32_le_slice(mut out, 0u64, web.internal.BWOP_MAGIC)
-    std.bytes.store_u16_le_slice(mut out, 4u64, web.internal.BWOP_VERSION)
-    std.bytes.store_u16_le_slice(mut out, 6u64, b.flags)
+    std.bytes.store_u32_le_slice(mut out, 4u64, web.internal.BWOP_VERSION.to_u32() | (b.flags.to_u32() << 16u32))
     std.bytes.store_u32_le_slice(mut out, 8u64, b.epoch)
     std.bytes.store_u32_le_slice(mut out, 12u64, b.count)
     std.bytes.store_u32_le_slice(mut out, 16u64, b.body.len().to_u32())
     std.bytes.store_u32_le_slice(mut out, 20u64, b.strs.len().to_u32())
-    let o1 = web.internal.BWOP_HEADER_LEN + b.body.len()
-    let _ = std.slice.copy_bytes(mut out[web.internal.BWOP_HEADER_LEN..o1], b.body.view_of())
-    let o2 = o1 + b.strs.len()
-    let _ = std.slice.copy_bytes(mut out[o1..o2], b.strs.view_of())
-    if !b.bins.is_empty() {
-        let _ = std.slice.copy_bytes(mut out[o2..total], b.bins.view_of())
-    }
+    let o1 = copy_seg(mut out, web.internal.BWOP_HEADER_LEN, b.body.view_of())
+    let o2 = copy_seg(mut out, o1, b.strs.view_of())
+    let _ = copy_seg(mut out, o2, b.bins.view_of())
     total
 }

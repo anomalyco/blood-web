@@ -115,40 +115,39 @@ priv fn anim_compositor_codes(c: ViewCore, prop: Prop, to: f32, o: AnimateOption
 /// Demotes an existing compositor `.Opacity` `View.animate` on the currently open element
 /// back to the Wasm spring path so two `.Opacity` bindings never split ownership between
 /// WAAPI and Wasm.
+@inline(never)
 priv fn demote_opacity_anim(mut c: ViewCore) {
     if ViewCore.is_route(c) || ViewCore.is_ssr(c) || c.open_stack.is_empty() { return }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     let ei_u = c.tree.nodes[idx].extra_idx
     if ei_u == NO_NODE { return }
     let ei = ei_u.to_u64()
-    let found: Option<u64> = .None
-    for i in 0..c.tree.extras[ei].anims.len() {
-        if c.tree.extras[ei].anims[i].prop == ANIM_PROP_OPACITY {
-            found = .Some(i)
-            break
+    let ex = std.mem.replace(mut c.tree.extras[ei], NodeExtra.new())
+    let n = ex.anims.len()
+    let ai = for i in 0..n {
+        if ex.anims[i].prop == ANIM_PROP_OPACITY { break i }
+    } else { n }
+    if ai < n {
+        let removed = ex.anims[ai]
+        let _ = ex.anims.remove(ai) catch { NotFound => removed }
+        for i in 0..ex.bindings.len() {
+            if ex.bindings[i].compositor && (ex.bindings[i].prop is .Opacity) {
+                ex.bindings[i].compositor = false
+            }
+        }
+        if removed.h_len != 0u8 {
+            let ho = c.tree.nodes[idx].handler_off.to_u64()
+            let hl = c.tree.nodes[idx].handler_len.to_u64()
+            let start = removed.h_start.to_u64()
+            let raw_end = start + removed.h_len.to_u64()
+            let end = if raw_end < hl { raw_end } else { hl }
+            let mask: u8 = 255u8 ^ MOTION_HANDLER
+            for i in start..end {
+                c.tree.handlers[ho + i].flags = c.tree.handlers[ho + i].flags & mask
+            }
         }
     }
-    let .Some(ai) = found else { return }
-    let removed = c.tree.extras[ei].anims[ai]
-    let _ = c.tree.extras[ei].anims.remove(ai) catch { NotFound => return }
-    for i in 0..c.tree.extras[ei].bindings.len() {
-        if c.tree.extras[ei].bindings[i].compositor && (c.tree.extras[ei].bindings[i].prop is .Opacity) {
-            c.tree.extras[ei].bindings[i].compositor = false
-        }
-    }
-    if removed.h_len != 0u8 {
-        let ho = c.tree.nodes[idx].handler_off.to_u64()
-        let hl = c.tree.nodes[idx].handler_len.to_u64()
-        let start = removed.h_start.to_u64()
-        let raw_end = start + removed.h_len.to_u64()
-        let end = if raw_end < hl { raw_end } else { hl }
-        let mask: u8 = 255u8 ^ MOTION_HANDLER
-        let i = start
-        while i < end {
-            c.tree.handlers[ho + i].flags = c.tree.handlers[ho + i].flags & mask
-            i += 1u64
-        }
-    }
+    c.tree.extras[ei] = move ex
 }
 
 priv fn open_handler_len(c: ViewCore) -> u16 {
@@ -183,6 +182,7 @@ priv fn anim_specs_eq(a: [AnimSpec], b: [AnimSpec]) -> bool {
 
 priv fn push_anim_spec(mut c: ViewCore, sid: u64, pc: u8, uc: u8, to: f32, o: AnimateOptions, h_start: u16, h_len: u8) {
     if c.open_stack.is_empty() { return }
+    if pc == ANIM_PROP_OPACITY { c.has_opacity_anim = true }
     let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
     let ei = Tree.ensure_extra(mut c.tree, idx)
     let (flags, from_val): (u8, f32) = match o.from {

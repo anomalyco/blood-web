@@ -63,22 +63,34 @@ priv fn eval_num_for_prop(store: Store, n: Num, fade: FadePolicy) -> Option<f32>
     .Some(acc)
 }
 
-/// Emits `OP_SET_STYLE` with `prefix + f32 + suffix` (pure ASCII) directly into `ops.strs`
-/// with zero temporary `Bytes` allocation and no UTF-8 re-validation.
-priv fn set_style_f32(mut ops: OpBuffer, dom_id: u32, prop: str, prefix: str, val: f32, three: bool, suffix: str) {
+priv fn begin_ascii_style(mut ops: OpBuffer, dom_id: u32, prop: str) -> (u32, u64) {
     ops.body.push_byte(web.internal.OP_SET_STYLE)
     ops.body.push_u32_le(dom_id)
     ops.push_str(prop)
-    let off = ops.utf16_len
-    let start = ops.strs.len()
+    (ops.utf16_len, ops.strs.len())
+}
+
+priv fn finish_ascii_style(mut ops: OpBuffer, off: u32, start: u64) {
+    let len = (ops.strs.len() - start).to_u32()
+    if len == 0u32 {
+        ops.body.push_byte(0u8)
+        ops.body.push_byte(0u8)
+    } else {
+        ops.utf16_len = off + len
+        ops.push_var(off)
+        ops.push_var(len)
+    }
+    ops.count += 1u32
+}
+
+/// Emits `OP_SET_STYLE` with `prefix + f32 + suffix` (pure ASCII) directly into `ops.strs`
+/// with zero temporary `Bytes` allocation and no UTF-8 re-validation.
+priv fn set_style_f32(mut ops: OpBuffer, dom_id: u32, prop: str, prefix: str, val: f32, three: bool, suffix: str) {
+    let (off, start) = begin_ascii_style(mut ops, dom_id, prop)
     if !prefix.is_empty() { ops.strs.push_str(prefix) }
     if three { push_f32_3(mut ops.strs, val) } else { push_f32_2(mut ops.strs, val) }
     if !suffix.is_empty() { ops.strs.push_str(suffix) }
-    let len = (ops.strs.len() - start).to_u32()
-    ops.utf16_len = off + len
-    ops.push_var(off)
-    ops.push_var(len)
-    ops.count += 1u32
+    finish_ascii_style(mut ops, off, start)
 }
 
 /// Emits one non-transform `Prop` binding directly into `ops` (shared by springs and `Cell`s).
@@ -200,15 +212,23 @@ priv fn clear_dropped_tf_styles(dom_id: u32, old_b: [BindSpec], new_b: [BindSpec
 /// animates `translate` (additive) and `scale`/`rotate` (replace) in canonical order.
 @inline(never)
 priv fn emit_comp_transforms(dom_id: u32, bindings: [BindSpec], store: Store, force_all: bool, mut ops: OpBuffer) {
-    let has_tr = false
     let tr_dirty = force_all
+    let any_init = false
+    let xv: f32 = 0.0
+    let xu: Unit = .Px
+    let yv: f32 = 0.0
+    let yu: Unit = .Px
     for j in 0..bindings.len() {
         let b = bindings[j]
         if !b.compositor { continue }
         match b.prop {
-            .X(_) | .Y(_) => {
-                has_tr = true
+            .X(u) => {
                 if !tr_dirty && Store.num_is_dirty(store, b.num) { tr_dirty = true }
+                if eval_num_for_prop(store, b.num, .Deny) is .Some(v) { xv = v; xu = u; any_init = true }
+            },
+            .Y(u) => {
+                if !tr_dirty && Store.num_is_dirty(store, b.num) { tr_dirty = true }
+                if eval_num_for_prop(store, b.num, .Deny) is .Some(v) { yv = v; yu = u; any_init = true }
             },
             .Scale => {
                 let .Some(val) = eval_num_if_dirty(store, b.num, .Deny, force_all) else { continue }
@@ -231,48 +251,23 @@ priv fn emit_comp_transforms(dom_id: u32, bindings: [BindSpec], store: Store, fo
             _ => (),
         }
     }
-    if !has_tr || !tr_dirty { return }
-    let any_init = false
-    let xv: f32 = 0.0
-    let xu: Unit = .Px
-    let yv: f32 = 0.0
-    let yu: Unit = .Px
-    for j in 0..bindings.len() {
-        let b = bindings[j]
-        if !b.compositor { continue }
-        match b.prop {
-            .X(u) => if eval_num_for_prop(store, b.num, .Deny) is .Some(v) { xv = v; xu = u; any_init = true },
-            .Y(u) => if eval_num_for_prop(store, b.num, .Deny) is .Some(v) { yv = v; yu = u; any_init = true },
-            _ => (),
-        }
-    }
-    if !any_init { return }
-    let ax = if xv < 0.0 { 0.0 - xv } else { xv }
-    let ay = if yv < 0.0 { 0.0 - yv } else { yv }
-    if ax <= 0.02 && ay <= 0.02 {
+    if !tr_dirty || !any_init { return }
+    let x0 = (if xv < 0.0 { 0.0 - xv } else { xv }) <= 0.02
+    let y0 = (if yv < 0.0 { 0.0 - yv } else { yv }) <= 0.02
+    if x0 && y0 {
         ops.set_style(dom_id, "translate", "")
-    } else if ay <= 0.02 {
+    } else if y0 {
         set_style_f32(mut ops, dom_id, "translate", "", xv, false, xu.suffix())
+    } else if x0 {
+        set_style_f32(mut ops, dom_id, "translate", "0px ", yv, false, yu.suffix())
     } else {
-        ops.body.push_byte(web.internal.OP_SET_STYLE)
-        ops.body.push_u32_le(dom_id)
-        ops.push_str("translate")
-        let off = ops.utf16_len
-        let start = ops.strs.len()
-        if ax <= 0.02 {
-            ops.strs.push_str("0px ")
-        } else {
-            push_f32_2(mut ops.strs, xv)
-            ops.strs.push_str(xu.suffix())
-            ops.strs.push_byte(' ')
-        }
+        let (off, start) = begin_ascii_style(mut ops, dom_id, "translate")
+        push_f32_2(mut ops.strs, xv)
+        ops.strs.push_str(xu.suffix())
+        ops.strs.push_byte(' ')
         push_f32_2(mut ops.strs, yv)
         ops.strs.push_str(yu.suffix())
-        let len = (ops.strs.len() - start).to_u32()
-        ops.utf16_len = off + len
-        ops.push_var(off)
-        ops.push_var(len)
-        ops.count += 1u32
+        finish_ascii_style(mut ops, off, start)
     }
 }
 
@@ -310,27 +305,14 @@ priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_al
         if b.compositor || !is_transform_prop(b.prop) { continue }
         let .Some(val) = eval_num_for_prop(store, b.num, .Deny) else { continue }
         if !started_tf {
-            ops.body.push_byte(web.internal.OP_SET_STYLE)
-            ops.body.push_u32_le(n.dom_id)
-            ops.push_str("transform")
-            off = ops.utf16_len
-            start = ops.strs.len()
+            let (o, s) = begin_ascii_style(mut ops, n.dom_id, "transform")
+            off = o
+            start = s
             started_tf = true
         }
         push_transform_term(mut ops.strs, b.prop, val, mut has_tf)
     }
-    if started_tf {
-        let len = (ops.strs.len() - start).to_u32()
-        if len == 0u32 {
-            ops.body.push_byte(0u8)
-            ops.body.push_byte(0u8)
-        } else {
-            ops.utf16_len = off + len
-            ops.push_var(off)
-            ops.push_var(len)
-        }
-        ops.count += 1u32
-    }
+    if started_tf { finish_ascii_style(mut ops, off, start) }
 }
 
 /// Emits bound spring CSS styles only for dirty springs (and, when `include_new_nodes` is true,

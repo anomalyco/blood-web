@@ -342,3 +342,16 @@ test "MemoStore.put preserves handler_owner on identical handlers and reindexes 
     let View { core: cr2, routed: _ } = vr2
     rec.memos = cr2.memos
 }
+
+test "compute_lis handles empty, sentinels, ordered fast path, duplicates, and out-of-order" {
+    let s = 99u64
+    let empty: [u64; 0] = []
+    assert web.internal.compute_lis(empty, s).is_empty()
+    assert web.internal.compute_lis([s, s, 100u64], s) == [false, false, false]
+    assert web.internal.compute_lis([s, 0u64, s, 2u64, 5u64, s], s) == [false, true, false, true, true, false]
+    assert web.internal.compute_lis([3u64], s) == [true]
+    let dup = web.internal.compute_lis([1u64, 1u64], s)
+    assert (if dup[0u64] { 1u64 } else { 0u64 }) + (if dup[1u64] { 1u64 } else { 0u64 }) == 1u64
+    assert web.internal.compute_lis([0u64, 5u64, s, 2u64, 3u64, 4u64], s) == [true, false, false, true, true, true]
+    assert web.internal.compute_lis([4u64, 0u64, 1u64, 2u64], s) == [false, true, true, true]
+}

@@ -373,7 +373,7 @@ pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveO
 }
 
 pub fn View.bind<M>(mut v: View<M>, move prop: Prop, n: Num) {
-    if prop is .Opacity { demote_opacity_anim(mut v.core) }
+    if (prop is .Opacity) && v.core.has_opacity_anim { demote_opacity_anim(mut v.core) }
     ViewCore.add_binding(mut v.core, move prop, n)
 }
 
