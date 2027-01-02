@@ -153,6 +153,8 @@ pub struct Site {
     /// Opt-in so sites loading external CDN fonts, images, or analytics do not silently break when
     /// upgrading. Placed before `Site.header` rules so callers can override it.
     pub emit_csp: bool
+    /// Options passed to `csp_for_tier` when `emit_csp` is `true` (ignored otherwise).
+    pub csp: CspOptions
     pub emit_manifest: bool
     /// Optional explicit output path for `build-manifest.json` when `emit_manifest` is true.
     /// Empty (default) writes `<out_dir>/build-manifest.json`.
@@ -205,6 +207,7 @@ pub fn Site.new(out_dir: str) -> Site {
         emit_robots: true,
         emit_cf_headers: true,
         emit_csp: false,
+        csp: CspOptions {},
         emit_manifest: true,
         manifest_path: "",
         prefetch: false,

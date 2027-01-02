@@ -685,3 +685,76 @@ test "Site.emit_csp is opt-in, tier-matched, overridable, and surfaces PaintHold
         assert !std.sys.Fs.exists("dist-csp-sub/_headers")?
     }
 }
+
+test "CspOptions customizes csp_for_tier and Site.csp while rejecting invalid sources" {
+    let def = CspOptions {}
+    assert def.inline_style
+    assert def.img_src.is_empty()
+    assert def.connect_src.is_empty()
+    assert CspOptions.default() == def
+
+    let exp_static = "default-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    let exp_tap = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    let exp_island = "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    let exp_island_strict = "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    assert csp_for_tier(.Static) == exp_static
+    assert csp_for_tier(.Tap) == exp_tap
+    assert csp_for_tier(.Island) == exp_island
+    assert csp_for_tier(.Static, CspOptions { inline_style: true }) == exp_static
+    assert csp_for_tier(.Tap, CspOptions { inline_style: true }) == exp_tap
+    assert csp_for_tier(.Island, CspOptions { inline_style: false }) == exp_island_strict
+
+    let opts = CspOptions {
+        inline_style: false,
+        img_src: ["https://img.example.com", "'self'", "data:", "https://img.example.com", "https://cdn.example.com"],
+        connect_src: ["https://api.example.com", "'self'", "https://api.example.com", "wss://ws.example.com"],
+    }
+    let s_csp = csp_for_tier(.Static, opts)
+    assert s_csp.contains("img-src 'self' data: https://img.example.com https://cdn.example.com;")
+    assert !s_csp.contains("connect-src")
+    let t_csp = csp_for_tier(.Tap, opts)
+    assert t_csp.contains("img-src 'self' data: https://img.example.com https://cdn.example.com;")
+    assert t_csp.contains("connect-src 'self' https://api.example.com wss://ws.example.com;")
+    let i_csp = csp_for_tier(.Island, opts)
+    assert i_csp.contains("style-src 'self'; script-src 'self' 'wasm-unsafe-eval';")
+    assert i_csp.contains("img-src 'self' data: https://img.example.com https://cdn.example.com;")
+    assert i_csp.contains("connect-src 'self' https://api.example.com wss://ws.example.com;")
+
+    let bad: Vec<str> = [
+        "",
+        "https://a.test https://b.test",
+        " https://a.test",
+        "https://a.test\t",
+        "https://a.test; script-src *",
+        "https://a.test,https://b.test",
+        "https://a.test\r\nX-Injected: 1",
+        "https://a.test\r",
+        "https://a.test\n",
+        "https://a.test\0",
+        "https://a.test\x7f",
+        "https://é.test",
+    ]
+    let bad_opts = CspOptions { img_src: bad.clone(), connect_src: bad }
+    assert csp_for_tier(.Static, bad_opts) == exp_static
+    assert csp_for_tier(.Tap, bad_opts) == exp_tap
+    assert csp_for_tier(.Island, bad_opts) == exp_island
+
+    provide { std.sys.MemFs } {
+        let on = Site.new("dist-csp-opts-on")
+        on.emit_csp = true
+        on.csp = CspOptions { inline_style: false, img_src: ["https://img.example.com"] }
+        on.add_page("/", web.Head { title: "App" }) { v =>
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let _ = on.build()?
+        let hon = std.sys.Fs.read_text("dist-csp-opts-on/_headers")?
+        let expected = "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data: https://img.example.com; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        assert hon.contains("  Content-Security-Policy: ${expected}\n")
+
+        let off = Site.new("dist-csp-opts-off")
+        off.csp = CspOptions { inline_style: false, img_src: ["https://img.example.com"] }
+        off.add_page("/", web.Head { title: "Off" }) { _v => () }
+        let _ = off.build()?
+        assert !std.sys.Fs.read_text("dist-csp-opts-off/_headers")?.contains("Content-Security-Policy")
+    }
+}
