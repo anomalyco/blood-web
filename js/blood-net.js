@@ -1,10 +1,12 @@
 // blood-net.js — fetch, SSE (EventSource), timers, and client-side routing for blood-web v4.
 const te = new TextEncoder();
+const CACHE_MODES = ["no-store", "default", "reload", "no-cache", "force-cache", "only-if-cached"];
 
 export function createNet(host, emitTrace) {
   const MAX_RESP_HEADERS = 64;
   const MAX_RESP_HEADER_BYTES = 16384;
   const fetches = new Map(); // reqId (BigInt) -> { ac, timer, timedOut }
+  const pendingCache = new Map(); // reqId (BigInt) -> cache mode u8 (set before runFetch)
   const streams = new Map(); // key -> { es, timer, closed }
   const timers = new Map();  // key -> timeoutId
   let routeOn = false;
@@ -157,6 +159,11 @@ export function createNet(host, emitTrace) {
     if (entry.timer !== null) { clearTimeout(entry.timer); entry.timer = null; }
   }
 
+  function setFetchCache(reqId, mode) {
+    const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
+    pendingCache.set(id, mode);
+  }
+
   function setFetchTimeout(reqId, ms) {
     const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
     const entry = fetches.get(id);
@@ -203,7 +210,11 @@ export function createNet(host, emitTrace) {
     if (Array.isArray(extraHeaders)) {
       for (const [k, v] of extraHeaders) headers[k] = v;
     }
-    const init = { method, headers, signal: entry.ac.signal, cache: "no-store" };
+    const cacheMode = pendingCache.get(id);
+    pendingCache.delete(id);
+    const cache = CACHE_MODES[cacheMode] || "no-store";
+    const init = { method, headers, signal: entry.ac.signal, cache };
+    if (cache === "only-if-cached") init.mode = "same-origin";
     if (bodyBytes && bodyBytes.byteLength > 0 && method !== "GET" && method !== "HEAD") {
       init.body = bodyBytes;
     }
@@ -241,6 +252,7 @@ export function createNet(host, emitTrace) {
 
   function abortFetch(reqId) {
     const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
+    pendingCache.delete(id);
     const entry = fetches.get(id);
     if (entry) {
       fetches.delete(id);
@@ -346,8 +358,9 @@ export function createNet(host, emitTrace) {
   function stopAll() {
     for (const entry of fetches.values()) { clearFetchEntry(entry); entry.ac.abort(); }
     fetches.clear();
+    pendingCache.clear();
     stopSubs();
   }
 
-  return { runFetch, setFetchTimeout, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setVisibleSub, setOnlineSub, setShortcuts, stopSubs, stopAll, te };
+  return { runFetch, setFetchCache, setFetchTimeout, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setVisibleSub, setOnlineSub, setShortcuts, stopSubs, stopAll, te };
 }

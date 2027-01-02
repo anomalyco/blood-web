@@ -36,7 +36,7 @@ const EV_NAMES = BW_EXT ? {
   6: "pointerover", 7: "pointerout", 8: "lostpointercapture",
   10: "keydown", 11: "keyup", 12: "input", 13: "change",
   14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick",
-  38: "close", 39: "toggle", 40: "scroll", 41: "contextmenu",
+  38: "close", 39: "toggle", 40: "scroll", 41: "contextmenu", 42: "load", 43: "error",
 } : {
   1: "click", 2: "pointerdown", 3: "pointermove", 4: "pointerup", 5: "pointercancel",
   6: "pointerover", 7: "pointerout",
@@ -516,7 +516,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     if (attached.has(evCode)) return;
     const name = EV_NAMES[evCode];
     if (!name) return;
-    const cap = BW_EXT && (evCode === 38 || evCode === 39 || evCode === 40);
+    const cap = BW_EXT && (evCode === 38 || evCode === 39 || evCode === 40 || evCode === 42 || evCode === 43);
     const fn = (e) => {
       if (evCode === 12 && isRepeatedCommit(e)) return;
       if (BW_EXT && cap) {
@@ -1307,6 +1307,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           break;
         }
         default:
+          // Kept under default so BW_EXT=false drops it completely without a dead `case 49:break;`.
+          if (BW_EXT && op === 49) { // CMD_FETCH_CACHE (emitted before CMD_FETCH)
+            const reqId = r.u64(), mode = r.u8();
+            pushCmd(() => withNet(curGen, (n) => n.setFetchCache(reqId, mode)));
+            break;
+          }
           throw new Error(`unknown BWOP opcode ${op}`);
       }
     }

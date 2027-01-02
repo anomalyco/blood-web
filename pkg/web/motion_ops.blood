@@ -292,6 +292,9 @@ priv fn emit_effects(
     for i in 0..cmds.len() {
         let c = cmds[i]
         if c.kind == 1u8 {
+            if c.cache != .NoStore {
+                ops.cmd_fetch_cache(c.id, c.cache.code())
+            }
             ops.cmd_fetch(c.id, c.method, c.url, c.content_type, c.body, c.headers)
         } else if c.kind == 2u8 {
             ops.cmd_abort(c.id)

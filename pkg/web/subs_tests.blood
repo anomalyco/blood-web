@@ -527,3 +527,75 @@ test "ShortcutOptions.mod expands to meta XOR ctrl and skips SSR" {
     app.shortcut("k", meta: true, ctrl: true, ignore_inputs: false)
     assert app.state().hits == 3u32
 }
+
+@derive(Default, Eq, Show, Wire)
+priv struct CacheState {}
+priv enum CacheMsg { Go }
+priv fn cache_on(mut _s: CacheState, move m: CacheMsg, mut c: Cmds<CacheMsg>) {
+    match m {
+        .Go => {
+            let _ = c.fetch(Request.get("/default"))
+            let _ = c.fetch(Request.get("/cached").with_cache(.OnlyIfCached))
+        },
+    }
+}
+priv fn cache_draw(_s: CacheState, mut v: View<CacheMsg>) { v.div { _v => () } }
+
+test "Request.cache, OP_CMD_FETCH_CACHE ordering, Query identity/refresh, and TestApp.fetches" {
+    let def_mode: CacheMode = Default.default()
+    assert def_mode == .NoStore
+    assert CacheMode.NoStore.code() == 0u8 && CacheMode.NoStore.as_str() == "no-store"
+    assert CacheMode.Default.code() == 1u8 && CacheMode.Default.as_str() == "default"
+    assert CacheMode.Reload.code() == 2u8 && CacheMode.Reload.as_str() == "reload"
+    assert CacheMode.NoCache.code() == 3u8 && CacheMode.NoCache.as_str() == "no-cache"
+    assert CacheMode.ForceCache.code() == 4u8 && CacheMode.ForceCache.as_str() == "force-cache"
+    assert CacheMode.OnlyIfCached.code() == 5u8 && CacheMode.OnlyIfCached.as_str() == "only-if-cached"
+
+    let r0 = Request.get("/a")
+    assert r0.cache == .NoStore
+    let r1 = Request.get("/a").with_cache(.ForceCache)
+    assert r1.cache == .ForceCache
+    assert "${r1}".contains("cache: ") && "${r1}".contains("ForceCache")
+
+    // Default .NoStore does NOT emit OP_CMD_FETCH_CACHE.
+    let no_aims: [AimReq; 0] = []
+    let no_sse: [SseDecl; 0] = []
+    let no_tm: [TimerDecl; 0] = []
+    let no_sc: [ShortcutDecl; 0] = []
+    let c0 = Cmds.new<()>()
+    let _ = c0.fetch(r0)
+    let st0 = Store.new()
+    let ops0 = OpBuffer.new()
+    emit_effects(mut st0, no_aims, no_sse, no_tm, no_sc, false, c0.host, mut ops0)
+    let p0 = ops0.encode()
+    assert p0[24u64] == web.internal.OP_CMD_FETCH
+
+    // Non-default cache emits OP_CMD_FETCH_CACHE(req_id, mode) immediately before OP_CMD_FETCH.
+    let c1 = Cmds.new<()>()
+    let id1 = c1.fetch(r1)
+    let st1 = Store.new()
+    let ops1 = OpBuffer.new()
+    emit_effects(mut st1, no_aims, no_sse, no_tm, no_sc, false, c1.host, mut ops1)
+    let p1 = ops1.encode()
+    let wr = WireIn.new(p1[24u64..35u64])
+    assert wr.u8()? == web.internal.OP_CMD_FETCH_CACHE
+    assert wr.u64()? == id1.raw()
+    assert wr.u8()? == 4u8
+    assert wr.u8()? == web.internal.OP_CMD_FETCH
+
+    // Query identity ignores cache, while refresh forwards the updated cache mode.
+    let qc = Cmds.new<()>()
+    let q: Query<u64, NetError> = Query.seeded<u64, NetError>(7u64, Request.get("/q").with_cache(.Default))
+    q.load(Request.get("/q").with_cache(.Reload), mut qc)
+    assert qc.host.is_empty() && !q.is_waiting()
+    q.refresh(mut qc)
+    assert qc.host.len() == 1u64 && qc.host[0u64].cache == .Reload
+
+    // TestApp.fetches preserves Request.cache.
+    let ta = TestApp.new(App.new("cache", cache_draw, cache_on), ())?
+    ta.send(.Go)
+    let fs = ta.fetches()
+    assert fs.len() == 2u64
+    assert fs[0u64].1.cache == .NoStore
+    assert fs[1u64].1.cache == .OnlyIfCached
+}
