@@ -253,8 +253,8 @@ pub fn Doc.checkout_at(d: Doc, frontier: [u32]) -> Result<str, Error> {
         let rope: TextRope = checkout_at_frontier(d.oplog, frontier)?
         return .Ok(rope.to_string())
     }
-    let tmp: Doc = d.fork()
-    let rope: TextRope = checkout_at_frontier(tmp.oplog, frontier)?
+    let ol: OpLog = clone_flushed_oplog(d)
+    let rope: TextRope = checkout_at_frontier(ol, frontier)?
     .Ok(rope.to_string())
 }
 
@@ -266,8 +266,9 @@ pub fn Doc.encode_since(d: Doc, frontier: [u32]) -> Result<Vec<u8>, Error> {
     if frontier.len() == 0 {
         return .Ok(d.encode())
     }
-    let tmp: Doc = d.fork()
-    encode_delta_since(tmp.oplog, frontier, tmp.frontier.view_of())
+    let ol: OpLog = clone_flushed_oplog(d)
+    let tip: [u32; 1] = [ol.cg.next_lv - 1]
+    encode_delta_since(ol, frontier, tip)
 }
 
 /// Encodes the entire document history as a compact `BCRD` v1 binary snapshot.
@@ -319,8 +320,9 @@ pub fn Doc.id_spans(d: Doc) -> Result<Vec<IdSpan>, Error> {
     if d.pend_extra_len == 0 {
         return build_id_spans(d.oplog, d.frontier.view_of())
     }
-    let tmp: Doc = d.fork()
-    build_id_spans(tmp.oplog, tmp.frontier.view_of())
+    let ol: OpLog = clone_flushed_oplog(d)
+    let tip: [u32; 1] = [ol.cg.next_lv - 1]
+    build_id_spans(ol, tip)
 }
 
 /// Resolves a portable `RawFrontier` into a sorted, minimized local-version frontier.
@@ -328,9 +330,8 @@ pub fn Doc.id_spans(d: Doc) -> Result<Vec<IdSpan>, Error> {
 pub fn Doc.resolve_raw_frontier(d: Doc, remote: RawFrontier) -> Vec<u32> {
     let raw: Vec<u32> = Vec.with_capacity<u32>(remote.entries.len())
     for i: u64 in 0..remote.entries.len() {
-        let e: NamedVersion = remote.entries[i].clone()
-        if d.find_agent(e.agent) is .Some(aid) {
-            if d.raw_to_lv(aid, e.seq) is .Some(lv) {
+        if d.find_agent(remote.entries[i].agent) is .Some(aid) {
+            if d.raw_to_lv(aid, remote.entries[i].seq) is .Some(lv) {
                 raw.push(lv)
             }
         }
@@ -346,8 +347,8 @@ pub fn Doc.resolve_raw_frontier(d: Doc, remote: RawFrontier) -> Vec<u32> {
     if d.pend_extra_len == 0 {
         minimize_frontier(d.oplog.cg, mut norm)
     } else {
-        let tmp: Doc = d.fork()
-        minimize_frontier(tmp.oplog.cg, mut norm)
+        let cg: CausalGraph = clone_flushed_cg(d)
+        minimize_frontier(cg, mut norm)
     }
     norm
 }

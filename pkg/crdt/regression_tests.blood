@@ -449,3 +449,36 @@ test "p2_fork_preserves_empty_doc_agents_and_unflushed_tail" {
     assert(live.to_string() == "ab" && live.agent_count() == 1)
     assert(f_live.to_string() == "abcd" && f_live.agent_count() == 2)
 }
+
+test "diff_bounded single-LV fast path respects base boundary" {
+    let d: Doc = Doc.new()
+    let alice: u32 = d.get_or_create_agent("alice")
+    assert(d.insert(alice, 0, "0123456789ab") is .Ok(()))
+    d.flush()
+    let ol: OpLog = d.oplog()
+    let only_a: Vec<Span> = Vec.new<Span>()
+    let only_b: Vec<Span> = Vec.new<Span>()
+    let heap: Vec<u64> = Vec.new<u64>()
+
+    // Below base: a=[2], b=[10], base=Some(5) must return false (and symmetric a=[10], b=[2]).
+    assert(!ol.cg.diff_bounded([2], [10], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(only_a.is_empty() && only_b.is_empty())
+    assert(!ol.cg.diff_bounded([10], [2], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(!ol.cg.diff_bounded([4], [10], .Some(5), mut only_a, mut only_b, mut heap))
+
+    // At base: a=[5], b=[10], base=Some(5) succeeds with only_b=[6..11); symmetric for a=[10], b=[5].
+    assert(ol.cg.diff_bounded([5], [10], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(only_a.is_empty() && only_b.len() == 1 && only_b[0] == Span { start: 6, len: 5 })
+    assert(ol.cg.diff_bounded([10], [5], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(only_b.is_empty() && only_a.len() == 1 && only_a[0] == Span { start: 6, len: 5 })
+
+    // Above base: a=[6], b=[10], base=Some(5) succeeds with only_b=[7..11); symmetric for a=[10], b=[6].
+    assert(ol.cg.diff_bounded([6], [10], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(only_a.is_empty() && only_b.len() == 1 && only_b[0] == Span { start: 7, len: 4 })
+    assert(ol.cg.diff_bounded([10], [6], .Some(5), mut only_a, mut only_b, mut heap))
+    assert(only_b.is_empty() && only_a.len() == 1 && only_a[0] == Span { start: 7, len: 4 })
+
+    // Unbounded (base=None) still returns 3..11.
+    assert(ol.cg.diff_bounded([2], [10], .None, mut only_a, mut only_b, mut heap))
+    assert(only_a.is_empty() && only_b.len() == 1 && only_b[0] == Span { start: 3, len: 8 })
+}
