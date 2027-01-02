@@ -572,6 +572,7 @@ priv struct LeState {
     pub log: Vec<str> = []
 }
 
+@derive(Copy)
 priv enum LeMsg { Loaded, Failed, OnLoaded, OnFailed }
 
 priv fn le_on(mut s: LeState, move m: LeMsg, mut _c: Cmds<LeMsg>) {

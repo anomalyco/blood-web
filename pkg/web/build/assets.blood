@@ -283,19 +283,25 @@ priv fn emit_one_boot(
     .Some(EmittedBoot { url, size, lazy_size: boot_lazy })
 }
 
+/// Optional non-WASM runtime bundles requested across a site's pages.
+@derive(Copy)
+priv struct RuntimeNeeds {
+    pub theme: bool
+    pub tap: bool
+}
+
 /// Emits the pre-paint `blood-theme` bootstrap, Tier 1 (`blood-tap`), and every distinct Tier 2
 /// boot bundle referenced by `page_boot_files`, deduplicating boot bundles and shared lazy chunks.
 priv fn emit_runtimes(
     mut s: Site,
-    needs_theme: bool,
-    needs_tap: bool,
+    req: RuntimeNeeds,
     page_boot_files: [str],
     mut warnings: Vec<str>,
 ) -> EmittedRuntimes needs { std.sys.Fs } fails { std.sys.IoError } {
     let theme_emitted = false
     let theme_url = ""
     let theme_size = ByteSize {}
-    if needs_theme && !s.theme_file.is_empty() {
+    if req.theme && !s.theme_file.is_empty() {
         let theme_src = resolve_tap_file(s.theme_file)?
         if read_runtime_bytes(theme_src, s.theme_file, asset_leaf_name(s.theme_file), mut warnings)? is .Some((thb, _)) {
             theme_size = ByteSize.of(thb)
@@ -310,7 +316,7 @@ priv fn emit_runtimes(
     let tap_emitted = false
     let tap_url = ""
     let tap_size = ByteSize {}
-    if needs_tap && !s.tap_file.is_empty() {
+    if req.tap && !s.tap_file.is_empty() {
         let tap_src = resolve_tap_file(s.tap_file)?
         if read_runtime_bytes(tap_src, s.tap_file, asset_leaf_name(s.tap_file), mut warnings)? is .Some((tb, _)) {
             tap_size = ByteSize.of(tb)

@@ -322,7 +322,7 @@ priv fn write_site_into(
         }
     }
 
-    let rt = emit_runtimes(mut s, needs_theme, needs_tap, page_boot_files, mut warnings)?
+    let rt = emit_runtimes(mut s, RuntimeNeeds { theme: needs_theme, tap: needs_tap }, page_boot_files, mut warnings)?
 
     // 3. Write content-hashed assets (including hashed runtime and lazy chunks).
     for i in 0..s.assets.len() {
@@ -480,8 +480,7 @@ priv fn write_site_into(
     let external_manifest = ""
     if s.emit_manifest {
         let man = render_manifest(
-            s, reports, runtime_url, rt.theme_url, rt.tap_url, rt.primary_boot_url,
-            runtime_js_total, rt.lazy_total, user_js_total, wasm_total,
+            s, reports, runtime_url, rt, runtime_js_total, user_js_total, wasm_total,
         )
         if s.manifest_path.is_empty() {
             write_file(std.path.join_in(flavor, write_dir, "build-manifest.json"), man)?
