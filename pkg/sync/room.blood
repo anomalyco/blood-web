@@ -247,6 +247,111 @@ pub fn Room.pending_len<S, Op, Event>(r: Room<S, Op, Event>) -> u64 {
     r.overlay.len()
 }
 
+/// Borrows the ordered slice of pending operations in the optimistic overlay without cloning.
+@inline
+pub fn Room.pending_view<S, Op, Event>(r: Room<S, Op, Event>) -> [Pending<Op>] from { r } {
+    r.overlay.pending_view()
+}
+
+/// Borrows the in-flight `Push` operation batch without cloning (`.None` when none is in flight).
+@inline
+pub fn Room.in_flight_push_ops<S, Op, Event>(r: Room<S, Op, Event>) -> Option<[PushOp<Op>]> from { r } {
+    if r.in_flight_push is .Some(f) { .Some(f.ops.view_of()) } else { .None }
+}
+
+/// Returns `true` when the underlying [[Overlay]] recommends refreshing authoritative `base`.
+@inline
+pub fn Room.needs_refresh<S, Op, Event>(r: Room<S, Op, Event>) -> bool {
+    r.overlay.needs_refresh()
+}
+
+/// Allocation-free scalar metadata portion of [[RoomSnapshot]] for zero-clone serialization
+/// alongside [[Room.base]], [[Room.pending_view]], and [[Room.in_flight_push_ops]].
+@derive(Eq, std.Show)
+pub struct RoomSnapshotMeta {
+    pub client_id: ClientId,
+    pub entity_counter: u64,
+    pub config: RoomConfig,
+    pub next_op_id: u64,
+    pub needs_refresh: bool,
+    pub gen: u64,
+    pub base_seq: u64,
+    pub pulled_through: u64,
+    pub pushed_through: u64,
+    pub wanted_seq: u64,
+    pub pull_dirty: bool,
+    pub need_snapshot: bool,
+    pub next_attempt: u64,
+    pub in_flight_push_id: Option<AttemptId>,
+    pub in_flight_pull: Option<AttemptId>,
+    /// `0` = closed, `1` = opening, `2` = open.
+    pub live_kind: u8,
+    pub live_attempt: u64,
+    pub push_failures: u32,
+    pub pull_failures: u32,
+    pub live_failures: u32,
+    pub push_backoff: bool,
+    pub pull_backoff: bool,
+    pub last_error: Option<Error>,
+    /// `0` = none, `1` = auth (uses `pause_error`), `2` = schema (uses `pause_schema`).
+    pub pause_kind: u8,
+    pub pause_error: Option<Error>,
+    pub pause_schema: u32,
+    pub awaiting_reconcile: bool,
+    pub restored_max_op_id: u64,
+    pub fresh_client_id: ClientId,
+    pub push_acked_during_pull: bool,
+    pub pushed_gen: u64,
+}
+
+/// Captures the scalar metadata of [[RoomSnapshot]] without cloning `base`, `pending`, or
+/// in-flight push operations.
+pub fn Room.snapshot_meta<S, Op, Event>(r: Room<S, Op, Event>) -> RoomSnapshotMeta {
+    let (live_kind, live_attempt): (u8, u64) = match r.live {
+        .Closed => (0u8, 0u64),
+        .Opening { attempt } => (1u8, attempt.raw),
+        .Open { attempt } => (2u8, attempt.raw),
+    }
+    let (pause_kind, pause_error, pause_schema): (u8, Option<Error>, u32) = match r.pause {
+        .Running => (0u8, .None, 0u32),
+        .Auth { err } => (1u8, .Some(err), 0u32),
+        .Schema { server_schema } => (2u8, .None, server_schema),
+    }
+    RoomSnapshotMeta {
+        client_id: r.client_id,
+        entity_counter: r.entity_counter,
+        config: r.config,
+        next_op_id: r.overlay.next_op_id().raw,
+        needs_refresh: r.overlay.needs_refresh(),
+        gen: r.gen,
+        base_seq: r.base_seq,
+        pulled_through: r.pulled_through,
+        pushed_through: r.pushed_through,
+        wanted_seq: r.wanted_seq,
+        pull_dirty: r.pull_dirty,
+        need_snapshot: r.need_snapshot,
+        next_attempt: r.next_attempt,
+        in_flight_push_id: r.in_flight_push_id(),
+        in_flight_pull: r.in_flight_pull,
+        live_kind,
+        live_attempt,
+        push_failures: r.push_failures,
+        pull_failures: r.pull_failures,
+        live_failures: r.live_failures,
+        push_backoff: r.push_backoff,
+        pull_backoff: r.pull_backoff,
+        last_error: r.last_error,
+        pause_kind,
+        pause_error,
+        pause_schema,
+        awaiting_reconcile: r.awaiting_reconcile,
+        restored_max_op_id: r.restored_max_op_id,
+        fresh_client_id: r.fresh_client_id,
+        push_acked_during_pull: r.push_acked_during_pull,
+        pushed_gen: r.pushed_gen,
+    }
+}
+
 /// Returns `true` when a `Push` request is currently in flight.
 @inline
 pub fn Room.has_in_flight_push<S, Op, Event>(r: Room<S, Op, Event>) -> bool {
