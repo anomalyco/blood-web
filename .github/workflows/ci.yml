@@ -118,7 +118,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.5.0"
+          bun-version: "1.4.5"
 
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -183,6 +183,9 @@ jobs:
           "$BLOOD_BIN" --db "$BLOOD_DB" build todo.wasm.bw_call -o target/todo.release.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
           "$BLOOD_BIN" --db "$BLOOD_DB" build landing.main -o target/landing-build
           ./target/landing-build
+          bun scripts/build-js.mjs --all
+          git diff --exit-code -- js/ pkg/web/runtime/assets.blood
+          test -z "$(git status --porcelain --untracked-files=all -- js/ pkg/web/runtime/assets.blood)"
           bun js/test-v4.mjs
           bun js/test-worker.mjs
           bun js/test.mjs
@@ -223,7 +226,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.5.0"
+          bun-version: "1.4.5"
 
       - name: Cache Blood archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
