@@ -64,18 +64,13 @@ priv fn dispatch_begin(
         }
     }
 
-    let target_name = if op == web.internal.HOST_OPEN || op == web.internal.HOST_RESTORE {
+    let target_name = ""
+    let target_idx: Option<u64> = .None
+    if op == web.internal.HOST_OPEN || op == web.internal.HOST_RESTORE {
         let r = WireIn.new(input)
-        r.str() ?? ""
+        target_name = r.str() ?? ""
     } else {
-        let name = ""
-        for i in 0..table.islands.len() {
-            if table.islands[i].id == arg {
-                name = table.islands[i].part_name.clone()
-                break
-            }
-        }
-        name
+        target_idx = find_island(table, arg)
     }
 
     table.last_out = []
@@ -83,6 +78,7 @@ priv fn dispatch_begin(
         op,
         arg,
         target_name,
+        target_idx,
         input: input.to_vec(),
         table: move table,
         handled: false,
@@ -142,7 +138,7 @@ pub fn Mounts.mount_prod<S: std.Storable, M: std.Storable, P: Wire + Default + s
     mut b: Mounts,
     app: App<S, M, P>,
 ) {
-    if b.handled || app.name != b.target_name { return }
+    if !mounts_matches(b, app.name) { return }
     b.handled = true
 
     if b.op == web.internal.HOST_OPEN {
@@ -181,7 +177,7 @@ pub fn Mounts.mount_prod<S: std.Storable, M: std.Storable, P: Wire + Default + s
         return
     }
 
-    let .Some(idx) = find_island(b.table, b.arg) else { return }
+    let .Some(idx) = b.target_idx else { return }
     if b.op == web.internal.HOST_ADOPT {
         b.table.last_out = run_adopt(mut b.table.islands[idx], app)
     } else if b.op == web.internal.HOST_COMMIT {

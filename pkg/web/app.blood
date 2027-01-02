@@ -231,9 +231,18 @@ pub struct Mounts {
     priv op: u32
     priv arg: u32
     priv target_name: str
+    priv target_idx: Option<u64>
     priv input: Vec<u8>
     priv table: InstanceTable
     priv handled: bool
+}
+
+priv fn mounts_matches(b: Mounts, name: str) -> bool {
+    if b.handled { return false }
+    match b.target_idx {
+        .Some(idx) => b.table.islands[idx].part_name == name,
+        .None => b.target_name == name,
+    }
 }
 
 priv fn record_host_cmds(mut store: Store, mut pending: Vec<HostCmd>, move host: Vec<HostCmd>) {
@@ -563,8 +572,7 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
     mut b: Mounts,
     app: App<S, M, P>,
 ) {
-    if b.handled { return }
-    if app.name != b.target_name { return }
+    if !mounts_matches(b, app.name) { return }
     b.handled = true
 
     if b.op == web.internal.HOST_OPEN {
@@ -713,7 +721,7 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
         return
     }
 
-    let .Some(idx) = find_island(b.table, b.arg) else { return }
+    let .Some(idx) = b.target_idx else { return }
     if b.op == web.internal.HOST_ADOPT {
         b.table.last_out = run_adopt(mut b.table.islands[idx], app)
     } else if b.op == web.internal.HOST_COMMIT {

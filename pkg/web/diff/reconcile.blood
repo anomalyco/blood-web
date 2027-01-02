@@ -204,7 +204,7 @@ priv fn island_name(tree: Tree, n: Node) -> StrSpan {
     let ao = n.attr_off.to_u64()
     for i in 0..n.attr_len.to_u64() {
         let a = tree.attrs[ao + i]
-        if Tree.span_eq_str(tree, a.name, "data-bw-island") { break a.val }
+        if a.name.len == 14u32 && Tree.span_eq_str(tree, a.name, "data-bw-island") { break a.val }
     } else { StrSpan.empty() }
 }
 
@@ -262,7 +262,12 @@ priv fn same_shape(ot: Tree, oi: u64, nt: Tree, ni: u64) -> bool {
     let b = nt.nodes[ni]
     if a.kind != b.kind || a.key_id != b.key_id { return false }
     match a.kind {
-        .Elem => tree_span_eq(ot, a.text, nt, b.text) && tree_span_eq(ot, island_name(ot, a), nt, island_name(nt, b)) && same_iframe_sandbox(ot, a, nt, b),
+        .Elem => {
+            if !tree_span_eq(ot, a.text, nt, b.text) { return false }
+            if a.attr_len == 0u16 && b.attr_len == 0u16 { return true }
+            if !tree_span_eq(ot, island_name(ot, a), nt, island_name(nt, b)) { return false }
+            a.text.len != 6u32 || same_iframe_sandbox(ot, a, nt, b)
+        },
         .RawHtml => tree_span_eq(ot, a.text, nt, b.text),
         .Text | .Memo => true,
     }
@@ -316,29 +321,48 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
                     ops.set_attr_b(h, sv[nlo..(nlo + na.name.len.to_u64())], sv[vlo..(vlo + na.val.len.to_u64())])
                 }
             } else if oal > 0u64 || nal > 0u64 {
-                for i in 0..oal {
-                    let oa = old_t.attrs[oao + i]
-                    let found = for j in 0..nal {
-                        if tree_span_eq(old_t, oa.name, new_t, new_t.attrs[nao + j].name) { break true }
-                    } else { false }
-                    if !found {
-                        let olo = oa.name.off.to_u64()
-                        ops.del_attr_b(h, old_t.strs.view_of()[olo..(olo + oa.name.len.to_u64())])
+                // O(N) fast path when attribute names match in the same order.
+                let same_names = oal == nal && (for i in 0..oal {
+                    if !tree_span_eq(old_t, old_t.attrs[oao + i].name, new_t, new_t.attrs[nao + i].name) {
+                        break false
                     }
-                }
-                for j in 0..nal {
-                    let na = new_t.attrs[nao + j]
-                    let same = for i in 0..oal {
+                } else { true })
+                if same_names {
+                    for i in 0..oal {
                         let oa = old_t.attrs[oao + i]
-                        if tree_span_eq(old_t, oa.name, new_t, na.name) {
-                            break tree_span_eq(old_t, oa.val, new_t, na.val)
+                        let na = new_t.attrs[nao + i]
+                        if !tree_span_eq(old_t, oa.val, new_t, na.val) {
+                            let nlo = na.name.off.to_u64()
+                            let vlo = na.val.off.to_u64()
+                            let sv = new_t.strs.view_of()
+                            ops.set_attr_b(h, sv[nlo..(nlo + na.name.len.to_u64())], sv[vlo..(vlo + na.val.len.to_u64())])
                         }
-                    } else { false }
-                    if !same {
-                        let nlo = na.name.off.to_u64()
-                        let vlo = na.val.off.to_u64()
-                        let sv = new_t.strs.view_of()
-                        ops.set_attr_b(h, sv[nlo..(nlo + na.name.len.to_u64())], sv[vlo..(vlo + na.val.len.to_u64())])
+                    }
+                } else {
+                    for i in 0..oal {
+                        let oa = old_t.attrs[oao + i]
+                        let found = for j in 0..nal {
+                            if tree_span_eq(old_t, oa.name, new_t, new_t.attrs[nao + j].name) { break true }
+                        } else { false }
+                        if !found {
+                            let olo = oa.name.off.to_u64()
+                            ops.del_attr_b(h, old_t.strs.view_of()[olo..(olo + oa.name.len.to_u64())])
+                        }
+                    }
+                    for j in 0..nal {
+                        let na = new_t.attrs[nao + j]
+                        let same = for i in 0..oal {
+                            let oa = old_t.attrs[oao + i]
+                            if tree_span_eq(old_t, oa.name, new_t, na.name) {
+                                break tree_span_eq(old_t, oa.val, new_t, na.val)
+                            }
+                        } else { false }
+                        if !same {
+                            let nlo = na.name.off.to_u64()
+                            let vlo = na.val.off.to_u64()
+                            let sv = new_t.strs.view_of()
+                            ops.set_attr_b(h, sv[nlo..(nlo + na.name.len.to_u64())], sv[vlo..(vlo + na.val.len.to_u64())])
+                        }
                     }
                 }
             }
