@@ -134,16 +134,19 @@ export function createMotion(host) {
 
   const flipState = new Map();
   const enterAnims = new Map();
-  let flipRafId = 0;
-  let flipLastTs = 0;
+  const exitGhosts = new Set();
+  const pinnedParents = new Map();
 
   function isReduced() {
     return typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
   }
 
+  function clampDur(dur) {
+    return !Number.isFinite(dur) || !(dur > 0.01) ? 0.01 : dur > 1e6 ? 1e6 : dur;
+  }
+
   function omega(dur) {
-    const d = !Number.isFinite(dur) || !(dur > 0.01) ? 0.01 : dur > 1e6 ? 1e6 : dur;
-    return 6.2831855 / d;
+    return 6.2831855 / clampDur(dur);
   }
 
   function zeta(bounce) {
@@ -156,6 +159,7 @@ export function createMotion(host) {
     if (!Number.isFinite(dur) || !Number.isFinite(x) || !Number.isFinite(v) || (x === 0 && v === 0)) {
       return [0, 0];
     }
+    if (dt <= 0) return [x, v];
     const w = omega(dur);
     const z = zeta(bounce);
     if (!(w > 0) || !Number.isFinite(w) || !(z > 0) || !Number.isFinite(z)) return [0, 0];
@@ -195,17 +199,39 @@ export function createMotion(host) {
     return [nx, nv];
   }
 
+  function sampleFlip(x0, y0, vx0, vy0, dur, bounce, cache) {
+    const key = `${x0.toFixed(2)},${y0.toFixed(2)},${vx0.toFixed(1)},${vy0.toFixed(1)},${dur},${bounce}`;
+    const hit = cache.get(key);
+    if (hit) return hit;
+    const d = clampDur(dur);
+    const z = zeta(bounce);
+    const maxS = Math.min(3.0, Math.max(0.12, d * (z < 0.5 ? 6 : 3)));
+    let found = null;
+    for (let k = 1; k <= 48; k++) {
+      const t = (k / 48) * maxS;
+      const [sx, svx] = stepSpring(x0, vx0, dur, bounce, t);
+      const [sy, svy] = stepSpring(y0, vy0, dur, bounce, t);
+      if (sx === 0 && svx === 0 && sy === 0 && svy === 0) { found = t; break; }
+    }
+    const totalS = Math.max(0.032, found ?? maxS);
+    const keyframes = new Array(33);
+    keyframes[0] = { translate: `${x0.toFixed(2)}px ${y0.toFixed(2)}px` };
+    for (let i = 1; i < 32; i++) {
+      const t = (i / 32) * totalS;
+      const [sx] = stepSpring(x0, vx0, dur, bounce, t);
+      const [sy] = stepSpring(y0, vy0, dur, bounce, t);
+      keyframes[i] = { translate: `${sx.toFixed(2)}px ${sy.toFixed(2)}px` };
+    }
+    keyframes[32] = { translate: "0px 0px" };
+    const res = { keyframes, duration: Math.round(totalS * 1000) };
+    cache.set(key, res);
+    return res;
+  }
+
   function elementChildren(parent) {
     if (!parent) return null;
     if (parent.children !== undefined) return parent.children;
     return parent.childNodes ? Array.prototype.filter.call(parent.childNodes, (n) => n.nodeType === 1) : null;
-  }
-
-  function applyTranslate(ch, x, y) {
-    const val = `${x.toFixed(2)}px ${y.toFixed(2)}px`;
-    ch.style?.setProperty?.("translate", val);
-    // Read back the inline value so CSSOM canonicalization (e.g. "0px -60px") matches on compare.
-    return ch.style?.getPropertyValue?.("translate") || val;
   }
 
   function targetsOf(ch, sel) {
@@ -216,16 +242,18 @@ export function createMotion(host) {
     } catch { return []; }
   }
 
-  function clearFlip(ch) {
-    const st = flipState.get(ch);
-    flipState.delete(ch);
-    const style = ch.style;
-    if (!style) return;
-    const cur = style.getPropertyValue ? style.getPropertyValue("translate") : st?.lastVal;
-    if (!st || cur === st.lastVal) {
-      if (st?.orig) style.setProperty?.("translate", st.orig);
-      else style.removeProperty?.("translate");
-    }
+  function clearFlip(t) {
+    const st = flipState.get(t);
+    if (!st) return;
+    flipState.delete(t);
+    st.anim?.cancel?.();
+  }
+
+  function currentPose(st) {
+    const elapsed = Math.max(0, (Number(st.anim?.currentTime) || 0) / 1000);
+    const [cx, cvx] = stepSpring(st.x0, st.vx0, st.dur, st.bounce, elapsed);
+    const [cy, cvy] = stepSpring(st.y0, st.vy0, st.dur, st.bounce, elapsed);
+    return [cx, cvx, cy, cvy];
   }
 
   function cancelEnter(t) {
@@ -249,50 +277,62 @@ export function createMotion(host) {
     }
   }
 
-  function cancelFlipRaf() {
-    if (flipRafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(flipRafId);
-    flipRafId = 0;
-    flipLastTs = 0;
+  function restoreParentPos(parent, pp) {
+    const st = parent.style;
+    if (!st) return;
+    if (st.getPropertyValue && st.getPropertyValue("position") !== "relative") return;
+    if (pp.orig) st.setProperty?.("position", pp.orig, pp.pri);
+    else st.removeProperty?.("position");
   }
 
-  function scheduleFlip() {
-    if (!flipRafId && typeof requestAnimationFrame === "function") {
-      flipRafId = requestAnimationFrame(flipTick);
+  function scrubControl(el) {
+    el.removeAttribute?.("name");
+    el.removeAttribute?.("form");
+    el.disabled = true;
+  }
+
+  function scrubGhost(ghost) {
+    ghost.removeAttribute?.("id");
+    const tag = ghost.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "BUTTON") scrubControl(ghost);
+    if (ghost.querySelectorAll) {
+      for (const el of ghost.querySelectorAll("[id]")) el.removeAttribute?.("id");
+      for (const el of ghost.querySelectorAll("input,select,textarea,button")) scrubControl(el);
     }
   }
 
-  function flipTick(ts) {
-    flipRafId = 0;
-    if (!flipState.size) { flipLastTs = 0; return; }
-    const dt = flipLastTs ? Math.min(0.064, Math.max(0.001, (ts - flipLastTs) / 1000)) : 0.016;
-    flipLastTs = ts;
-    for (const [ch, st] of flipState) {
-      if (ch.isConnected === false) { clearFlip(ch); continue; }
-      const [nx, nvx] = st.axis === 1 ? [0, 0] : stepSpring(st.x, st.vx, st.dur, st.bounce, dt);
-      const [ny, nvy] = st.axis === 2 ? [0, 0] : stepSpring(st.y, st.vy, st.dur, st.bounce, dt);
-      if (nx === 0 && ny === 0 && nvx === 0 && nvy === 0) {
-        clearFlip(ch);
-      } else {
-        st.x = nx; st.y = ny; st.vx = nvx; st.vy = nvy;
-        st.lastVal = applyTranslate(ch, nx, ny);
-      }
+  function removeGhost(rec) {
+    if (!exitGhosts.delete(rec)) return;
+    rec.anim?.cancel?.();
+    rec.ghost.parentNode?.removeChild?.(rec.ghost);
+    const pp = pinnedParents.get(rec.parent);
+    if (pp && --pp.count <= 0) {
+      pinnedParents.delete(rec.parent);
+      restoreParentPos(rec.parent, pp);
     }
-    if (flipState.size > 0) scheduleFlip();
-    else flipLastTs = 0;
+  }
+
+  function clearParentGhosts(parent) {
+    for (const rec of [...exitGhosts]) {
+      if (rec.parent === parent) removeGhost(rec);
+    }
   }
 
   function flipCapture(parent, dur, bounce, flags, sel = "") {
     const axis = flags & 3;
     const respectReduced = (flags & 4) !== 0;
     const fadeEnter = (flags & 8) !== 0;
+    const fadeExit = (flags & 32) !== 0;
     if (respectReduced && isReduced()) {
       const kids = elementChildren(parent);
       if (kids) {
         const drop = [];
-        for (let i = 0; i < kids.length; i++) collectOwned(drop, kids[i], null);
+        for (let i = 0; i < kids.length; i++) {
+          if (!kids[i].__bwGhost) collectOwned(drop, kids[i], null);
+        }
         for (let i = 0; i < drop.length; i++) clearNode(drop[i]);
-        if (!flipState.size) cancelFlipRaf();
       }
+      clearParentGhosts(parent);
       return null;
     }
     if (!parent || parent.isConnected === false || typeof parent.getBoundingClientRect !== "function") return null;
@@ -304,30 +344,48 @@ export function createMotion(host) {
     const rects = new Map();
     for (let i = 0; i < kids.length; i++) {
       const ch = kids[i];
-      if (typeof ch.getBoundingClientRect !== "function") continue;
+      if (ch.__bwGhost || typeof ch.getBoundingClientRect !== "function") continue;
       const r = ch.getBoundingClientRect();
       if (r.width === 0 && r.height === 0) continue;
-      rects.set(ch, [r.left - ox, r.top - oy]);
+      const cellWidths = fadeExit && ch.tagName === "TR" && ch.children
+        ? Array.from(ch.children, (td) => td.getBoundingClientRect?.().width ?? td.offsetWidth ?? 0)
+        : null;
+      rects.set(ch, [r.left - ox, r.top - oy, r.width, r.height, cellWidths]);
     }
     if (!rects.size) return null;
-    return { parent, rects, dur, bounce, axis, fadeEnter, sel };
+    return { parent, rects, dur, bounce, axis, fadeEnter, fadeExit, sel };
   }
 
   function flipPlay(captures) {
+    const cache = new Map();
     const cleanup = [];
     const updates = [];
     const enters = [];
+    const exits = [];
+    const deadParents = [];
+    const pinParents = [];
     // Pass 1: reads only across all captured containers (zero layout thrashing).
-    for (const { parent, rects, dur, bounce, axis, fadeEnter, sel } of captures) {
+    for (const { parent, rects, dur, bounce, axis, fadeEnter, fadeExit, sel } of captures) {
       if (parent.isConnected === false) {
         for (const ch of rects.keys()) collectOwned(cleanup, ch, null);
+        deadParents.push(parent);
         continue;
       }
       const pr = parent.getBoundingClientRect();
       const ox = pr.left - (parent.scrollLeft || 0);
       const oy = pr.top - (parent.scrollTop || 0);
-      for (const [ch, [x0, y0]] of rects) {
+      const cl = parent.clientLeft || 0;
+      const ct = parent.clientTop || 0;
+      let needRel = false;
+      for (const [ch, [x0, y0, w0, h0, cellWidths]] of rects) {
         if (ch.parentNode !== parent || ch.isConnected === false) {
+          if (fadeExit && ch.isConnected === false && typeof ch.cloneNode === "function" && typeof parent.appendChild === "function") {
+            const poses = sel
+              ? targetsOf(ch, sel).map((t) => { const p = flipState.get(t); return p ? currentPose(p) : null; })
+              : null;
+            exits.push({ parent, ch, x: x0 - cl, y: y0 - ct, w: w0, h: h0, cellWidths, sel, poses });
+            needRel = true;
+          }
           collectOwned(cleanup, ch, null);
           continue;
         }
@@ -343,26 +401,30 @@ export function createMotion(host) {
         for (let i = 0; i < ts.length; i++) {
           const t = ts[i];
           const prev = flipState.get(t);
-          const cur = t.style?.getPropertyValue?.("translate") || "";
-          const isOurs = !!(prev && cur === prev.lastVal);
-          const orig = isOurs ? prev.orig : cur;
-          // With `sel`, `ch` itself is untranslated so dx/dy is already the pure layout delta.
-          const keep = !!(prev && (sel || isOurs));
-          const nx = axis === 1 ? 0 : (keep ? prev.x : 0) - dx;
-          const ny = axis === 2 ? 0 : (keep ? prev.y : 0) - dy;
-          const vx = axis === 1 ? 0 : (prev ? prev.vx : 0);
-          const vy = axis === 2 ? 0 : (prev ? prev.vy : 0);
+          const running = !!(prev && (!prev.anim || prev.anim.playState === "running" || prev.anim.playState === undefined));
+          if (running && Math.abs(axis === 1 ? 0 : dx) < 0.25 && Math.abs(axis === 2 ? 0 : dy) < 0.25 && prev.axis === axis && prev.dur === dur && prev.bounce === bounce) {
+            continue;
+          }
+          const [cx, cvx, cy, cvy] = running ? currentPose(prev) : [0, 0, 0, 0];
+          const nx = axis === 1 ? 0 : cx - dx;
+          const ny = axis === 2 ? 0 : cy - dy;
+          const vx = axis === 1 ? 0 : cvx;
+          const vy = axis === 2 ? 0 : cvy;
           if (prev || Math.abs(nx) >= 0.25 || Math.abs(ny) >= 0.25) {
-            updates.push({ ch: t, owner: ch, orig, nx, ny, vx, vy, dur, bounce, axis });
+            updates.push({ t, owner: ch, nx, ny, vx, vy, dur, bounce, axis });
           }
         }
+      }
+      if (needRel && !pinnedParents.has(parent)) {
+        const pos = typeof getComputedStyle === "function" ? getComputedStyle(parent)?.position : "";
+        if (pos === "static") pinParents.push({ parent, orig: parent.style?.getPropertyValue?.("position") || "", pri: parent.style?.getPropertyPriority?.("position") || "" });
       }
       if (fadeEnter) {
         const kids = elementChildren(parent);
         if (kids) {
           for (let i = 0; i < kids.length; i++) {
             const ch = kids[i];
-            if (rects.has(ch)) continue;
+            if (ch.__bwGhost || rects.has(ch)) continue;
             if (typeof ch.getBoundingClientRect === "function") {
               const r = ch.getBoundingClientRect();
               if (r.width === 0 && r.height === 0) continue;
@@ -374,14 +436,27 @@ export function createMotion(host) {
       }
     }
     // Pass 2: writes only.
+    for (const p of deadParents) clearParentGhosts(p);
     for (const t of cleanup) clearNode(t);
-    for (const { ch, owner, orig, nx, ny, vx, vy, dur, bounce, axis } of updates) {
+    for (const { parent, orig, pri } of pinParents) {
+      if (!pinnedParents.has(parent)) {
+        parent.style?.setProperty?.("position", "relative");
+        pinnedParents.set(parent, { count: 0, orig, pri });
+      }
+    }
+    for (const { t, owner, nx, ny, vx, vy, dur, bounce, axis } of updates) {
+      clearFlip(t);
       const w = omega(dur);
-      if (Math.abs(nx) < 0.25 && Math.abs(ny) < 0.25 && Math.abs(vx) < 0.25 * w && Math.abs(vy) < 0.25 * w) {
-        clearFlip(ch);
-      } else {
-        const lastVal = applyTranslate(ch, nx, ny);
-        flipState.set(ch, { x: nx, y: ny, vx, vy, dur, bounce, axis, owner, orig, lastVal });
+      if (Math.abs(nx) < 0.25 && Math.abs(ny) < 0.25 && Math.abs(vx) < 0.25 * w && Math.abs(vy) < 0.25 * w) continue;
+      if (typeof t.animate !== "function") continue;
+      const { keyframes, duration } = sampleFlip(nx, ny, vx, vy, dur, bounce, cache);
+      const anim = t.animate(keyframes, { duration, easing: "linear" });
+      if (anim) {
+        const rec = { anim, x0: nx, y0: ny, vx0: vx, vy0: vy, dur, bounce, axis, owner };
+        flipState.set(t, rec);
+        const done = () => { if (flipState.get(t) === rec) flipState.delete(t); };
+        anim.onfinish = done;
+        anim.oncancel = done;
       }
     }
     for (const [t, owner] of enters) {
@@ -395,16 +470,68 @@ export function createMotion(host) {
         anim.oncancel = done;
       }
     }
-    if (flipState.size > 0) scheduleFlip();
-    else cancelFlipRaf();
+    for (const { parent, ch, x, y, w, h, cellWidths, sel, poses } of exits) {
+      const ghost = ch.cloneNode(true);
+      if (!ghost || typeof ghost.animate !== "function") continue;
+      scrubGhost(ghost);
+      ghost.__bwGhost = true;
+      ghost.inert = true;
+      ghost.setAttribute?.("aria-hidden", "true");
+      const gs = ghost.style;
+      if (!sel) {
+        gs?.setProperty?.("translate", "none");
+        gs?.setProperty?.("transform", "none");
+      }
+      gs?.setProperty?.("position", "absolute");
+      gs?.setProperty?.("left", `${x.toFixed(2)}px`);
+      gs?.setProperty?.("top", `${y.toFixed(2)}px`);
+      gs?.setProperty?.("width", `${w.toFixed(2)}px`);
+      gs?.setProperty?.("height", `${h.toFixed(2)}px`);
+      gs?.setProperty?.("margin", "0");
+      gs?.setProperty?.("box-sizing", "border-box");
+      gs?.setProperty?.("pointer-events", "none");
+      if (cellWidths && ghost.children) {
+        gs?.setProperty?.("display", "table");
+        gs?.setProperty?.("table-layout", "fixed");
+        const n = Math.min(cellWidths.length, ghost.children.length);
+        for (let k = 0; k < n; k++) {
+          const cs = ghost.children[k].style;
+          cs?.setProperty?.("width", `${cellWidths[k].toFixed(2)}px`);
+          cs?.setProperty?.("box-sizing", "border-box");
+        }
+      }
+      if (sel && poses) {
+        const gts = targetsOf(ghost, sel);
+        for (let k = 0; k < gts.length; k++) {
+          if (poses[k]) gts[k]?.style?.setProperty?.("translate", `${poses[k][0].toFixed(2)}px ${poses[k][2].toFixed(2)}px`);
+        }
+      }
+      parent.appendChild(ghost);
+      const anim = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 180, easing: "ease-out", fill: "forwards" });
+      if (!anim) { ghost.parentNode?.removeChild?.(ghost); continue; }
+      const pp = pinnedParents.get(parent);
+      if (pp) pp.count++;
+      const rec = { ghost, anim, parent };
+      exitGhosts.add(rec);
+      const done = () => { if (exitGhosts.has(rec)) removeGhost(rec); };
+      anim.onfinish = done;
+      anim.oncancel = done;
+    }
+    for (const { parent } of pinParents) {
+      const pp = pinnedParents.get(parent);
+      if (pp && pp.count === 0) {
+        pinnedParents.delete(parent);
+        restoreParentPos(parent, pp);
+      }
+    }
   }
 
   function stop() {
     setNeedFrame(false);
     clearAims();
-    cancelFlipRaf();
-    for (const ch of [...flipState.keys()]) clearFlip(ch);
+    for (const t of [...flipState.keys()]) clearFlip(t);
     for (const t of [...enterAnims.keys()]) cancelEnter(t);
+    for (const rec of [...exitGhosts]) removeGhost(rec);
   }
 
   return { measure, clearAims, setNeedFrame, flipCapture, flipPlay, stop };

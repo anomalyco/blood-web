@@ -74,6 +74,7 @@ priv struct DiffContext {
     priv memos: MemoStore
     priv subs: Vec<Option<MemoSub>>
     priv hooks: Option<DiffHooks> = .None
+    priv flip_pre: std.bytes.Bytes
 }
 
 priv fn alloc_id(mut ctx: DiffContext) -> u32 {
@@ -290,12 +291,7 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
         },
         .RawHtml | .Memo => (),
         .Elem => {
-            if nn.extra_idx != NO_NODE && on.child_count > 0u32 && nn.child_count > 0u32 {
-                if new_t.extras[nn.extra_idx.to_u64()].flip is .Some(fs) {
-                    let flo = fs.target.off.to_u64()
-                    op_flip(mut ops, h, fs.duration, fs.bounce, fs.flags, new_t.strs.view_of()[flo..(flo + fs.target.len.to_u64())])
-                }
-            }
+            let before_attrs = ops.count
             let oao = on.attr_off.to_u64()
             let oal = on.attr_len.to_u64()
             let nao = nn.attr_off.to_u64()
@@ -347,6 +343,8 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
                 }
             }
 
+            let attrs_changed = ops.count != before_attrs
+
             // Handlers
             let ohl = on.handler_len.to_u64()
             let nhl = nn.handler_len.to_u64()
@@ -375,11 +373,21 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
             if on.first_child != NO_NODE && old_t.nodes[on.first_child.to_u64()].dom_id == 0u32 { return }
 
             // Children (zero-alloc intrusive walk!)
+            let before_kids = ops.count
             if on.child_count > 0u32 || nn.child_count > 0u32 {
                 let prev_ns = ctx.ns
                 ctx.ns = child_ns(elem_ns(prev_ns, new_t, nn.text), new_t, nn.text)
                 diff_children(old_t, on.first_child, on.child_count, mut new_t, nn.first_child, nn.child_count, h, mut ctx, mut ops)
                 ctx.ns = prev_ns
+            }
+            let kids_changed = ops.count != before_kids
+            if (attrs_changed || kids_changed) && nn.extra_idx != NO_NODE && on.child_count > 0u32 {
+                if new_t.extras[nn.extra_idx.to_u64()].flip is .Some(fs) {
+                    if nn.child_count > 0u32 || (fs.flags & 32u8) != 0u8 {
+                        let flo = fs.target.off.to_u64()
+                        push_flip_pre(mut ops, mut ctx.flip_pre, h, fs, new_t.strs.view_of()[flo..(flo + fs.target.len.to_u64())])
+                    }
+                }
             }
         },
     }
@@ -670,6 +678,7 @@ priv fn adopt_inner(mut r: Reconciler, move next: Tree, move subs: Vec<Option<Me
         memos: MemoStore.new(),
         subs: move subs,
         hooks: move hooks,
+        flip_pre: std.bytes.Bytes.new(),
     }
     let ch = next.first_root
     let ord: u32 = 0u32
@@ -713,7 +722,9 @@ priv fn commit_inner(mut r: Reconciler, move next: Tree, move subs: Vec<Option<M
         memos: std.mem.replace(mut r.memos, MemoStore.new()),
         subs: move subs,
         hooks: move hooks,
+        flip_pre: std.bytes.Bytes.new(),
     }
+    let body_start = ops.body.len()
     if !r.mounted || r.force_clear {
         if r.force_clear { ops.clear_root() }
         emit_create_chain(mut next, next.first_root, next.root_count, 0u32, 0u32, mut ctx, mut ops)
@@ -726,7 +737,8 @@ priv fn commit_inner(mut r: Reconciler, move next: Tree, move subs: Vec<Option<M
             0u32, mut ctx, mut ops,
         )
     }
-    let DiffContext { next_id, tpls, memos, .. } = ctx
+    let DiffContext { next_id, tpls, memos, flip_pre, .. } = ctx
+    splice_flip_pre(mut ops, move flip_pre, body_start)
     r.next_dom_id = next_id
     r.tpls = move tpls
     r.memos = move memos

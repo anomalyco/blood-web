@@ -276,10 +276,142 @@ test "View.flip skips OP_FLIP on empty-to-non-empty and non-empty-to-empty diffs
     Reconciler.commit(mut rec, build_flip_tree("", ["a", "b"], true, FlipOptions {}), mut o1)
     assert scan_flip_ops(o1, 1u32).flips.is_empty()
 
-    // Non-empty -> empty: no OP_FLIP.
+    // Non-empty -> empty with fade_exit: false (default): no OP_FLIP.
     let o2 = OpBuffer.new()
     Reconciler.commit(mut rec, build_flip_tree("", empty, true, FlipOptions {}), mut o2)
     assert scan_flip_ops(o2, 1u32).flips.is_empty()
+
+    // Non-empty -> empty with fade_exit: true: emits 1 OP_FLIP with bit 32 set before clear.
+    let o3 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("", ["a", "b"], true, FlipOptions { fade_exit: true }), mut o3)
+    assert scan_flip_ops(o3, 1u32).flips.is_empty()
+    let o4 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("", empty, true, FlipOptions { fade_exit: true }), mut o4)
+    let s4 = scan_flip_ops(o4, 1u32)
+    assert s4.flips.len() == 1u64
+    assert s4.flips[0].ord == 0u64
+    assert s4.flips[0].flags == (4u8 | 8u8 | 32u8)
+}
+
+test "FlipOptions fade_exit sets bit 32 only when enabled" {
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.adopt(mut rec, build_flip_tree("", ["a", "b"], true, FlipOptions {}), mut o0)
+
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("", ["b", "a"], true, FlipOptions {}), mut o1)
+    let s1 = scan_flip_ops(o1, 1u32)
+    assert s1.flips.len() == 1u64
+    assert (s1.flips[0].flags & 32u8) == 0u8
+
+    let o2 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_flip_tree("", ["a", "b"], true, FlipOptions { fade_enter: false, fade_exit: true }), mut o2)
+    let s2 = scan_flip_ops(o2, 1u32)
+    assert s2.flips.len() == 1u64
+    assert s2.flips[0].flags == (4u8 | 32u8)
+}
+
+priv fn build_sibling_flip_tree(label: str, keys: [str]) -> Tree {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.div { v =>
+        v.span { v => v.text(label) }
+        v.ul { v =>
+            v.flip()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                v.li(Attrs { key: k }) { v => v.text(k) }
+            }
+        }
+    }
+    let View { core, .. } = v
+    let ViewCore { tree, .. } = core
+    tree
+}
+
+test "View.flip skips OP_FLIP when only an unrelated sibling changes" {
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.adopt(mut rec, build_sibling_flip_tree("one", ["a", "b"]), mut o0)
+
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_sibling_flip_tree("two", ["a", "b"]), mut o1)
+    let s1 = scan_flip_ops(o1, 0u32)
+    assert s1.ops_seen.contains(web.internal.OP_SET_TEXT)
+    assert s1.flips.is_empty()
+}
+
+priv fn build_dual_flip_tree(k1: [str], k2: [str]) -> Tree {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.div { v =>
+        v.ul { v =>
+            v.flip()
+            for i in 0..k1.len() {
+                let k = k1[i]
+                v.li(Attrs { key: k }) { v => v.text(k) }
+            }
+        }
+        v.ul { v =>
+            v.flip(FlipOptions { target: ".cell" })
+            for i in 0..k2.len() {
+                let k = k2[i]
+                v.li(Attrs { key: k }) { v => v.text(k) }
+            }
+        }
+    }
+    let View { core, .. } = v
+    let ViewCore { tree, .. } = core
+    tree
+}
+
+test "multiple View.flip containers hoist all OP_FLIP ops before the first DOM mutation" {
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.adopt(mut rec, build_dual_flip_tree(["a", "b"], ["x", "y"]), mut o0)
+
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_dual_flip_tree(["b", "a"], ["y", "x"]), mut o1)
+    let s1 = scan_flip_ops(o1, 0u32)
+    assert s1.flips.len() == 2u64
+    assert s1.flips[0].ord == 0u64
+    assert s1.flips[1].ord == 1u64
+    assert s1.ops_seen.len() >= 4u64
+    assert s1.ops_seen[0] == web.internal.OP_FLIP
+    assert s1.ops_seen[1] == web.internal.OP_FLIP
+    assert s1.ops_seen[2] == web.internal.OP_INSERT_BEFORE
+    let lo = s1.flips[1].target_off.to_u64()
+    assert std.text.from_utf8_lossy(o1.strs.view_of()[lo..(lo + s1.flips[1].target_len.to_u64())]) == ".cell"
+}
+
+priv fn build_nested_flip_tree(outer_cls: str, keys: [str]) -> Tree {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.div { v =>
+        v.class(outer_cls)
+        v.ul { v =>
+            v.flip()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                v.li(Attrs { key: k }) { v => v.text(k) }
+            }
+        }
+    }
+    let View { core, .. } = v
+    let ViewCore { tree, .. } = core
+    tree
+}
+
+test "nested View.flip hoists inner OP_FLIP before ancestor OP_SET_ATTR" {
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.adopt(mut rec, build_nested_flip_tree("c1", ["a", "b"]), mut o0)
+
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, build_nested_flip_tree("c2", ["b", "a"]), mut o1)
+    let s1 = scan_flip_ops(o1, 1u32)
+    assert s1.flips.len() == 1u64
+    let .Some(first_attr) = s1.first_mut_on_parent else { assert false; return }
+    assert s1.flips[0].ord == 0u64
+    assert s1.flips[0].ord < first_attr
+    assert s1.ops_seen[first_attr] == web.internal.OP_SET_ATTR
 }
 
 test "View.flip is a safe no-op with no open element and during event routing" {
